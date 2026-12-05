@@ -11,10 +11,11 @@ name: Coverage
 # Editing or labeling a pull request starts no Coverage run.
 #
 # Push runs seed the coverage caches that pull requests into those branches
-# restore. Two parallel jobs measure feature-off and feature-on, and each
-# uploads its report. The required check `coverage` enforces both floors on
-# those reports when measurement is required. A failed, cancelled, or unexpectedly
-# skipped measurement fails it.
+# restore; each measuring job is the one cache writer of its feature state.
+# Two parallel jobs measure feature-off and feature-on with instrumented
+# nextest, and each uploads its summary report. The `coverage` check, required
+# on main, enforces both floors on those reports when measurement is required.
+# A failed, cancelled, or unexpectedly skipped measurement fails it.
 #
 # The workflow has no paths filter: the required check `coverage` reports on
 # every triggered event. Unlabeled next pull requests defer measurement to the
@@ -84,19 +85,17 @@ jobs:
       # The instrumented build plus every compiled test binary is large; reclaim
       # space the build does not need.
       - name: Free disk space
-        # The instrumented workspace build plus the vendored OpenSSL source
-        # build need more headroom than the plain test job.
+        # The same directories as the test shards' cleanup. The free-space
+        # prints before and after record the headroom the instrumented
+        # workspace build and the vendored OpenSSL source build start with.
         run: |
+          df -h /
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache
-          sudo rm -rf /usr/lib/jvm
-          sudo rm -rf /usr/share/swift
-          sudo rm -rf /usr/local/share/powershell
-          sudo rm -rf /usr/local/.ghcup
-          sudo rm -rf /usr/local/lib/node_modules
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.100.0"
@@ -106,19 +105,32 @@ jobs:
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Instrumented builds use their own keys and share the repository
-          # cache quota. They save on push runs and restore on pull requests.
+          # The one cache writer of the feature-off state: the action adds the
+          # job ID to the key, push runs save, and pull requests restore only.
+          # Instrumented builds share the repository cache quota.
           prefix-key: coverage
           save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.8.7
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
       # Offline tier only, matching the test jobs. Coverage of
       # the remaining live-network lines is out of scope for this offline gate.
       # --no-default-features keeps mainnet-write off; the binary packages
-      # enable it by default.
+      # enable it by default. Instrumented nextest runs the whole selection,
+      # unpartitioned, under the CI profile, each test in its own process.
+      # The summary report keeps each file's line counts, which the floors read.
       - name: Measure offline line coverage
-        run: cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json
+        run: cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json
+      # Records the disk headroom after the instrumented run and the count and
+      # size of the raw profiles it wrote, also when the measurement fails.
+      - name: Report disk use after measurement
+        if: always()
+        run: |
+          df -h /
+          find target -name '*.profraw' -type f -printf '%s\n' | awk '{ count++; bytes += $1 } END { printf "profraw files: %d, total: %.1f MiB\n", count, bytes / 1048576 }'
       # The run attempt in the name binds the report to this attempt.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -142,19 +154,17 @@ jobs:
       # The instrumented build plus every compiled test binary is large; reclaim
       # space the build does not need.
       - name: Free disk space
-        # The instrumented workspace build plus the vendored OpenSSL source
-        # build need more headroom than the plain test job.
+        # The same directories as the test shards' cleanup. The free-space
+        # prints before and after record the headroom the instrumented
+        # workspace build and the vendored OpenSSL source build start with.
         run: |
+          df -h /
           sudo rm -rf /usr/share/dotnet
           sudo rm -rf /usr/local/lib/android
           sudo rm -rf /opt/ghc
-          sudo rm -rf /opt/hostedtoolcache
-          sudo rm -rf /usr/lib/jvm
-          sudo rm -rf /usr/share/swift
-          sudo rm -rf /usr/local/share/powershell
-          sudo rm -rf /usr/local/.ghcup
-          sudo rm -rf /usr/local/lib/node_modules
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
           sudo docker image prune --all --force >/dev/null 2>&1 || true
+          df -h /
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: "1.100.0"
@@ -164,17 +174,30 @@ jobs:
         run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Instrumented builds use their own keys and share the repository
-          # cache quota. They save on push runs and restore on pull requests.
+          # The one cache writer of the feature-on state: the action adds the
+          # job ID to the key, push runs save, and pull requests restore only.
+          # Instrumented builds share the repository cache quota.
           prefix-key: coverage
           save-if: ${{ github.event_name == 'push' }}
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-llvm-cov@0.8.7
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-nextest@0.9.152
       # Offline tier only, matching the test jobs. The explicit feature list
-      # enables mainnet-write.
+      # enables mainnet-write. Instrumented nextest runs the whole selection,
+      # unpartitioned, under the CI profile, each test in its own process.
+      # The summary report keeps each file's line counts, which the floors read.
       - name: Measure feature-on offline line coverage
-        run: cargo llvm-cov --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-on.json
+        run: cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
+      # Records the disk headroom after the instrumented run and the count and
+      # size of the raw profiles it wrote, also when the measurement fails.
+      - name: Report disk use after measurement
+        if: always()
+        run: |
+          df -h /
+          find target -name '*.profraw' -type f -printf '%s\n' | awk '{ count++; bytes += $1 } END { printf "profraw files: %d, total: %.1f MiB\n", count, bytes / 1048576 }'
       # The run attempt in the name binds the report to this attempt.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

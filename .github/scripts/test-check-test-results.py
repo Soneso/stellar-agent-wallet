@@ -230,6 +230,69 @@ class TestResults(unittest.TestCase):
                                              env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]})
                     self.assertEqual(process.returncode, expected_status, process.stdout + process.stderr)
 
+    @staticmethod
+    def windows_jobs():
+        source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+        return dict(re.findall(r"^  (windows-[a-z]+):\n(.*?)(?=^  [a-z]|\Z)", source, re.M | re.S))
+
+    def test_windows_lane_inventory(self):
+        """Each Windows job times its own commands after prebuilding their configuration."""
+        lanes = {"windows-storage": (4, 5), "windows-libraries": (2, 2), "windows-console": (2, 4)}
+        jobs = self.windows_jobs()
+        self.assertEqual(set(jobs), set(lanes))
+        owners = {}
+        for lane, (build_count, timed_count) in lanes.items():
+            builds, timed = [], []
+            for line in jobs[lane].splitlines():
+                line = line.strip()
+                if line.startswith(("run: cargo test ", "cargo test ")) and line.endswith(" --no-run"):
+                    builds.append(line.removeprefix("run: ").removesuffix(" --no-run"))
+                elif line.startswith("timeout 600 cargo test "):
+                    command = line.removeprefix("timeout 600 ").split(" 2>&1")[0]
+                    # The configuration is the packages and features before the target and filter.
+                    configuration = re.split(r" --lib| --test ", command)[0]
+                    self.assertTrue(any(build.startswith(configuration) for build in builds),
+                                    f"{lane}: {command} has no earlier prebuild in its job")
+                    timed.append(command)
+                    owners.setdefault(command, []).append(lane)
+            self.assertEqual((len(builds), len(timed)), (build_count, timed_count), lane)
+        self.assertEqual(len(owners), 11)
+        self.assertTrue(all(len(lanes) == 1 for lanes in owners.values()), owners)
+
+    def test_windows_grep_guards_stop_on_failure(self):
+        """A timed run that prints a passing summary and then fails stops its grep-guarded step."""
+        steps = []
+        for body in self.windows_jobs().values():
+            for name, step in re.findall(r"^      - name: ([^\n]+)\n(.*?)(?=^      - |\Z)", body, re.M | re.S):
+                if "timeout 600 cargo test " in step and "check-test-results.py" not in step:
+                    run = step.split("        run: |\n", 1)[1]
+                    lines = []
+                    for line in run.splitlines():
+                        if line.strip() and not line.startswith("          "):
+                            break
+                        lines.append(line)
+                    steps.append((name, textwrap.dedent("\n".join(lines))))
+        self.assertEqual(len(steps), 3)
+        log = "".join(f"test common::child_process::{family}::case{n} ... ok\n"
+                      for family, count in (("windows_tests", 1), ("pseudo_console::tests", 3)) for n in range(count))
+        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4))
+        for name, block in steps:
+            for status in (0, 7):
+                with self.subTest(step=name, status=status), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    binary = root / "bin"
+                    binary.mkdir()
+                    cargo = binary / "cargo"
+                    cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({log!r})\nsys.exit({status})\n")
+                    cargo.chmod(0o755)
+                    timeout = binary / "timeout"
+                    timeout.write_text(f"#!{sys.executable}\nimport subprocess,sys\n"
+                                       "sys.exit(subprocess.run(sys.argv[2:]).returncode)\n")
+                    timeout.chmod(0o755)
+                    process = subprocess.run(["bash", "-c", block], cwd=root, capture_output=True, text=True,
+                                             env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]})
+                    self.assertEqual(process.returncode, status, process.stdout + process.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

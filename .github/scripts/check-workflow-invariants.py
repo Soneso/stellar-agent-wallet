@@ -147,6 +147,22 @@ The check fails when any of these holds:
   guarded by the measured output (optionally enclosed in ``${{ }}``), or a
   checkout, download or floor lacks that guard. Or a report is not downloaded once,
   when measured, from this run, before the first floor.
+- ``coverage-nextest``: a part does not measure with ``COVERAGE_RUNNER``, or
+  its ``COVERAGE_INSTALL_ACTION`` steps do not install exactly
+  ``COVERAGE_TOOLS``, one tool per step and in that order, before its
+  measurement.
+- ``coverage-summary-only``: a part's measurement lacks ``COVERAGE_SUMMARY``.
+- ``coverage-cleanup``: a part lacks exactly one ``Free disk space`` step whose
+  body is ``COVERAGE_CLEANUP_RUN``, the test shards' directory set between two
+  free-space prints.
+- ``coverage-disk-report``: a part lacks exactly one ``COVERAGE_DISK_REPORT``
+  step after its measurement; that step alone of a part may run under
+  ``always()``.
+- ``coverage-cache-owner``: a part has other than one rust-cache step, the
+  step sets one of ``CACHE_KEY_INPUTS`` or differs from ``COVERAGE_CACHE``
+  (the ``coverage`` prefix and the push-only save), or another job of
+  ``coverage.yml`` has a rust-cache step. The job ID keys each part's cache,
+  so each feature state has one writer per branch and run.
 - ``coverage-seed``: ``coverage.yml`` lacks a ``push`` trigger for both
   ``COVERAGE_SEED_BRANCHES``, filters pushes by path, or lets later runs
   cancel a running push.
@@ -363,8 +379,24 @@ runs the function.
   changed, or placed after the build.
 - ``production-surface``: the normal build, metadata consumers, or unconditional
   CI proof call differs from its reviewed contract.
-- ``executed-tests``: a Windows result guard differs, compilation follows execution,
-  or pinned Python 3.13 is absent or follows a guard.
+- ``executed-tests``: a timed Windows step of ``EXECUTED_TEST_STEPS``, including
+  its result guard, differs in the job ``WINDOWS_LANES`` names as its owner, its
+  compilation is missing, duplicated or follows execution in that job, or
+  pinned Python 3.13 is absent or follows a guard.
+- ``windows-three-lanes``: the ``ci.yml`` jobs on a Windows runner differ from
+  the three ``WINDOWS_LANES`` jobs, or one runs as a matrix or with
+  ``continue-on-error``.
+- ``windows-lane-setup``: a Windows job's runner, timeout or ``changes``
+  dependency differs, its first steps differ from ``WINDOWS_SETUP`` (checkout,
+  toolchain, Python, cache with ``cache-on-failure`` and the push-only save,
+  Perl), or its cache step sets one of ``CACHE_KEY_INPUTS``.
+- ``windows-test-debug-zero``: a Windows job's ``env`` is not exactly
+  ``WINDOWS_ENV``, or one of its steps sets ``CARGO_PROFILE_TEST_DEBUG``.
+- ``windows-command-union``: a Windows job's steps after setup differ from its
+  ordered ``WINDOWS_LANES`` entry, or the Windows jobs together hold other than
+  ``WINDOWS_BUILDS`` compile lines and ``WINDOWS_TIMED_COMMANDS`` timed lines.
+- ``windows-lane-prebuild-isolation``: a timed Windows step's compile step is
+  absent from its own job, so it would reuse another job's build.
 - ``documentation-read-gate``: the sole unconditional release-contracts read check differs.
 - ``ci-triggers``: ``ci.yml`` lacks ``push``, a ``pull_request`` branch list
   containing ``main``, or ``workflow_dispatch`` without inputs, or adds an
@@ -548,11 +580,41 @@ COVERAGE_GATE = "coverage"
 # Pushes to these branches seed the coverage caches, except docs-only pushes to next.
 COVERAGE_SEED_BRANCHES = ("next", "main")
 COVERAGE_SEED_CANCEL = "github.event_name == 'pull_request'"
-COVERAGE_OFF_COMMAND = ("cargo llvm-cov --workspace --no-default-features --features "
-                        "test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json")
-COVERAGE_ON_COMMAND = ("cargo llvm-cov --workspace --features "
-                       "mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json "
+# Each part measures with instrumented nextest under the CI profile and exports
+# a summary report: per-file line counts without the detailed arrays.
+COVERAGE_RUNNER = "cargo llvm-cov nextest --profile ci"
+COVERAGE_SUMMARY = "--json --summary-only"
+COVERAGE_OFF_COMMAND = (f"{COVERAGE_RUNNER} --workspace --no-default-features --features "
+                        f"test-helpers,test-hooks,test-loopback,verifier-registry {COVERAGE_SUMMARY} "
+                        "--output-path cov-feature-off.json")
+COVERAGE_ON_COMMAND = (f"{COVERAGE_RUNNER} --workspace --features "
+                       f"mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry {COVERAGE_SUMMARY} "
                        "--output-path cov-feature-on.json")
+COVERAGE_INSTALL_ACTION = "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83"
+# Each part installs these tools, each in its own step, before its measurement.
+COVERAGE_TOOLS = ("cargo-llvm-cov@0.8.7", "cargo-nextest@0.9.152")
+# Both parts free the directories of the test shards' cleanup and print the
+# free space before and after.
+COVERAGE_CLEANUP_NAME = "Free disk space"
+COVERAGE_CLEANUP_RUN = ("df -h /\n"
+                        "sudo rm -rf /usr/share/dotnet\n"
+                        "sudo rm -rf /usr/local/lib/android\n"
+                        "sudo rm -rf /opt/ghc\n"
+                        "sudo rm -rf /opt/hostedtoolcache/CodeQL\n"
+                        "sudo docker image prune --all --force >/dev/null 2>&1 || true\n"
+                        "df -h /\n")
+# After its measurement, also when it fails, each part prints the free space
+# and the count and size of its raw profiles.
+COVERAGE_DISK_REPORT = {
+    "name": "Report disk use after measurement",
+    "if": "always()",
+    "run": ("df -h /\n"
+            "find target -name '*.profraw' -type f -printf '%s\\n' | awk '{ count++; bytes += $1 } END "
+            "{ printf \"profraw files: %d, total: %.1f MiB\\n\", count, bytes / 1048576 }'\n"),
+}
+# The one rust-cache step of each part: its job ID keys the state, and only
+# push runs save.
+COVERAGE_CACHE = {"prefix-key": "coverage", "save-if": CACHE_SAVE_CONDITION}
 COVERAGE_OFF_FLOORS = "python3 .github/scripts/check-coverage.py cov-feature-off.json --configuration feature-off"
 COVERAGE_ON_FLOORS = "python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on"
 COVERAGE_MEASURES = {"coverage-off": COVERAGE_OFF_COMMAND, "coverage-on": COVERAGE_ON_COMMAND}
@@ -1082,7 +1144,7 @@ DOCS_ONLY_CONDITION = "!cancelled() && needs.changes.outputs.docs_only != 'true'
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
-    "windows-storage", "platform-keyring", "machete",
+    "windows-storage", "windows-libraries", "windows-console", "platform-keyring", "machete",
 }
 RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
 DOCS_TESTS_JOB = "docs-tests"
@@ -1345,7 +1407,44 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
                                                         'test-results-mcp.log --results 1 --expect '
                                                         'stellar_agent_mcp=lib --require-prefix '
                                                         'stellar_agent_mcp=lib=tools::rules:: --require-prefix '
-                                                        'stellar_agent_mcp=lib=tools::rule_create::\n'}}
+                                                        'stellar_agent_mcp=lib=tools::rule_create::\n'},
+ 'DPAPI protect failure regression': {'name': 'DPAPI protect failure regression',
+                                      'shell': 'bash',
+                                      'run': 'set -euo pipefail\n'
+                                             'timeout 600 cargo test -p stellar-agent-network --no-default-features '
+                                             '--lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- '
+                                             '--exact 2>&1 | tee dpapi-regression.log\n'
+                                             "grep -q 'test result: ok. 1 passed' dpapi-regression.log\n"},
+ 'MCP console-event shutdown tests, feature off': {
+     'name': 'MCP console-event shutdown tests, feature off',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features '
+            'test-helpers --test mcp -- halt_integration::windows_ 2>&1 | tee windows-console-events-off.log\n'
+            "grep -q 'test result: ok. 3 passed' windows-console-events-off.log\n"
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features '
+            'test-helpers --test mcp -- common::child_process::windows_tests:: '
+            'common::child_process::pseudo_console::tests:: 2>&1 | tee windows-driver-off.log\n'
+            "grep -q 'test result: ok. 4 passed' windows-driver-off.log\n"
+            'test "$(grep -c \'^test common::child_process::windows_tests::.* \\.\\.\\. ok\' windows-driver-off.log)" '
+            '-eq 1\n'
+            'test "$(grep -c \'^test common::child_process::pseudo_console::tests::.* \\.\\.\\. ok\' '
+            'windows-driver-off.log)" -eq 3\n'},
+ 'MCP console-event shutdown tests, feature on': {
+     'name': 'MCP console-event shutdown tests, feature on',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- '
+            'halt_integration::windows_ 2>&1 | tee windows-console-events-on.log\n'
+            "grep -q 'test result: ok. 3 passed' windows-console-events-on.log\n"
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- '
+            'common::child_process::windows_tests:: common::child_process::pseudo_console::tests:: 2>&1 | tee '
+            'windows-driver-on.log\n'
+            "grep -q 'test result: ok. 4 passed' windows-driver-on.log\n"
+            'test "$(grep -c \'^test common::child_process::windows_tests::.* \\.\\.\\. ok\' windows-driver-on.log)" -eq '
+            '1\n'
+            'test "$(grep -c \'^test common::child_process::pseudo_console::tests::.* \\.\\.\\. ok\' '
+            'windows-driver-on.log)" -eq 3\n'}}
 EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name': 'Build headless keyring and Windows identity tests '
                                                           '(unbounded compile phase)',
                                                   'shell': 'bash',
@@ -1374,8 +1473,70 @@ EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name':
  'MCP rule-tool suite (audit path end-to-end)': {'name': 'Build MCP library tests (unbounded compile phase)',
                                                  'shell': 'bash',
                                                  'run': 'cargo test -p stellar-agent-mcp --no-default-features '
-                                                        '--lib --no-run'}}
+                                                        '--lib --no-run'},
+ 'DPAPI protect failure regression': {'name': 'Build network tests (unbounded compile phase)',
+                                      'shell': 'bash',
+                                      'run': 'cargo test -p stellar-agent-network --no-default-features --lib --no-run'},
+ 'MCP console-event shutdown tests, feature off': {
+     'name': 'MCP binary and console-event tests, feature off (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers '
+            '--no-run\n'},
+ 'MCP console-event shutdown tests, feature on': {
+     'name': 'MCP binary and console-event tests, feature on (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --no-run\n'}}
 TEST_RESULTS_PYTHON = {'uses': 'actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0', 'with': {'python-version': '3.13'}}
+# The three Windows jobs and, in order, the compile and timed steps each owns
+# after the shared setup. Every timed step's compile runs earlier in the same
+# job; console feature off precedes feature on.
+WINDOWS_LANES = {
+    "windows-storage": ("Build headless keyring and Windows identity tests (unbounded compile phase)",
+                        "Headless keyring and Windows identity suites",
+                        "Build network tests (unbounded compile phase)",
+                        "DPAPI protect failure regression",
+                        "Build core tests (unbounded compile phase)",
+                        "Audit-log regression (stellar-agent-core)",
+                        "Approval + toolset-grant store persist regression (stellar-agent-core)",
+                        "Build MPP tests (unbounded compile phase)",
+                        "MPP authorization-store regression"),
+    "windows-libraries": ("Build smart-account tests (unbounded compile phase)",
+                          "Smart-account wire-code suite",
+                          "Build MCP library tests (unbounded compile phase)",
+                          "MCP rule-tool suite (audit path end-to-end)"),
+    "windows-console": ("MCP binary and console-event tests, feature off (unbounded compile phase)",
+                        "MCP console-event shutdown tests, feature off",
+                        "MCP binary and console-event tests, feature on (unbounded compile phase)",
+                        "MCP console-event shutdown tests, feature on"),
+}
+# The union of the Windows jobs: eight compile steps and eleven timed cargo commands.
+WINDOWS_BUILDS = 8
+WINDOWS_TIMED_COMMANDS = 11
+WINDOWS_RUNNER = "windows-2025"
+WINDOWS_TIMEOUT = 90
+WINDOWS_ENV = {"CARGO_PROFILE_TEST_DEBUG": "0"}
+# Each Windows job starts with this setup. The cache keeps one prefix; the
+# action adds the job ID to its key, so each job caches its own build.
+WINDOWS_SETUP = [
+    {'uses': 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'with': {'persist-credentials': False}},
+    {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8', 'with': {'toolchain': '1.100.0'}},
+    TEST_RESULTS_PYTHON,
+    {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
+     'with': {'prefix-key': 'windows-storage', 'cache-on-failure': True,
+              'save-if': CACHE_SAVE_CONDITION}},
+    {'name': 'Provide a native Perl for the vendored OpenSSL build',
+     'shell': 'pwsh',
+     'run': "if (-not (Test-Path 'C:\\Strawberry\\perl\\bin\\perl.exe')) {\n"
+            '  choco install strawberryperl --no-progress -y\n'
+            '}\n'
+            "if (-not (Test-Path 'C:\\Strawberry\\perl\\bin\\perl.exe')) {\n"
+            "  Write-Error 'Strawberry Perl unavailable'\n"
+            '  exit 1\n'
+            '}\n'
+            'Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\\Strawberry\\perl\\bin\\perl.exe"\n'},
+]
+# Cache inputs that would replace or extend the job-based cache key.
+CACHE_KEY_INPUTS = ("shared-key", "key", "add-job-id-key")
 
 class Checker:
     def __init__(self, root):
@@ -2071,6 +2232,49 @@ class Checker:
                 for key in COVERAGE_SELECTION_INPUTS:
                     if download and key in inputs:
                         self.report(workflow, rule, f"{where} downloads with {key}")
+
+    def check_coverage_runner(self, workflow, jobs):
+        """Each part installs its tools, frees disk, measures with instrumented
+        nextest into a summary report, reports its disk use, and owns its cache."""
+        for name in COVERAGE_PARTS:
+            steps = (jobs.get(name) or {}).get("steps", []) or []
+            measures = [i for i, step in enumerate(steps) if self.run_text(step).startswith("cargo llvm-cov")]
+            measure = measures[0] if len(measures) == 1 else len(steps)
+            if not any(self.run_text(step).startswith(COVERAGE_RUNNER + " ") for step in steps):
+                self.report(workflow, "coverage-nextest", f"{name} does not measure with {COVERAGE_RUNNER}")
+            tools = [(i, (step.get("with") or {}).get("tool")) for i, step in enumerate(steps)
+                     if step.get("uses") == COVERAGE_INSTALL_ACTION]
+            if [tool for _, tool in tools] != list(COVERAGE_TOOLS) or any(i > measure for i, _ in tools):
+                self.report(workflow, "coverage-nextest",
+                            f"{name} must install {', '.join(COVERAGE_TOOLS)} in separate steps before its measurement")
+            if measure == len(steps) or COVERAGE_SUMMARY + " " not in self.run_text(steps[measure]):
+                self.report(workflow, "coverage-summary-only", f"{name} measurement must export {COVERAGE_SUMMARY}")
+            cleanups = [step for step in steps if step.get("name") == COVERAGE_CLEANUP_NAME]
+            if len(cleanups) != 1 or self.run_text(cleanups[0]) != COVERAGE_CLEANUP_RUN:
+                self.report(workflow, "coverage-cleanup",
+                            f"{name} must free the test shards' directories once and print free space around it")
+            reports = [i for i, step in enumerate(steps) if step == COVERAGE_DISK_REPORT]
+            if len(reports) != 1 or reports[0] < measure:
+                self.report(workflow, "coverage-disk-report",
+                            f"{name} must report disk use and raw profiles once after its measurement")
+            caches = [step for step in steps if RUST_CACHE_ACTION.match(str(step.get("uses", "")))]
+            owners = len(caches)
+            if owners != 1:
+                self.report(workflow, "coverage-cache-owner", f"{name} must have exactly one cache step, found {owners}")
+            for cache in caches:
+                inputs = dict(cache.get("with") or {})
+                for key in CACHE_KEY_INPUTS:
+                    if key in inputs:
+                        self.report(workflow, "coverage-cache-owner", f"{name} cache step sets {key}")
+                if "save-if" in inputs:
+                    inputs["save-if"] = self.unwrap_expression(inputs["save-if"])
+                if inputs != COVERAGE_CACHE:
+                    self.report(workflow, "coverage-cache-owner",
+                                f"{name} cache must be the push-only coverage writer of its state")
+        for name, job in jobs.items():
+            if name not in COVERAGE_PARTS and any(RUST_CACHE_ACTION.match(str(step.get("uses", "")))
+                                                  for step in job.get("steps", []) or []):
+                self.report(workflow, "coverage-cache-owner", f"{name} is not a coverage cache owner")
 
     def check_cache_save_if(self):
         """A rust-cache step of a workflow that a pull request triggers saves
@@ -2992,7 +3196,10 @@ class Checker:
                 self.report(workflow, "ci-feature-jobs", f"{name} can be bypassed")
             for step in job.get("steps", []):
                 # The coverage gate guards report consumers by its measured output;
-                # cancel rejections may run under cancelled() and only fail.
+                # cancel rejections may run under cancelled() and only fail. A
+                # part's disk report runs always() and measures nothing.
+                if workflow == COVERAGE_WORKFLOW and name in COVERAGE_PARTS and step == COVERAGE_DISK_REPORT:
+                    continue
                 if ("if" in step or "continue-on-error" in step) and not (
                         workflow == COVERAGE_WORKFLOW and name == COVERAGE_GATE
                         and isinstance(step.get("if"), str)
@@ -3314,20 +3521,77 @@ class Checker:
             self.report("ci.yml:release-shape", "release-shape-cache", "expected one isolated next-push cache before the build")
 
     def check_executed_tests(self):
-        job = self.job("ci.yml", "windows-storage") or {}
-        steps = job.get("steps", [])
-        setup = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/setup-python@")]
-        for name, expected in EXECUTED_TEST_STEPS.items():
-            matches = [i for i, step in enumerate(steps) if step.get("name") == name]
-            if len(matches) != 1 or steps[matches[0]] != expected:
-                self.report("ci.yml:windows-storage", "executed-tests", f"{name}: result guard differs")
+        """Check each timed Windows step in the job that owns it."""
+        for lane, names in WINDOWS_LANES.items():
+            owner = f"ci.yml:{lane}"
+            steps = (self.job("ci.yml", lane) or {}).get("steps", [])
+            setup = [i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/setup-python@")]
+            for name in (name for name in names if name in EXECUTED_TEST_STEPS):
+                matches = [i for i, step in enumerate(steps) if step.get("name") == name]
+                if len(matches) != 1 or steps[matches[0]] != EXECUTED_TEST_STEPS[name]:
+                    self.report(owner, "executed-tests", f"{name}: result guard differs")
+                    continue
+                index = matches[0]
+                builds = [i for i, step in enumerate(steps) if step == EXECUTED_TEST_BUILDS[name]]
+                if len(builds) != 1 or builds[0] >= index:
+                    self.report(owner, "executed-tests", f"{name}: compile must precede timed execution")
+                if len(setup) != 1 or setup[0] >= index or steps[setup[0]] != TEST_RESULTS_PYTHON:
+                    self.report(owner, "executed-tests", "pinned Python 3.13 must precede result guards")
+
+    def check_windows_lanes(self):
+        """Check the three Windows jobs: identity, setup, debuginfo and the command union."""
+        jobs = (self.docs.get("ci.yml") or {}).get("jobs") or {}
+        windows = {name for name, job in jobs.items() if str(job.get("runs-on", "")).startswith("windows")}
+        if windows != set(WINDOWS_LANES):
+            self.report("ci.yml", "windows-three-lanes",
+                        f"Windows jobs are {sorted(windows)}, expected {sorted(WINDOWS_LANES)}")
+        builds = timed = 0
+        for lane, names in WINDOWS_LANES.items():
+            owner = f"ci.yml:{lane}"
+            job = jobs.get(lane)
+            if not isinstance(job, dict):
+                self.report(owner, "windows-three-lanes", "job not found")
                 continue
-            index = matches[0]
-            builds = [i for i, step in enumerate(steps) if step == EXECUTED_TEST_BUILDS[name]]
-            if len(builds) != 1 or builds[0] >= index:
-                self.report("ci.yml:windows-storage", "executed-tests", f"{name}: compile must precede timed execution")
-            if len(setup) != 1 or setup[0] >= index or steps[setup[0]] != TEST_RESULTS_PYTHON:
-                self.report("ci.yml:windows-storage", "executed-tests", "pinned Python 3.13 must precede result guards")
+            if "strategy" in job or "continue-on-error" in job:
+                self.report(owner, "windows-three-lanes", "job must run once without a matrix or continue-on-error")
+            if job.get("runs-on") != WINDOWS_RUNNER:
+                self.report(owner, "windows-lane-setup", f"runner must be {WINDOWS_RUNNER}")
+            if job.get("timeout-minutes") != WINDOWS_TIMEOUT:
+                self.report(owner, "windows-lane-setup", f"timeout-minutes must be {WINDOWS_TIMEOUT}")
+            if job.get("needs") != "changes":
+                self.report(owner, "windows-lane-setup", "job must need changes")
+            steps = job.get("steps") or []
+            caches = [step for step in steps if RUST_CACHE_ACTION.match(str(step.get("uses", "")))]
+            for cache in caches:
+                for key in CACHE_KEY_INPUTS:
+                    if key in (cache.get("with") or {}):
+                        self.report(owner, "windows-lane-setup", f"cache step sets {key}")
+            # save-if is compared as cache-save-if reads it, without one enclosing ${{ }}.
+            setup = [dict(step, **{"with": dict(step["with"], **{"save-if": self.unwrap_expression(step["with"]["save-if"])})})
+                     if RUST_CACHE_ACTION.match(str(step.get("uses", ""))) and "save-if" in (step.get("with") or {})
+                     else step for step in steps[:len(WINDOWS_SETUP)]]
+            if setup != WINDOWS_SETUP:
+                self.report(owner, "windows-lane-setup",
+                            "setup must be the shared checkout, toolchain, Python, cache and Perl steps")
+            if job.get("env") != WINDOWS_ENV:
+                self.report(owner, "windows-test-debug-zero", "job env must be exactly CARGO_PROFILE_TEST_DEBUG: \"0\"")
+            if any("CARGO_PROFILE_TEST_DEBUG" in (step.get("env") or {}) for step in steps):
+                self.report(owner, "windows-test-debug-zero", "a step overrides CARGO_PROFILE_TEST_DEBUG")
+            owned = [step.get("name") for step in steps[len(WINDOWS_SETUP):]]
+            if owned != list(names):
+                self.report(owner, "windows-command-union", f"steps after setup are {owned}, expected {list(names)}")
+            for name in (name for name in names if name in EXECUTED_TEST_STEPS):
+                if name in owned and EXECUTED_TEST_BUILDS[name] not in steps:
+                    self.report(owner, "windows-lane-prebuild-isolation",
+                                f"{name}: its compile step must run in this job, not another Windows job")
+            for step in steps:
+                for line in self.run_text(step).splitlines():
+                    builds += line.startswith("cargo test ") and line.endswith(" --no-run")
+                    timed += line.startswith("timeout 600 cargo test ")
+        if (builds, timed) != (WINDOWS_BUILDS, WINDOWS_TIMED_COMMANDS):
+            self.report("ci.yml", "windows-command-union",
+                        f"Windows jobs compile {builds} and time {timed} cargo commands, "
+                        f"expected {WINDOWS_BUILDS} and {WINDOWS_TIMED_COMMANDS}")
 
     def check_production_surface(self):
         body = self.read_script(pathlib.PurePosixPath(".github/scripts/check-production-surface.py"), "production-surface")
@@ -3384,6 +3648,7 @@ class Checker:
             self.check_coverage_gate(workflow, jobs)
             self.check_coverage_seed(workflow, doc)
             self.check_coverage_attempt(workflow, jobs)
+            self.check_coverage_runner(workflow, jobs)
         if workflow == REHEARSAL_WORKFLOW:
             self.check_rehearsal_credentials(workflow, doc, jobs)
         if workflow == "testnet.yml":
@@ -3466,6 +3731,7 @@ class Checker:
         self.check_apt_bounds()
         self.check_release_shape_cache()
         self.check_executed_tests()
+        self.check_windows_lanes()
         self.check_production_surface()
         self.check_documentation_read_gate()
         self.check_cache_save_if()

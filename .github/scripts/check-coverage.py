@@ -2,10 +2,12 @@
 """Per-crate line-coverage floor gate for the offline test suite.
 
 Reads the ``llvm.coverage.json.export`` document produced by
-``cargo llvm-cov --workspace ... --json`` and enforces a minimum line-coverage
-percentage for each workspace crate. A crate's coverage is aggregated over every
-instrumented file under ``crates/<crate>/src/`` (test and build files are
-excluded).
+``cargo llvm-cov nextest --profile ci --workspace ... --json --summary-only``
+and enforces a minimum line-coverage percentage for each workspace crate. The
+check reads only each file entry's ``filename`` and ``summary.lines``
+``covered`` and ``count``, which the summary and the detailed export hold
+alike. A crate's coverage is aggregated over every instrumented file under
+``crates/<crate>/src/`` (test and build files are excluded).
 
 The floors are a regression ratchet set a few points below the current offline
 line coverage, not the aspirational 90% target. Several crates sit well below

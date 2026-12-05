@@ -43,7 +43,7 @@ env:
 jobs:
   ci-result:
     name: ci-result (${{ github.base_ref || github.ref_name }})
-    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, windows-storage, platform-keyring, deploy-scripts, machete, deny]
+    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, deny]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -722,6 +722,15 @@ jobs:
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
     runs-on: windows-2025
     timeout-minutes: 90
+    # Three parallel jobs run the Windows checks: windows-storage (this job),
+    # windows-libraries and windows-console. Each job builds every test
+    # selection it runs itself and caches its own target directory; the
+    # rust-cache action adds the job ID to each cache key.
+    #
+    # Dropping test-profile debuginfo shrinks target/ and link time; the
+    # timed runs and their result guards do not read debug symbols.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
     # Targeted regression coverage for Windows-only local-storage bugs that
     # ubuntu-24.04 cannot catch:
     #
@@ -743,18 +752,15 @@ jobs:
     # 3. MPP authorization state: NamedTempFile replacement, sidecar locking,
     #    authenticated-record validation, and repeated mutation must preserve
     #    the same behavior on Windows as on Unix.
-    # 4. Smart-account wire-code suite and MCP rule-tool suite: the rule
-    #    tools open the per-profile audit writer/reader through the same
-    #    sidecar-lock design as (1), so they exercise the audit path
-    #    end-to-end on Windows on top of the wire-code coverage.
     #
     # Bounded to the touched crates' unit tests (not the full workspace
-    # matrix) to keep this job cheap. The smart-account closure builds
+    # matrix) to keep each job cheap. The smart-account closure builds
     # vendored OpenSSL from source (`openssl` with the `vendored` feature,
     # carried by stellar-agent-smart-account for what webauthn-rs-core
-    # links), so this job provides the same native Perl the release
-    # workflow's Windows target uses; everything else in these closures
-    # builds with the runner image's MSVC and LLVM toolchains.
+    # links), so all three Windows jobs provide the same native Perl the
+    # release workflow's Windows target uses and share one setup; everything
+    # else in these closures builds with the runner image's MSVC and LLVM
+    # toolchains.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -810,7 +816,7 @@ jobs:
       - name: DPAPI protect failure regression
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           timeout 600 cargo test -p stellar-agent-network --no-default-features --lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- --exact 2>&1 | tee dpapi-regression.log
           grep -q 'test result: ok. 1 passed' dpapi-regression.log
       - name: Build core tests (unbounded compile phase)
@@ -837,6 +843,55 @@ jobs:
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-mpp --no-default-features --lib store::tests:: 2>&1 | tee test-results-mpp.log
           python3 .github/scripts/check-test-results.py test-results-mpp.log --results 1 --expect stellar_agent_mpp=lib --require-prefix stellar_agent_mpp=lib=store::tests::
+
+  windows-libraries:
+    name: windows-libraries
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    # The second Windows job; its setup, cache policy and test-profile
+    # debuginfo setting match windows-storage.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    # 4. Smart-account wire-code suite and MCP rule-tool suite: the rule
+    #    tools open the per-profile audit writer/reader through the same
+    #    sidecar-lock design as the audit log (windows-storage, item 1), so
+    #    they exercise the audit path end-to-end on Windows on top of the
+    #    wire-code coverage.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: windows-storage
+          # Failing push runs still save the cache, so the next run on the
+          # branch starts warm.
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      # The vendored OpenSSL build needs Strawberry Perl; see windows-storage.
+      - name: Provide a native Perl for the vendored OpenSSL build
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            choco install strawberryperl --no-progress -y
+          }
+          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            Write-Error 'Strawberry Perl unavailable'
+            exit 1
+          }
+          Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe"
+      # Compilation is unbounded below the job ceiling; every test step runs
+      # under a 10-minute GNU timeout, as in windows-storage. Package
+      # selections are part of each build configuration: narrowing them for a
+      # timed run can change dependency feature unification.
       - name: Build smart-account tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-smart-account --no-default-features --lib --no-run
@@ -855,6 +910,50 @@ jobs:
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create:: 2>&1 | tee test-results-mcp.log
           python3 .github/scripts/check-test-results.py test-results-mcp.log --results 1 --expect stellar_agent_mcp=lib --require-prefix stellar_agent_mcp=lib=tools::rules:: --require-prefix stellar_agent_mcp=lib=tools::rule_create::
+
+  windows-console:
+    name: windows-console
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.rust_inputs != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 90
+    # The third Windows job; its setup, cache policy and test-profile
+    # debuginfo setting match windows-storage.
+    env:
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: windows-storage
+          # Failing push runs still save the cache, so the next run on the
+          # branch starts warm.
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'push' }}
+      # The vendored OpenSSL build needs Strawberry Perl; see windows-storage.
+      - name: Provide a native Perl for the vendored OpenSSL build
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            choco install strawberryperl --no-progress -y
+          }
+          if (-not (Test-Path 'C:\Strawberry\perl\bin\perl.exe')) {
+            Write-Error 'Strawberry Perl unavailable'
+            exit 1
+          }
+          Add-Content $env:GITHUB_ENV "OPENSSL_SRC_PERL=C:\Strawberry\perl\bin\perl.exe"
+      # Compilation is unbounded below the job ceiling; every test step runs
+      # under a 10-minute GNU timeout, as in windows-storage. Package
+      # selections are part of each build configuration: narrowing them for a
+      # timed run can change dependency feature unification.
       # 5. MCP shutdown on Windows console events. Each test starts the
       #    native stellar-agent executable under its stellar-agent-mcp alias
       #    in a pseudoconsole of its own. It sends a real Ctrl-Break or closes
@@ -874,7 +973,7 @@ jobs:
       - name: MCP console-event shutdown tests, feature off
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test mcp -- halt_integration::windows_ 2>&1 | tee windows-console-events-off.log
           grep -q 'test result: ok. 3 passed' windows-console-events-off.log
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests:: 2>&1 | tee windows-driver-off.log
@@ -888,7 +987,7 @@ jobs:
       - name: MCP console-event shutdown tests, feature on
         shell: bash
         run: |
-          set -o pipefail
+          set -euo pipefail
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- halt_integration::windows_ 2>&1 | tee windows-console-events-on.log
           grep -q 'test result: ok. 3 passed' windows-console-events-on.log
           timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests:: 2>&1 | tee windows-driver-on.log

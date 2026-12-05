@@ -66,7 +66,7 @@ cargo install --locked cargo-nextest --version 0.9.152
 one for each coverage measurement job.
 `cargo-machete`, `cargo-deny`, and `cargo-nextest` use the reference pins in
 `.github/workflows/ci.yml`. Both test matrices pin `cargo-nextest` at the same
-version. The `Install surface` workflow checks this guide
+version, and both coverage measurement jobs install it at that version too. The `Install surface` workflow checks this guide
 against those pins with `.github/scripts/check-gate-tool-versions.sh`.
 
 `cargo-llvm-cov` also needs the `llvm-tools-preview` rustup component:
@@ -134,6 +134,11 @@ Dev-profile build and check loops remain incremental unless configuration or
 environment overrides them. Debug assertions stay enabled. Panic behavior,
 optimization levels, and release profiles retain their defaults.
 Distinct feature and profile builds can retain multiple artifact variants.
+
+The CI `test` and `feature-on-test` shards and the three Windows jobs set
+`CARGO_PROFILE_TEST_DEBUG: "0"` for the whole job, so their test builds also
+drop the workspace line tables. That setting changes no optimization,
+assertion, or other profile setting, and no step overrides it.
 
 For full debugging, remove conflicting profile or debug overrides and append
 these options to the selected offline test command:
@@ -262,7 +267,9 @@ resolving a merge base or selecting changed paths.
 CI classifies changes as documentation-only, no Rust input, or full.
 The `ci-result` check validates the required results for each class.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-The required `coverage` check stays on both branches and runs on every triggered event.
+The Coverage workflow emits the `coverage` result on every triggered event on both branches.
+Branch protection requires `coverage` on `main` only; on `next` it requires
+`ci-result (next)`, `changelog`, `install surface`, and `vendored-wasm`.
 An unlabeled pull request into `next` defers measurement to the push after merge.
 Deferral requires successful classification and both measurement jobs skipped.
 The `coverage` label requires both measurements and floors, including for docs-only pull requests.
@@ -305,7 +312,7 @@ The full suite still covers them: every pull request into `main` and push to
 `main` runs the full `ci.yml` suite and coverage. A push to `next` skips
 coverage measurement only for a proven documentation-only change;
 CI still runs the documentation tests and the
-required `coverage` job passes without measuring. On a pull request into `next`
+`coverage` job passes without measuring. On a pull request into `next`
 without the `coverage` label, an uncertain classification defers measurement to
 the merge, and a failed classification fails the `coverage` check. On a push to
 `next`, either a failed or uncertain classification attempts measurement.
@@ -319,13 +326,13 @@ They include `classify-self-tests.py`, `install-packages.sh`, `check-production-
 Renames count both paths, and deletions count as changes.
 Unknown paths, empty or unreadable diffs, forced pushes, `main`, schedules, and dispatches require Rust jobs.
 Documentation-only events also have `rust_inputs=false` and retain their documentation tests.
-Otherwise, `rust_inputs=false` skips `fmt`, `clippy`, `doc`, `test`, `test-extra`, `feature-on-clippy`, `feature-on-doc`, `feature-on-test`, `feature-on-test-extra`, `windows-storage`, `platform-keyring`, and `machete`.
+Otherwise, `rust_inputs=false` skips `fmt`, `clippy`, `doc`, `test`, `test-extra`, `feature-on-clippy`, `feature-on-doc`, `feature-on-test`, `feature-on-test-extra`, `windows-storage`, `windows-libraries`, `windows-console`, `platform-keyring`, and `machete`.
 The `docs-tests` job runs unless cancelled when `docs_only=true` or `rust_inputs=false`.
 This covers mixed documentation and script changes. Every other job keeps its existing condition.
-Outside documentation-only mode, missing or malformed `rust_inputs` runs the twelve jobs.
+Outside documentation-only mode, missing or malformed `rust_inputs` runs the fourteen jobs.
 The `ci-result` check rejects either classifier output unless it is `true` or `false`.
 It also rejects the contradictory pair `DOCS_ONLY=true` and `RUST_INPUTS=true`.
-In the no-Rust class, the aggregate requires those twelve jobs to skip and every other job, including `docs-tests`, to succeed.
+In the no-Rust class, the aggregate requires those fourteen jobs to skip and every other job, including `docs-tests`, to succeed.
 Each accepted Rust job skip prints `skipped: ok: no Rust input in this change`.
 The workflow invariant check pins the job conditions, the classifier output, and the aggregate environment.
 Every CI job whose condition reads a `changes` output must need `changes`.
@@ -655,11 +662,14 @@ gate except `shellcheck-changed`, which needs a changed shell script.
 The preflight runs the workflow checks with `python3`, which needs PyYAML importable, for example from
 the `.venv` virtual environment of the PyYAML install command.
 
-The preflight does not carry these CI checks: the `windows-storage` and
+The preflight does not carry these CI checks: the `windows-storage`,
+`windows-libraries`, `windows-console`, and
 `platform-keyring` jobs, the `stellar-agent-test-support` feature matrix of the
-`test-extra` job, the setup steps, and the virtual environment of the workflow checks.
+`test-extra` job, the setup steps, the disk reports of the coverage jobs, and the virtual environment of the workflow checks.
 The nextest shards and separate doctest invocations run in CI. Both local test
 rows run unsharded Cargo commands, which include doctests and need no nextest.
+Both coverage rows run instrumented nextest and need `cargo-nextest`; without
+it they are unavailable and neither floor runs.
 It also omits the integration changelog guard of `changelog.yml`, which
 protects `CHANGELOG.md`, existing unreleased fragments, and the fragment README.
 Other omissions include the
@@ -760,16 +770,27 @@ cargo nextest run --workspace --features mainnet-write,test-helpers,test-hooks,t
 The CI profile disables fail-fast and retries. The job timeout is the only
 timeout. The empty `test-groups` table retains the comment explaining how tests
 that share a file path or port join a group with `max-threads = 1`.
-The local preflight runs the unsharded Cargo commands above and needs no nextest.
+The local preflight's test rows run the unsharded Cargo commands above and need
+no nextest; its coverage rows need it.
 
 #### Coverage
 
 ```bash
-cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json
+cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json
 python3 .github/scripts/check-coverage.py cov-feature-off.json --configuration feature-off
-cargo llvm-cov --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-on.json
+cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
 python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on
 ```
+
+Each measurement runs instrumented nextest over the whole workspace selection,
+unpartitioned, under the CI profile of `.config/nextest.toml`: no fail-fast, no
+retries, and no test groups. Nextest runs each test in its own process. The
+measurement passes no `--doctests` flag, so doctests stay unmeasured. The
+report is a summary export: each file entry keeps its `filename` and its
+`summary` counts, which hold the line covered and count values the floors read,
+and drops the detailed segment, function, and branch arrays.
+Local measurement needs `cargo-llvm-cov`, its `llvm-tools-preview` component,
+and `cargo-nextest` from [Gate tools](#gate-tools).
 
 Coverage enforces the per-crate floors in `.github/scripts/check-coverage.py`.
 The default floor is 85% offline line coverage. Explicit lower floors cover
@@ -781,14 +802,14 @@ The floors form a regression ratchet, set a few points below each crate's
 current offline coverage. The aspirational target for new code is 90% per
 crate. Coverage measures feature-off and feature-on independently. Two
 parallel report-only checks, `coverage (feature-off)` and
-`coverage (feature-on)`, each write one report. The required check `coverage`
+`coverage (feature-on)`, each write one report. The `coverage` check, required on `main`,
 checks both job results and, when measurement is required, enforces both floors
 on the reports of the same run. Each measuring run resets its instrumentation
 data, writes a separate report and uses the selected configuration's floors.
 Live tiers that attempt RPC and
 Friendbot access remain disabled.
 
-CI runs the required `coverage` job on every triggered event.
+CI runs the `coverage` job on every triggered event.
 All Coverage jobs have constant names.
 An unlabeled pull request into `next` defers measurement to its push after merge.
 The `coverage` label requires both measurements and floors, including docs-only changes.
@@ -826,6 +847,18 @@ download, a maintainer reruns all jobs.
 Rust caches in `ci.yml` and `coverage.yml` save on push runs only. A pull
 request restores matching entries from its base branch and the default branch,
 subject to eviction.
+Each coverage measurement job has exactly one rust-cache step, with the
+`coverage` prefix and the push-only save, and no `shared-key` or `key` input.
+The action adds the job ID to the key, so each feature state has one cache
+writer per branch and run. Pull requests restore only. Static ownership does
+not rule out same-key reservations by concurrent runs, and a missing cache
+never fails a measurement.
+
+Each coverage measurement job frees the directories of the test shards'
+cleanup in its `Free disk space` step and prints the free space before and
+after. After the measurement, also when it fails, a disk report step prints
+the free space and the count and total size of the raw `*.profraw` profiles
+under `target/`.
 
 #### Unused dependencies
 
@@ -913,32 +946,49 @@ other workflows, and in the composite actions with each tool's reference
 workflow pin: `coverage.yml` for `cargo-llvm-cov`, `ci.yml` for
 `cargo-machete`, `cargo-deny`, and `cargo-nextest`. `coverage.yml` holds two `cargo-llvm-cov`
 pins at one version; `ci.yml` holds two `cargo-nextest` pins at one version.
+The two `cargo-nextest` pins of `coverage.yml` are not reference pins; the
+check compares each with the reference version.
 The first pin of each tool is its reference pin. The check's header defines the
 accepted line shapes, and its self-test runs it on fixture trees with one drift
 form per case.
 
 ### Windows storage regression (CI-only)
 
-CI runs a `windows-storage` job on a Windows runner covering the storage
-behaviors that differ on Windows and cannot be exercised locally on
-macOS/Linux: the audit-log module (including the writer's sidecar-lock
-semantics, where `LockFileEx` on the log file itself would block readers) and
-the approval / toolset-grant store persistence tests, scoped to
-`stellar-agent-core`. The job also tests the headless keyring, Windows
-identity, DPAPI, the MPP store, the smart-account crate, the MCP rule tools,
-and the MCP console events with the feature off and on. There is no local
-equivalent off Windows; changes to
-`audit_log`, the approval store, or file-locking behavior should expect this
-job to be the deciding signal. Each execution uses the package selection,
-features, and host target of its preceding prebuild. The two core regression
-steps share one prebuild; the other package selections each have their own.
+CI runs three parallel jobs on Windows runners covering the behaviors that
+differ on Windows and cannot be exercised locally on macOS/Linux. There is no
+local equivalent off Windows.
+
+- `windows-storage` tests the audit-log module (including the writer's
+  sidecar-lock semantics, where `LockFileEx` on the log file itself would block
+  readers) and the approval / toolset-grant store persistence tests, scoped to
+  `stellar-agent-core`, plus the headless keyring, Windows identity, DPAPI, and
+  the MPP store. Changes to `audit_log`, the approval store, or file-locking
+  behavior should expect this job to be the deciding signal.
+- `windows-libraries` runs the smart-account library suite and the MCP rule
+  tools.
+- `windows-console` tests the MCP console events with the feature off, then on.
+
+Together they hold eight prebuilds and eleven timed commands: storage four and
+five, libraries two and two, console two and four. Each execution uses the
+package selection, features, and host target of its preceding prebuild in the
+same job; no job reuses another job's build. The two core regression steps
+share one prebuild; the other package selections each have their own.
 The storage library suites pass `--no-default-features`, and the
 console-event suites use paired feature-off and feature-on builds.
 The log checks require one DPAPI pass, three shutdown passes, and four
 driver passes.
 The other six commands require positive totals for each named target and a
 passed test in every specified filter family. A positive aggregate cannot cover
-an empty target or filter. Command failure and timeout still fail the step.
+an empty target or filter. Each timed step runs under `set -euo pipefail`, so
+command failure and timeout fail the step before any log check.
+
+The three jobs share one setup: `windows-2025`, a 90-minute timeout, the same
+checkout, Rust toolchain, Python 3.13, and Strawberry Perl steps, and a
+rust-cache step with the `windows-storage` prefix, `cache-on-failure`, and the
+push-only save. The action adds the job ID to each cache key, so each job
+caches its own build. Each job sets `CARGO_PROFILE_TEST_DEBUG: "0"`.
+`ci-result` requires all three jobs, and the workflow invariant check pins each
+job's setup and its ordered steps.
 
 ### Platform keyring (CI-only) and deployment scripts
 
@@ -1019,6 +1069,17 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 
 The CI `test` shards and `test-extra` job and the Coverage workflow run the offline tier
 with `--features test-helpers,test-hooks,test-loopback,verifier-registry`.
+
+The mainnet toolset test
+`tools::toolsets_mainnet_tests::public_late_toolset_commit_signs_fresh_bounded_approved_intent`
+commits twelve payments through one run and its durable history. Its first case
+waits on real clocks until approval creation plus 50,000 and plus 61,000
+milliseconds. The other eleven cases move one virtual clock, installed through
+`install_wall_clock`, to the same boundaries: core, policy, server, and nonce
+time read it on the test thread, and the mounted RPC responders read it through
+the fixture slot. At each virtual boundary the test checks that every clock
+shows the exact timestamp. Network deadlines keep Tokio's real timer. The test
+needs `mainnet-write`; a feature-off run selects none of it.
 
 MPP changes can reproduce their focused protocol and security checks and
 both binary adapters with:
@@ -1948,8 +2009,12 @@ in its own target, including weighted and unweighted threshold filters separatel
 Each result must report a positive passed count and zero failed tests.
 The checker reads UTF-8 logs and accepts passing `should panic` test lines.
 Library results require a `Running unittests src/lib.rs` header.
-The Windows storage job applies the same checks to its six guarded commands.
-Each unchanged compile step precedes the timed execution and its result check.
+The `windows-storage` job uses `check-test-results.py` for identity,
+audit-log, persistence, and MPP. The `windows-libraries` job uses it for
+smart-account and the MCP rule tools. `windows-storage` checks the DPAPI
+command with grep. `windows-console` checks four console commands with grep and test, two per
+feature state. Each compile step precedes its timed execution and result
+check in the same job.
 Its checker uses pinned Python 3.13 and normalizes ANSI color and Windows paths.
 Duplicate, missing, foreign, malformed, zero-test, or extra results fail.
 The probe, job, and workflow environments leave `CARGO_BUILD_JOBS`, `RUSTFLAGS`,
@@ -2276,6 +2341,12 @@ Each error message names its rule:
   invocations. Accepted flags are `--workspace`, `--no-default-features`,
   `--features`, `--partition count:1/3` (or 2/3 or 3/3), and `--profile ci`.
   Both partition and profile are required. Other modes and unknown flags fail.
+  Instrumented nextest (`cargo llvm-cov nextest`) also resolves
+  dev-dependencies. It accepts `--workspace`, `--no-default-features`,
+  `--features`, `--profile ci`, `--json`, `--summary-only`, and
+  `--output-path`; the CI profile is required, and a partition, a test filter,
+  and every other flag fail. The `run`, `test`, `report`, `clean`, and
+  `show-env` modes of `cargo llvm-cov` fail.
   A record relies on the
   feature when its feature list names `mainnet-write`, or when it keeps the
   default features and selects the workspace, the CLI package, or the MCP

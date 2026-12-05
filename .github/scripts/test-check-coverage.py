@@ -275,6 +275,11 @@ def main():
             failures.append(failure)
         else:
             print(f"ok   {case[0]}")
+    failure = summary_only_equivalent()
+    if failure:
+        failures.append(failure)
+    else:
+        print("ok   summary-only-equivalent")
     module.FLOORS = {"feature-off": {"stellar-agent-core": 40},
                      "feature-on": {"stellar-agent-core": 60}}
     with tempfile.TemporaryDirectory() as tmp:
@@ -297,6 +302,53 @@ def main():
         return 1
     print("check-coverage tests passed")
     return 0
+
+
+def detailed(filename, covered, count):
+    """A file entry as a detailed export writes it, with the arrays that
+    --summary-only drops beside the same summary."""
+    return {"filename": filename,
+            "segments": [[1, 1, 3, True, True, False], [2, 5, 0, True, False, False]],
+            "branches": [], "mcdc_records": [], "expansions": [],
+            "summary": {"lines": {"covered": covered, "count": count, "percent": 100.0 * covered / count},
+                        "functions": {"count": 2, "covered": 1, "percent": 50.0},
+                        "regions": {"count": 4, "covered": 3, "notcovered": 1, "percent": 75.0}}}
+
+
+def summary_only_equivalent():
+    """A summary report and a detailed report of the same profiles give the
+    gate the same per-crate covered/count table and verdict, in both
+    configurations."""
+    files = [(f"{ROOT}/crates/stellar-agent-core/src/lib.rs", 80, 100),
+             (f"{ROOT}/crates/stellar-agent-core/src/policy.rs", 19, 20),
+             (f"{ROOT}/crates/stellar-agent-cli/src/main.rs", 30, 50),
+             (f"{ROOT}/crates/stellar-agent-cli/src/args.rs", 20, 25),
+             (f"{ROOT}/crates/stellar-agent-cli/tests/src/fixture.rs", 0, 10)]
+    documents = {
+        "detailed": {"type": "llvm.coverage.json.export", "version": "3.0.1",
+                     "data": [{"files": [detailed(*file) for file in files],
+                               "functions": [{"name": "f", "count": 1, "regions": [], "filenames": [files[0][0]]}],
+                               "totals": {}}]},
+        "summary": {"type": "llvm.coverage.json.export", "version": "3.0.1",
+                    "data": [{"files": [entry(*file) for file in files], "totals": {}}]},
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        root = pathlib.Path(tmp)
+        workspace(root, ["stellar-agent-core", "stellar-agent-cli"])
+        for configuration in ("feature-off", "feature-on"):
+            results = {}
+            for form, document in documents.items():
+                path = root / f"{form}.json"
+                path.write_text(json.dumps(document))
+                result = subprocess.run([sys.executable, str(SCRIPT), str(path), "--configuration", configuration,
+                                         "--root", tmp], capture_output=True, text=True)
+                results[form] = (result.returncode, result.stdout, result.stderr)
+            if results["detailed"] != results["summary"]:
+                return f"summary-only-equivalent {configuration}: {results!r}"
+            for crate, cell in (("stellar-agent-core", "99/120"), ("stellar-agent-cli", "50/75")):
+                if not any(line.startswith(crate + " ") and cell in line for line in results["summary"][1].splitlines()):
+                    return f"summary-only-equivalent {configuration}: no {crate} row with {cell}: {results['summary'][1]}"
+    return None
 
 
 def dispatch(args, default_runner, mutation_runner):

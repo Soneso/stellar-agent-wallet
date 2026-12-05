@@ -622,11 +622,17 @@ For full changes, the `ci-result` aggregate requires `feature-on-clippy`, `featu
 `feature-discipline`, and `release-shape`, along with both test matrices:
 the `test` and `feature-on-test` shards, `test-extra`, and `feature-on-test-extra`.
 For reduced classes, it requires the skips and successes specified in [Building](building.md#gate-suite).
-The `coverage` required check
+The `coverage` check
 needs both coverage measurement jobs and enforces the floors of both feature
 configurations when measurement is required.
+Each measurement job runs instrumented nextest over the whole workspace,
+unpartitioned under the CI profile, and uploads a summary report of per-file
+line counts.
 Opening, pushing to, or reopening a pull request evaluates coverage.
-The required `coverage` check stays on both branches and runs on every triggered event.
+The Coverage workflow emits the `coverage` result on every triggered event on both branches.
+Branch protection requires `coverage` on `main` only; on `next` it requires
+`ci-result (next)`, `changelog`, `install surface`, and `vendored-wasm`, and a
+red push coverage floor binds through the merge stop below.
 An unlabeled pull request into `next` defers measurement to the push after merge.
 Deferral requires successful classification and both measurement jobs skipped.
 The `coverage` label requires both measurements and floors, including for docs-only pull requests.

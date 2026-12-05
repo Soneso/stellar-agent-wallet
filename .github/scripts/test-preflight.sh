@@ -67,7 +67,7 @@ deleted-shell-script deleted-self-test unavailable-tool missing-pyyaml
 exit-aggregation table gate-count-pinning bad-base missing-next-upstream-hint malformed-manifest unloadable-install-surface-check
 the-preflight-itself preflight-self-test-run registry-completeness
 drift drift-new-step drift-unnamed-step drift-removed-step drift-renamed-step
-install-hint coverage-suppression coverage-unavailable coverage-written coverage-off-only-fails coverage-on-only-fails
+install-hint nextest-install-hint coverage-suppression coverage-unavailable coverage-nextest-unavailable coverage-written coverage-off-only-fails coverage-on-only-fails
 release-shape-libudev remote-web remote-web-deleted remote-non-web
 build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed
 quick-clean quick-dirty quick-list quick-full-conflict quick-base-conflict quick-base-main-conflict quick-full-first-conflict
@@ -172,9 +172,9 @@ test-support-friendbot	cargo test -p stellar-agent-test-support --no-default-fea
 production-surface	python3 .github/scripts/check-production-surface.py
 machete	cargo machete
 deny	cargo deny check
-coverage	cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json
+coverage	cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json
 coverage-floors	python3 .github/scripts/check-coverage.py cov-feature-off.json --configuration feature-off
-coverage:feature-on	cargo llvm-cov --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-on.json
+coverage:feature-on	cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
 coverage-floors:feature-on	python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on
 inbox-js	node --test crates/stellar-agent-approval-ui/src/web/app_shared.test.mjs crates/stellar-agent-webauthn-bridge/src/web/glue.test.mjs crates/stellar-agent-approval-remote/src/web/signed-login.test.mjs
 mainnet-presence-js	node --test crates/stellar-agent-approval-ui/src/web/mainnet-presence.test.mjs
@@ -210,8 +210,10 @@ ci.yml	mpp-interop	Enable Corepack	activates Corepack on the runner
 ci.yml	sdk-v17-interop	Enable Corepack	activates Corepack on the runner
 coverage.yml	coverage-off	Free disk space	reclaims runner disk space
 coverage.yml	coverage-off	Install libudev (Linux hidapi)	installs Linux system headers on the runner
+coverage.yml	coverage-off	Report disk use after measurement	prints the runner's free space and raw profile volume
 coverage.yml	coverage-on	Free disk space	reclaims runner disk space
 coverage.yml	coverage-on	Install libudev (Linux hidapi)	installs Linux system headers on the runner
+coverage.yml	coverage-on	Report disk use after measurement	prints the runner's free space and raw profile volume
 coverage.yml	coverage	Check both measurements	reads the results of the two measurement jobs
 coverage.yml	coverage	Reject a cancelled run before the floors	fails a cancelled CI run
 coverage.yml	coverage	Reject a cancelled run after the floors	fails a cancelled CI run
@@ -797,7 +799,7 @@ assert_clean_calls() {
         fi
         printf '%s\n' "${command// && /$'\n'}"
       done <<<"$EXPECTED_REGISTRY"
-      printf '%s\n' "cargo llvm-cov --version" "cargo machete --version" "cargo deny --version"
+      printf '%s\n' "cargo llvm-cov --version" "cargo nextest --version" "cargo machete --version" "cargo deny --version"
     } | command_records
     if [ "$#" -gt 0 ]; then
       printf '%s\n' "$@"
@@ -2769,6 +2771,52 @@ case_coverage_unavailable() {
   assert_clean_calls
 }
 
+# Without cargo-nextest both measurements are unavailable, so neither floor
+# reads the stale reports, and no coverage command runs.
+case_coverage_nextest_unavailable() {
+  local id coverage floors
+  run_full_with_stale_coverage "cargo nextest --version=1"
+  [ "$RUN_RC" -eq 1 ] || fail "the run exited $RUN_RC"
+  record_gate_calls
+  grep -qxF -- "$(command_record "cargo nextest --version")" "$CASE_DIR.calls" ||
+    fail "the cargo-nextest probe did not run"
+  for id in coverage coverage:feature-on; do
+    coverage=$(registry_row "$id" | cut -f 2)
+    floors=$(registry_row "${id/coverage/coverage-floors}" | cut -f 2)
+    if ! grep -qF -- "- \`$coverage\`: unavailable (cargo-nextest: cargo install --locked cargo-nextest --version " "$CASE_DIR.out"; then
+      cat "$CASE_DIR.out" >&2
+      fail "the $id row is not unavailable for cargo-nextest"
+    fi
+    expect_line "- \`$floors\`: not run (no coverage file from this run)"
+    if grep -qxF -- "$(command_record "$coverage")" "$CASE_DIR.calls" ||
+      grep -qxF -- "$(command_record "$floors")" "$CASE_DIR.calls"; then
+      fail "a $id command ran"
+    fi
+  done
+  cmp -s cov-feature-off.json "$CASE_DIR.stale" || fail "cov-feature-off.json changed"
+  cmp -s cov-feature-on.json "$CASE_DIR.stale" || fail "cov-feature-on.json changed"
+  assert_clean_calls
+}
+
+# The cargo-nextest hint reads CI's reference pin, not the coverage pins.
+case_nextest_install_hint() {
+  local pin hint
+  start_case
+  pin=$(awk '$1 == "tool:" && $2 ~ /^cargo-nextest@/ { sub(/^cargo-nextest@/, "", $2); print $2; exit }' .github/workflows/ci.yml)
+  [ -n "$pin" ] || fail "ci.yml pins no cargo-nextest version"
+  hint=$(hint_of cargo-nextest)
+  [ "$hint" = "cargo install --locked cargo-nextest --version $pin" ] || fail "the hint '$hint' is not the pinned install"
+  sed "s/cargo-nextest@$pin/cargo-nextest@9.9.9/" .github/workflows/coverage.yml >"$CASE_DIR.coverage"
+  cp "$CASE_DIR.coverage" .github/workflows/coverage.yml
+  grep -q 'tool: cargo-nextest@9.9.9' .github/workflows/coverage.yml || fail "the coverage pin edit was not applied"
+  hint=$(hint_of cargo-nextest)
+  [ "$hint" = "cargo install --locked cargo-nextest --version $pin" ] || fail "the hint '$hint' follows a coverage pin"
+  sed "s/cargo-nextest@$pin/cargo-nextest@9.9.8/" .github/workflows/ci.yml >"$CASE_DIR.ci"
+  cp "$CASE_DIR.ci" .github/workflows/ci.yml
+  hint=$(hint_of cargo-nextest)
+  [ "$hint" = "cargo install --locked cargo-nextest --version 9.9.8" ] || fail "the hint '$hint' does not follow the CI pin"
+}
+
 # On a Linux host without libudev, release-shape is unavailable with the
 # install command, and check-host.sh does not run.
 case_release_shape_libudev() {
@@ -2813,6 +2861,7 @@ MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants changel
 MUTATION_CONTROLS+=" production-helper install-helper results-helper production-proof-selection"
 MUTATION_CONTROLS+=" maintenance-selection serial-source-selection serial-normal-selection serial-mutation-selection sentinel-selection sentinel-deleted-marker sentinel-deleted-wasm take-normal-selection take-mutation-selection take-self-selection"
 MUTATION_CONTROLS+=" archive-list-status"
+MUTATION_CONTROLS+=" nextest-probe nextest-hint nextest-requirement"
 
 # Prints the existing case that pins mutation control $1, then the message of
 # the assertion that must end the case log on the mutant.
@@ -2823,6 +2872,9 @@ mutation_case() {
   case "$1" in
     maintenance-selection) echo 'maintenance-inputs maintenance input README.md must select self-test:test-maintenance-docs.py exactly once' ;;
     archive-list-status) echo 'skill-archive-list-failed AssertionError: failed archive listing accepted' ;;
+    nextest-probe) echo 'coverage-nextest-unavailable the cargo-nextest probe did not run' ;;
+    nextest-hint) echo "nextest-install-hint the hint '' is not the pinned install" ;;
+    nextest-requirement) echo 'coverage-nextest-unavailable the coverage row is not unavailable for cargo-nextest' ;;
     serial-source-selection) echo 'serial-inputs maintenance input .github/scripts/check-serial-order.py must select serial-order exactly once' ;;
     serial-normal-selection) echo 'serial-inputs maintenance input .github/scripts/check-serial-order.py must select self-test:test-check-serial-order.py exactly once' ;;
     serial-mutation-selection) echo 'serial-inputs maintenance input .github/scripts/check-serial-order.py must select self-test:test-check-serial-order.py-mutations exactly once' ;;
@@ -2884,6 +2936,14 @@ apply_mutation() {
   case "$1" in
     maintenance-selection)
       replace_line "$file" '      select_gate self-test:test-maintenance-docs.py ;;' '      : ;;' ;;
+    nextest-probe)
+      replace_line "$file" '      cargo-llvm-cov | cargo-machete | cargo-deny | cargo-nextest)' \
+        '      cargo-llvm-cov | cargo-machete | cargo-deny)' ;;
+    nextest-hint)
+      replace_line "$file" '    cargo-machete | cargo-deny | cargo-nextest)' '    cargo-machete | cargo-deny)' ;;
+    nextest-requirement)
+      replace_line "$file" $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov,cargo-nextest\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' \
+        $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' ;;
     archive-list-status)
       replace_line "${file%preflight.sh}package-skill.sh" 'archive_entries=$(zipinfo -1 "$TMP/first.zip")' \
         'archive_entries=$(zipinfo -1 "$TMP/first.zip") || true' ;;

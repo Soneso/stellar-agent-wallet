@@ -2,6 +2,7 @@
 # Offline regression checks for check-gate-tool-versions.sh. In the fixture,
 # coverage.yml holds the two reference pins of cargo-llvm-cov, one for each
 # measurement job, and ci.yml holds those of cargo-machete, cargo-deny, and cargo-nextest.
+# The coverage nextest fixtures add the coverage jobs' non-reference pins.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -375,6 +376,23 @@ expect_fail "$TMP/nextest-third" "3 'tool: cargo-nextest@<version>' pins found"
 make_fixture "$TMP/nextest-second-version"
 sed -i.bak '21s/0.9.152/0.9.151/' "$TMP/nextest-second-version/.github/workflows/ci.yml"
 expect_fail "$TMP/nextest-second-version" "cargo-nextest version mismatch"
+
+# The coverage jobs pin nextest outside its reference workflow: each pin
+# carries the reference version and leaves the reference count unchanged.
+COVERAGE_NEXTEST='      - uses: taiki-e/install-action@pinned\n        with:\n          tool: cargo-nextest@%s\n'
+make_fixture "$TMP/coverage-nextest"
+for version in 0.9.152 0.9.152; do
+  # shellcheck disable=SC2059 # The fixture step is the format.
+  printf "$COVERAGE_NEXTEST" "$version" >>"$TMP/coverage-nextest/.github/workflows/coverage.yml"
+done
+expect_pass "$TMP/coverage-nextest"
+make_fixture "$TMP/coverage-nextest-mismatch"
+for version in 0.9.152 0.9.151; do
+  # shellcheck disable=SC2059 # The fixture step is the format.
+  printf "$COVERAGE_NEXTEST" "$version" >>"$TMP/coverage-nextest-mismatch/.github/workflows/coverage.yml"
+done
+expect_fail "$TMP/coverage-nextest-mismatch" "cargo-nextest version mismatch" \
+  ".github/workflows/coverage.yml:17 pins 0.9.151"
 
 echo "gate tool version check tests passed"
 DONE=1
