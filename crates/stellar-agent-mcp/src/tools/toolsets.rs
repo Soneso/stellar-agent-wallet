@@ -1685,6 +1685,13 @@ mod tests {
         reason = "test-only fixture construction and assertions"
     )]
 
+    use stellar_agent_core::profile::Profile;
+    use stellar_agent_toolsets_runtime::PinKey;
+    use stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES;
+
+    use super::StellarToolsetInvokeArgs;
+    use crate::server::WalletServer;
+
     #[test]
     fn lease_clock_error_keeps_the_wallet_envelope() {
         let result = super::grant_lease_error_result(
@@ -1736,13 +1743,6 @@ mod tests {
             );
         }
     }
-
-    use stellar_agent_core::profile::Profile;
-    use stellar_agent_toolsets_runtime::PinKey;
-    use stellar_agent_toolsets_runtime::matrix::ALL_MATRIX_TOOL_NAMES;
-
-    use super::StellarToolsetInvokeArgs;
-    use crate::server::WalletServer;
 
     #[test]
     fn raw_payment_facts_are_provisional_only_off_mainnet() {

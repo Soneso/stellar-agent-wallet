@@ -84,7 +84,9 @@ pub enum ToolsetRuntimeError {
 
     /// Grant recheck: the clock cannot be read. Consumers can render the
     /// original error through their typed wallet error channel.
-    /// Display retains `toolset.io_error: clock_unavailable` for compatibility.
+    /// Its Display is the library clock result
+    /// `toolset.io_error: clock_unavailable`; the source carries the clock
+    /// error.
     #[error("toolset.io_error: clock_unavailable")]
     Clock(#[source] stellar_agent_core::wallet::WalletLifecycleError),
 
@@ -239,11 +241,12 @@ pub enum ToolsetRuntimeError {
 mod tests {
     use super::*;
 
-    // Representative diagnostics stay distinct. Clock retains the legacy I/O
-    // display; consumers distinguish it from Io by variant.
+    // Representative diagnostics stay distinct. Clock and an `Io` holding
+    // `clock_unavailable` share a Display; consumers distinguish them by
+    // variant.
 
     #[test]
-    fn all_variants_have_distinct_display() {
+    fn representative_variants_have_distinct_display() {
         let variants = [
             ToolsetRuntimeError::UnknownToolsetAction,
             ToolsetRuntimeError::CapabilityNotDeclared {
