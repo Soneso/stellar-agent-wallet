@@ -1273,6 +1273,7 @@ mod tests {
         let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(profile).unwrap();
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",

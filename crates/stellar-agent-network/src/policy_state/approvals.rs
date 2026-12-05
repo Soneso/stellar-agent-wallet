@@ -2665,6 +2665,7 @@ pub(in crate::policy_state) mod tests {
         pub(in crate::policy_state) fn mint_request(&self) -> MintRequest {
             let policy = self.fixture.current_policy();
             MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -2675,6 +2676,7 @@ pub(in crate::policy_state) mod tests {
                     tx_hash: [2; 32],
                     source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
                     sequence: 1,
+                    max_time: None,
                 },
                 policy_sequence: policy.sequence(),
                 policy_digest: policy.digest(),

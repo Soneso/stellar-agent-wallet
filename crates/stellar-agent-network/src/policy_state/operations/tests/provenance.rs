@@ -352,8 +352,10 @@ fn open_linked_auth(op: OperationId, attempt_index: u32, now: u64) -> WireAuthor
         tx_hash: [0x81; 32],
         source: SOURCE.to_owned(),
         sequence: 101,
+        max_time: None,
     };
     WireAuthorization {
+        pair_owned: false,
         id: AuthorizationId::random(),
         profile: "ops".to_owned(),
         chain: Caip2::Testnet,

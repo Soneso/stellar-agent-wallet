@@ -1289,13 +1289,15 @@ async fn consented_unminted_intent_survives_waiting_end() {
                 .unwrap();
                 let authorization =
                     AttemptAuthorization::Mint(Box::new(crate::policy_state::MintRequest {
+                    pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                     chain: fx.f.profile.chain_id,
                     binding: crate::policy_state::DomainBinding::Transaction {
                         unsigned_envelope_sha256: approval_subject_classic(&envelope),
                         tx_hash: stellar_agent_core::hex::decode_hex32(&tx_hash).unwrap(),
                         source: fx.intent.base().source().to_owned(),
                         sequence: 2,
-                    },
+                            max_time: None,
+},
                     consumer: MainnetConsumer::CliPay,
                     policy_sequence: fx.f.policy.sequence(),
                     policy_digest: fx.f.policy.digest(),

@@ -155,10 +155,13 @@ pub const RECEIPT_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 ///
 /// # Variant lifecycle
 ///
-/// The wallet's submission recorder produces `Pending` and `Success`.
-/// Reconciliation against the chain sets `Success` and `Ambiguous`; a reported
-/// failure records nothing. `pool init` sets `Failed` for a checkpoint whose
-/// bytes never left the wallet. The idempotent submit helper sets `Failed`,
+/// The wallet's submission recorder produces `Pending`, and on standard
+/// testnet also `Success` after a reported send success; on mainnet a
+/// primary-only success report keeps `Pending` without a final ledger until
+/// checked recovery projects the decision through [`ReceiptStore::replace_checked`].
+/// Legacy reconciliation against the chain sets `Success` and `Ambiguous`; a
+/// reported failure records nothing. `pool init` sets `Failed` for a checkpoint
+/// whose bytes never left the wallet. The idempotent submit helper sets `Failed`,
 /// and its retention-aware polling sets `Ambiguous` and `Reorged`.
 /// `tx receipt clear --acknowledge` sets `ClearedByOperator`.
 #[non_exhaustive]
@@ -173,7 +176,9 @@ pub enum ReceiptStatus {
     /// `getTransaction` to recover the true status.
     Pending,
 
-    /// Transaction confirmed on-chain (`getTransaction` returned SUCCESS).
+    /// Transaction confirmed on-chain (on standard testnet, primary
+    /// `getTransaction` returned SUCCESS; on mainnet, projected only from a
+    /// checked recovery decision).
     Success,
 
     /// Transaction rejected on-chain (`getTransaction` returned FAILED).
@@ -225,13 +230,16 @@ pub enum ReceiptStatus {
 }
 
 impl ReceiptStatus {
-    /// Returns `true` if the status is terminal (no further state transition
-    /// expected from the normal submission path).
+    /// Returns `true` if the status is terminal for display and legacy polling
+    /// (no further state transition expected from the standard testnet
+    /// submission path).
     ///
     /// `Pending` is non-terminal. `Ambiguous`, `Reorged` and
-    /// `ClearedByOperator` are terminal for the purposes of idempotency
+    /// `ClearedByOperator` are terminal for display and ordinary idempotency
     /// checking (they will not transition to Success/Failed via the standard
-    /// poll path).
+    /// poll path). Under [`PairExclusionPolicy::Checked`], this flag never
+    /// releases a `(source, sequence)` pair: release requires checked evidence
+    /// through [`SequenceReleases`].
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         matches!(
@@ -412,6 +420,13 @@ pub struct CheckedReceiptProjection {
 }
 
 impl CheckedReceiptProjection {
+    /// Attaches envelope identities verified by the checked decision's authenticated subject.
+    #[must_use]
+    pub fn with_envelope_identity(mut self, unsigned: Option<[u8; 32]>, signed: [u8; 32]) -> Self {
+        self.receipt.unsigned_envelope_sha256 = unsigned.map(|hash| crate::hex::encode(&hash));
+        self.receipt.signed_envelope_sha256 = Some(crate::hex::encode(&signed));
+        self
+    }
     /// Attaches payment provenance from authenticated state.
     #[must_use]
     pub fn with_destinations(mut self, destinations: PaymentDestinations) -> Self {
@@ -445,6 +460,8 @@ impl CheckedReceiptProjection {
         let release_code =
             (status == ReceiptStatus::Ambiguous).then_some(ReleaseEvidence::ReleasedOnEvidence);
         let receipt = SubmissionReceipt {
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: None,
             envelope_hash,
             tx_hash,
             source,
@@ -649,6 +666,12 @@ impl ReceiptDestinations {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmissionReceipt {
+    /// Canonical unsigned envelope digest, when authenticated admission supplied it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsigned_envelope_sha256: Option<String>,
+    /// Signed envelope digest, absent on legacy or nonclassic records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_envelope_sha256: Option<String>,
     /// Opaque idempotency key rendered as a lowercase ASCII string.
     ///
     /// The exact value depends on the submission path:
@@ -988,7 +1011,10 @@ struct StoreState {
     /// wins a transaction hash more than one receipt claims.
     by_tx_hash: HashMap<String, String>,
     /// `(source, sequence)` to `envelope_hash`, derived from `map`. Holds
-    /// PENDING receipts only, and none whose `source` is empty.
+    /// PENDING receipts only, and none whose `source` is empty. Serves
+    /// [`PairExclusionPolicy::Ordinary`]; [`PairExclusionPolicy::Checked`]
+    /// inspects every receipt claimant at `(source, sequence)` against
+    /// [`SequenceReleases`].
     by_source_sequence: HashMap<(String, i64), String>,
     /// Path to the persisted JSON file.
     file_path: PathBuf,
@@ -1012,11 +1038,12 @@ impl StoreState {
     /// leaves in the slot changes from one read to the next. Two rules make
     /// the answer the same on every pass:
     ///
-    /// - `by_source_sequence` indexes PENDING receipts only. A settled receipt
-    ///   no longer holds its source account's sequence: either the network
-    ///   applied the transaction, and the account has moved past that number,
-    ///   or it did not, and a replacement at that number is what the agent is
-    ///   expected to build.
+    /// - `by_source_sequence` indexes PENDING receipts only for
+    ///   [`PairExclusionPolicy::Ordinary`], where a settled receipt no longer
+    ///   holds its source account's sequence. Under
+    ///   [`PairExclusionPolicy::Checked`], pair exclusion scans every receipt
+    ///   claimant at `(source, sequence)` and refuses until [`SequenceReleases`]
+    ///   authenticates checked release evidence for that claimant.
     /// - `by_tx_hash` indexes every receipt, because a settled one is what
     ///   `tx status` reports on, and a pending claimant wins the slot: it is
     ///   the one reconciliation still has work to do on. Equal claimants are
@@ -1191,12 +1218,88 @@ pub enum AttemptRef {
     EnvelopeHash([u8; 32]),
 }
 
+/// The envelope identity authenticated by a pair-release proof.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeIdentity {
+    /// Canonical envelope with signatures removed.
+    Unsigned([u8; 32]),
+    /// Verified signed identity of a legacy record without an unsigned digest.
+    LegacySigned([u8; 32]),
+}
+
+/// The evidence required to admit another transaction at a receipt's pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairExclusionPolicy {
+    /// Ordinary submission semantics: only Pending receipts exclude the pair.
+    Ordinary,
+    /// Every receipt excludes the pair until authenticated evidence releases it.
+    Checked,
+}
+
+impl SubmissionReceipt {
+    /// The tagged identity this record requires; malformed digests release nothing.
+    #[must_use]
+    pub fn envelope_identity(&self) -> Option<EnvelopeIdentity> {
+        if let Some(unsigned) = &self.unsigned_envelope_sha256 {
+            return crate::hex::decode_hex32(unsigned)
+                .ok()
+                .map(EnvelopeIdentity::Unsigned);
+        }
+        let signed = self
+            .signed_envelope_sha256
+            .as_deref()
+            .unwrap_or(&self.envelope_hash);
+        if signed != self.envelope_hash {
+            return None;
+        }
+        crate::hex::decode_hex32(signed)
+            .ok()
+            .map(EnvelopeIdentity::LegacySigned)
+    }
+
+    /// Whether this receipt still excludes its source and sequence under `policy`.
+    /// Display status and a stored decision identifier authenticate no release.
+    #[must_use]
+    pub fn excludes_pair(
+        &self,
+        policy: PairExclusionPolicy,
+        releases: &dyn SequenceReleases,
+    ) -> bool {
+        match policy {
+            PairExclusionPolicy::Ordinary => {
+                self.status == ReceiptStatus::Pending
+                    && !crate::hex::decode_hex32(&self.envelope_hash)
+                        .ok()
+                        .is_some_and(|hash| {
+                            releases.sequence_released(&AttemptRef::EnvelopeHash(hash))
+                        })
+            }
+            PairExclusionPolicy::Checked => !self.envelope_identity().is_some_and(|identity| {
+                releases.pair_released(&self.source, self.sequence, identity)
+            }),
+        }
+    }
+}
+
 /// Reads whether a committed proof released an attempt's sequence.
 ///
 /// A receipt holds its source sequence until a release is proven. The
 /// window store that records operation attempts answers for them, and the
 /// caller holds that store's guard across the read.
 pub trait SequenceReleases {
+    /// Reads checked, identity-bound release evidence in the reader's authenticated chain.
+    /// Missing readers or evidence hold the pair.
+    fn pair_released(&self, source: &str, sequence: i64, identity: EnvelopeIdentity) -> bool {
+        let _ = (source, sequence, identity);
+        false
+    }
+
+    /// The authenticated unsigned identity of a transaction at this exact pair.
+    fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
+        let _ = (source, sequence, tx_hash);
+        None
+    }
     /// Whether the attempt `attempt` names carries a committed sequence
     /// release. An attempt the reader cannot find or read answers `false`,
     /// so an unproven release keeps the sequence held.
@@ -1234,6 +1337,25 @@ impl SequenceReleases for NoSequenceReleases {
 }
 
 impl ReceiptStore {
+    /// Finds an unreleased claimant under the same classifier as atomic receipt admission.
+    /// Callers performing mint admission hold their policy-state writer lock across this read.
+    ///
+    /// # Errors
+    /// Returns every receipt read error; an unreadable receipt store cannot admit a pair.
+    pub fn find_unreleased_pair(
+        &self,
+        policy: PairExclusionPolicy,
+        source: &str,
+        sequence: i64,
+        releases: &dyn SequenceReleases,
+    ) -> Result<Option<SubmissionReceipt>, ReceiptStoreError> {
+        Ok(self.all()?.into_iter().find(|receipt| {
+            !source.is_empty()
+                && receipt.source == source
+                && receipt.sequence == sequence
+                && receipt.excludes_pair(policy, releases)
+        }))
+    }
     /// Opens (or creates) the receipt store for `profile_name` in the
     /// OS-conventional profile directory.
     ///
@@ -1326,9 +1448,11 @@ impl ReceiptStore {
 
     /// Returns the `Pending` receipt holding `(source, sequence)`, if any.
     ///
-    /// A terminal receipt for the pair is not returned: its transaction can no
-    /// longer be in flight, so it does not stand in the way of a fresh
-    /// submission at the same sequence.
+    /// This helper reads only the ordinary pending-pair index. Checked mainnet
+    /// pair admission uses [`Self::find_unreleased_pair`] and
+    /// [`Self::begin_submission_to`] with [`PairExclusionPolicy::Checked`],
+    /// which exclude every receipt status until authenticated release evidence
+    /// clears that exact claimant.
     ///
     /// # Errors
     ///
@@ -1449,6 +1573,7 @@ impl ReceiptStore {
 
         insert_pending(
             &mut session.guard,
+            None,
             envelope_hash,
             tx_hash,
             source,
@@ -1498,6 +1623,8 @@ impl ReceiptStore {
             return Ok(existing.clone());
         }
         let receipt = SubmissionReceipt {
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: None,
             envelope_hash: envelope_hash.to_owned(),
             tx_hash: tx_hash.to_owned(),
             source: source.to_owned(),
@@ -1525,23 +1652,28 @@ impl ReceiptStore {
         Ok(receipt)
     }
 
-    /// Records a submission about to be sent, refusing a second envelope for a
-    /// `(source, sequence)` pair a pending receipt already holds.
+    /// Records a submission about to be sent, refusing exact replay, held
+    /// approval reuse, or an unresolved `(source, sequence)` claimant.
     ///
-    /// The two checks run under one lock hold, in this order:
+    /// The checks run under one write lock hold, in this order:
     ///
-    /// 1. `(source, sequence)`: a pending receipt for the pair means a
-    ///    transaction that consumes this sequence may still be in flight, and
-    ///    at most one transaction per pair can ever apply. Answered with
-    ///    [`BeginSubmissionOutcome::DuplicateSequence`].
-    /// 2. `envelope_hash`: an existing receipt for these exact bytes is the
+    /// 1. `envelope_hash`: an existing receipt for these exact bytes is the
     ///    winner/loser gate, answered with
-    ///    [`BeginSubmissionOutcome::AlreadyPresent`].
+    ///    [`BeginSubmissionOutcome::AlreadyPresent`] before approval or pair
+    ///    checks and without mutating persisted state.
+    /// 2. `approval_nonce`: another receipt holding the same nonce without
+    ///    confirmed carry lineage answers with
+    ///    [`BeginSubmissionOutcome::DuplicateApproval`].
+    /// 3. `(source, sequence)`: any receipt matching the pair that still
+    ///    excludes it under `policy` and `releases` answers with
+    ///    [`BeginSubmissionOutcome::DuplicateSequence`]. Under
+    ///    [`PairExclusionPolicy::Ordinary`], only unreleased `Pending`
+    ///    receipts exclude; under [`PairExclusionPolicy::Checked`], every
+    ///    status excludes until authenticated evidence releases that claimant.
     ///
-    /// The order is load-bearing. Step 2 inserts this submission's own
-    /// receipt, which holds this submission's `(source, sequence)`; running it
-    /// first would make step 1 find that receipt and refuse the very
-    /// submission that created it.
+    /// The order is load-bearing. Exact replay takes precedence over both
+    /// approval-holder and pair-exclusion refusals, and insertion happens only
+    /// after every check passes so a new submission never refuses itself.
     ///
     /// The replay identity is what the network enforces, so the refusal holds
     /// whatever the fee or the byte layout: a rebuilt envelope for the same
@@ -1559,8 +1691,13 @@ impl ReceiptStore {
     /// # Panics
     ///
     /// Never panics.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the claim binds its policy and complete transaction identity"
+    )]
     pub fn begin_submission(
         &self,
+        policy: PairExclusionPolicy,
         envelope_hash: &str,
         tx_hash: &str,
         source: &str,
@@ -1569,6 +1706,7 @@ impl ReceiptStore {
         recorded_at_ledger: u32,
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         self.begin_submission_with_approval(
+            policy,
             envelope_hash,
             tx_hash,
             source,
@@ -1593,6 +1731,7 @@ impl ReceiptStore {
     )]
     pub fn begin_submission_with_approval(
         &self,
+        policy: PairExclusionPolicy,
         envelope_hash: &str,
         tx_hash: &str,
         source: &str,
@@ -1602,6 +1741,7 @@ impl ReceiptStore {
         approval_nonce: Option<&str>,
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         self.begin_submission_releasing(
+            policy,
             envelope_hash,
             tx_hash,
             source,
@@ -1625,6 +1765,7 @@ impl ReceiptStore {
     )]
     pub fn begin_submission_releasing(
         &self,
+        policy: PairExclusionPolicy,
         envelope_hash: &str,
         tx_hash: &str,
         source: &str,
@@ -1635,6 +1776,7 @@ impl ReceiptStore {
         releases: &dyn SequenceReleases,
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         self.begin_submission_to(
+            policy,
             envelope_hash,
             tx_hash,
             source,
@@ -1665,6 +1807,7 @@ impl ReceiptStore {
     )]
     pub fn begin_submission_to(
         &self,
+        policy: PairExclusionPolicy,
         envelope_hash: &str,
         tx_hash: &str,
         source: &str,
@@ -1677,6 +1820,9 @@ impl ReceiptStore {
     ) -> Result<BeginSubmissionOutcome, ReceiptStoreError> {
         let releases = releases.unwrap_or(&NoSequenceReleases);
         let mut session = self.write_session()?;
+        if let Some(existing) = session.guard.map.get(envelope_hash) {
+            return Ok(BeginSubmissionOutcome::AlreadyPresent(existing.clone()));
+        }
         if let Some(nonce) = approval_nonce
             && let Some(existing) = session
                 .guard
@@ -1691,20 +1837,14 @@ impl ReceiptStore {
             !source.is_empty()
                 && receipt.source == source
                 && receipt.sequence == sequence
-                && receipt.status == ReceiptStatus::Pending
-                && !crate::hex::decode_hex32(&receipt.envelope_hash)
-                    .ok()
-                    .is_some_and(|hash| releases.sequence_released(&AttemptRef::EnvelopeHash(hash)))
+                && receipt.excludes_pair(policy, releases)
         }) {
             return Ok(BeginSubmissionOutcome::DuplicateSequence(pending.clone()));
         }
 
-        if let Some(existing) = session.guard.map.get(envelope_hash) {
-            return Ok(BeginSubmissionOutcome::AlreadyPresent(existing.clone()));
-        }
-
         insert_pending(
             &mut session.guard,
+            releases.unsigned_identity(source, sequence, tx_hash),
             envelope_hash,
             tx_hash,
             source,
@@ -1928,6 +2068,8 @@ impl ReceiptStore {
             }
             None => {
                 let receipt = SubmissionReceipt {
+                    unsigned_envelope_sha256: None,
+                    signed_envelope_sha256: None,
                     envelope_hash: projection.envelope_hash.to_owned(),
                     tx_hash: projection.tx_hash.to_owned(),
                     source: projection.source.to_owned(),
@@ -2060,6 +2202,8 @@ impl ReceiptStore {
                 }
             })
             .or_insert_with(|| SubmissionReceipt {
+                unsigned_envelope_sha256: None,
+                signed_envelope_sha256: None,
                 envelope_hash: envelope_hash.to_owned(),
                 tx_hash: String::new(),
                 source: String::new(),
@@ -2591,6 +2735,7 @@ fn find_pending_for_pair(
 )]
 fn insert_pending(
     guard: &mut MutexGuard<'_, StoreState>,
+    unsigned_identity: Option<[u8; 32]>,
     envelope_hash: &str,
     tx_hash: &str,
     source: &str,
@@ -2601,6 +2746,10 @@ fn insert_pending(
     destinations: &PaymentDestinations,
 ) -> Result<(), ReceiptStoreError> {
     let receipt = SubmissionReceipt {
+        unsigned_envelope_sha256: unsigned_identity.map(|hash| crate::hex::encode(&hash)),
+        signed_envelope_sha256: crate::hex::decode_hex32(envelope_hash)
+            .ok()
+            .map(|hash| crate::hex::encode(&hash)),
         envelope_hash: envelope_hash.to_owned(),
         tx_hash: tx_hash.to_owned(),
         source: source.to_owned(),
@@ -2903,7 +3052,15 @@ mod tests {
         // An edited receipt: another identity, still pending at another pair.
         std::fs::remove_file(store.file_path().unwrap()).unwrap();
         store
-            .begin_submission(HASH_A, TX_HASH_B, SOURCE_B, SEQ_B, 0, 1)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_B,
+                SOURCE_B,
+                SEQ_B,
+                0,
+                1,
+            )
             .unwrap();
         assert!(
             store
@@ -2932,6 +3089,7 @@ mod tests {
         assert!(matches!(
             store
                 .begin_submission_with_approval(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     HASH_C,
                     TX_HASH_C,
                     SOURCE_A,
@@ -3001,6 +3159,7 @@ mod tests {
         let (_dir, store) = open_temp_store();
         store
             .begin_submission_to(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
                 HASH_A,
                 TX_HASH_A,
                 SOURCE_A,
@@ -3056,6 +3215,7 @@ mod tests {
                 let (dir, store) = open_temp_store();
                 store
                     .begin_submission_to(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         HASH_A,
                         TX_HASH_A,
                         SOURCE_A,
@@ -3143,7 +3303,15 @@ mod tests {
     fn flush_handle_syncs_without_changing_the_file() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 1)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                1,
+            )
             .unwrap();
         let path = store.file_path().unwrap();
         let bytes = std::fs::read(&path).unwrap();
@@ -3653,7 +3821,15 @@ mod tests {
         );
         assert!(matches!(
             store
-                .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+                .begin_submission(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                    HASH_B,
+                    TX_HASH_B,
+                    SOURCE_A,
+                    SEQ_A,
+                    0,
+                    100
+                )
                 .unwrap(),
             BeginSubmissionOutcome::Recorded
         ));
@@ -4095,6 +4271,8 @@ mod tests {
     #[test]
     fn submission_receipt_full_json_round_trip() {
         let original = SubmissionReceipt {
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: None,
             envelope_hash: HASH_A.to_owned(),
             tx_hash: TX_HASH_A.to_owned(),
             source: SOURCE_A.to_owned(),
@@ -4136,6 +4314,8 @@ mod tests {
     #[test]
     fn submission_receipt_none_fields_omitted_from_json() {
         let r = SubmissionReceipt {
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: None,
             envelope_hash: HASH_A.to_owned(),
             tx_hash: TX_HASH_A.to_owned(),
             source: SOURCE_A.to_owned(),
@@ -4424,7 +4604,15 @@ mod tests {
     fn a_first_submission_is_recorded() {
         let (_dir, store) = open_temp_store();
         let outcome = store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             matches!(outcome, BeginSubmissionOutcome::Recorded),
@@ -4435,17 +4623,492 @@ mod tests {
         assert!(!receipt.submitted, "nothing has been sent yet");
     }
 
+    #[test]
+    fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+        struct AllowAll;
+        impl SequenceReleases for AllowAll {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                true
+            }
+            fn pair_released(&self, _: &str, _: i64, _: EnvelopeIdentity) -> bool {
+                true
+            }
+        }
+        for status in [
+            ReceiptStatus::Pending,
+            ReceiptStatus::Ambiguous,
+            ReceiptStatus::Reorged,
+            ReceiptStatus::ClearedByOperator,
+            ReceiptStatus::Success,
+            ReceiptStatus::Failed {
+                code: "tx.failed".to_owned(),
+            },
+        ] {
+            for wrapper in 0..4 {
+                let (_dir, store) = open_temp_store();
+                store
+                    .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                    .unwrap();
+                {
+                    let mut session = store.write_session().unwrap();
+                    let receipt = session.guard.map.get_mut(HASH_A).unwrap();
+                    receipt.status = status.clone();
+                    receipt.settlement_decision_id = Some("unverified display field".to_owned());
+                    persist_locked(&mut session.guard).unwrap();
+                }
+                let before = std::fs::read(store.file_path().unwrap()).unwrap();
+                let result = match wrapper {
+                    0 => store.begin_submission(
+                        PairExclusionPolicy::Checked,
+                        HASH_B,
+                        TX_HASH_B,
+                        SOURCE_A,
+                        SEQ_A,
+                        200,
+                        101,
+                    ),
+                    1 => store.begin_submission_with_approval(
+                        PairExclusionPolicy::Checked,
+                        HASH_B,
+                        TX_HASH_B,
+                        SOURCE_A,
+                        SEQ_A,
+                        200,
+                        101,
+                        Some("other"),
+                    ),
+                    2 => store.begin_submission_releasing(
+                        PairExclusionPolicy::Checked,
+                        HASH_B,
+                        TX_HASH_B,
+                        SOURCE_A,
+                        SEQ_A,
+                        200,
+                        101,
+                        None,
+                        &NoSequenceReleases,
+                    ),
+                    _ => store.begin_submission_to(
+                        PairExclusionPolicy::Checked,
+                        HASH_B,
+                        TX_HASH_B,
+                        SOURCE_A,
+                        SEQ_A,
+                        200,
+                        101,
+                        None,
+                        None,
+                        &PaymentDestinations::None,
+                    ),
+                }
+                .unwrap();
+                assert!(
+                    matches!(result, BeginSubmissionOutcome::DuplicateSequence(ref existing) if existing.tx_hash == TX_HASH_A),
+                    "{status:?}, wrapper {wrapper}: {result:?}"
+                );
+                assert_eq!(std::fs::read(store.file_path().unwrap()).unwrap(), before);
+                // Distinct source and distinct sequence remain eligible.
+                assert!(matches!(
+                    store
+                        .begin_submission(
+                            PairExclusionPolicy::Checked,
+                            HASH_B,
+                            TX_HASH_B,
+                            SOURCE_B,
+                            SEQ_A,
+                            200,
+                            101
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::Recorded
+                ));
+                assert!(matches!(
+                    store
+                        .begin_submission(
+                            PairExclusionPolicy::Checked,
+                            HASH_C,
+                            TX_HASH_C,
+                            SOURCE_A,
+                            SEQ_B,
+                            200,
+                            101
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::Recorded
+                ));
+            }
+            // Ordinary policy keeps Pending-only behavior for non-Pending statuses.
+            if status != ReceiptStatus::Pending {
+                let (_dir, store) = open_temp_store();
+                store
+                    .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                    .unwrap();
+                {
+                    let mut session = store.write_session().unwrap();
+                    session.guard.map.get_mut(HASH_A).unwrap().status = status.clone();
+                    persist_locked(&mut session.guard).unwrap();
+                }
+                assert!(matches!(
+                    store
+                        .begin_submission(
+                            PairExclusionPolicy::Ordinary,
+                            HASH_B,
+                            TX_HASH_B,
+                            SOURCE_A,
+                            SEQ_A,
+                            200,
+                            101
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::Recorded
+                ));
+            }
+        }
+        // Malformed unsigned digest and mismatched signed digest fail closed
+        // even when the release reader approves every identity.
+        for (label, unsigned, signed) in [
+            ("corrupt-unsigned", Some("not-hex".to_owned()), None),
+            ("mismatched-signed", None, Some(HASH_B.to_owned())),
+        ] {
+            let (_dir, store) = open_temp_store();
+            store
+                .try_begin(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                .unwrap();
+            {
+                let mut session = store.write_session().unwrap();
+                let receipt = session.guard.map.get_mut(HASH_A).unwrap();
+                receipt.status = ReceiptStatus::Success;
+                receipt.unsigned_envelope_sha256 = unsigned;
+                receipt.signed_envelope_sha256 = signed;
+                persist_locked(&mut session.guard).unwrap();
+            }
+            assert_eq!(
+                store.get(HASH_A).unwrap().unwrap().envelope_identity(),
+                None,
+                "{label}"
+            );
+            let outcome = store
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Checked,
+                    HASH_C,
+                    TX_HASH_C,
+                    SOURCE_A,
+                    SEQ_A,
+                    200,
+                    101,
+                    None,
+                    &AllowAll,
+                )
+                .unwrap();
+            assert!(
+                matches!(outcome, BeginSubmissionOutcome::DuplicateSequence(_)),
+                "{label}: malformed identity must never release: {outcome:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mainnet_pair_gate_checks_every_claimant_and_release() {
+        struct Releases(Vec<EnvelopeIdentity>);
+        impl SequenceReleases for Releases {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+            fn pair_released(
+                &self,
+                source: &str,
+                sequence: i64,
+                identity: EnvelopeIdentity,
+            ) -> bool {
+                source == SOURCE_A && sequence == SEQ_A && self.0.contains(&identity)
+            }
+        }
+        let all_statuses = [
+            ReceiptStatus::Pending,
+            ReceiptStatus::Ambiguous,
+            ReceiptStatus::Reorged,
+            ReceiptStatus::ClearedByOperator,
+            ReceiptStatus::Success,
+            ReceiptStatus::Failed {
+                code: "ledger.op_failed".to_owned(),
+            },
+        ];
+        for status in all_statuses {
+            for reverse in [false, true] {
+                let (dir, store) = open_temp_store();
+                let hashes = if reverse {
+                    [HASH_B, HASH_A]
+                } else {
+                    [HASH_A, HASH_B]
+                };
+                for hash in hashes {
+                    store
+                        .try_begin(hash, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                        .unwrap();
+                }
+                {
+                    let mut session = store.write_session().unwrap();
+                    for receipt in session.guard.map.values_mut() {
+                        receipt.status = status.clone();
+                    }
+                    let a_rec = session.guard.map.get_mut(HASH_A).unwrap();
+                    a_rec.unsigned_envelope_sha256 = Some(crate::hex::encode(&[7; 32]));
+                    a_rec.signed_envelope_sha256 = Some(HASH_A.to_owned());
+                    persist_locked(&mut session.guard).unwrap();
+                }
+                let reopened = ReceiptStore::open_at(dir.path(), "test").unwrap();
+                let a = EnvelopeIdentity::Unsigned([7; 32]);
+                let b = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_B).unwrap());
+                // Missing reader under Checked fails closed.
+                assert!(matches!(
+                    reopened
+                        .begin_submission_to(
+                            PairExclusionPolicy::Checked,
+                            HASH_C,
+                            TX_HASH_C,
+                            SOURCE_A,
+                            SEQ_A,
+                            200,
+                            101,
+                            None,
+                            None,
+                            &PaymentDestinations::None,
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::DuplicateSequence(_)
+                ));
+                // Releasing only one claimant, or releasing HASH_A via LegacySigned
+                // instead of Unsigned, or wrong digest still refuses.
+                for releases in [
+                    vec![a],
+                    vec![b],
+                    vec![
+                        b,
+                        EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_A).unwrap()),
+                    ],
+                    vec![b, EnvelopeIdentity::Unsigned([8; 32])],
+                ] {
+                    assert!(
+                        matches!(
+                            reopened
+                                .begin_submission_releasing(
+                                    PairExclusionPolicy::Checked,
+                                    HASH_C,
+                                    TX_HASH_C,
+                                    SOURCE_A,
+                                    SEQ_A,
+                                    200,
+                                    101,
+                                    None,
+                                    &Releases(releases)
+                                )
+                                .unwrap(),
+                            BeginSubmissionOutcome::DuplicateSequence(_)
+                        ),
+                        "{status:?} reverse={reverse}"
+                    );
+                }
+                // Releasing both claimants admits HASH_C without altering prior receipts.
+                assert!(
+                    matches!(
+                        reopened
+                            .begin_submission_releasing(
+                                PairExclusionPolicy::Checked,
+                                HASH_C,
+                                TX_HASH_C,
+                                SOURCE_A,
+                                SEQ_A,
+                                200,
+                                101,
+                                None,
+                                &Releases(vec![a, b])
+                            )
+                            .unwrap(),
+                        BeginSubmissionOutcome::Recorded
+                    ),
+                    "{status:?} reverse={reverse}"
+                );
+                assert_eq!(reopened.get(HASH_A).unwrap().unwrap().status, status);
+                assert_eq!(reopened.get(HASH_B).unwrap().unwrap().status, status);
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+        struct Releases(Vec<EnvelopeIdentity>);
+        impl SequenceReleases for Releases {
+            fn sequence_released(&self, attempt: &AttemptRef) -> bool {
+                let AttemptRef::EnvelopeHash(hash) = attempt;
+                self.0.contains(&EnvelopeIdentity::LegacySigned(*hash))
+            }
+            fn pair_released(
+                &self,
+                source: &str,
+                sequence: i64,
+                identity: EnvelopeIdentity,
+            ) -> bool {
+                source == SOURCE_A && sequence == SEQ_A && self.0.contains(&identity)
+            }
+        }
+        let a_id = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_A).unwrap());
+        for policy in [PairExclusionPolicy::Ordinary, PairExclusionPolicy::Checked] {
+            for state in ["pending", "ambiguous", "released"] {
+                for nonce in [None, Some("original-approval")] {
+                    for wrapper in 0..4 {
+                        let (_dir, store) = open_temp_store();
+                        let first = store
+                            .begin_submission_with_approval(
+                                policy, HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 100, 1, nonce,
+                            )
+                            .unwrap();
+                        assert!(matches!(first, BeginSubmissionOutcome::Recorded));
+                        if state == "ambiguous" {
+                            store
+                                .finalize(HASH_A, ReceiptStatus::Ambiguous, None)
+                                .unwrap();
+                        }
+                        let releases = if state == "released" {
+                            Releases(vec![a_id])
+                        } else {
+                            Releases(vec![])
+                        };
+                        let path = store.file_path().unwrap();
+                        let before = std::fs::read(&path).unwrap();
+                        let replay = match wrapper {
+                            0 => store.begin_submission(
+                                policy, HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 100, 1,
+                            ),
+                            1 => store.begin_submission_with_approval(
+                                policy, HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 100, 1, nonce,
+                            ),
+                            2 => store.begin_submission_releasing(
+                                policy, HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 100, 1, nonce,
+                                &releases,
+                            ),
+                            _ => store.begin_submission_to(
+                                policy,
+                                HASH_A,
+                                TX_HASH_A,
+                                SOURCE_A,
+                                SEQ_A,
+                                100,
+                                1,
+                                nonce,
+                                Some(&releases),
+                                &PaymentDestinations::None,
+                            ),
+                        }
+                        .unwrap();
+                        assert!(
+                            matches!(replay, BeginSubmissionOutcome::AlreadyPresent(ref existing) if existing.envelope_hash == HASH_A),
+                            "policy={policy:?} state={state} nonce={nonce:?} wrapper={wrapper}: exact replay must precede pair and approval checks: {replay:?}"
+                        );
+                        assert_eq!(std::fs::read(&path).unwrap(), before);
+                        // Distinct-envelope controls: same approval nonce at distinct sequence -> DuplicateApproval;
+                        // distinct envelope at same pair without release -> DuplicateSequence (when Checked or Pending).
+                        if let Some(held) = nonce {
+                            let dup_approval = store
+                                .begin_submission_with_approval(
+                                    policy,
+                                    HASH_B,
+                                    TX_HASH_B,
+                                    SOURCE_A,
+                                    SEQ_B,
+                                    100,
+                                    1,
+                                    Some(held),
+                                )
+                                .unwrap();
+                            assert!(
+                                matches!(
+                                    dup_approval,
+                                    BeginSubmissionOutcome::DuplicateApproval(_)
+                                ),
+                                "policy={policy:?} state={state}: {dup_approval:?}"
+                            );
+                        }
+                        if policy == PairExclusionPolicy::Checked && state != "released" {
+                            let dup_seq = store
+                                .begin_submission_releasing(
+                                    policy, HASH_C, TX_HASH_C, SOURCE_A, SEQ_A, 100, 1, None,
+                                    &releases,
+                                )
+                                .unwrap();
+                            assert!(
+                                matches!(dup_seq, BeginSubmissionOutcome::DuplicateSequence(_)),
+                                "policy={policy:?} state={state}: {dup_seq:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn mainnet_pair_gate_exact_approval_replay_is_already_present() {
+        let (_dir, store) = open_temp_store();
+        store
+            .begin_submission_with_approval(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                100,
+                1,
+                Some("original-approval"),
+            )
+            .unwrap();
+        let path = store.file_path().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let replay = store
+            .begin_submission_with_approval(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                100,
+                1,
+                Some("original-approval"),
+            )
+            .unwrap();
+        assert!(
+            matches!(replay, BeginSubmissionOutcome::AlreadyPresent(_)),
+            "exact replay must precede approval ownership: {replay:?}"
+        );
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+
     /// A second submission for a `(source, sequence)` a pending receipt holds
     /// is refused, whatever bytes it carries.
     #[test]
     fn a_second_submission_at_the_same_sequence_is_refused() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
 
         let outcome = store
-            .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_B,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         match outcome {
             BeginSubmissionOutcome::DuplicateSequence(existing) => {
@@ -4478,6 +5141,7 @@ mod tests {
             let second_text = crate::hex::encode(&second);
             store
                 .begin_submission_with_approval(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     &first_text,
                     TX_HASH_A,
                     SOURCE_A,
@@ -4491,6 +5155,7 @@ mod tests {
             assert!(matches!(
                 store
                     .begin_submission_releasing(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         &second_text,
                         TX_HASH_B,
                         SOURCE_A,
@@ -4509,6 +5174,7 @@ mod tests {
             assert!(matches!(
                 reopened
                     .begin_submission_releasing(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         &"03".repeat(32),
                         TX_HASH_B,
                         SOURCE_A,
@@ -4524,6 +5190,7 @@ mod tests {
             assert!(matches!(
                 reopened
                     .begin_submission_releasing(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         &first_text,
                         TX_HASH_A,
                         SOURCE_A,
@@ -4539,6 +5206,7 @@ mod tests {
             assert!(matches!(
                 reopened
                     .begin_submission_releasing(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         &"04".repeat(32),
                         TX_HASH_A,
                         SOURCE_A,
@@ -4554,11 +5222,20 @@ mod tests {
         }
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission("undecodable", TX_HASH_A, SOURCE_A, SEQ_A, 10, 1)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                "undecodable",
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                10,
+                1,
+            )
             .unwrap();
         assert!(matches!(
             store
                 .begin_submission_releasing(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     HASH_B,
                     TX_HASH_B,
                     SOURCE_A,
@@ -4579,7 +5256,15 @@ mod tests {
     fn a_settled_receipt_does_not_block_the_same_sequence() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         store
             .finalize(
@@ -4592,7 +5277,15 @@ mod tests {
             .unwrap();
 
         let outcome = store
-            .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_B,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             matches!(outcome, BeginSubmissionOutcome::Recorded),
@@ -4606,14 +5299,30 @@ mod tests {
     fn the_same_envelope_twice_reports_already_present() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         store
             .finalize(HASH_A, ReceiptStatus::Success, Some(9))
             .unwrap();
 
         let outcome = store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         match outcome {
             BeginSubmissionOutcome::AlreadyPresent(existing) => {
@@ -4821,7 +5530,15 @@ mod tests {
     fn clear_accepts_a_receipt_that_was_never_sent() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             !store.get(HASH_A).unwrap().unwrap().submitted,
@@ -4832,7 +5549,15 @@ mod tests {
         assert_eq!(cleared.status, ReceiptStatus::ClearedByOperator);
 
         let outcome = store
-            .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_B,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             matches!(outcome, BeginSubmissionOutcome::Recorded),
@@ -4866,13 +5591,29 @@ mod tests {
     fn a_cleared_receipt_frees_its_sequence() {
         let (_dir, store) = open_temp_store();
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         store.mark_submitted(HASH_A).unwrap();
         store.clear_by_operator(HASH_A).unwrap();
 
         let outcome = store
-            .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_B,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             matches!(outcome, BeginSubmissionOutcome::Recorded),
@@ -5016,7 +5757,15 @@ mod tests {
             // The state the recovery flows produce: a settled receipt and a
             // pending one on one (source, sequence).
             store
-                .begin_submission(settled_hash, settled_tx, SOURCE_A, SEQ_A, 0, 100)
+                .begin_submission(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                    settled_hash,
+                    settled_tx,
+                    SOURCE_A,
+                    SEQ_A,
+                    0,
+                    100,
+                )
                 .unwrap();
             store
                 .finalize(
@@ -5028,7 +5777,15 @@ mod tests {
                 )
                 .unwrap();
             store
-                .begin_submission(pending_hash, pending_tx, SOURCE_A, SEQ_A, 0, 100)
+                .begin_submission(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                    pending_hash,
+                    pending_tx,
+                    SOURCE_A,
+                    SEQ_A,
+                    0,
+                    100,
+                )
                 .unwrap();
             store.mark_submitted(pending_hash).unwrap();
 
@@ -5044,7 +5801,15 @@ mod tests {
                      (settled {settled_hash}, pending {pending_hash})"
                 );
                 let outcome = reopened
-                    .begin_submission(HASH_C, TX_HASH_C, SOURCE_A, SEQ_A, 0, 100)
+                    .begin_submission(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                        HASH_C,
+                        TX_HASH_C,
+                        SOURCE_A,
+                        SEQ_A,
+                        0,
+                        100,
+                    )
                     .unwrap();
                 assert!(
                     matches!(outcome, BeginSubmissionOutcome::DuplicateSequence(_)),
@@ -5062,7 +5827,15 @@ mod tests {
         let store = ReceiptStore::open_at(dir.path(), "test").unwrap();
 
         store
-            .begin_submission(HASH_A, TX_HASH_A, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_A,
+                TX_HASH_A,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         store
             .finalize(
@@ -5074,7 +5847,15 @@ mod tests {
             )
             .unwrap();
         store
-            .begin_submission(HASH_B, TX_HASH_B, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_B,
+                TX_HASH_B,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         store.mark_submitted(HASH_B).unwrap();
         store
@@ -5093,7 +5874,15 @@ mod tests {
         }
         let reopened = ReceiptStore::open_at(dir.path(), "test").unwrap();
         let outcome = reopened
-            .begin_submission(HASH_C, TX_HASH_C, SOURCE_A, SEQ_A, 0, 100)
+            .begin_submission(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                HASH_C,
+                TX_HASH_C,
+                SOURCE_A,
+                SEQ_A,
+                0,
+                100,
+            )
             .unwrap();
         assert!(
             matches!(outcome, BeginSubmissionOutcome::Recorded),
@@ -5148,6 +5937,7 @@ mod tests {
         assert!(matches!(
             store
                 .begin_submission_with_approval(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     "first",
                     &"a".repeat(64),
                     "source",
@@ -5167,6 +5957,7 @@ mod tests {
         assert!(matches!(
             store
                 .begin_submission_with_approval(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     "second",
                     &"b".repeat(64),
                     "source",
@@ -5219,6 +6010,7 @@ mod tests {
             |store: &ReceiptStore, hash: &str, sequence: i64, lineage: &dyn SequenceReleases| {
                 store
                     .begin_submission_to(
+                        crate::profile::receipt::PairExclusionPolicy::Ordinary,
                         hash,
                         hash,
                         "source",

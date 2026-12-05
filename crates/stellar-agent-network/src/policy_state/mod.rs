@@ -259,8 +259,8 @@ pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
     AccountAnswer, CheckedRecoveryDecision, DecidedTransition, EndpointPair, LedgerAnswer,
     OutcomeAnswer, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
-    RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, SubmissionObservation,
-    recover_outcomes, recover_sequences, submission_observation,
+    RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
+    SubmissionObservation, recover_outcomes, recover_sequences, submission_observation,
 };
 pub use recovery_run::{
     RECOVERY_RUN_MAX, RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase,
@@ -411,6 +411,12 @@ pub fn record_authorized_window_states(
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum WindowStoreError {
+    /// An unresolved transaction owns this source and sequence.
+    #[error("an unresolved transaction owns this source and sequence")]
+    DuplicateSequence {
+        /// The blocking owner's transaction hash.
+        tx_hash: [u8; 32],
+    },
     /// A signing or binding differs from the admitted authority.
     #[error("the signed intent differs at {field}")]
     IntentBindingMismatch {
@@ -809,6 +815,10 @@ impl WindowStoreError {
             return Some(refusal.validation_error().into());
         }
         Some(match self {
+            Self::DuplicateSequence { tx_hash } => SubmissionError::TxAlreadySubmitted {
+                hash: stellar_agent_core::hex::encode(tx_hash),
+            }
+            .into(),
             Self::BusinessIdConflict => ValidationError::OperationBusinessIdConflict.into(),
             Self::BusinessIdMismatch => ValidationError::OperationBusinessIdMismatch.into(),
             Self::OperationCapacity { detail } => SubmissionError::OperationCapacity {

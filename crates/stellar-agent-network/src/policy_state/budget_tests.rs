@@ -207,6 +207,12 @@ pub(crate) mod budget {
         let mut wire = fx.wire();
         wire.version = WIRE_VERSION_TOTAL_INTENTS;
         crate::policy_state::store::strip_native_coverage_for_test(&mut wire);
+        for auth in &mut wire.authorizations {
+            auth.pair_owned = false;
+            if let DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                *max_time = None;
+            }
+        }
         let day = StateKey::new("ops", 1, "native", 86_400);
         find_or_insert_bucket(&mut wire.entries, &day)
             .records

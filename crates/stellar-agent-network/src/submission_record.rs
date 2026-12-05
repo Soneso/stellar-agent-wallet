@@ -23,11 +23,15 @@
 //! So the record is written first. [`SubmissionRecorder::pre_send`] runs after
 //! the endpoint identity probe and the signature-binding check, immediately
 //! before the send, and refuses the send when it cannot write.
-//! [`SubmissionRecorder::outcome`] runs at every exit after the send. A
-//! reported success is recorded on the receipt and in the reservation, which
-//! keeps counting through its accounting horizon. A reported failure, a
-//! refused send, a transport failure and a poll timeout leave the receipt, the
-//! pending row and the reservation standing. Every sent outcome consumes the
+//! [`SubmissionRecorder::outcome`] runs at every exit after the send. On
+//! standard testnet, a reported success is recorded on the receipt and in the
+//! reservation, which keeps counting through its accounting horizon. On
+//! mainnet, a reported primary success updates the local accounting
+//! observation only: the receipt stays `Pending` without a final ledger and
+//! the operation stays `SentOutcomeUnknown` until checked paired recovery
+//! establishes the outcome. A reported failure, a refused send, a transport
+//! failure and a poll timeout leave the receipt, the pending row and the
+//! reservation standing. Every sent outcome consumes the
 //! approval nonce, with canonical-operation consumption deferred for a live retry.
 //! Unlinked window entries end through checked recovery, their accounting horizon,
 //! or an acknowledged untimed clear. Classified bound signed-intent window legs keep
@@ -453,11 +457,12 @@ pub enum AttemptEnd {
 
 /// Records the end of `attempt` in the operation store of `profile`.
 ///
-/// A `NotSent` end proves that no send started, so the attempt's
-/// authorization gets its `Always` release row of class `proved_unspent` in
-/// the same commit, also after a committed exposure. A `SentOutcomeUnknown`
-/// end needs the attempt's committed exposure. A repeated end in the same
-/// state writes nothing.
+/// An unclaimed `NotSent` end before any signing claim proves that no send
+/// started, so the attempt's authorization gets its `Always` release row of
+/// class `proved_unspent` in the same commit. Once claimed, `NotSent` neither
+/// classifies the authorization unused nor releases its pair. A
+/// `SentOutcomeUnknown` end needs the attempt's committed exposure. A repeated
+/// end in the same state writes nothing.
 ///
 /// The writer lock is taken before the window lock.
 ///
@@ -1362,7 +1367,11 @@ impl SubmissionRecorder for WalletSubmissionRecorder<'_> {
         match outcome {
             SubmissionOutcome::Success { ledger, created_at } => {
                 self.end_sent_attempt(intent);
-                self.finalize_receipt(intent, ReceiptStatus::Success, Some(*ledger));
+                // A primary observation retains the mainnet receipt and any
+                // checked evidence already projected by recovery.
+                if !self.profile.chain_id.is_mainnet() {
+                    self.finalize_receipt(intent, ReceiptStatus::Success, Some(*ledger));
+                }
                 self.settle_window(intent, WindowSettlement::Confirm(*created_at), None);
                 self.record_floor(intent).await;
                 self.tombstone_approval(intent);
@@ -2025,6 +2034,11 @@ impl WalletSubmissionRecorder<'_> {
         let claim =
             |releases: Option<&dyn stellar_agent_core::profile::receipt::SequenceReleases>| {
                 self.receipts.begin_submission_to(
+                    if self.profile.chain_id.is_mainnet() {
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+                    } else {
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+                    },
                     &intent.envelope_hash,
                     &intent.tx_hash,
                     &intent.source,
@@ -3079,6 +3093,7 @@ mod tests {
                 tx_hash,
                 source: intent.source.clone(),
                 sequence: intent.sequence,
+                max_time: None,
             };
             let holds = if with_entries {
                 vec![
@@ -4348,6 +4363,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &prior_envelope,
                     &"c".repeat(64),
                     "source",
@@ -4363,6 +4379,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_releasing(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     "envelope",
                     &tx_hash,
                     "source",
@@ -4410,6 +4427,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     "again",
                     &"b".repeat(64),
                     "source",
@@ -4461,6 +4479,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     "envelope",
                     &tx_hash,
                     "source",
@@ -4531,6 +4550,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     "again",
                     &"b".repeat(64),
                     "source",
@@ -4576,6 +4596,7 @@ mod tests {
         assert!(matches!(
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     "envelope",
                     &tx_hash,
                     "source",
@@ -7550,6 +7571,7 @@ mod tests {
             let tx_hash = "c".repeat(64);
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"d".repeat(64),
                     &tx_hash,
                     &format!("{}", stellar_strkey::ed25519::PublicKey([0x2a; 32])),
@@ -7645,6 +7667,7 @@ mod tests {
             let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &facts.envelope_hash,
                     &facts.tx_hash,
                     &source,
@@ -7735,6 +7758,7 @@ mod tests {
         let tx_hash = "f".repeat(64);
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 &envelope_hash,
                 &tx_hash,
                 &source,
@@ -8301,6 +8325,7 @@ mod tests {
             let held_receipt_lock = if duplicate {
                 receipts
                     .begin_submission_with_approval(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                         &"e".repeat(64),
                         &"f".repeat(64),
                         &source,
@@ -8816,6 +8841,58 @@ mod tests {
             vec![fixtures::hold(&fx.name, fx.now, amount)]
         }
 
+        /// A distinct-sequence envelope from the same source, for independent-pair controls.
+        fn distinct_sequence_submission(sequence: i64) -> Submission {
+            let unsigned = SignedTestEnvelope::builder(fixtures::SIGNER_SEED)
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .sequence(sequence)
+                .amount_stroops(200)
+                .unsigned()
+                .build();
+            let signed = SignedTestEnvelope::builder(fixtures::SIGNER_SEED)
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .sequence(sequence)
+                .amount_stroops(200)
+                .build();
+            let mut binding = fixtures::tx_binding(unsigned.envelope_xdr(), unsigned.tx_hash_hex());
+            if let DomainBinding::Transaction {
+                sequence: bound_seq,
+                ..
+            } = &mut binding
+            {
+                *bound_seq = sequence;
+            }
+            Submission {
+                binding,
+                intent: fixtures::intent(&signed),
+            }
+        }
+
+        /// Asserts that attempting to mint a second grant at the same unresolved pair
+        /// refuses at mint with `DuplicateSequence` naming `blocking_tx_hash`.
+        fn assert_mint_duplicate_sequence(
+            fx: &LedgerFixture,
+            candidate: &Submission,
+            holds: &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry],
+            blocking_tx_hash: &str,
+        ) {
+            let err = fx
+                .try_mint(candidate.binding.clone(), holds, None, "dup-mint")
+                .expect_err("same unresolved pair must refuse at mint");
+            let expected = stellar_agent_core::hex::decode_hex32(blocking_tx_hash).unwrap();
+            assert!(
+                matches!(err, WindowStoreError::DuplicateSequence { tx_hash } if tx_hash == expected),
+                "expected DuplicateSequence({blocking_tx_hash}), got {err:?}"
+            );
+            let mapped: WalletError = crate::mainnet::MainnetAuthorizationError::from_store(&err)
+                .unwrap()
+                .into();
+            assert_eq!(mapped.code(), "submission.tx_already_submitted");
+            assert!(
+                matches!(mapped, WalletError::Submission(SubmissionError::TxAlreadySubmitted { hash }) if hash == blocking_tx_hash)
+            );
+        }
+
         /// Mints a grant over `submission` holding `holds` under `nonce`.
         fn grant(
             fx: &LedgerFixture,
@@ -8854,6 +8931,87 @@ mod tests {
 
         fn reservations(fx: &LedgerFixture) -> usize {
             fx.window.pending_reservations(&fx.profile).unwrap().len()
+        }
+
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn primary_success_observation_retains_pending_receipt() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("primary-observation-pending", NOW);
+            let sub = submission();
+            let held = holds(&fx, 100);
+            let (attempt, authorization) = fx.linked_attempt(sub.binding.clone(), &held, "order-1");
+            let id = authorization.id();
+            let recorder = fx
+                .recorder(held, Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt));
+            recorder
+                .pre_send_authorized(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .await
+                .unwrap();
+            for ledger in [1005, 0, 1005] {
+                recorder
+                    .outcome(
+                        &sub.intent,
+                        &SubmissionOutcome::Success {
+                            ledger,
+                            created_at: None,
+                        },
+                    )
+                    .await;
+                let receipt = receipt(&fx, &sub.intent).unwrap();
+                assert_eq!(
+                    receipt.status,
+                    ReceiptStatus::Pending,
+                    "primary observation must leave the receipt unresolved"
+                );
+                assert_eq!(receipt.ledger, None);
+                assert!(receipt.submitted);
+                let operation = fx.operation_record(attempt);
+                assert_eq!(operation["state"], "sent_outcome_unknown");
+                assert!(operation["attempts"][0]["decision"].is_null());
+                assert!(fx.authorization_record(id).get("native_release").is_none());
+            }
+            // A delayed repeated primary SUCCESS callback must never overwrite
+            // an already-checked receipt outcome or clear its decision ID.
+            for checked_status in [
+                ReceiptStatus::Success,
+                ReceiptStatus::Failed {
+                    code: "ledger.op_failed".to_owned(),
+                },
+            ] {
+                let checked = stellar_agent_core::profile::receipt::CheckedReceiptProjection::new(
+                    sub.intent.envelope_hash.clone(),
+                    sub.intent.tx_hash.clone(),
+                    sub.intent.source.clone(),
+                    sub.intent.sequence,
+                    sub.intent.max_time,
+                    sub.intent.submission_ledger,
+                    checked_status.clone(),
+                    Some(1012),
+                    None,
+                    "checked-decision-01".to_owned(),
+                );
+                fx.receipts.replace_checked(&checked).unwrap();
+                recorder
+                    .outcome(
+                        &sub.intent,
+                        &SubmissionOutcome::Success {
+                            ledger: 9999,
+                            created_at: None,
+                        },
+                    )
+                    .await;
+                let after = receipt(&fx, &sub.intent).unwrap();
+                assert_eq!(after.status, checked_status);
+                assert_eq!(after.ledger, Some(1012));
+                assert_eq!(
+                    after.settlement_decision_id.as_deref(),
+                    Some("checked-decision-01")
+                );
+            }
         }
 
         #[tokio::test]
@@ -8919,6 +9077,7 @@ mod tests {
                     tx_hash: decode_intent_hash(&intent.tx_hash).unwrap(),
                     source: intent.source.clone(),
                     sequence: intent.sequence,
+                    max_time: None,
                 },
                 intent,
             };
@@ -9426,10 +9585,10 @@ mod tests {
             assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
         }
 
-        /// A second grant for the same bytes after their receipt was lost is
-        /// refused at the window check, before the consumption: the first
-        /// record stays used, the second stays open, and the first pending
-        /// row stays open for its own settlement.
+        /// A second grant for the same bytes after their receipt was lost now
+        /// refuses at mint with the blocking transaction hash; separately, an
+        /// authenticated legacy v21 snapshot carrying an already-minted Open
+        /// grant is still refused at the window check before consumption.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -9445,8 +9604,14 @@ mod tests {
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-            let (second, authorization) = grant(&fx, &sub, &holds, "approval-2");
+            assert_mint_duplicate_sequence(&fx, &sub, &holds, &sub.intent.tx_hash);
+            assert!(!fx.is_open(first), "the first record stays used");
+            assert_eq!(reservations(&fx), 1);
+            assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
 
+            // Authenticated legacy v21 snapshot control for the window precheck defense.
+            let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
+            let second = authorization.id();
             #[cfg(feature = "test-hooks")]
             let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
             let error = wallet_refusal(
@@ -9475,10 +9640,9 @@ mod tests {
             ));
         }
 
-        /// With the window check skipped, the consumption itself finds the
-        /// bytes reserved and refuses as a duplicate at the receipt stage:
-        /// the second pending row stays open beside the first, and no hold is
-        /// released.
+        /// With the window check skipped on an authenticated legacy v21 snapshot,
+        /// the consumption itself finds the bytes reserved and refuses as a
+        /// duplicate at the receipt stage, while current v22 mint refuses earlier.
         #[cfg(feature = "test-hooks")]
         #[tokio::test]
         #[serial(mainnet_clock)]
@@ -9495,8 +9659,10 @@ mod tests {
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-            let (second, authorization) = grant(&fx, &sub, &holds, "approval-2");
+            assert_mint_duplicate_sequence(&fx, &sub, &holds, &sub.intent.tx_hash);
 
+            let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &holds, None, None);
+            let second = authorization.id();
             let result = {
                 let _skip = Toggle::set(&SKIP_WINDOW_PRECHECK);
                 let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
@@ -9522,7 +9688,8 @@ mod tests {
             );
         }
 
-        /// Exercises window ownership independently of retained audit ownership.
+        /// Exercises window ownership independently of retained audit ownership,
+        /// asserting current mint refusal first and then legacy v21 consume defenses.
         #[cfg(feature = "test-hooks")]
         async fn empty_recorder_duplicate(skip_precheck: bool, second_has_holds: bool) {
             let fx = LedgerFixture::new("consume-empty-duplicate", NOW);
@@ -9535,7 +9702,11 @@ mod tests {
             let original_reservations = fx.window.pending_reservations(&fx.profile).unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
             let second_entries = if second_has_holds { entries } else { vec![] };
-            let (second, authorization) = grant(&fx, &sub, &second_entries, "approval-2");
+            assert_mint_duplicate_sequence(&fx, &sub, &second_entries, &sub.intent.tx_hash);
+
+            let authorization =
+                fx.seed_legacy_v21_grant(sub.binding.clone(), &second_entries, None, None);
+            let second = authorization.id();
             let result = {
                 let _settlement = Toggle::set(&SKIP_SETTLEMENT_PRECHECK);
                 let _skip = skip_precheck.then(|| Toggle::set(&SKIP_WINDOW_PRECHECK));
@@ -9607,7 +9778,8 @@ mod tests {
             empty_recorder_duplicate(true, false).await;
         }
 
-        /// Fresh bytes consume with a fresh grant after another receipt is lost.
+        /// Different bytes at the same unresolved pair refuse at mint even without
+        /// holds or a receipt; a fresh distinct pair still consumes cleanly.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -9623,12 +9795,21 @@ mod tests {
                 .consume_for_submission(&first_sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-            // A different amount changes the bytes and hash, with the same source and sequence.
-            let sub = rebuilt_submission();
-            assert_ne!(first_sub.intent.envelope_hash, sub.intent.envelope_hash);
-            let (second, authorization) = grant(&fx, &sub, &[], "approval-2");
+            // Different bytes at the same unresolved pair must refuse at mint even with no holds or receipt.
+            let same_pair = rebuilt_submission();
+            assert_ne!(
+                first_sub.intent.envelope_hash,
+                same_pair.intent.envelope_hash
+            );
+            assert_mint_duplicate_sequence(&fx, &same_pair, &[], &first_sub.intent.tx_hash);
+            assert_eq!(reservations(&fx), 1);
+            assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
+
+            // A distinct pair still consumes cleanly while preserving the first hold.
+            let fresh_pair = distinct_sequence_submission(fixtures::SEQUENCE + 1);
+            let (second, authorization) = grant(&fx, &fresh_pair, &[], "approval-2");
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
-                .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
+                .consume_for_submission(&fresh_pair.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             fx.assert_used_without_holds(first);
             fx.assert_used_without_holds(second);
@@ -9640,7 +9821,8 @@ mod tests {
         }
 
         /// Replays a consumed envelope with no reservation after its receipt
-        /// is lost. Retained audit ownership must refuse before any new row.
+        /// is lost: current mint refuses immediately, and an authenticated legacy
+        /// v21 snapshot still refuses at retained audit ownership before any row.
         #[cfg(feature = "test-hooks")]
         async fn stateless_duplicate(uncovered_tip: bool, tip_error: bool) {
             let fx = LedgerFixture::new("consume-stateless-duplicate", NOW);
@@ -9650,7 +9832,11 @@ mod tests {
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-            let (second, authorization) = grant(&fx, &sub, &[], "approval-2");
+            assert_mint_duplicate_sequence(&fx, &sub, &[], &sub.intent.tx_hash);
+            assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
+
+            let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &[], None, None);
+            let second = authorization.id();
             let result = {
                 let _uncovered = uncovered_tip.then(|| Toggle::set(&UNCOVERED_AUTHORIZED_TIP));
                 if tip_error {
@@ -9766,10 +9952,24 @@ mod tests {
                     .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
                     .unwrap();
                 recorder.outcome(&sub.intent, &outcome).await;
+                if label == "succeeded" {
+                    let stored = receipt(&fx, &sub.intent).unwrap();
+                    assert_eq!(
+                        stored.status,
+                        ReceiptStatus::Pending,
+                        "primary SUCCESS leaves mainnet receipt unresolved"
+                    );
+                    assert_eq!(stored.ledger, None);
+                }
                 assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
                 std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-                let (second, authorization) = grant(&fx, &sub, &[], "approval-2");
+                assert_mint_duplicate_sequence(&fx, &sub, &[], &sub.intent.tx_hash);
+                fx.assert_used_without_holds(first);
+                assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
 
+                // Separately verify the later consume defense on an authenticated legacy v21 snapshot.
+                let authorization = fx.seed_legacy_v21_grant(sub.binding.clone(), &[], None, None);
+                let second = authorization.id();
                 let error = wallet_refusal(
                     recorder
                         .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization)),
@@ -9988,7 +10188,8 @@ mod tests {
             ));
         }
 
-        /// Fresh bytes and a fresh grant consume after a stateless receipt loss.
+        /// Different bytes at the same unresolved pair refuse at mint even without
+        /// holds or a receipt; a fresh distinct pair consumes after a stateless receipt loss.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -10003,8 +10204,15 @@ mod tests {
                 .consume_for_submission(&original.intent, MainnetSubmitGrant::Tx(authorization))
                 .unwrap();
             std::fs::remove_file(fx.receipts.file_path().unwrap()).unwrap();
-            let fresh = rebuilt_submission();
-            assert_ne!(original.intent.envelope_hash, fresh.intent.envelope_hash);
+            let same_pair = rebuilt_submission();
+            assert_ne!(
+                original.intent.envelope_hash,
+                same_pair.intent.envelope_hash
+            );
+            assert_mint_duplicate_sequence(&fx, &same_pair, &[], &original.intent.tx_hash);
+            assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
+
+            let fresh = distinct_sequence_submission(fixtures::SEQUENCE + 1);
             let (second, authorization) = grant(&fx, &fresh, &[], "approval-2");
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
                 .consume_for_submission(&fresh.intent, MainnetSubmitGrant::Tx(authorization))
@@ -10128,9 +10336,15 @@ mod tests {
             let mut entries = total_holds(&fx);
             entries.extend(holds(&fx, 100));
             let (id, authorization) = grant(&fx, &sub, &entries, "empty-recorder");
-            let (other, _) = grant(
+            assert_mint_duplicate_sequence(
                 &fx,
                 &rebuilt_submission(),
+                &[total_hold_of(&fx, 2)],
+                &sub.intent.tx_hash,
+            );
+            let (other, _) = grant(
+                &fx,
+                &distinct_sequence_submission(fixtures::SEQUENCE + 1),
                 &[total_hold_of(&fx, 2)],
                 "other",
             );
@@ -10449,6 +10663,7 @@ mod tests {
             let (id, authorization) = grant(&fx, &sub, &holds, "approval-1");
             fx.receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"cd".repeat(32),
                     &"ef".repeat(32),
                     &sub.intent.source,
@@ -11414,6 +11629,7 @@ mod tests {
                 }
                 fresh_receipts
                     .begin_submission_with_approval(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                         &sub.intent.envelope_hash,
                         &sub.intent.tx_hash,
                         &sub.intent.source,
@@ -11689,9 +11905,14 @@ mod tests {
                     )
                     .await;
 
+                assert_mint_duplicate_sequence(&self.fx, primary, &[], &primary.intent.tx_hash);
+                let (sibling_attempt, sibling_auth) =
+                    self.fx
+                        .linked_attempt(sibling.binding.clone(), &[], "op-sibling-attempt");
                 self.fx
                     .receipts
                     .begin_submission_releasing(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                         &sibling.intent.envelope_hash,
                         &sibling.intent.tx_hash,
                         &sibling.intent.source,
@@ -11706,9 +11927,6 @@ mod tests {
                     .receipts
                     .mark_submitted(&sibling.intent.envelope_hash)
                     .unwrap();
-                let (sibling_attempt, sibling_auth) =
-                    self.fx
-                        .linked_attempt(primary.binding.clone(), &[], "op-sibling-attempt");
                 sibling_auth.header.claim().unwrap();
                 let mut guard = self.fx.writer.lock().unwrap();
                 let mut ops = crate::policy_state::OperationRecorder::new(
@@ -11828,11 +12046,59 @@ mod tests {
                 .await
                 .unwrap();
             interrupt_not_sent_before_receipt_removal(&setup.fx, &recorder, &sub.intent).await;
+            assert_mint_duplicate_sequence(&setup.fx, &sub, &[], &sub.intent.tx_hash);
 
-            let (second_attempt, second_auth) =
+            // Load an authenticated legacy v21 snapshot carrying a second open grant
+            // for the same pair to test mixed NotSent + Sending repair retention.
+            let second_handle = {
+                let mut guard = setup.fx.writer.lock().unwrap();
+                let opened = crate::policy_state::OperationRecorder::new(
+                    &setup.fx.window,
+                    &setup.fx.profile,
+                    &mut *guard,
+                    "request",
+                )
+                .open(&crate::policy_state::OpenRequest {
+                    business_id: Some(
+                        crate::policy_state::BusinessId::parse("op-mixed-sending").unwrap(),
+                    ),
+                    tool: crate::policy_state::OperationTool::CliPay,
+                    kind: crate::policy_state::OperationKind::Pay,
+                    intent: crate::policy_state::IntentSlot::Envelope {
+                        unsigned_envelope_sha256: match sub.binding {
+                            DomainBinding::Transaction {
+                                unsigned_envelope_sha256,
+                                ..
+                            } => unsigned_envelope_sha256,
+                            _ => unreachable!(),
+                        },
+                        intent_digest: [9; 32],
+                        max_time: sub.intent.max_time,
+                    },
+                    envelope_xdr: Some(fixtures::unsigned_envelope().envelope_xdr().to_owned()),
+                    prepared_decision: None,
+                    rule_ttl_ms: None,
+                })
+                .unwrap();
+                let crate::policy_state::OpenOutcome::New(handle) = opened else {
+                    unreachable!()
+                };
+                handle
+            };
+            let second_link = crate::operation_entry::next_attempt_link(&second_handle);
+            let second_auth =
                 setup
                     .fx
-                    .linked_attempt(sub.binding.clone(), &[], "op-mixed-sending");
+                    .seed_legacy_v21_grant(sub.binding.clone(), &[], None, Some(second_link));
+            let second_attempt = crate::operation_entry::begin_classic_attempt(
+                &setup.fx.window,
+                &setup.fx.profile,
+                &setup.fx.writer,
+                "request",
+                &second_handle,
+                fixtures::unsigned_envelope().envelope_xdr(),
+            )
+            .unwrap();
             second_auth.header.claim().unwrap();
             {
                 let mut guard = setup.fx.writer.lock().unwrap();
@@ -12063,7 +12329,7 @@ mod tests {
         async fn submitted_repair_leaves_not_sent_sibling_unacknowledged_and_abandonable() {
             let setup = SubmittedRepairFixture::new("sibling-not-sent", b"sibling-holder-envelope");
             let primary = submission();
-            let sibling = rebuilt_submission();
+            let sibling = distinct_sequence_submission(fixtures::SEQUENCE + 1);
             setup.setup_sibling(&primary, &sibling, true).await;
 
             setup.repair(&primary.intent.envelope_hash);
@@ -12106,7 +12372,7 @@ mod tests {
         async fn submitted_repair_acknowledges_sent_sibling_and_retains_it() {
             let setup = SubmittedRepairFixture::new("sibling-sent", b"sibling-holder-envelope");
             let primary = submission();
-            let sibling = rebuilt_submission();
+            let sibling = distinct_sequence_submission(fixtures::SEQUENCE + 1);
             setup.setup_sibling(&primary, &sibling, false).await;
 
             setup.repair(&primary.intent.envelope_hash);
@@ -12156,6 +12422,7 @@ mod tests {
                 .fx
                 .receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &sub.intent.envelope_hash,
                     &sub.intent.tx_hash,
                     &sub.intent.source,
@@ -12214,6 +12481,291 @@ mod tests {
                     .approval_consumed
             );
             setup.assert_approval_consumed_unknown(&sub.intent.tx_hash);
+        }
+
+        /// Every unresolved receipt status (Pending, Ambiguous, Reorged,
+        /// ClearedByOperator, unchecked Success, unchecked Failed) without
+        /// checked release evidence blocks a distinct operation at the same
+        /// pair through both pre-sign mint and atomic recorder claim routes.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn mainnet_pair_gate_covers_every_unresolved_receipt() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let sub_a = submission();
+            let sub_b = rebuilt_submission();
+            for (label, status) in [
+                ("pending", ReceiptStatus::Pending),
+                ("ambiguous", ReceiptStatus::Ambiguous),
+                ("reorged", ReceiptStatus::Reorged),
+                ("cleared", ReceiptStatus::ClearedByOperator),
+                ("unchecked-success", ReceiptStatus::Success),
+                (
+                    "unchecked-failed",
+                    ReceiptStatus::Failed {
+                        code: "ledger.op_failed".to_owned(),
+                    },
+                ),
+            ] {
+                let fx = LedgerFixture::new(&format!("unresolved-receipt-{label}"), NOW);
+                fx.receipts
+                    .begin_submission(
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                        &sub_a.intent.envelope_hash,
+                        &sub_a.intent.tx_hash,
+                        &sub_a.intent.source,
+                        sub_a.intent.sequence,
+                        sub_a.intent.max_time,
+                        sub_a.intent.submission_ledger,
+                    )
+                    .unwrap();
+                fx.receipts
+                    .mark_submitted(&sub_a.intent.envelope_hash)
+                    .unwrap();
+                match &status {
+                    ReceiptStatus::Pending => {}
+                    ReceiptStatus::Reorged => {
+                        fx.receipts
+                            .finalize(&sub_a.intent.envelope_hash, ReceiptStatus::Success, Some(9))
+                            .unwrap();
+                        fx.receipts
+                            .finalize_reorged(&sub_a.intent.envelope_hash)
+                            .unwrap();
+                    }
+                    ReceiptStatus::ClearedByOperator => {
+                        fx.receipts
+                            .clear_by_operator(&sub_a.intent.envelope_hash)
+                            .unwrap();
+                    }
+                    other => {
+                        fx.receipts
+                            .finalize(&sub_a.intent.envelope_hash, other.clone(), Some(9))
+                            .unwrap();
+                    }
+                }
+                // 1. Pre-sign mint refuses with DuplicateSequence(A).
+                let mint_err = fx
+                    .try_mint(sub_b.binding.clone(), &[], None, "unresolved-pair-b")
+                    .expect_err(&format!("{label}: mint must refuse unresolved receipt"));
+                let expected_a = decode_intent_hash(&sub_a.intent.tx_hash).unwrap();
+                assert!(
+                    matches!(
+                        mint_err,
+                        WindowStoreError::DuplicateSequence { tx_hash } if tx_hash == expected_a
+                    ),
+                    "{label}: {mint_err:?}"
+                );
+                // 2. Plain recorder route (no release reader) also refuses fail-closed!
+                let plain_err = fx
+                    .recorder(vec![], Some(Arc::clone(&fx.writer)))
+                    .pre_send(&sub_b.intent)
+                    .await
+                    .expect_err(&format!("{label}: plain pre_send must refuse"));
+                assert_eq!(
+                    plain_err.code(),
+                    "submission.tx_already_submitted",
+                    "{label}"
+                );
+                assert!(receipt(&fx, &sub_b.intent).is_none(), "{label}");
+            }
+        }
+
+        /// Distinct source and distinct sequence proceed while an Ambiguous
+        /// unresolved same-pair receipt blocks; a real checked pair release
+        /// admits a fresh independent operation while preserving exact-envelope
+        /// replay refusal and keeping A's outcome unresolved on sequence-only
+        /// release.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn mainnet_pair_gate_preserves_replay_and_distinct_pairs() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("pair-replay-and-distinct", NOW);
+            let sub_a = submission();
+            let sub_b = rebuilt_submission();
+            let sub_seq2 = distinct_sequence_submission(fixtures::SEQUENCE + 1);
+            let holds_a = holds(&fx, 100);
+            let (attempt_a, auth_a) =
+                fx.linked_attempt(sub_a.binding.clone(), &holds_a, "pair-op-a");
+            let recorder_a = fx
+                .recorder(holds_a, Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt_a));
+            recorder_a
+                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a))
+                .await
+                .unwrap();
+            recorder_a
+                .outcome(
+                    &sub_a.intent,
+                    &SubmissionOutcome::Timeout {
+                        tx_hash: sub_a.intent.tx_hash.clone(),
+                    },
+                )
+                .await;
+            fx.receipts
+                .finalize(&sub_a.intent.envelope_hash, ReceiptStatus::Ambiguous, None)
+                .unwrap();
+
+            // Same pair refuses while Ambiguous without checked release.
+            let expected_a = decode_intent_hash(&sub_a.intent.tx_hash).unwrap();
+            assert!(matches!(
+                fx.try_mint(sub_b.binding.clone(), &[], None, "pair-blocked-b"),
+                Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == expected_a
+            ));
+            // Distinct sequence on same source still mints and sends!
+            let (_id_seq2, auth_seq2) = grant(&fx, &sub_seq2, &[], "pair-distinct-seq2");
+            fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
+                .pre_send_authorized(&sub_seq2.intent, MainnetSubmitGrant::Tx(auth_seq2))
+                .await
+                .unwrap();
+            assert!(receipt(&fx, &sub_seq2.intent).is_some());
+
+            // Commit real checked sequence-only release on attempt A.
+            {
+                let mut guard = fx.writer.lock().unwrap();
+                let mut op_rec = crate::policy_state::OperationRecorder::new(
+                    &fx.window,
+                    &fx.profile,
+                    &mut *guard,
+                    "pair-seq-release",
+                );
+                op_rec
+                    .record_evidence(
+                        attempt_a.operation_id,
+                        attempt_a.attempt_index,
+                        &crate::policy_state::EvidenceInput {
+                            sequence_released: Some(crate::policy_state::SequenceReleaseInput {
+                                primary_ledger: 300,
+                                witness_ledger: 300,
+                                min_close_time_ms: NOW,
+                            }),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+            }
+            // A stays SentOutcomeUnknown (sequence release does not settle A).
+            assert_eq!(
+                fx.operation_record(attempt_a)["state"],
+                "sent_outcome_unknown"
+            );
+            // Fresh independent B at same pair now mints and claims cleanly!
+            let (_id_b, auth_b) = grant(&fx, &sub_b, &[], "pair-b-admitted");
+            fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
+                .pre_send_authorized(&sub_b.intent, MainnetSubmitGrant::Tx(auth_b))
+                .await
+                .unwrap();
+            assert!(receipt(&fx, &sub_b.intent).is_some());
+            // Exact replay of A still refuses AlreadyPresent (not DuplicateSequence).
+            let replay = fx
+                .receipts
+                .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                    &sub_a.intent.envelope_hash,
+                    &sub_a.intent.tx_hash,
+                    &sub_a.intent.source,
+                    sub_a.intent.sequence,
+                    sub_a.intent.max_time,
+                    sub_a.intent.submission_ledger,
+                )
+                .unwrap();
+            assert!(matches!(
+                replay,
+                stellar_agent_core::profile::receipt::BeginSubmissionOutcome::AlreadyPresent(_)
+            ));
+        }
+
+        /// Corrupt receipt evidence read during checked mint and storage write
+        /// faults during admission or receipt handoff fail closed before
+        /// signing/sending, keep A intact, and never let `NotSent` after
+        /// signing claim no exposure.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn mainnet_pair_gate_storage_refusal_precedes_signature() {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let fx = LedgerFixture::new("storage-fault-pair-gate", NOW);
+            let sub_a = submission();
+            let sub_b = rebuilt_submission();
+            let holds_a = holds(&fx, 100);
+            let (attempt_a, auth_a) =
+                fx.linked_attempt(sub_a.binding.clone(), &holds_a, "storage-fault-a");
+            fx.recorder(holds_a, Some(Arc::clone(&fx.writer)))
+                .with_operation(Some(attempt_a))
+                .pre_send_authorized(&sub_a.intent, MainnetSubmitGrant::Tx(auth_a))
+                .await
+                .unwrap();
+
+            // 1. Corrupt receipt file during checked mint -> fail closed before signing!
+            let receipt_path = fx.receipts.file_path().unwrap();
+            let good_receipts = std::fs::read(&receipt_path).unwrap();
+            let window_before = std::fs::read(fx.window.path()).unwrap();
+            std::fs::write(&receipt_path, b"{not valid json").unwrap();
+            let sub_other = distinct_sequence_submission(fixtures::SEQUENCE + 5);
+            let err = fx
+                .try_mint(sub_other.binding.clone(), &[], None, "corrupt-receipt-read")
+                .expect_err("corrupt receipt store must refuse checked mint fail-closed");
+            assert!(
+                matches!(
+                    err,
+                    WindowStoreError::Io { .. } | WindowStoreError::Invalid { .. }
+                ),
+                "unexpected error: {err:?}"
+            );
+            assert_eq!(std::fs::read(fx.window.path()).unwrap(), window_before);
+            std::fs::write(&receipt_path, &good_receipts).unwrap();
+            // A's receipt, attempt and hold remain completely intact.
+            assert!(receipt(&fx, &sub_a.intent).is_some());
+            assert_eq!(fx.operation_record(attempt_a)["state"], "sending");
+
+            // 2. Admission write fault (held window sidecar lock) refuses before signing.
+            let win_lock = stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                fx.window.path(),
+                &fx.profile.policy_window_state_key_id,
+            )
+            .unwrap();
+            let lock_err = fx
+                .try_mint(sub_other.binding.clone(), &[], None, "locked-window-write")
+                .expect_err("locked window store must refuse admission write");
+            assert!(
+                matches!(lock_err, WindowStoreError::WriterLocked),
+                "expected WriterLocked, got {lock_err:?}"
+            );
+            drop(win_lock);
+
+            // 3. Handoff fault: receipt lock held during pre_send_authorized after
+            //    authorization was claimed leaves claimed auth held (NotSent cannot
+            //    prove no exposure once claimed/signed).
+            let sub_c = distinct_sequence_submission(fixtures::SEQUENCE + 6);
+            let (_id_c, auth_c) = grant(&fx, &sub_c, &holds(&fx, 50), "handoff-fault-c");
+            let lock_path = fx.receipts.lock_file_path().unwrap();
+            let holder = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)
+                .unwrap();
+            holder.try_lock().unwrap();
+            let handoff_err = fx
+                .recorder(holds(&fx, 50), Some(Arc::clone(&fx.writer)))
+                .pre_send_authorized(&sub_c.intent, MainnetSubmitGrant::Tx(auth_c))
+                .await
+                .expect_err("locked receipt store must refuse handoff");
+            assert_eq!(handoff_err.code(), "submission.record_unavailable");
+            drop(holder);
+            // Claimed owner C STILL blocks a distinct submission at seq+6!
+            let mut sub_c_dup = rebuilt_submission();
+            if let DomainBinding::Transaction { sequence, .. } = &mut sub_c_dup.binding {
+                *sequence = fixtures::SEQUENCE + 6;
+            }
+            assert!(matches!(
+                fx.try_mint(sub_c_dup.binding, &[], None, "handoff-fault-c-dup"),
+                Err(WindowStoreError::DuplicateSequence { .. })
+            ));
+            let _ = sub_b;
         }
     }
 }

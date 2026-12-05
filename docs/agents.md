@@ -119,7 +119,11 @@ Unknown-submission details include `recovery.reason: "RecoveryRequired"`
 and `recovery.next_action: "TargetedStatus"`. A finite envelope bound supplies
 `earliest_retry_ms`, exactly six seconds after maxTime in Unix milliseconds.
 Otherwise the time is absent and `retry_time_unavailable` names `MissingBound`
-or `Overflow`. This guidance grants no resubmission or successor permission.
+or `Overflow`. On mainnet, a pre-sign `submission.tx_already_submitted` refusal
+for an unresolved source and sequence carries only the blocking owner's
+`details.tx_hash` (including an owner without a receipt), omits `envelope_hash`
+and `earliest_retry_ms`, and sets `retry_time_unavailable: "MissingBound"`.
+This guidance grants no resubmission or successor permission.
 
 Status of a managed mainnet attempt returns `recovery` with each attempt's
 typed `result`, `class`, `earliest_retry_ms` and `next_action`. Call status
@@ -166,6 +170,10 @@ with a `*_commit`).
    re-derives the authoritative destination, asset, and amount from the envelope
    (never from re-supplied arguments), verifies the nonce, signs from the
    keyring, and submits. On success `data` carries `tx_hash` and `ledger`.
+   On mainnet, including toolset commits, a primary-only success response is an
+   observation: the receipt stays `pending` without a final ledger and the
+   operation stays `sent_outcome_unknown` until checked `stellar_transaction_status`
+   recovery establishes the outcome.
    On mainnet, pass the same `business_id` to the build call and the commit
    call; another id refuses with `operation.business_id_mismatch`.
 
@@ -478,3 +486,11 @@ A bounded invocation charge closes when a later policy check or admission witnes
 An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
 
 Call `stellar_signed_intents_list` to see open and retained charges and the reset requirements. [Retained smart-account charges](concepts.md#retained-smart-account-charges) gives the closure and reset rules. [The profile reference](profiles.md#retained-smart-account-charges) names the endpoints that authorize closure.
+
+### Mainnet receipt finality and sequence ownership
+
+For `pay`, `claim`, `trustline` and sponsored `accounts create`, including their direct MCP commits and toolset payment commits, a primary SUCCESS is an observation. CLI exit 0 and MCP `ok:true`, transaction hash and ledger retain their transport meaning. The receipt stays Pending without a final ledger and the operation remains outcome unknown until checked paired evidence establishes the outcome. Preparation alone neither signs nor submits.
+
+A new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`. `error.details.tx_hash` names the blocking transaction, including an owner whose receipt was never written. The refusal supplies no losing envelope hash, retry hint or execution bound. Inspect that blocking hash with `stellar-agent tx status <HASH>` or `stellar_transaction_status`. Another source or sequence remains eligible under existing authorization and budget checks.
+
+Status reports `UNKNOWN` for every wallet-owned mainnet subject without a checked decision, even without enablement or retained attempts. Recovery still requires verified enablement, its existing due time and matching paired evidence. Missing authenticated history retains the hold and requires recovery of that evidence. Operator clear permanently cancels its business operation; checked recovery of its unknown exposure remains available without permitting retry under that business ID. Neither clear nor accounting expiry proves sequence release. A sequence-only release creates no outcome or refund. Standard-testnet behavior and feature-off mainnet refusal are unchanged.

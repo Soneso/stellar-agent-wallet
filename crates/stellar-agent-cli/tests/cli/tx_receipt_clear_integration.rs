@@ -253,7 +253,15 @@ pub(super) fn fixture_with(home: &Path, rpc_url: &str, sequence: i64, max_time: 
     write_profile(home, rpc_url);
     let receipts = ReceiptStore::open_at(&home.join("receipts"), PROFILE).unwrap();
     receipts
-        .begin_submission(ENVELOPE_HASH, TX_HASH, SOURCE, sequence, max_time, 1_000)
+        .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            ENVELOPE_HASH,
+            TX_HASH,
+            SOURCE,
+            sequence,
+            max_time,
+            1_000,
+        )
         .unwrap();
     receipts.mark_submitted(ENVELOPE_HASH).unwrap();
 }
@@ -262,7 +270,16 @@ fn fixture_with_approval(home: &Path, rpc_url: &str, approval_nonce: Option<&str
     write_profile(home, rpc_url);
     let receipts = ReceiptStore::open_at(&home.join("receipts"), PROFILE).unwrap();
     receipts
-        .begin_submission_with_approval(ENVELOPE_HASH, TX_HASH, SOURCE, 7, 0, 1_000, approval_nonce)
+        .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            ENVELOPE_HASH,
+            TX_HASH,
+            SOURCE,
+            7,
+            0,
+            1_000,
+            approval_nonce,
+        )
         .unwrap();
     receipts.mark_submitted(ENVELOPE_HASH).unwrap();
 }
@@ -680,7 +697,15 @@ async fn an_unsent_receipt_does_not_clear_its_open_bounded_hold() {
     {
         let receipts = ReceiptStore::open_at(&receipts_dir, PROFILE).unwrap();
         receipts
-            .begin_submission(unsent, TX_HASH, SOURCE, 9, now_secs() + 86_400, 1_000)
+            .begin_submission(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                unsent,
+                TX_HASH,
+                SOURCE,
+                9,
+                now_secs() + 86_400,
+                1_000,
+            )
             .unwrap();
         assert!(!receipts.get(unsent).unwrap().unwrap().submitted);
     }
@@ -742,7 +767,15 @@ async fn a_settled_record_the_endpoint_forgot_is_refused_and_writes_no_row() {
     {
         let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
         receipts
-            .begin_submission(settled, TX_HASH, SOURCE, 11, 0, 1_000)
+            .begin_submission(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                settled,
+                TX_HASH,
+                SOURCE,
+                11,
+                0,
+                1_000,
+            )
             .unwrap();
         receipts.mark_submitted(settled).unwrap();
         receipts
@@ -1821,6 +1854,7 @@ async fn untimed_and_unsent_clears_do_not_need_a_ledger_time() {
             std::fs::remove_file(receipts.file_path().unwrap()).unwrap();
             receipts
                 .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     ENVELOPE_HASH,
                     TX_HASH,
                     SOURCE,
@@ -2047,7 +2081,15 @@ async fn an_untimed_clear_of_bound_intent_bookkeeping_reports_no_release() {
         .unwrap();
     let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
     receipts
-        .begin_submission(&hold.id, &hold.tx_hash, &hold.source, 7, 0, 1_000)
+        .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            &hold.id,
+            &hold.tx_hash,
+            &hold.source,
+            7,
+            0,
+            1_000,
+        )
         .unwrap();
     receipts.mark_submitted(&hold.id).unwrap();
     let intents_before = window.signed_intents(PROFILE, &profile).unwrap();
@@ -2215,7 +2257,15 @@ async fn a_hold_accounting_expiry_ends_during_the_clear_reports_no_release() {
         .unwrap();
     let receipts = ReceiptStore::open_at(&home.path().join("receipts"), PROFILE).unwrap();
     receipts
-        .begin_submission(&hold.id, &hold.tx_hash, &hold.source, 7, bound, 1_000)
+        .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            &hold.id,
+            &hold.tx_hash,
+            &hold.source,
+            7,
+            bound,
+            1_000,
+        )
         .unwrap();
     receipts.mark_submitted(&hold.id).unwrap();
     let intents_before = window.signed_intents(PROFILE, &profile).unwrap();

@@ -233,8 +233,10 @@ pub struct PayResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx_hash: Option<String>,
 
-    /// Ledger sequence number, present after confirmation.
+    /// Ledger sequence number reported by the endpoint.
     ///
+    /// On mainnet this is the primary transport observation while the receipt
+    /// remains pending without a final ledger until checked recovery.
     /// Absent for `--build-only` and `--sign-only`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ledger: Option<u32>,
@@ -7993,6 +7995,576 @@ pub(crate) mod tests {
             args
         }
 
+        /// Takes and returns the primary-observation guidance lines emitted on this thread.
+        fn take_observation_guidance_on_this_thread() -> Vec<String> {
+            crate::common::mainnet_write::OBSERVATION_GUIDANCE
+                .with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
+        }
+
+        /// Helper asserting that a pair-conflict refusal carries only the blocking
+        /// owner's transaction hash and recovery guidance, with no losing hash,
+        /// envelope hash, or losing-operation retry bound.
+        fn assert_owner_only_pair_refusal(
+            envelope: &Value,
+            owner_tx_hash: &str,
+            forbidden_substrings: &[&str],
+        ) {
+            assert_eq!(
+                envelope["error"]["code"], "submission.tx_already_submitted",
+                "{envelope}"
+            );
+            assert_eq!(
+                envelope["error"]["details"]["tx_hash"], owner_tx_hash,
+                "{envelope}"
+            );
+            assert!(
+                envelope["error"]["details"].get("envelope_hash").is_none(),
+                "pair refusal must omit losing envelope_hash: {envelope}"
+            );
+            assert!(
+                envelope["error"]["details"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+                    && envelope["error"]["details"]["recovery"]
+                        .get("earliest_retry_ms")
+                        .is_none(),
+                "pair refusal must not derive earliest_retry_ms from losing B: {envelope}"
+            );
+            assert_eq!(
+                envelope["error"]["details"]["recovery"]["retry_time_unavailable"], "MissingBound",
+                "pair refusal must report MissingBound rather than B's max_time: {envelope}"
+            );
+            let serialized = envelope.to_string();
+            assert!(
+                serialized.contains("tx status") || serialized.contains("reconcile"),
+                "pair refusal must keep recovery guidance: {envelope}"
+            );
+            for forbidden in forbidden_substrings {
+                assert!(
+                    !serialized.contains(forbidden),
+                    "pair refusal leaked losing value {forbidden}: {envelope}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_primary_success_keeps_receipt_unresolved() {
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            use stellar_agent_network::policy_state::PersistedWindowStore;
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            for (label, verdict, omit_ledger) in [
+                ("pay-primary-policy", "allow", false),
+                ("pay-primary-approval", "require_approval", false),
+                ("pay-primary-absent-ledger", "allow", true),
+            ] {
+                let primary = if omit_ledger {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                        |method, _, body| {
+                            (method == "getTransaction").then(|| {
+                                json!({
+                                    "status": "SUCCESS",
+                                    "txHash": body["params"]["hash"],
+                                    "latestLedger": 1006,
+                                    "oldestLedger": 1
+                                })
+                            })
+                        },
+                    )
+                } else {
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                };
+                let oracle = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                    |method, _, body| {
+                        (method == "getTransaction").then(|| {
+                            json!({
+                                "status": "NOT_FOUND",
+                                "txHash": body["params"]["hash"],
+                                "latestLedger": 2000,
+                                "oldestLedger": 1
+                            })
+                        })
+                    },
+                );
+                let fixture = Spec::new(label)
+                    .primary(primary)
+                    .oracle(oracle)
+                    .rules(vec![
+                        pay_rule(verdict, ""),
+                        "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n".to_owned(),
+                    ])
+                    .build()
+                    .await;
+                let args = memo_args(&fixture);
+                take_observation_guidance_on_this_thread();
+                let result = run(&fixture, &args).await;
+                assert_eq!(result.code, 0, "{label}: {}", result.envelope);
+                assert_eq!(result.envelope["ok"], true, "{label}: {}", result.envelope);
+                let tx_hash = result.envelope["data"]["tx_hash"]
+                    .as_str()
+                    .expect("tx_hash")
+                    .to_owned();
+                let guidance = take_observation_guidance_on_this_thread();
+                assert_eq!(
+                    guidance,
+                    vec![format!(
+                        "Primary endpoint reported SUCCESS for {tx_hash}. The mainnet receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+                    )],
+                    "{label}: CLI must emit primary-observation guidance naming tx status"
+                );
+                if omit_ledger {
+                    assert_eq!(
+                        result.envelope["data"]["ledger"], 0,
+                        "{label}: {}",
+                        result.envelope
+                    );
+                }
+                assert!(
+                    result.envelope["data"].get("checked_finality").is_none(),
+                    "{label}: must preserve existing wire response shape"
+                );
+                let sent = fixture.sent_envelopes().await;
+                assert_eq!(sent.len(), 1, "{label}");
+                fixture.assert_signed_by_agent(&sent[0]);
+
+                // Reopen receipt and window stores independently.
+                let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+                assert_eq!(receipts.len(), 1, "{label}");
+                let receipt = &receipts[0];
+                assert_eq!(
+                    receipt.status,
+                    ReceiptStatus::Pending,
+                    "{label}: primary success is not a checked outcome"
+                );
+                assert_eq!(receipt.ledger, None, "{label}");
+                assert!(receipt.submitted, "{label}");
+                assert_eq!(receipt.source, agent, "{label}");
+                assert_eq!(receipt.sequence, ACCOUNT_SEQUENCE + 1, "{label}");
+                assert_eq!(receipt.tx_hash, tx_hash, "{label}");
+                assert!(receipt.unsigned_envelope_sha256.is_some(), "{label}");
+                assert_eq!(
+                    receipt.signed_envelope_sha256.as_deref(),
+                    Some(receipt.envelope_hash.as_str()),
+                    "{label}"
+                );
+                if verdict == "require_approval" {
+                    assert!(receipt.approval_nonce.is_some(), "{label}");
+                }
+                let reopened_window = PersistedWindowStore::for_profile(fixture.name);
+                let pending = reopened_window
+                    .pending_reservations(&fixture.profile())
+                    .unwrap();
+                assert!(
+                    pending.iter().any(|h| h.tx_hash == tx_hash),
+                    "{label}: charged accounting must remain held: {pending:?}"
+                );
+                let body = fixture.window_body();
+                assert_eq!(
+                    body["operations"]["records"][0]["state"], "sent_outcome_unknown",
+                    "{label}: {body}"
+                );
+                assert!(
+                    body["operations"]["records"][0]["attempts"][0]["decision"].is_null(),
+                    "{label}: no checked decision before paired recovery"
+                );
+                // tx status before due time reports UNKNOWN with no final ledger.
+                crate::common::render::take_rendered_for_test();
+                let status_rc =
+                    crate::commands::tx::status::run(&crate::commands::tx::status::StatusArgs {
+                        tx_hash: Some(tx_hash.clone()),
+                        business_id: None,
+                        profile: Some(fixture.name.to_owned()),
+                        output: OutputFormat::Json,
+                        retry_recovery: false,
+                    })
+                    .await;
+                let status_env = last_rendered();
+                assert_eq!(status_rc, 0, "{label}: {status_env}");
+                assert_eq!(
+                    status_env["data"]["chain_status"], "UNKNOWN",
+                    "{label}: {status_env}"
+                );
+                assert!(
+                    status_env["data"]["ledger"].is_null(),
+                    "{label}: {status_env}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_unresolved_pair_refuses_before_signing() {
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let primary = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]);
+            let oracle = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                |method, _, body| {
+                    (method == "getTransaction").then(|| {
+                        json!({
+                            "status": "NOT_FOUND",
+                            "txHash": body["params"]["hash"],
+                            "latestLedger": 2000,
+                            "oldestLedger": 1
+                        })
+                    })
+                },
+            );
+            let fixture = Spec::new("pay-unresolved-pair")
+                .primary(primary.clone())
+                .oracle(oracle)
+                .rules(vec![pay_rule("allow", "")])
+                .build()
+                .await;
+            let base_ms = now() + CLOCK_LEAD_MS;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let first = run(&fixture, &memo_args(&fixture)).await;
+            assert_eq!(first.code, 0, "{}", first.envelope);
+            let a_tx_hash = first.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // Keep primary reading stale sequence S so B targets the same S+1.
+            primary.advance_sequence(&agent, -1);
+            // Advance clock so B builds with a distinct max_time.
+            clock.set(base_ms + 5_000);
+            let receipts_before = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            assert_eq!(receipts_before.len(), 1);
+            assert_eq!(receipts_before[0].status, ReceiptStatus::Pending);
+            let signers_before = signer_resolutions_on_this_thread();
+
+            let mut second = memo_args(&fixture);
+            second.memo_text = Some("invoice 8".into());
+            let b_bid = second.business_id.clone().unwrap();
+            let result = run(&fixture, &second).await;
+            assert_eq!(result.code, 1, "{}", result.envelope);
+            assert_owner_only_pair_refusal(&result.envelope, &a_tx_hash, &[&b_bid]);
+            assert_eq!(
+                signer_resolutions_on_this_thread(),
+                signers_before,
+                "pair refusal must precede signer resolution"
+            );
+            assert_eq!(fixture.sent_envelopes().await.len(), 1, "zero B sends");
+
+            // Reopen stores: A intact, B has no receipt or exposed attempt.
+            let receipts_after = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            assert_eq!(receipts_after, receipts_before);
+            let window = fixture.window_body();
+            let ops = window["operations"]["records"].as_array().unwrap();
+            let op_a = ops
+                .iter()
+                .find(|r| r["state"] == "sent_outcome_unknown")
+                .expect("A intact");
+            assert_eq!(op_a["attempts"].as_array().unwrap().len(), 1);
+            assert!(
+                open_authorizations_of(fixture.name, base_ms + 5_000).is_empty(),
+                "no leaked open authorization after refusal"
+            );
+            if let Some(op_b) = ops.iter().find(|r| r["business_id"] == b_bid) {
+                assert!(
+                    op_b.get("attempts")
+                        .and_then(|v| v.as_array())
+                        .is_none_or(|a| a.is_empty()),
+                    "B must have no exposed attempt: {op_b}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_primary_success_sequence_counterexample() {
+            use std::sync::{Arc, Mutex};
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            use stellar_agent_network::policy_state::PersistedWindowStore;
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+
+            let status_rule = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n".to_owned();
+            let wallet_secs = || stellar_agent_network::clock::now_ms().unwrap() / 1_000;
+            let tx_result_ok = || {
+                use stellar_xdr::WriteXdr as _;
+                stellar_xdr::TransactionResult {
+                    fee_charged: 100,
+                    result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+                    ext: stellar_xdr::TransactionResultExt::V0,
+                }
+                .to_xdr_base64(stellar_xdr::Limits::none())
+                .unwrap()
+            };
+
+            // Part 1 (Steps 1-6a): full A-to-B counterexample including restart/reopen
+            // and Step 6a real agreeing inclusion through tx status at due time.
+            {
+                let answers: Arc<Mutex<[Option<Value>; 2]>> = Arc::default();
+                let make_rpc = |role: usize| {
+                    let ans = Arc::clone(&answers);
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                        .with_close_clock(wallet_secs)
+                        .with_script(move |method, _, _| {
+                            if method == "getTransaction" {
+                                ans.lock().unwrap()[role].clone()
+                            } else {
+                                None
+                            }
+                        })
+                };
+                let primary = make_rpc(0);
+                let oracle = make_rpc(1);
+                // Oracle initially returns NOT_FOUND (nonconfirming).
+                answers.lock().unwrap()[1] = Some(json!({
+                    "status": "NOT_FOUND",
+                    "latestLedger": 2000,
+                    "oldestLedger": 1
+                }));
+                let fixture = Spec::new("pay-counterexample-inc")
+                    .primary(primary.clone())
+                    .oracle(oracle.clone())
+                    .rules(vec![pay_rule("allow", ""), status_rule.clone()])
+                    .build()
+                    .await;
+                let base_ms = now() + CLOCK_LEAD_MS;
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+
+                // Step 2: submit A at S+1=101; primary reports SUCCESS, oracle nonconfirming.
+                let first = run(&fixture, &memo_args(&fixture)).await;
+                assert_eq!(first.code, 0, "{}", first.envelope);
+                let a_tx_hash = first.envelope["data"]["tx_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let a_envelope = fixture.sent_envelopes().await[0].clone();
+
+                // Step 3: before maxTime, receipt Pending, op SentOutcomeUnknown, charges held.
+                let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+                assert_eq!(receipts[0].ledger, None);
+                let body = fixture.window_body();
+                assert_eq!(
+                    body["operations"]["records"][0]["state"],
+                    "sent_outcome_unknown"
+                );
+                let a_max_time = body["operations"]["records"][0]["attempts"][0]["exposure"]
+                    ["identity"]["classic"]["max_time"]
+                    .as_u64()
+                    .unwrap();
+                assert!(
+                    PersistedWindowStore::for_profile(fixture.name)
+                        .pending_reservations(&fixture.profile())
+                        .unwrap()
+                        .iter()
+                        .any(|h| h.tx_hash == a_tx_hash)
+                );
+
+                // Step 4: both endpoints still report S=100; B targets S+1=101 -> refuses pre-sign.
+                primary.advance_sequence(&agent, -1);
+                clock.set(base_ms + 5_000);
+                let signers_before = signer_resolutions_on_this_thread();
+                let mut b_args = memo_args(&fixture);
+                b_args.memo_text = Some("invoice-b".into());
+                let b_refused = run(&fixture, &b_args).await;
+                assert_eq!(b_refused.code, 1, "{}", b_refused.envelope);
+                assert_owner_only_pair_refusal(&b_refused.envelope, &a_tx_hash, &[]);
+                assert_eq!(signer_resolutions_on_this_thread(), signers_before);
+                assert_eq!(fixture.sent_envelopes().await.len(), 1);
+
+                // Step 5: restart/reopen process state -> fresh B2 still refuses pre-sign.
+                stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(fixture.name);
+                let mut b2_args = memo_args(&fixture);
+                b2_args.memo_text = Some("invoice-b2".into());
+                let b2_refused = run(&fixture, &b2_args).await;
+                assert_eq!(b2_refused.code, 1, "{}", b2_refused.envelope);
+                assert_owner_only_pair_refusal(&b2_refused.envelope, &a_tx_hash, &[]);
+                assert_eq!(signer_resolutions_on_this_thread(), signers_before);
+                assert_eq!(fixture.sent_envelopes().await.len(), 1);
+
+                // Step 6a: supply real agreeing inclusion through tx status at due time.
+                let due_ms = (a_max_time + 6) * 1_000;
+                clock.set(due_ms);
+                let agreed_body = json!({
+                    "status": "SUCCESS",
+                    "txHash": a_tx_hash,
+                    "ledger": 1005,
+                    "createdAt": (a_max_time - 5).to_string(),
+                    "envelopeXdr": a_envelope,
+                    "resultXdr": tx_result_ok(),
+                    "latestLedger": 2000,
+                    "oldestLedger": 1,
+                });
+                *answers.lock().unwrap() = [Some(agreed_body.clone()), Some(agreed_body)];
+                crate::common::render::take_rendered_for_test();
+                let status_rc =
+                    crate::commands::tx::status::run(&crate::commands::tx::status::StatusArgs {
+                        tx_hash: Some(a_tx_hash.clone()),
+                        business_id: None,
+                        profile: Some(fixture.name.to_owned()),
+                        output: OutputFormat::Json,
+                        retry_recovery: false,
+                    })
+                    .await;
+                let status_env = last_rendered();
+                assert_eq!(status_rc, 0, "{status_env}");
+                assert_eq!(
+                    status_env["data"]["chain_status"], "SUCCESS",
+                    "{status_env}"
+                );
+                assert_eq!(status_env["data"]["ledger"], 1005, "{status_env}");
+                let projected = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+                assert_eq!(projected[0].status, ReceiptStatus::Success);
+                assert_eq!(projected[0].ledger, Some(1005));
+                assert_eq!(
+                    fixture.window_body()["operations"]["records"][0]["state"],
+                    "succeeded"
+                );
+                // Fresh independent B now proceeds and signs cleanly.
+                clock.set(now() + CLOCK_LEAD_MS);
+                *answers.lock().unwrap() = [None, None];
+                let mut b_ok_args = memo_args(&fixture);
+                b_ok_args.memo_text = Some("invoice-after-checked".into());
+                let b_ok = run(&fixture, &b_ok_args).await;
+                assert_eq!(b_ok.code, 0, "{}", b_ok.envelope);
+                assert_eq!(fixture.sent_envelopes().await.len(), 2);
+            }
+
+            // Part 2 (Step 6b): separate fixture with real paired post-expiry sequence-only
+            // release keeps outcome UNKNOWN & holds unchanged while freeing pair (S+1) for B!
+            {
+                let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+                let make_seq_rpc = |role: usize| {
+                    let mode = Arc::clone(&mode);
+                    let agent_id = agent.clone();
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER])
+                        .with_close_clock(wallet_secs)
+                        .with_script(move |method, _, body| {
+                            let m = mode.load(std::sync::atomic::Ordering::SeqCst);
+                            if method == "getTransaction" {
+                                if m == 0 && role == 1 {
+                                    return Some(json!({
+                                        "status": "NOT_FOUND",
+                                        "latestLedger": 2000,
+                                        "oldestLedger": 1
+                                    }));
+                                }
+                                if m == 1 {
+                                    let now_s = wallet_secs();
+                                    return Some(json!({
+                                        "status": "NOT_FOUND",
+                                        "latestLedger": 2000,
+                                        "oldestLedger": 1995,
+                                        "latestLedgerCloseTime": now_s.to_string(),
+                                        "oldestLedgerCloseTime": "1"
+                                    }));
+                                }
+                            }
+                            if method == "getLedgers" && m == 1 {
+                                let start = body["params"]["startLedger"].as_u64().unwrap_or(2000);
+                                let now_s = wallet_secs();
+                                return Some(json!({
+                                    "latestLedger": 2000,
+                                    "oldestLedger": 1,
+                                    "latestLedgerCloseTime": now_s.to_string(),
+                                    "oldestLedgerCloseTime": 1,
+                                    "cursor": start.to_string(),
+                                    "ledgers": [{
+                                        "hash": "00".repeat(32),
+                                        "sequence": start,
+                                        "ledgerCloseTime": now_s.to_string(),
+                                        "headerXdr": "",
+                                        "metadataXdr": ""
+                                    }]
+                                }));
+                            }
+                            if method == "getLedgerEntries" && m == 1 {
+                                // Account sequence already at 101 so account-sequence
+                                // NotIncluded is NOT proved; sequence-only release commits
+                                // while outcome stays UNKNOWN and holds remain!
+                                let key = account_ledger_key_xdr(&agent_id);
+                                return Some(json!({
+                                    "entries": [{
+                                        "key": key,
+                                        "xdr": account_entry_xdr_with_seq(
+                                            &agent_id,
+                                            BALANCE,
+                                            0,
+                                            ACCOUNT_SEQUENCE + 1,
+                                        ),
+                                        "lastModifiedLedgerSeq": 2000
+                                    }],
+                                    "latestLedger": 2000
+                                }));
+                            }
+                            None
+                        })
+                };
+                let primary = make_seq_rpc(0);
+                let oracle = make_seq_rpc(1);
+                let fixture = Spec::new("pay-counterexample-seq")
+                    .primary(primary.clone())
+                    .oracle(oracle)
+                    .rules(vec![pay_rule("allow", ""), status_rule])
+                    .build()
+                    .await;
+                let base_ms = now() + CLOCK_LEAD_MS;
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let first = run(&fixture, &memo_args(&fixture)).await;
+                assert_eq!(first.code, 0, "{}", first.envelope);
+                let a_tx_hash = first.envelope["data"]["tx_hash"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                let a_max_time = fixture.window_body()["operations"]["records"][0]["attempts"][0]
+                    ["exposure"]["identity"]["classic"]["max_time"]
+                    .as_u64()
+                    .unwrap();
+                primary.advance_sequence(&agent, -1);
+
+                // Trigger real paired post-expiry sequence-only release via tx status.
+                clock.set((a_max_time + 20) * 1_000);
+                mode.store(1, std::sync::atomic::Ordering::SeqCst);
+                crate::common::render::take_rendered_for_test();
+                let status_rc =
+                    crate::commands::tx::status::run(&crate::commands::tx::status::StatusArgs {
+                        tx_hash: Some(a_tx_hash.clone()),
+                        business_id: None,
+                        profile: Some(fixture.name.to_owned()),
+                        output: OutputFormat::Json,
+                        retry_recovery: false,
+                    })
+                    .await;
+                let status_env = last_rendered();
+                assert_eq!(status_rc, 0, "{status_env}");
+                assert_eq!(
+                    status_env["data"]["chain_status"], "UNKNOWN",
+                    "{status_env}"
+                );
+                assert_eq!(
+                    fixture.window_body()["operations"]["records"][0]["state"],
+                    "sent_outcome_unknown"
+                );
+                assert!(
+                    PersistedWindowStore::for_profile(fixture.name)
+                        .pending_reservations(&fixture.profile())
+                        .unwrap()
+                        .iter()
+                        .any(|h| h.tx_hash == a_tx_hash),
+                    "sequence-only release must keep holds unchanged"
+                );
+
+                // Restore normal endpoint mode at sequence S=100; fresh independent B at S+1=101 signs & sends!
+                clock.set(now() + CLOCK_LEAD_MS);
+                mode.store(2, std::sync::atomic::Ordering::SeqCst);
+                let mut b_args = memo_args(&fixture);
+                b_args.memo_text = Some("invoice-seq-released".into());
+                let b_ok = run(&fixture, &b_args).await;
+                assert_eq!(b_ok.code, 0, "{}", b_ok.envelope);
+                assert_eq!(fixture.sent_envelopes().await.len(), 2);
+            }
+        }
+
         #[tokio::test]
         #[serial_test::serial]
         async fn mainnet_pay_memo_policy_prepare_commit_parity() {
@@ -9885,35 +10457,92 @@ pub(crate) mod tests {
             assert!(fixture.sent_envelopes().await.is_empty());
         }
 
-        /// Submit refusals: a receipt already holding the source sequence is
-        /// the pre-send hook's refusal.
+        /// Submit refusals: a pre-existing unresolved receipt refuses at
+        /// pre-sign mint with owner-only details (zero signer calls, zero
+        /// minted authorizations); a competing receipt written after signing
+        /// and before pre-send is the pre-send hook's refusal and keeps the
+        /// claimed spend held.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_claimed_receipt_is_the_pre_send_refusal() {
-            let fixture = Spec::new("mainnet-pay-claimed-receipt")
+            // Phase 1: pre-existing unresolved receipt refuses at mint before signing.
+            let pre_fixture = Spec::new("mainnet-pay-preexisting-receipt")
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
                 .build()
                 .await;
-            let receipts =
-                stellar_agent_core::profile::receipt::ReceiptStore::open(fixture.name).unwrap();
-            receipts
+            let pre_receipts =
+                stellar_agent_core::profile::receipt::ReceiptStore::open(pre_fixture.name).unwrap();
+            pre_receipts
                 .try_begin(
                     &"ab".repeat(32),
                     &"cd".repeat(32),
-                    &fixture.agent.g,
+                    &pre_fixture.agent.g,
                     ACCOUNT_SEQUENCE + 1,
                     0,
                     1000,
                 )
                 .unwrap();
-
-            let run = run(&fixture, &memo_args(&fixture)).await;
-
+            let (_ledger, signer_calls) = install_ledger_double(|| Ok(()), || Ok(()));
+            let pre_run = run(&pre_fixture, &ledger_args(&pre_fixture)).await;
             assert_eq!(
-                run.code(),
+                pre_run.code(),
                 "submission.tx_already_submitted",
                 "{}",
-                run.envelope
+                pre_run.envelope
+            );
+            assert_eq!(
+                pre_run.envelope["error"]["details"]["tx_hash"],
+                "cd".repeat(32),
+                "{}",
+                pre_run.envelope
+            );
+            assert!(
+                signer_calls.lock().unwrap().is_empty(),
+                "pre-existing receipt must refuse before signer construction"
+            );
+            assert!(
+                invalidations_on_this_thread().is_empty(),
+                "refusal before mint has no authorization to invalidate"
+            );
+            assert!(records(&pre_fixture).is_empty());
+            assert!(pre_fixture.sent_envelopes().await.is_empty());
+            drop(_ledger);
+
+            // Phase 2: competing receipt written after signing (before pre-send)
+            // refuses in the pre-send hook and keeps the claimed authorization held.
+            let late_name = "mainnet-pay-claimed-receipt";
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let fixture = Spec::new(late_name)
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .primary(accounts().with_script(move |method, index, _| {
+                    if method == "getNetwork" && index == 2 {
+                        let receipts =
+                            stellar_agent_core::profile::receipt::ReceiptStore::open(late_name)
+                                .unwrap();
+                        receipts
+                            .try_begin(
+                                &"ab".repeat(32),
+                                &"cd".repeat(32),
+                                &agent,
+                                ACCOUNT_SEQUENCE + 1,
+                                0,
+                                1000,
+                            )
+                            .unwrap();
+                    }
+                    None
+                }))
+                .build()
+                .await;
+
+            let late_run = run(&fixture, &memo_args(&fixture)).await;
+
+            assert_eq!(
+                late_run.code(),
+                "submission.tx_already_submitted",
+                "{}",
+                late_run.envelope
             );
             assert_invalidated(
                 "pre_send_refused",
@@ -9923,6 +10552,372 @@ pub(crate) mod tests {
             );
             assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
+        }
+
+        /// Failed admission write and cleanup failures through the public CLI
+        /// submission path preserve signer and send counts and retained
+        /// obligations.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn admission_write_and_cleanup_faults_preserve_obligations() {
+            use std::os::unix::fs::PermissionsExt as _;
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            use stellar_agent_network::policy_state::PersistedWindowStore;
+
+            // 1. Failed admission persistence write on a distinct sequence:
+            //    payment A succeeds first (creating the window state and lock),
+            //    then payment B runs through bind_signing (persisting its Prepared
+            //    operation), and the window directory becomes read-only right
+            //    before begin_canonical_attempt so the atomic admission commit
+            //    itself fails before any signer runs.
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let arm_admission_fault = Arc::new(AtomicBool::new(false));
+            let fault_triggered = Arc::new(AtomicBool::new(false));
+            let fault_window_path: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let arm_hook = Arc::clone(&arm_admission_fault);
+            let triggered_hook = Arc::clone(&fault_triggered);
+            let path_hook = Arc::clone(&fault_window_path);
+            let primary = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                move |method, _, _| {
+                    if method == "getNetwork"
+                        && arm_hook.load(Ordering::SeqCst)
+                        && !triggered_hook.load(Ordering::SeqCst)
+                        && let Some(path) = path_hook.lock().unwrap().clone()
+                        && let Ok(bytes) = std::fs::read(&path)
+                        && bytes.len() > crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES
+                        && let Ok(body) = serde_json::from_slice::<Value>(
+                            &bytes[crate::common::mainnet_write_fixture::WINDOW_HMAC_TAG_BYTES..],
+                        )
+                        && body["operations"]["records"].as_array().is_some_and(|ops| {
+                            ops.len() == 2 && ops.iter().any(|op| op["state"] == "prepared")
+                        })
+                    {
+                        let dir = path.parent().unwrap();
+                        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500))
+                            .unwrap();
+                        triggered_hook.store(true, Ordering::SeqCst);
+                    }
+                    None
+                },
+            );
+            let oracle = ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                |method, _, body| {
+                    (method == "getTransaction").then(|| {
+                        json!({
+                            "status": "NOT_FOUND",
+                            "txHash": body["params"]["hash"],
+                            "latestLedger": 2000,
+                            "oldestLedger": 1
+                        })
+                    })
+                },
+            );
+            let fixture_a = Spec::new("mainnet-pay-admission-write-fault")
+                .primary(primary.clone())
+                .oracle(oracle)
+                .rules(vec![pay_rule("allow", "")])
+                .build()
+                .await;
+            let first = run(&fixture_a, &memo_args(&fixture_a)).await;
+            assert_eq!(first.code, 0, "{}", first.envelope);
+            let a_tx_hash = first.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(fixture_a.sent_envelopes().await.len(), 1);
+            let receipts_before = ReceiptStore::open(fixture_a.name).unwrap().all().unwrap();
+            assert_eq!(receipts_before.len(), 1);
+            assert_eq!(receipts_before[0].status, ReceiptStatus::Pending);
+            let auths_before = records(&fixture_a);
+            let body_before = fixture_a.window_body();
+            let entries_before = body_before["entries"].clone();
+            let native_amount_before: Vec<&str> = entries_before
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["bucket"] == "native")
+                .flat_map(|b| b["records"].as_array().unwrap().iter())
+                .map(|r| r["amount"].as_str().unwrap())
+                .collect();
+            let expected_amount = AMOUNT.to_string();
+            assert_eq!(
+                native_amount_before,
+                vec![expected_amount.as_str()],
+                "payment A must retain exact 1 XLM exposure amount"
+            );
+            let call_amount_before: Vec<&str> = entries_before
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|b| b["bucket"] == "rate_limit")
+                .flat_map(|b| b["records"].as_array().unwrap().iter())
+                .map(|r| r["amount"].as_str().unwrap())
+                .collect();
+            assert_eq!(
+                call_amount_before,
+                vec!["1"],
+                "payment A must retain exact 1 call-count exposure"
+            );
+            let invocations_before = fixture_a.audit_rows("tool_invocation").len();
+
+            // Advance account sequence so B is a distinct sequence whose fresh
+            // operation persists in bind_signing, then arm the write fault to
+            // hit begin_canonical_attempt during resolve_canonical_tx_sign.
+            primary.advance_sequence(&agent, 1);
+            let win_dir = fixture_a.window_path().parent().unwrap().to_path_buf();
+            *fault_window_path.lock().unwrap() = Some(fixture_a.window_path());
+            arm_admission_fault.store(true, Ordering::SeqCst);
+            let (_ledger_b, calls_b) = install_ledger_double(|| Ok(()), || Ok(()));
+            let mut args_b = ledger_args(&fixture_a);
+            args_b.memo_text = Some("distinct-seq-write-fault".into());
+            let b_business_id = args_b.business_id.clone().unwrap();
+            let refused_b = run(&fixture_a, &args_b).await;
+            std::fs::set_permissions(&win_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            drop(_ledger_b);
+            assert!(
+                fault_triggered.load(Ordering::SeqCst),
+                "fault must fire only after bind_signing persisted B's Prepared operation"
+            );
+            assert_eq!(refused_b.code, 1, "{}", refused_b.envelope);
+            assert_eq!(
+                refused_b.code(),
+                "submission.record_unavailable",
+                "admission commit storage failure must surface submission.record_unavailable: {}",
+                refused_b.envelope
+            );
+            assert!(
+                refused_b
+                    .message()
+                    .contains("The signature was withheld and nothing was sent."),
+                "admission-commit failure must traverse PipelineStep::Attempt SignatureWithheld handling: {}",
+                refused_b.envelope
+            );
+            assert!(
+                invalidations_on_this_thread().is_empty(),
+                "failed atomic canonical admission leaves no minted authorization to invalidate"
+            );
+            assert!(
+                calls_b.lock().unwrap().is_empty(),
+                "failed admission write must refuse before signer runs: {:?}",
+                *calls_b.lock().unwrap()
+            );
+            assert_eq!(
+                fixture_a.sent_envelopes().await.len(),
+                1,
+                "failed admission write must send nothing"
+            );
+            assert_eq!(
+                ReceiptStore::open(fixture_a.name).unwrap().all().unwrap(),
+                receipts_before,
+                "A's receipt must stay intact"
+            );
+            assert_eq!(
+                records(&fixture_a),
+                auths_before,
+                "failed admission write must add no authorization and keep A intact"
+            );
+            let body_after = fixture_a.window_body();
+            let ops_after = body_after["operations"]["records"].as_array().unwrap();
+            assert_eq!(
+                ops_after.len(),
+                2,
+                "B's Prepared operation from bind_signing must remain persisted alongside A"
+            );
+            let op_b = ops_after
+                .iter()
+                .find(|op| op["business_id"].as_str() == Some(b_business_id.as_str()))
+                .expect("B's persisted operation record");
+            assert_eq!(
+                op_b["state"], "prepared",
+                "failed admission commit must leave B in prepared state: {op_b}"
+            );
+            assert!(
+                op_b.get("attempts")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                "failed admission commit must record no attempt on B: {op_b}"
+            );
+            let op_b_id = op_b["id"].as_str().unwrap();
+            let op_b_commits: Vec<&str> = op_b["commit_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|c| c.as_str().unwrap())
+                .collect();
+            assert_eq!(
+                body_after["entries"], entries_before,
+                "A's exact retained window entries and amounts must be unchanged"
+            );
+            assert!(
+                body_after
+                    .get("holds")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty),
+                "failed admission commit must leave zero open holds for B"
+            );
+            assert_eq!(
+                body_after["accounting_expiries"], body_before["accounting_expiries"],
+                "failed admission commit must preserve accounting expiry obligations"
+            );
+            let reservations = PersistedWindowStore::for_profile(fixture_a.name)
+                .pending_reservations(&fixture_a.profile())
+                .unwrap();
+            assert_eq!(reservations.len(), 1);
+            assert_eq!(reservations[0].tx_hash, a_tx_hash);
+            let b_transitions: Vec<Value> = fixture_a
+                .audit_rows("operation_transition")
+                .into_iter()
+                .filter(|row| row["operation_id"].as_str() == Some(op_b_id))
+                .collect();
+            let prepared_row = b_transitions
+                .iter()
+                .find(|row| row.get("from_state").is_none() && row["step"] == "prepared")
+                .expect("bind_signing must audit B's Prepared opening");
+            assert!(
+                op_b_commits.contains(&prepared_row["commit_id"].as_str().unwrap()),
+                "B's persisted commit_ids must include its committed Prepared row"
+            );
+            let authorized_row = b_transitions
+                .iter()
+                .find(|row| row["from_state"] == "prepared" && row["step"] == "authorized")
+                .expect(
+                    "begin_canonical_attempt must reach Authorized admission audit before storage refusal",
+                );
+            let sending_row = b_transitions
+                .iter()
+                .find(|row| row["from_state"] == "authorized" && row["step"] == "sending")
+                .expect(
+                    "begin_canonical_attempt must reach Sending admission audit before storage refusal",
+                );
+            assert_eq!(
+                authorized_row["commit_id"], sending_row["commit_id"],
+                "Authorized and Sending audit rows belong to the same atomic admission commit"
+            );
+            assert!(
+                !op_b_commits.contains(&sending_row["commit_id"].as_str().unwrap()),
+                "failed admission commit's Sending audit row must not appear in persisted commit_ids"
+            );
+            assert!(
+                b_transitions.iter().all(|row| !matches!(
+                    row["step"].as_str(),
+                    Some("sent_outcome_unknown" | "succeeded" | "failed")
+                )),
+                "failed admission commit must emit no post-send transition for B: {b_transitions:?}"
+            );
+            assert_eq!(
+                fixture_a.audit_rows("tool_invocation").len(),
+                invocations_before,
+                "failed admission commit must add no submission tool_invocation audit row"
+            );
+
+            // 2a. Pre-claim cleanup failure: admission commits an open
+            //     authorization and hold, signer construction fails, and
+            //     invalidation cleanup fails on the read-only window directory.
+            //     The obligation stays visible and held rather than dropped.
+            let fixture_cleanup = Spec::new("mainnet-pay-preclaim-cleanup-fault")
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .build()
+                .await;
+            let cleanup_dir = fixture_cleanup
+                .window_path()
+                .parent()
+                .unwrap()
+                .to_path_buf();
+            let lock_cleanup = cleanup_dir.clone();
+            let (_ledger_c, calls_c) = install_ledger_double(
+                move || {
+                    std::fs::set_permissions(&lock_cleanup, std::fs::Permissions::from_mode(0o500))
+                        .unwrap();
+                    Err(device_error())
+                },
+                || Ok(()),
+            );
+            let cleanup_run = run(&fixture_cleanup, &ledger_args(&fixture_cleanup)).await;
+            std::fs::set_permissions(&cleanup_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            drop(_ledger_c);
+            assert_eq!(cleanup_run.code, 1, "{}", cleanup_run.envelope);
+            assert_eq!(*calls_c.lock().unwrap(), ["construct"]);
+            assert!(fixture_cleanup.sent_envelopes().await.is_empty());
+            let cleanup_auths = records(&fixture_cleanup);
+            assert_eq!(cleanup_auths.len(), 1);
+            assert_eq!(cleanup_auths[0]["state"], "open");
+            let cleanup_holds = fixture_cleanup.window_body()["holds"]
+                .as_array()
+                .unwrap()
+                .clone();
+            assert!(
+                cleanup_holds.iter().any(|h| h["bucket"] == "native"
+                    && h["amount"].as_str() == Some(expected_amount.as_str())),
+                "failed cleanup must retain exact {AMOUNT} stroops native hold: {cleanup_holds:?}"
+            );
+            assert!(
+                fixture_cleanup
+                    .audit_rows("operation_transition")
+                    .iter()
+                    .any(|row| row["from_state"] == "authorized" && row["step"] == "sending"),
+                "pre-claim cleanup failure must retain committed Sending transition audit"
+            );
+
+            // 2b. Post-claim handoff + cleanup failure: signer succeeds (claim
+            //     committed), then receipt persistence fails because the
+            //     receipts directory becomes read-only before pre-send; the
+            //     claimed obligation remains held and blocks a follow-up send.
+            let handoff_name = "mainnet-pay-postclaim-cleanup-fault";
+            let locked_receipts_dir: Arc<std::sync::Mutex<Option<std::path::PathBuf>>> =
+                Arc::new(std::sync::Mutex::new(None));
+            let lock_slot = Arc::clone(&locked_receipts_dir);
+            let fixture_handoff = Spec::new(handoff_name)
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .primary(accounts().with_script(move |method, index, _| {
+                    if method == "getNetwork" && index == 2 {
+                        let dir =
+                            stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+                        std::fs::create_dir_all(&dir).unwrap();
+                        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500))
+                            .unwrap();
+                        *lock_slot.lock().unwrap() = Some(dir);
+                    }
+                    None
+                }))
+                .build()
+                .await;
+            let (_ledger_h, calls_h) = install_ledger_double(|| Ok(()), || Ok(()));
+            let handoff_run = run(&fixture_handoff, &ledger_args(&fixture_handoff)).await;
+            if let Some(dir) = locked_receipts_dir.lock().unwrap().take() {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            drop(_ledger_h);
+            assert_eq!(handoff_run.code, 1, "{}", handoff_run.envelope);
+            assert_eq!(
+                *calls_h.lock().unwrap(),
+                ["construct", "public_key", "sign_tx_payload"]
+            );
+            assert!(fixture_handoff.sent_envelopes().await.is_empty());
+            assert_claim_keeps_spend(&fixture_handoff, "claimed");
+
+            // Follow-up payment at the same (source, sequence) refuses pre-sign
+            // without running a second signer.
+            let (_ledger_f, calls_f) = install_ledger_double(|| Ok(()), || Ok(()));
+            let mut followup_args = ledger_args(&fixture_handoff);
+            followup_args.memo_text = Some("after-postclaim-fault".into());
+            let followup = run(&fixture_handoff, &followup_args).await;
+            drop(_ledger_f);
+            assert_eq!(
+                followup.code(),
+                "submission.tx_already_submitted",
+                "{}",
+                followup.envelope
+            );
+            assert!(
+                calls_f.lock().unwrap().is_empty(),
+                "claimed obligation must refuse follow-up before signer runs"
+            );
+            assert!(fixture_handoff.sent_envelopes().await.is_empty());
         }
 
         /// Invalidation failure: a store the invalidation cannot write is
@@ -10615,11 +11610,16 @@ pub(crate) mod tests {
             assert_eq!(result["data"]["envelope_xdr"], sent[0]);
             let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
             assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0].status, ReceiptStatus::Success);
-            assert_eq!(
-                receipts[0].ledger.map(u64::from),
-                result["data"]["ledger"].as_u64()
-            );
+            if fixture.profile().chain_id.is_mainnet() {
+                assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+                assert_eq!(receipts[0].ledger, None);
+            } else {
+                assert_eq!(receipts[0].status, ReceiptStatus::Success);
+                assert_eq!(
+                    receipts[0].ledger.map(u64::from),
+                    result["data"]["ledger"].as_u64()
+                );
+            }
             assert_eq!(
                 receipts[0].tx_hash,
                 result["data"]["tx_hash"].as_str().unwrap()

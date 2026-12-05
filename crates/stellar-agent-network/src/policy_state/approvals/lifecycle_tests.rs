@@ -685,6 +685,7 @@ fn mint_refreshes_floor_after_validation() {
             tx_hash: [4; 32],
             source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
             sequence: 2,
+            max_time: None,
         };
         let held = recorder.begin_attempt(
             &handle,
@@ -731,6 +732,7 @@ fn mint_refreshes_floor_after_validation() {
                 tx_hash: [5; 32],
                 source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
                 sequence: 3,
+                max_time: None,
             };
             policy.authority = super::super::ledger::MintAuthority::Policy(
                 super::super::ledger::PolicyAuthorityBinding {

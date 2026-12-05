@@ -1879,7 +1879,7 @@ where
                 tracing::info!(
                     tx_hash = %redacted,
                     ledger,
-                    "submit_transaction_and_wait: confirmed"
+                    "submit_transaction_and_wait: primary endpoint reported SUCCESS; mainnet outcome requires checked status recovery"
                 );
                 if let Some(rec) = recorder {
                     rec.outcome(

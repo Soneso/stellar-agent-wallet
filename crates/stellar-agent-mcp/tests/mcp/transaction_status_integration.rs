@@ -162,6 +162,7 @@ pub(super) fn seed_receipt(profile_name: &str, sequence: i64, max_time: u64) {
     let receipts = ReceiptStore::open(profile_name).unwrap();
     receipts
         .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             ENVELOPE_HASH,
             TX_HASH,
             SOURCE,
@@ -230,7 +231,9 @@ async fn status(server: &WalletServer) -> Value {
     json
 }
 
-/// Missing mainnet authority permits lookup of a recorded hash, but never settlement.
+/// Missing mainnet authority reports `UNKNOWN` with no primary lookup for a
+/// wallet-owned recorded mainnet receipt, while genuinely unrecorded hashes
+/// still perform a primary lookup without settlement.
 #[tokio::test]
 #[serial]
 async fn missing_mainnet_evidence_preserves_recorded_status_lookup() {
@@ -268,13 +271,36 @@ async fn missing_mainnet_evidence_preserves_recorded_status_lookup() {
     let value: Value = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
     assert_ne!(result.is_error, Some(true), "{value}");
     assert_eq!(value["data"]["tx_hash"], TX_HASH, "{value}");
-    assert!(!endpoint.received_requests().await.unwrap().is_empty());
+    assert_eq!(value["data"]["chain_status"], "UNKNOWN", "{value}");
+    assert!(value["data"]["ledger"].is_null(), "{value}");
+    assert!(
+        endpoint.received_requests().await.unwrap().is_empty(),
+        "wallet-owned mainnet receipt without checked evidence must not fall back to primary"
+    );
     assert_eq!(
         std::fs::read(receipts.file_path().unwrap()).unwrap(),
         before
     );
     assert_eq!(rpc.sends(), 0);
     assert!(rows_naming(&profile, "value_action_failed").is_empty());
+
+    // A genuinely unrecorded hash still uses the primary read lookup.
+    let unrecorded = "99".repeat(32);
+    let foreign = client
+        .call(
+            "stellar_transaction_status",
+            serde_json::json!({
+                "chain_id": "stellar:mainnet", "tx_hash": unrecorded, "retry_recovery": false
+            }),
+        )
+        .await;
+    let foreign_res: rmcp::model::CallToolResult =
+        serde_json::from_value(foreign["result"].clone()).unwrap();
+    let foreign_val: Value =
+        serde_json::from_str(&foreign_res.content[0].as_text().unwrap().text).unwrap();
+    assert_ne!(foreign_res.is_error, Some(true), "{foreign_val}");
+    assert_eq!(foreign_val["data"]["tx_hash"], unrecorded, "{foreign_val}");
+    assert!(!endpoint.received_requests().await.unwrap().is_empty());
 }
 
 /// The rows of `kind` naming `ENVELOPE_HASH` in the profile's audit log.
@@ -746,6 +772,7 @@ fn seed_expired_hold(
     let receipts = ReceiptStore::open(profile_name).unwrap();
     receipts
         .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             envelope_hash,
             tx_hash,
             SOURCE,

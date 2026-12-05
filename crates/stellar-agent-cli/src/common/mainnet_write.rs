@@ -265,7 +265,8 @@ pub(crate) struct RebuildInputs<'a> {
     pub(crate) thresholds: &'a ThresholdSet<'a>,
 }
 
-/// A mainnet write the network confirmed.
+/// A mainnet submission whose primary endpoint reported success.
+/// The receipt remains unresolved until checked status recovery establishes the outcome.
 #[derive(Debug)]
 pub(crate) struct MainnetSubmitted {
     /// The signed envelope that was sent.
@@ -814,11 +815,26 @@ async fn authorize_and_submit_inner(
         recorder.end_refused_attempt(e.code());
         envelope
     })?;
+    emit_observation_guidance(&result.tx_hash);
     Ok(MainnetSubmitted {
         signed_xdr,
         result,
         rebuilt,
     })
+}
+
+fn emit_observation_guidance(tx_hash: &str) {
+    let line = format!(
+        "Primary endpoint reported SUCCESS for {tx_hash}. The mainnet receipt remains unresolved until checked recovery. Inspect it with stellar-agent tx status {tx_hash}."
+    );
+    record_observation_guidance(&line);
+    #[allow(
+        clippy::print_stderr,
+        reason = "CLI submission observation and recovery guidance"
+    )]
+    {
+        eprintln!("{line}");
+    }
 }
 
 /// Returns `context` with the test route map of this thread, when a test set
@@ -842,6 +858,11 @@ fn record_bound_recorder(_recorder: &crate::commands::submission_record::StageMa
 /// seam; production does nothing.
 #[cfg(not(test))]
 fn record_submission_kind(_kind: stellar_agent_network::SubmissionSignerKind) {}
+
+/// Records primary-observation guidance emitted on stderr for the test seam;
+/// production does nothing beyond printing the line.
+#[cfg(not(test))]
+fn record_observation_guidance(_line: &str) {}
 
 /// The production hook leaves consent delivery unchanged.
 #[cfg(not(test))]
@@ -954,6 +975,9 @@ thread_local! {
     /// The signer kind every verb on this thread passed to the submit call.
     static SUBMISSION_KINDS: std::cell::RefCell<Vec<stellar_agent_network::SubmissionSignerKind>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Primary-observation guidance lines emitted on this thread.
+    pub(crate) static OBSERVATION_GUIDANCE: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Clears the test routes of this thread when dropped.
@@ -1063,6 +1087,12 @@ fn record_bound_recorder(recorder: &crate::commands::submission_record::StageMar
 #[cfg(test)]
 fn record_submission_kind(kind: stellar_agent_network::SubmissionSignerKind) {
     SUBMISSION_KINDS.with(|recorded| recorded.borrow_mut().push(kind));
+}
+
+/// Records the observation guidance line emitted on stderr for the test seam.
+#[cfg(test)]
+fn record_observation_guidance(line: &str) {
+    OBSERVATION_GUIDANCE.with(|recorded| recorded.borrow_mut().push(line.to_owned()));
 }
 
 #[cfg(test)]
@@ -1754,6 +1784,78 @@ mod tests {
             before_signers
         );
         assert!(!profile.audit_log_path.exists());
+    }
+
+    /// Feature-off control matrix (both builds): in a build without
+    /// `mainnet-write`, all four CLI value verbs refuse a mainnet profile with
+    /// `network.mainnet_write_forbidden` before any RPC request, signer
+    /// resolution, receipt write, window mutation, or audit row.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
+        if mainnet_write_build_refusal().is_none() {
+            return;
+        }
+        use stellar_agent_core::profile::{loader, receipt::ReceiptStore};
+        use stellar_agent_network::policy_state::PersistedWindowStore;
+        let _home = crate::test_rpc::zero_config();
+        let signer = crate::test_rpc::EnvSigner::new([0x34; 32], "CLI_FEAT_OFF_RECEIPT_SK");
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x35; 32]);
+        let issuer = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x36; 32]);
+        let balance_id = "cd".repeat(32);
+
+        let rpc = crate::test_rpc::ClassicRpc::testnet(&[&signer.g, &dest, &issuer]);
+        let server = rpc.serve().await;
+        let _routes = set_test_routes(&[("mainnet.receipt.example.invalid", &server.uri())]);
+        let name = "cli-feat-off-receipt-safety";
+        let profile = Profile::builder_mainnet_named(
+            name,
+            "https://mainnet.receipt.example.invalid",
+            &format!("svc-{name}"),
+            &signer.g,
+            "nonce-svc",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        loader::save_to_dir(
+            name,
+            &profile,
+            &stellar_agent_core::profile::loader::default_profile_dir().unwrap(),
+        )
+        .unwrap();
+
+        let before_signers = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+        for verb in PublicVerb::ALL {
+            let (code, envelope) = run_public_cli_verb(
+                verb,
+                name,
+                &signer.g,
+                &dest,
+                &issuer,
+                &balance_id,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(code, 1, "{verb:?}: {envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "network.mainnet_write_forbidden",
+                "{verb:?}: {envelope}"
+            );
+        }
+        assert!(
+            crate::test_rpc::methods(&server).await.is_empty(),
+            "feature-off mainnet refusal must send zero RPC requests"
+        );
+        assert_eq!(
+            crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+            before_signers
+        );
+        assert!(!profile.audit_log_path.exists());
+        assert!(!PersistedWindowStore::for_profile(name).path().exists());
+        assert!(ReceiptStore::open(name).unwrap().all().unwrap().is_empty());
     }
 
     /// Rule 6/8 CLI matrix (both builds): all four CLI value verbs refuse a

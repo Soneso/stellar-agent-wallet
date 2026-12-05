@@ -210,6 +210,7 @@ async fn spent_pay_order_case(decision: Decision, invalid: bool) {
     let approval = "AAAAAAAAAAAAAAAAAAAAAA";
     receipts
         .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             "held",
             &"ab".repeat(32),
             &source,

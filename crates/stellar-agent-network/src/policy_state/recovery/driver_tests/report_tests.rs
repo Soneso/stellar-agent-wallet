@@ -1038,7 +1038,7 @@ async fn non_selectable_records_get_no_status_action() {
         actions,
         [
             RecoveryAction::TargetedStatus,
-            RecoveryAction::EvidenceRequired,
+            RecoveryAction::TargetedStatus,
             RecoveryAction::EvidenceRequired
         ]
     );

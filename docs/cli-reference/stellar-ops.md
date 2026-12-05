@@ -330,7 +330,7 @@ A version 2 policy's `memo_binding` criterion can also require an exact memo kin
   versions with `network.unsupported_protocol_version`. Standard testnet and
   matching custom-passphrase probes log a warning instead.
   See [Submit-layer network binding](index.md#submit-layer-network-binding).
-- Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. `error.details` carries the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
+- Submission record: Before the transaction is sent, the command records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On mainnet, a primary-only `SUCCESS` answer is an observation: the receipt remains `pending` without a final ledger and the operation remains `sent_outcome_unknown` until checked paired recovery establishes the outcome. A submission that ends without a confirmed outcome exits 1 with `submission.tx_timeout` and keeps that record: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. The transaction may still apply, and the message says to settle it by its transaction hash and not to resubmit. Resolve it with `stellar-agent tx status <HASH>`, never by rebuilding and re-sending: on standard testnet, a second submission for the same source account and sequence is refused with `submission.tx_already_submitted` while the first stands, and so is a resend of the same signed bytes that the spending window already holds. On mainnet, a new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`, carrying only the blocking owner's full `error.details.tx_hash` (including an owner without a receipt) and `recovery.retry_time_unavailable: "MissingBound"`, with no losing `envelope_hash` or losing bound. For timeouts, hash mismatches, and exact-signed resends whose signed envelope matches `error.details.tx_hash`, `error.details` carries both the full transaction hash and the envelope hash the operator verbs take. See [`stellar-agent tx`](#stellar-agent-tx).
 - Fee cap: After the policy gate, every stage checks the per-operation fee
   against the effective signed/profile `classic_max_fee_per_op_stroops`. The full pipeline and
   `--build-only` check the fee they selected: auto-selected with `--fee
@@ -775,7 +775,7 @@ or, without a time bound, until an operator clears them.
 Checked mainnet recovery can resolve a managed attempt's exposure earlier. For untimed exposure, it cannot prove non-inclusion; the exposure stays counted until checked inclusion or an operator clear with `--acknowledge --acknowledge-unbounded`.
 Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
 Intents without an authenticated purpose or execution bound never close and count indefinitely.
-A pending receipt holds the wallet's duplicate check.
+On standard testnet a pending receipt holds the duplicate check. On mainnet every unresolved source and sequence remains excluded until authenticated checked evidence releases that exact envelope identity.
 
 ### `stellar-agent tx status [<HASH>] [flags]`
 
@@ -865,8 +865,7 @@ with its reservation open, even when the primary endpoint reports `SUCCESS`.
 For an authenticated classic attempt, `chain_status` uses the recovery result.
 An included decision supplies `SUCCESS` or `FAILED`; proven non-inclusion
 supplies `NOT_FOUND`. Without validated cached evidence it shows `UNKNOWN`.
-This path sends no additional transaction lookup. A record without a managed
-attempt keeps the primary lookup. Only a checked recovery decision settles
+This path sends no additional transaction lookup. A wallet-owned record without a managed attempt also reports `UNKNOWN` until checked recovery; only an unrecorded hash keeps the primary lookup. Only a checked recovery decision settles
 the chain outcome. The decision runs once this host's clock is at least six
 seconds past the envelope's maxTime. It needs the oracle the enablement binds
 and identical answers from the primary endpoint and the oracle. It also takes
@@ -884,7 +883,7 @@ an enablement nonce, the verb refuses with that load's code, for example
 endpoint is asked. A mainnet profile without an enablement record, because
 its verified policy has no `[mainnet]` table or its installation holds no
 enablement nonce, runs none of these steps: the reservation stays as stored,
-and the answer comes from the stored state and the primary's lookup. Without
+and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. Without
 an enablement record the verb runs no recovery stage, so `--retry-recovery`
 has no effect. A testnet profile accepts `--retry-recovery`, and it has no
 effect there either: the verb runs its recovery stage only on mainnet.
@@ -892,7 +891,8 @@ effect there either: the verb runs its recovery stage only on mainnet.
 A managed attempt also returns `recovery`: each attempt's typed `result`
 (`Included`, `NeverApplicable` or `NeedsEvidence`), `reason`, `class`,
 `earliest_retry_ms`, `next_action` and spent `reservations`, plus any
-`refusal` code. Ordinary status replays a stop without requests until its
+`refusal` code. A detached wallet-owned mainnet subject without a retained
+operation reports its typed status under `recovery.subject`. Ordinary status replays a stop without requests until its
 retry time. `--retry-recovery` starts one new bounded run for a stopped
 attempt, also early or after `RetriesExhausted`, whose `next_action` is
 `RetryRecovery`. The run takes reservation one, so at most 15 automatic runs
@@ -1147,7 +1147,11 @@ Clearing establishes no chain outcome and does not revoke signed bytes.
 
 On mainnet, a linked `sent_outcome_unknown` operation becomes `cancelled` after
 the receipt mark. The same operation commit records the last exposed attempt's
-native release of class `unknown`.
+native release of class `unknown`. Cancellation ends that business operation
+permanently and grants no retry under its business id. Clearing proves no
+sequence release; checked recovery of the unknown exposure through `tx status`
+or `stellar_transaction_status` remains available without changing the
+`cancelled` state or business history.
 A timed exposure uses `CloseTime(max_time * 1000)`; an untimed exposure uses `Always`.
 A timed native release needs an observation at or past that close-time bound
 before its reserved stroops stop counting.
@@ -1215,7 +1219,7 @@ After checked inclusion, confirmed debit or fee records age out of their recorde
 Classified bound signed-intent window legs retain their ledger-witness horizon after clear.
 Intents without an authenticated purpose or execution bound count indefinitely.
 
-While its receipt remains pending, the same intent at the same sequence is refused with
+While an earlier mainnet owner remains unresolved, or while a testnet receipt remains pending, another transaction at the same source and sequence is refused with
 `submission.tx_already_submitted`. That refusal is what stops a double payment:
 at most one transaction per source account and sequence can ever apply, and the
 wallet cannot tell whether the first one did. Rebuilding with a different fee
@@ -1229,3 +1233,11 @@ recovery path sends a transaction again.
 - [CLI reference index](index.md)
 - [Concepts](../concepts.md)
 - [Protocols](../protocols.md)
+
+### Mainnet receipt finality and sequence ownership
+
+For `pay`, `claim`, `trustline` and sponsored `accounts create`, including their direct MCP commits and toolset payment commits, a primary SUCCESS is an observation. CLI exit 0 and MCP `ok:true`, transaction hash and ledger retain their transport meaning. The receipt stays Pending without a final ledger and the operation remains outcome unknown until checked paired evidence establishes the outcome. Preparation alone neither signs nor submits.
+
+A new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`. `error.details.tx_hash` names the blocking transaction, including an owner whose receipt was never written. The refusal supplies no losing envelope hash, retry hint or execution bound. Inspect that blocking hash with `stellar-agent tx status <HASH>` or `stellar_transaction_status`. Another source or sequence remains eligible under existing authorization and budget checks.
+
+Status reports `UNKNOWN` for every wallet-owned mainnet subject without a checked decision, even without enablement or retained attempts. Recovery still requires verified enablement, its existing due time and matching paired evidence. Missing authenticated history retains the hold and requires recovery of that evidence. Operator clear permanently cancels its business operation; checked recovery of its unknown exposure remains available without permitting retry under that business ID. Neither clear nor accounting expiry proves sequence release. A sequence-only release creates no outcome or refund. Standard-testnet behavior and feature-off mainnet refusal are unchanged.

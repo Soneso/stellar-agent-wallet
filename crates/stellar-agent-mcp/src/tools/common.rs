@@ -9333,6 +9333,7 @@ pub(crate) mod tests {
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",
@@ -9412,6 +9413,7 @@ pub(crate) mod tests {
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",
@@ -9624,6 +9626,7 @@ pub(crate) mod tests {
             let hash = format!("hash{index}");
             receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &hash,
                     &"ab".repeat(32),
                     "source",
@@ -10047,6 +10050,7 @@ pub(crate) mod tests {
                     assert!(matches!(
                         receipts
                             .begin_submission_with_approval(
+                                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                                 "hash",
                                 &"ab".repeat(32),
                                 "source",
@@ -10812,7 +10816,15 @@ pub(crate) mod tests {
                 stellar_agent_core::profile::receipt::ReceiptStore::open("operator").unwrap();
             let hash = "ab".repeat(32);
             receipts
-                .begin_submission(&"cd".repeat(32), &hash, f.envelope.source(), 2, 0, 1)
+                .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    &"cd".repeat(32),
+                    &hash,
+                    f.envelope.source(),
+                    2,
+                    0,
+                    1,
+                )
                 .unwrap();
             let guard = f
                 .server
@@ -12623,6 +12635,10 @@ pub(crate) mod tests {
             pub transaction_failed: AtomicBool,
             /// The transaction remains unknown after exposure.
             pub transaction_unknown: AtomicBool,
+            /// `getTransaction` omits the `ledger` field on `SUCCESS`.
+            pub transaction_absent_ledger: AtomicBool,
+            /// Custom `getTransaction` JSON response override when set.
+            pub transaction_override: std::sync::Mutex<Option<serde_json::Value>>,
             /// `sendTransaction` answers a hash other than the envelope's.
             pub send_hash_mismatch: AtomicBool,
             /// How long the `sendTransaction` answer is held back, in
@@ -13194,36 +13210,51 @@ pub(crate) mod tests {
                             self.control.send_delay_ms.load(Ordering::SeqCst),
                         ))
                     }
-                    "getTransaction" if self.control.transaction_failed.load(Ordering::SeqCst) => {
-                        use stellar_xdr::*;
-                        let result = TransactionResult {
-                            fee_charged: 100,
-                            result: TransactionResultResult::TxBadSeq,
-                            ext: TransactionResultExt::V0,
+                    "getTransaction" => {
+                        if let Some(custom) =
+                            self.control.transaction_override.lock().unwrap().clone()
+                        {
+                            answer(custom)
+                        } else if self.control.transaction_failed.load(Ordering::SeqCst) {
+                            use stellar_xdr::*;
+                            let result = TransactionResult {
+                                fee_charged: 100,
+                                result: TransactionResultResult::TxBadSeq,
+                                ext: TransactionResultExt::V0,
+                            }
+                            .to_xdr_base64(Limits::none())
+                            .unwrap();
+                            answer(serde_json::json!({
+                                "status":"FAILED", "latestLedger":latest_ledger, "oldestLedger":1,
+                                "txHash":body["params"]["hash"], "resultXdr":result
+                            }))
+                        } else if self.control.transaction_unknown.load(Ordering::SeqCst) {
+                            let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":latest_ledger, "oldestLedger":1});
+                            if self.control.ledger_history.load(Ordering::SeqCst) {
+                                absent["oldestLedgerCloseTime"] = serde_json::json!("1");
+                                absent["latestLedgerCloseTime"] = serde_json::json!(
+                                    (self.host_secs()
+                                        + self.control.health_lead_secs.load(Ordering::SeqCst))
+                                    .to_string()
+                                );
+                            }
+                            answer(absent)
+                        } else if self
+                            .control
+                            .transaction_absent_ledger
+                            .load(Ordering::SeqCst)
+                        {
+                            answer(serde_json::json!({
+                                "status":"SUCCESS", "txHash":body["params"]["hash"],
+                                "createdAt": self.host_secs().to_string()
+                            }))
+                        } else {
+                            answer(serde_json::json!({
+                                "status":"SUCCESS", "ledger":latest_ledger + 1, "txHash":body["params"]["hash"],
+                                "createdAt": self.host_secs().to_string()
+                            }))
                         }
-                        .to_xdr_base64(Limits::none())
-                        .unwrap();
-                        answer(serde_json::json!({
-                            "status":"FAILED", "latestLedger":latest_ledger, "oldestLedger":1,
-                            "txHash":body["params"]["hash"], "resultXdr":result
-                        }))
                     }
-                    "getTransaction" if self.control.transaction_unknown.load(Ordering::SeqCst) => {
-                        let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":latest_ledger, "oldestLedger":1});
-                        if self.control.ledger_history.load(Ordering::SeqCst) {
-                            absent["oldestLedgerCloseTime"] = serde_json::json!("1");
-                            absent["latestLedgerCloseTime"] = serde_json::json!(
-                                (self.host_secs()
-                                    + self.control.health_lead_secs.load(Ordering::SeqCst))
-                                .to_string()
-                            );
-                        }
-                        answer(absent)
-                    }
-                    "getTransaction" => answer(serde_json::json!({
-                        "status":"SUCCESS", "ledger":latest_ledger + 1, "txHash":body["params"]["hash"],
-                        "createdAt": self.host_secs().to_string()
-                    })),
                     "simulateTransaction" => {
                         let simulated = self.simulate(&body);
                         let mut response = if simulated.get("__rpc_busy").is_some() {
@@ -13750,6 +13781,24 @@ pub(crate) mod tests {
                 queued: bool,
                 dropped: bool,
             ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
+                Self::deliver_canonical_consent(
+                    &self.f,
+                    &self.entry.approval_nonce,
+                    self.tool.commit_name(),
+                    queued,
+                    dropped,
+                )
+            }
+
+            /// Shared canonical consent-delivery fixture helper for both direct
+            /// canonical runs and toolset runs.
+            pub(crate) fn deliver_canonical_consent(
+                f: &Fixture,
+                nonce: &str,
+                tool: &str,
+                queued: bool,
+                dropped: bool,
+            ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
                 use base64::Engine as _;
                 use stellar_agent_core::audit_log::{
                     AuditEntry, AuditOutbox, BindingCheck, EvidenceReservation,
@@ -13759,11 +13808,11 @@ pub(crate) mod tests {
                     record_consent_with_row_for_test,
                 };
                 use stellar_agent_network::policy_state::{ApprovalStatus, ConsentRow};
-                let server = &self.f.server;
+                let server = &f.server;
                 let profile = server.security_profile();
                 let name = server.profile_name_for_approval();
                 let record = ApprovalStatus::new(&server.window_store, profile)
-                    .find_by_nonce(&self.entry.approval_nonce)
+                    .find_by_nonce(nonce)
                     .unwrap()
                     .expect("the preparation opens the durable record")
                     .record;
@@ -13785,13 +13834,13 @@ pub(crate) mod tests {
                         .join(format!("{name}.toml")),
                 )
                 .unwrap();
-                let entry = inbox.get(&self.entry.approval_nonce).unwrap().clone();
+                let entry = inbox.get(nonce).unwrap().clone();
                 let witness = stellar_agent_network::operation_entry::consent_completion(
                     &inbox,
                     &server.window_store,
                     profile,
                     &name,
-                    &self.entry.approval_nonce,
+                    nonce,
                     &policy,
                     ConsentRow::Written,
                     &admission,
@@ -13853,9 +13902,9 @@ pub(crate) mod tests {
                         .with_evidence_reservation(token)
                         .append_queued(&AuditEntry::new_approval_attested(
                             record.kind.kind_name(),
-                            self.tool.commit_name(),
+                            tool,
                             None,
-                            &self.entry.approval_nonce,
+                            nonce,
                             "mcp",
                             "delivery-fixture",
                         ))
@@ -13867,9 +13916,9 @@ pub(crate) mod tests {
                         .unwrap()
                         .write_anchored(AuditEntry::new_approval_attested(
                             record.kind.kind_name(),
-                            self.tool.commit_name(),
+                            tool,
                             None,
-                            &self.entry.approval_nonce,
+                            nonce,
                             "mcp",
                             "strict-direct",
                         ))
@@ -13992,6 +14041,40 @@ pub(crate) mod tests {
             pub(crate) async fn production(tool: Tool, complete: bool) -> Self {
                 Self::build_scoped(tool, Some(complete), |raw| raw, |_| {}, |_| {}, false, None)
                     .await
+            }
+
+            /// An enforced `Allow` run with no consent-evidence disable guard.
+            pub(crate) async fn enforced_allowed(tool: Tool) -> Self {
+                Self::build_scoped(tool, None, |raw| raw, |_| {}, |_| {}, false, None).await
+            }
+
+            /// [`Self::enforced_allowed`] with `policy` editing the signed rules.
+            pub(crate) async fn enforced_allowed_with(
+                tool: Tool,
+                policy: impl FnOnce(String) -> String,
+            ) -> Self {
+                Self::build_scoped(tool, None, policy, |_| {}, |_| {}, false, None).await
+            }
+
+            /// An enforced canonical approval run with retained consent and
+            /// direct-anchored delivery evidence (no consent-evidence opt-out).
+            pub(crate) async fn enforced_approved(tool: Tool) -> Self {
+                let run =
+                    Self::build_scoped(tool, Some(false), |raw| raw, |_| {}, |_| {}, false, None)
+                        .await;
+                run.canonical_delivery_fixture(false, false);
+                run
+            }
+
+            /// An enforced envelope-route approval run with retained consent
+            /// and direct-anchored delivery evidence (no consent-evidence opt-out).
+            pub(crate) async fn enforced_approved_envelope(tool: Tool) -> Self {
+                let run =
+                    Self::build_scoped(tool, Some(false), |raw| raw, |_| {}, |_| {}, false, None)
+                        .await
+                        .envelope_route_unconsented();
+                run.delivery_fixture(false, false);
+                run
             }
 
             async fn build_scoped(
@@ -22882,6 +22965,81 @@ mod restricted_nonce_tests {
             "network.mainnet_write_forbidden",
         )
         .await;
+    }
+
+    /// Feature-off mainnet receipt and sequence safety matrix (both builds):
+    /// in a feature-off build, all eight direct classic MCP tools (both
+    /// envelope and canonical commit argument forms), both x402 tools, and
+    /// `stellar_toolset_invoke` for `stellar_pay` and `stellar_pay_commit`
+    /// refuse a mainnet profile with `network.mainnet_write_forbidden` before
+    /// any RPC, signing, receipt, window, or audit effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            return;
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "mcp-feat-off-receipt-safety",
+            "https://mainnet.example.invalid",
+            "svc-mcp-feat-off-rs",
+            &source,
+            "nonce-svc",
+            "mcp-feat-off-receipt-safety",
+        )
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("feat-off-rs.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:mainnet",
+            "network.mainnet_write_forbidden",
+        )
+        .await;
+        for action in ["stellar_pay", "stellar_pay_commit"] {
+            let res = server
+                .call_stellar_toolset_invoke(crate::tools::toolsets::StellarToolsetInvokeArgs {
+                    toolset: "unattended-payments".to_owned(),
+                    action: action.to_owned(),
+                    chain_id: Some("stellar:mainnet".to_owned()),
+                    args: serde_json::json!({}),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = assert_business_envelope(&res);
+            assert_eq!(code, "network.mainnet_write_forbidden", "{action}: {text}");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "feature-off toolset refusal must make zero RPC requests"
+        );
+        assert!(
+            !server.security_profile().audit_log_path.exists(),
+            "feature-off refusal must write no audit log"
+        );
+        assert!(
+            !server.window_store.path().exists(),
+            "feature-off refusal must write no window store"
+        );
+        assert!(
+            stellar_agent_core::profile::receipt::ReceiptStore::open(
+                &server.profile_name_for_approval()
+            )
+            .unwrap()
+            .all()
+            .unwrap()
+            .is_empty(),
+            "feature-off refusal must write no receipt"
+        );
     }
 
     /// Rules 6 & 8 MCP matrix (both builds): all eight classic MCP tools (both

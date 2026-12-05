@@ -460,6 +460,7 @@ impl Fixture {
     }
     fn request(&self, tag: u8) -> MintRequest {
         MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             chain: self.context.chain(),
             consumer: MainnetConsumer::McpPay,
             binding: DomainBinding::Transaction {
@@ -469,6 +470,7 @@ impl Fixture {
                     .to_string()
                     .to_string(),
                 sequence: i64::from(tag),
+                max_time: None,
             },
             policy_sequence: self.policy.sequence(),
             policy_digest: self.policy.digest(),

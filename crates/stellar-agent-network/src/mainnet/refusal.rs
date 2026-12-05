@@ -413,6 +413,12 @@ impl std::fmt::Display for MainnetPrecondition {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MainnetAuthorizationError {
+    /// An unresolved transaction owns the requested source and sequence.
+    #[error("an unresolved transaction owns this source and sequence")]
+    DuplicateSequence {
+        /// The blocking owner's transaction hash.
+        tx_hash: [u8; 32],
+    },
     /// The policy denies evaluation or admission.
     #[error("mainnet policy denied")]
     PolicyDenied(Box<stellar_agent_core::policy::DenyReason>),
@@ -561,6 +567,9 @@ impl MainnetAuthorizationError {
             return Some(Self::Accounting(refusal));
         }
         match error {
+            WindowStoreError::DuplicateSequence { tx_hash } => {
+                Some(Self::DuplicateSequence { tx_hash: *tx_hash })
+            }
             WindowStoreError::AuthorizationRefused { precondition } => {
                 Some(Self::Refused(*precondition))
             }
@@ -594,6 +603,12 @@ impl From<MainnetAuthorizationError> for WalletError {
     /// caller logs it.
     fn from(error: MainnetAuthorizationError) -> Self {
         match error {
+            MainnetAuthorizationError::DuplicateSequence { tx_hash } => {
+                stellar_agent_core::error::SubmissionError::TxAlreadySubmitted {
+                    hash: stellar_agent_core::hex::encode(&tx_hash),
+                }
+                .into()
+            }
             MainnetAuthorizationError::PolicyDenied(reason) => WalletError::PolicyDenied { reason },
             MainnetAuthorizationError::FeatureDisabled => {
                 WalletError::Network(NetworkError::MainnetWriteForbidden)
@@ -671,6 +686,139 @@ pub(crate) fn require(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `WindowStoreError::DuplicateSequence` preserves the blocking transaction hash
+    /// across `from_store`, `store_error`, and `operation_refusal`, and suppresses
+    /// refused-envelope metadata in `submission_details`. Genuine store errors remain distinct.
+    #[test]
+    fn duplicate_sequence_preserves_only_the_blocking_identity() {
+        use crate::policy_state::WindowStoreError;
+        let blocking = [0xa1; 32];
+        let blocking_hex = stellar_agent_core::hex::encode(&blocking);
+        let store_err = WindowStoreError::DuplicateSequence { tx_hash: blocking };
+
+        let expected_from_store =
+            MainnetAuthorizationError::DuplicateSequence { tx_hash: blocking };
+        assert_eq!(
+            MainnetAuthorizationError::from_store(&store_err),
+            Some(expected_from_store.clone())
+        );
+        let from_store_error =
+            store_error(WindowStoreError::DuplicateSequence { tx_hash: blocking });
+        assert_eq!(from_store_error, expected_from_store);
+
+        let b_signed =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([7; 32])
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .time_bounds(0, 1_900_000_000)
+                .build();
+        for error in [
+            WalletError::from(expected_from_store),
+            WalletError::from(from_store_error),
+            crate::operation_entry::operation_refusal(WindowStoreError::DuplicateSequence {
+                tx_hash: blocking,
+            }),
+        ] {
+            assert_eq!(error.code(), "submission.tx_already_submitted");
+            let maybe_details = crate::submission_flow::submission_details(
+                &error,
+                b_signed.envelope_xdr(),
+                "stellar_transaction_status",
+            );
+            assert!(maybe_details.is_some(), "recovery details");
+            if let Some(details) = maybe_details {
+                assert_eq!(details["tx_hash"], blocking_hex);
+                assert!(
+                    details.get("envelope_hash").is_none(),
+                    "must not derive envelope_hash from B: {details}"
+                );
+                assert!(
+                    details["recovery"].get("earliest_retry_ms").is_none(),
+                    "must not derive retry bound from B: {details}"
+                );
+                assert_eq!(
+                    details["recovery"]["retry_time_unavailable"], "MissingBound",
+                    "{details}"
+                );
+                assert_eq!(details["reconcile_with"], "stellar_transaction_status");
+                let rendered = details.to_string();
+                assert!(!rendered.contains(b_signed.tx_hash_hex()));
+                assert!(!rendered.contains(&crate::envelope_hash_hex(b_signed.envelope_xdr())));
+            }
+        }
+
+        // Exact signed resend preserves the original envelope hash and retry bound,
+        // while an unsigned envelope of the same transaction still suppresses both.
+        let resend_err = WalletError::Submission(
+            stellar_agent_core::error::SubmissionError::TxAlreadySubmitted {
+                hash: b_signed.tx_hash_hex().to_owned(),
+            },
+        );
+        let maybe_resend = crate::submission_flow::submission_details(
+            &resend_err,
+            b_signed.envelope_xdr(),
+            "stellar_transaction_status",
+        );
+        assert!(maybe_resend.is_some(), "resend recovery details");
+        if let Some(resend_details) = maybe_resend {
+            assert_eq!(resend_details["tx_hash"], b_signed.tx_hash_hex());
+            assert_eq!(
+                resend_details["envelope_hash"],
+                crate::envelope_hash_hex(b_signed.envelope_xdr())
+            );
+            assert!(resend_details["recovery"]["earliest_retry_ms"].is_u64());
+        }
+
+        let decoded = <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+            b_signed.envelope_xdr(),
+            stellar_xdr::Limits::none(),
+        );
+        assert!(decoded.is_ok(), "decode signed envelope");
+        if let Ok(mut unsigned_env) = decoded {
+            if let stellar_xdr::TransactionEnvelope::Tx(env) = &mut unsigned_env {
+                env.signatures = stellar_xdr::VecM::default();
+            }
+            let encoded =
+                <stellar_xdr::TransactionEnvelope as stellar_xdr::WriteXdr>::to_xdr_base64(
+                    &unsigned_env,
+                    stellar_xdr::Limits::none(),
+                );
+            assert!(encoded.is_ok(), "encode unsigned envelope");
+            if let Ok(unsigned_xdr) = encoded {
+                let maybe_unsigned = crate::submission_flow::submission_details(
+                    &resend_err,
+                    &unsigned_xdr,
+                    "stellar_transaction_status",
+                );
+                assert!(maybe_unsigned.is_some(), "unsigned recovery details");
+                if let Some(unsigned_details) = maybe_unsigned {
+                    assert_eq!(unsigned_details["tx_hash"], b_signed.tx_hash_hex());
+                    assert!(unsigned_details.get("envelope_hash").is_none());
+                    assert!(
+                        unsigned_details["recovery"]
+                            .get("earliest_retry_ms")
+                            .is_none()
+                    );
+                }
+            }
+        }
+
+        let invalid = WindowStoreError::Invalid {
+            detail: "corrupt receipt file".to_owned(),
+        };
+        assert!(MainnetAuthorizationError::from_store(&invalid).is_none());
+        assert_eq!(
+            WalletError::from(store_error(WindowStoreError::Invalid {
+                detail: "corrupt receipt file".to_owned(),
+            }))
+            .code(),
+            "network.mainnet_authorization_refused"
+        );
+        assert_eq!(
+            crate::operation_entry::operation_refusal(invalid).code(),
+            "submission.record_unavailable"
+        );
+    }
 
     #[test]
     fn authorization_store_error_preserves_each_mapping_arm() {

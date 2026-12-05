@@ -350,7 +350,10 @@ impl WalletServer {
                        tools behind a first-invoke grant. Payment consent follows the \
                        composed policies; rule creation requires per-action approval. On \
                        mainnet only the exact stellar_pay and stellar_pay_commit actions run, \
-                       after setup; every other action refuses. A toolset adds these gates; \
+                       after setup; every other action refuses. Payment commits exclude an \
+                       unresolved source and sequence before signing. ok:true describes the \
+                       primary endpoint observation; checked stellar_transaction_status recovery \
+                       establishes mainnet receipt finality. A toolset adds these gates; \
                        it does not restrict the native tools this server also exposes.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]

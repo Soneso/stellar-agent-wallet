@@ -110,12 +110,14 @@ impl Fixture {
         }
         if matches!(case, "covered" | "unknown-amounts") {
             let mint = ledger::MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 chain: profile.chain_id,
                 binding: ledger::DomainBinding::Transaction {
                     unsigned_envelope_sha256: [1; 32],
                     tx_hash: [2; 32],
                     source: SOURCE.to_owned(),
                     sequence: 100,
+                    max_time: None,
                 },
                 consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
                 policy_sequence: 1,

@@ -13993,7 +13993,16 @@ is_proposer = true
             .unwrap();
             let hash = "ab".repeat(32);
             receipts
-                .begin_submission_with_approval("hash", &hash, "source", 1, 0, 100, Some(&nonce))
+                .begin_submission_with_approval(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
+                    "hash",
+                    &hash,
+                    "source",
+                    1,
+                    0,
+                    100,
+                    Some(&nonce),
+                )
                 .unwrap();
             receipts.mark_submitted("hash").unwrap();
             receipts.mark_approval_consumed("hash").unwrap();
@@ -15613,6 +15622,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         let foreign = crate::profile::receipt::ReceiptStore::open("default").unwrap();
         foreign
             .begin_submission_with_approval(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
                 "foreign",
                 &"ab".repeat(32),
                 "source",
@@ -15638,6 +15648,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
                 .unwrap();
         receipts
             .begin_submission_with_approval(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",
@@ -15697,6 +15708,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
                 .unwrap();
         receipts
             .begin_submission_with_approval(
+                crate::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",

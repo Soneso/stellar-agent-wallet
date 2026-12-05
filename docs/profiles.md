@@ -604,9 +604,10 @@ Endpoint validation and URL redaction apply.
 Mainnet outcome recovery for authenticated classic attempts uses checked
 evidence from the primary RPC and settlement oracle through the committed
 recovery driver. The legacy reservation reconciliation pass sends no chain
-request on mainnet and keeps unexpired reservations pending. For an unmanaged
-record, transaction status queries only the primary; its answer does not
-settle the reservation. Testnet reservation reconciliation reads the primary
+request on mainnet and keeps unexpired reservations pending. For a wallet-owned
+mainnet record without a checked decision, transaction status returns `UNKNOWN`
+without querying the primary; only an unrecorded hash queries the primary.
+Testnet reservation reconciliation reads the primary
 alone. Mainnet reconciliation and recovery run
 only after the enablement verifies the profile's primary and oracle hosts against the signed policy.
 A profile whose `rpc_url` or `oracle_provider_url` was removed
@@ -615,7 +616,7 @@ clear` and the value verbs refuse with `profile.mainnet_enablement_invalid`,
 or with `profile.mainnet_oracle_required` for a value verb whose oracle was
 removed, and the reservation stays until the URL is restored. A mainnet profile whose
 signed policy has no `[mainnet]` table runs no reconciliation either; `tx
-status` answers from the stored state and the primary's lookup.
+status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
 A time-bounded reservation ends when examined after its accounting horizon.
 Without checked recovery, an unlinked untimed window entry

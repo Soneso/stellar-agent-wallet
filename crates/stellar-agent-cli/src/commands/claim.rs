@@ -5676,6 +5676,120 @@ pub(crate) mod tests {
             (code, String::from_utf8(out).unwrap())
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_primary_success_keeps_receipt_unresolved() {
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            let oracle = ledger(true, 100_000_000).with_script(|method, _, body| {
+                (method == "getTransaction").then(|| {
+                    serde_json::json!({
+                        "status": "NOT_FOUND",
+                        "txHash": body["params"]["hash"],
+                        "latestLedger": 2000,
+                        "oldestLedger": 1
+                    })
+                })
+            });
+            let fixture = Spec::new("claim-primary-observation")
+                .primary(ledger(true, 100_000_000))
+                .oracle(oracle)
+                .rules(vec![claim_rule("allow", "")])
+                .build()
+                .await;
+            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(result.code, 0, "{}", result.envelope);
+            let tx_hash = result.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let sent = fixture.sent_envelopes().await;
+            assert_eq!(sent.len(), 1);
+            let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+            assert_eq!(receipts[0].ledger, None);
+            assert!(receipts[0].submitted);
+            assert_eq!(receipts[0].tx_hash, tx_hash);
+            assert_eq!(receipts[0].sequence, crate::test_rpc::ACCOUNT_SEQUENCE + 1);
+            assert!(receipts[0].unsigned_envelope_sha256.is_some());
+            assert_eq!(
+                fixture.window_body()["operations"]["records"][0]["state"],
+                "sent_outcome_unknown"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_unresolved_pair_refuses_before_signing() {
+            let primary = ledger(true, 100_000_000);
+            let oracle = ledger(true, 100_000_000).with_script(|method, _, body| {
+                (method == "getTransaction").then(|| {
+                    serde_json::json!({
+                        "status": "NOT_FOUND",
+                        "txHash": body["params"]["hash"],
+                        "latestLedger": 2000,
+                        "oldestLedger": 1
+                    })
+                })
+            });
+            let fixture = Spec::new("claim-unresolved-pair")
+                .primary(primary.clone())
+                .oracle(oracle)
+                .rules(vec![claim_rule("allow", "")])
+                .build()
+                .await;
+            let base_ms = now() + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let first = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(first.code, 0, "{}", first.envelope);
+            let a_tx_hash = first.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            primary.advance_sequence(&agent(), -1);
+            clock.set(base_ms + 5_000);
+            let signers_before = signer_resolutions_on_this_thread();
+
+            let mut second = mainnet_args(&fixture);
+            second.fee = Some("101".to_owned());
+            let refused = run(&fixture, &second).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "submission.tx_already_submitted",
+                "{}",
+                refused.envelope
+            );
+            assert_eq!(
+                refused.envelope["error"]["details"]["tx_hash"], a_tx_hash,
+                "{}",
+                refused.envelope
+            );
+            assert!(
+                refused.envelope["error"]["details"]
+                    .get("envelope_hash")
+                    .is_none()
+            );
+            assert!(
+                refused.envelope["error"]["details"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+            assert!(
+                refused.envelope["error"]["details"]["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+            assert_eq!(
+                refused.envelope["error"]["details"]["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert_eq!(signer_resolutions_on_this_thread(), signers_before);
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+        }
+
         /// A real browser listener gates the signer, authorization, and submission.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]

@@ -387,6 +387,26 @@ pub fn unsigned_envelope_sha256(unsigned_envelope_b64: &str) -> [u8; 32] {
     Sha256::digest(unsigned_envelope_b64.as_bytes()).into()
 }
 
+/// Reconstructs the exact unsigned classic envelope identity from an included envelope.
+/// Signatures are removed using the same XDR representation the builders encode.
+pub(crate) fn recovered_unsigned_identity(
+    envelope: &TransactionEnvelope,
+) -> Option<([u8; 32], String, i64, u64)> {
+    use stellar_xdr::WriteXdr;
+    let TransactionEnvelope::Tx(tx) = envelope else {
+        return None;
+    };
+    let source = muxed_strkey(&tx.tx.source_account);
+    let sequence = tx.tx.seq_num.0;
+    let max_time = crate::idempotent_submit::extract_max_time(envelope);
+    let mut unsigned = tx.clone();
+    unsigned.signatures = Default::default();
+    let text = TransactionEnvelope::Tx(unsigned)
+        .to_xdr_base64(stellar_xdr::Limits::none())
+        .ok()?;
+    Some((unsigned_envelope_sha256(&text), source, sequence, max_time))
+}
+
 /// The slot a classic record binds: the [`operation_identity`] of the
 /// request facts and the digest and `max_time` of the envelope prepared
 /// for them.
@@ -3795,6 +3815,7 @@ pub(crate) mod tests {
                 tx_hash: [0x81; 32],
                 source: SOURCE.to_owned(),
                 sequence: 101,
+                max_time: None,
             },
             fx.policy(),
             vec![hold(30)],
@@ -5043,6 +5064,7 @@ pub(crate) mod tests {
                     tx_hash: [0x81; 32],
                     source: SOURCE.to_owned(),
                     sequence: 101,
+                    max_time: None,
                 },
                 fx.policy(),
                 vec![],

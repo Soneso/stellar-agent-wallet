@@ -2324,6 +2324,7 @@ pub(super) mod tests {
                     }
                 };
                 let request = MintRequest {
+                    pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                     chain: C::CHAIN,
                     binding: crate::policy_state::DomainBinding::Soroban {
                         intent_digest: [41; 32],
@@ -2496,6 +2497,7 @@ pub(super) mod tests {
                     tx_hash: [2; 32],
                     source: "source".into(),
                     sequence: 3,
+                    max_time: None,
                 },
                 DomainBinding::Soroban {
                     intent_digest: [41; 32],
@@ -3571,6 +3573,7 @@ pub(super) mod tests {
                             tx_hash: [0x22; 32],
                             source: SOURCE.to_owned(),
                             sequence: 42,
+                            max_time: None,
                         },
                         _restriction: None,
                     },
@@ -4012,6 +4015,7 @@ pub(super) mod tests {
                         tx_hash: [0x22; 32],
                         source: SOURCE.to_owned(),
                         sequence: 42,
+                        max_time: None,
                     },
                     _restriction: None,
                 },
@@ -4567,6 +4571,7 @@ pub(super) mod tests {
                     tx_hash,
                     source: source.clone(),
                     sequence: 42,
+                    max_time: None,
                 },
                 AuthorizationDomain::FeeBumpInner => DomainBinding::FeeBumpInner {
                     inner_tx_hash: tx_hash,
@@ -4638,6 +4643,7 @@ pub(super) mod tests {
                 .unwrap();
             }
             let request = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,

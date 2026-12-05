@@ -35,7 +35,9 @@ use crate::operational::OperationalReport;
 use crate::{MainnetOracle, StellarRpcClient};
 
 mod report;
-pub use report::{RecoveryAction, RecoveryInclusion, RecoveryRefusal, RecoveryResult};
+pub use report::{
+    RecoveryAction, RecoveryInclusion, RecoveryRefusal, RecoveryResult, RecoverySubjectResult,
+};
 
 const ATTEMPT_REQUESTS: usize = 24;
 const SHARED_REQUESTS: usize = 4;
@@ -755,6 +757,17 @@ async fn history(
     let ExposureIdentity::Classic { max_time, .. } = attempt.exposure else {
         return Ok(None);
     };
+    history_for_bound(client, shared, budget, max_time, primary, target).await
+}
+
+async fn history_for_bound(
+    client: &StellarRpcClient,
+    shared: &SharedObservation,
+    budget: &mut Budget,
+    max_time: u64,
+    primary: bool,
+    target: u32,
+) -> Result<Option<Scan>, ReadFailure> {
     budget.context(
         if primary {
             RecoveryEndpoint::Primary
@@ -922,19 +935,8 @@ fn evaluate(
             update.disagreements = update.disagreements.saturating_add(1);
             update.last_outcome = Some("disagreement".to_owned());
             update.diagnostic = Some("close_time_mismatch".to_owned());
-        } else if let (Some(primary_ledger), Some(witness_ledger), Some(left), Some(right)) = (
-            primary.upper,
-            oracle.upper,
-            primary.answer.close_time,
-            oracle.answer.close_time,
-        ) && primary_ledger == witness_ledger
-            && left == right
-        {
-            input.sequence_released = Some(SequenceReleaseInput {
-                primary_ledger,
-                witness_ledger,
-                min_close_time_ms: left.min(right).saturating_mul(1_000),
-            });
+        } else if let Some(release) = sequence_from_scans(primary, oracle) {
+            input.sequence_released = Some(release);
             update.disagreements = 0;
             update.last_outcome = Some("concurring".to_owned());
             update.diagnostic = None;
@@ -950,6 +952,23 @@ fn evaluate(
     .collect();
     input.recovery = Some(update);
     Ok(input)
+}
+
+/// A pair of independently decoded post-expiry ledgers releases only the sequence.
+fn sequence_from_scans(primary: &Scan, oracle: &Scan) -> Option<SequenceReleaseInput> {
+    let (Some(left), Some(right), Some(left_close), Some(right_close)) = (
+        primary.upper,
+        oracle.upper,
+        primary.answer.close_time,
+        oracle.answer.close_time,
+    ) else {
+        return None;
+    };
+    (left == right && left_close == right_close).then_some(SequenceReleaseInput {
+        primary_ledger: left,
+        witness_ledger: right,
+        min_close_time_ms: left_close.checked_mul(1000)?,
+    })
 }
 
 /// The transition a checked recovery decision commits.
@@ -987,7 +1006,33 @@ pub struct CheckedRecoveryDecision {
     recovery: RecoveryUpdate,
 }
 
+/// A checked decision bound to an authenticated claim or legacy exposure.
+pub(super) struct CheckedSubjectDecision {
+    pub(super) subject: [u8; 32],
+    pub(super) generation: u64,
+    pub(super) transition: Option<DecidedTransition>,
+    pub(super) sequence: Option<SequenceReleaseInput>,
+    pub(super) digest: [u8; 32],
+    pub(super) ledgers: (u32, u32),
+}
+
 impl CheckedRecoveryDecision {
+    pub(super) fn from_claim(
+        subject: &CheckedSubjectDecision,
+        link: super::operations::OperationLink,
+        signed: [u8; 32],
+    ) -> Option<Self> {
+        Some(Self {
+            operation_id: link.operation_id,
+            attempt_index: link.attempt_index,
+            envelope_sha256: signed,
+            generation: subject.generation,
+            evidence_digest: subject.digest,
+            ledgers: subject.ledgers,
+            transition: subject.transition.clone()?,
+            recovery: RecoveryUpdate::default(),
+        })
+    }
     /// A decision about `attempt`'s classic exposure, from evidence whose
     /// ordered answers hash to `evidence_digest` and whose deciding primary
     /// and oracle ledgers are `ledgers`.
@@ -1091,15 +1136,25 @@ enum OutcomeClass {
 /// status, and the charged fee must lie between zero and the envelope's cap.
 #[must_use]
 fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> OutcomeClass {
-    use OutcomeClass as C;
     let ExposureIdentity::Classic {
         envelope_sha256,
         tx_hash,
         ..
     } = &attempt.exposure
     else {
-        return C::Pending(MISSING_FIELD);
+        return OutcomeClass::Pending(MISSING_FIELD);
     };
+    classify_outcome_identity(*tx_hash, Some(*envelope_sha256), None, answers)
+}
+
+/// The shared inclusion classifier also accepts an authenticated unsigned claim.
+fn classify_outcome_identity(
+    tx_hash: [u8; 32],
+    signed: Option<[u8; 32]>,
+    claimed: Option<&super::ledger::DomainBinding>,
+    answers: &[OutcomeAnswer; 2],
+) -> OutcomeClass {
+    use OutcomeClass as C;
     if answers.iter().any(|answer| answer.time_defect.is_some()) {
         return C::Disagreement(INVALID_TIME);
     }
@@ -1144,7 +1199,7 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
     if primary.created_at != oracle.created_at {
         return C::Disagreement(CLOSE_TIME_MISMATCH);
     }
-    let local = stellar_agent_core::hex::encode(tx_hash);
+    let local = stellar_agent_core::hex::encode(&tx_hash);
     if answers
         .iter()
         .any(|answer| answer.tx_hash.as_deref() != Some(local.as_str()))
@@ -1166,7 +1221,8 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
     ) else {
         return C::Pending(MISSING_FIELD);
     };
-    if <[u8; 32]>::from(Sha256::digest(envelope)) != *envelope_sha256 {
+    let envelope_sha256: [u8; 32] = Sha256::digest(envelope).into();
+    if signed.is_some_and(|signed| envelope_sha256 != signed) {
         return C::Disagreement(ENVELOPE_MISMATCH);
     }
     let limits = |text: &str| stellar_agent_xdr_limits::untrusted_decode_limits(text.len());
@@ -1182,6 +1238,37 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
     ) else {
         return C::Disagreement(XDR_MALFORMED);
     };
+    if let Some(super::ledger::DomainBinding::Transaction {
+        unsigned_envelope_sha256,
+        source,
+        sequence,
+        max_time,
+        tx_hash: bound_hash,
+    }) = claimed
+    {
+        let Some((digest, included_source, included_sequence, included_bound)) =
+            crate::operation_entry::recovered_unsigned_identity(&decoded)
+        else {
+            return C::Disagreement(ENVELOPE_MISMATCH);
+        };
+        if digest != *unsigned_envelope_sha256
+            || included_source != *source
+            || included_sequence != *sequence
+            || max_time.is_none_or(|bound| bound != included_bound)
+            || bound_hash != &tx_hash
+            || crate::submit::compute_local_tx_hash_hex(
+                &decoded,
+                stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
+            )
+            .ok()
+            .as_deref()
+                != Some(local.as_str())
+        {
+            return C::Disagreement(ENVELOPE_MISMATCH);
+        }
+    } else if signed.is_none() {
+        return C::Pending(MISSING_FIELD);
+    }
     let success = matches!(
         decoded_result.result,
         stellar_xdr::TransactionResultResult::TxSuccess(_)
@@ -1204,7 +1291,7 @@ fn classify_outcome(attempt: &RecoveryAttempt, answers: &[OutcomeAnswer; 2]) -> 
         ledger,
         created_at,
         result_xdr: result.to_owned(),
-        envelope_xdr_sha256: *envelope_sha256,
+        envelope_xdr_sha256: envelope_sha256,
     };
     C::Decided(if success {
         DecidedTransition::Succeeded(outcome)
@@ -1407,6 +1494,9 @@ pub struct RecoveryReport {
     pub attempts: Vec<RecoveryAttemptResult>,
     /// The typed refusal, including whether state was unreadable.
     pub refusal: Option<RecoveryRefusal>,
+    /// Verified chain result or missing-evidence advice for a wallet-owned
+    /// mainnet subject without a retained operation attempt.
+    pub subject: Option<RecoverySubjectResult>,
 }
 
 /// An attempt's verified state or an ephemeral refusal before reservation.
@@ -1433,8 +1523,9 @@ pub struct RecoveryAttemptResult {
     pub view: RecoveryRunView,
     /// The contextual stop; prefix stops are advice and are not persisted.
     pub stop: Option<RecoveryStop>,
-    // Whether the driver can select the attempt: its record and attempt both
-    // have an unknown outcome. Otherwise no status call makes progress.
+    // Whether the driver can select the attempt: an undecided classic exposure
+    // in `Sending`, `SentOutcomeUnknown`, or `Cancelled`. Otherwise no status
+    // call makes progress.
     selectable: bool,
 }
 
@@ -2657,7 +2748,27 @@ async fn recover_reported(
 ) -> Result<RecoveryReport, RecoveryError> {
     let status = OperationStatus::new(store, profile);
     let now_ms = super::store::now_ms()?;
+    if profile.chain_id.is_mainnet() && status.has_exposed_sending(tx_hash)? {
+        let mut guard = writer.lock().map_err(|_| WindowStoreError::Invalid {
+            detail: "audit writer mutex is poisoned".to_owned(),
+        })?;
+        let mut recorder = OperationRecorder::new(
+            store,
+            profile,
+            &mut *guard,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        let promoted = recorder.promote_exposed_sending(tx_hash)?;
+        committed.append(recorder.take_committed());
+        let _ = promoted;
+    }
     let attempts = status.runnable_snapshot(tx_hash, now_ms)?;
+    if attempts.is_empty() && tx_hash.is_some() && profile.chain_id.is_mainnet() {
+        let (_, subjects) = status.detached_snapshot(tx_hash)?;
+        if !subjects.is_empty() {
+            return recover_detached(store, profile, &pair, writer, tx_hash, retry).await;
+        }
+    }
     // An untimed release needs the operator's clear, so it starts no pass.
     let candidates: Vec<_> = if profile.chain_id.is_mainnet() {
         status
@@ -2808,6 +2919,306 @@ async fn recover_reported(
     Ok(report)
 }
 
+/// Uses the common classifiers and run bounds for authenticated claims and orphan exposures.
+#[allow(
+    clippy::too_many_lines,
+    reason = "shared bounded pass over detached recovery subjects"
+)]
+async fn recover_detached(
+    store: &PersistedWindowStore,
+    profile: &Profile,
+    pair: &EndpointPair<'_>,
+    writer: &Arc<Mutex<AuditWriter>>,
+    tx_hash: Option<&[u8; 32]>,
+    retry: bool,
+) -> Result<RecoveryReport, RecoveryError> {
+    use super::recovery_run::RecoveryRunSnapshot;
+    let status = OperationStatus::new(store, profile);
+    let mut budget = Budget::new();
+    let configuration = recovery_configuration_digest(profile);
+    let (generation, subjects) = status.detached_snapshot(tx_hash)?;
+    let now = super::store::now_ms()?;
+    let refused_retry = retry
+        && subjects.iter().any(|subject| {
+            subject.decision.is_none()
+                && subject.recovery_binding().is_some_and(|binding| {
+                    let snapshot = RecoveryRunSnapshot::for_subject(
+                        subject.run.as_ref(),
+                        &binding,
+                        subject.max_time.unwrap_or(0),
+                        &subject.source,
+                        false,
+                    );
+                    explicit_retry_refused(snapshot.as_ref(), now)
+                })
+        });
+    let selected = (!refused_retry)
+        .then(|| {
+            subjects
+                .into_iter()
+                .filter(|subject| subject.decision.is_none())
+                .find_map(|subject| {
+                    let binding = subject.recovery_binding()?;
+                    let max_time = subject.max_time.unwrap_or(0);
+                    let snapshot = RecoveryRunSnapshot::for_subject(
+                        subject.run.as_ref(),
+                        &binding,
+                        max_time,
+                        &subject.source,
+                        false,
+                    );
+                    let view = normalize_recovery_run(
+                        snapshot.as_ref(),
+                        max_time,
+                        subject.send_by_ms,
+                        false,
+                        now,
+                    );
+                    let explicit = retry && explicit_retry_eligible(&view, snapshot.as_ref(), now);
+                    (!explicit_retry_refused(snapshot.as_ref(), now)
+                        && (explicit
+                            || recovery_runnable(&view, snapshot.as_ref(), now, &configuration)))
+                    .then_some((subject, binding, snapshot, view, explicit))
+                })
+        })
+        .flatten();
+    let Some((subject, binding, snapshot, view, explicit)) = selected else {
+        let mut report = RecoveryReport::read(&status, tx_hash, now)?;
+        if refused_retry {
+            report.refusal = Some(RecoveryRefusal {
+                code: SubmissionError::RecoveryRetryRefused.code(),
+                state_unavailable: false,
+            });
+        }
+        return Ok(report);
+    };
+    let read_prefix_report = |budget: &Budget,
+                              reason: Option<RecoveryReason>|
+     -> Result<RecoveryReport, RecoveryError> {
+        let mut report = RecoveryReport::read(&status, tx_hash, now)?;
+        report.requests = budget.used;
+        report.missing = budget.failure;
+        if budget.failure.is_some() {
+            report.refusal = Some(RecoveryRefusal {
+                code: "recovery.needs_evidence",
+                state_unavailable: false,
+            });
+        }
+        if let Some(reason) = reason {
+            let entry = report.subject.get_or_insert_with(|| {
+                RecoverySubjectResult::missing_evidence(
+                    &stellar_agent_core::hex::encode(&subject.tx_hash),
+                    reason,
+                )
+            });
+            entry.result = RecoveryResult::NeedsEvidence {
+                reason,
+                missing: budget.failure,
+                next_action: if reason == RecoveryReason::ConfigurationRequired {
+                    RecoveryAction::EvidenceRequired
+                } else {
+                    RecoveryAction::TargetedStatus
+                },
+            };
+        }
+        Ok(report)
+    };
+    match pair.verify(&mut budget).await {
+        Ok(()) => {}
+        Err(IdentityFailure::Refused(error)) => {
+            let mut report =
+                read_prefix_report(&budget, Some(RecoveryReason::ConfigurationRequired))?;
+            report.refusal = Some(RecoveryRefusal {
+                code: error.code(),
+                state_unavailable: false,
+            });
+            return Err(RecoveryError::EndpointIdentity(error).with_report(report));
+        }
+        Err(IdentityFailure::Read) => {
+            return read_prefix_report(&budget, budget.failure.map(|f| f.reason));
+        }
+    }
+    let Some(oracle_client) = pair.oracle else {
+        return read_prefix_report(&budget, Some(RecoveryReason::ConfigurationRequired));
+    };
+    budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetHealth, None);
+    let primary = shared_observation(pair.primary, &mut budget, now).await;
+    budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetHealth, None);
+    let oracle = shared_observation(oracle_client, &mut budget, now).await;
+    let (Ok(primary), Ok(oracle)) = (primary, oracle) else {
+        return read_prefix_report(&budget, budget.failure.map(|f| f.reason));
+    };
+    let started = super::store::now_ms()?;
+    let mut run = WireRecoveryRun {
+        version: 1,
+        exposure: binding,
+        phase: RecoveryRunPhase::Running,
+        run_started_ms: started,
+        run_deadline_ms: recovery_deadline(started)?,
+        automatic_runs: if explicit {
+            1
+        } else {
+            snapshot
+                .as_ref()
+                .and_then(|saved| saved.record())
+                .map_or(1, |saved| saved.automatic_runs.saturating_add(1))
+        },
+        consecutive_stops: if explicit { 0 } else { view.effective_stops },
+        stop: None,
+        scan: None,
+    };
+    let write = |generation,
+                 expected: &super::operations::DetachedRecovery,
+                 run: &WireRecoveryRun,
+                 proof: Option<&CheckedSubjectDecision>| {
+        let mut writer = writer.lock().map_err(|_| WindowStoreError::Invalid {
+            detail: "audit writer mutex is poisoned".to_owned(),
+        })?;
+        OperationRecorder::new(
+            store,
+            profile,
+            &mut *writer,
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .write_detached_recovery(generation, expected, run, proof)
+    };
+    write(generation, &subject, &run, None)?;
+    let (generation, fresh) = status.detached_snapshot(tx_hash)?;
+    let owned = fresh
+        .into_iter()
+        .find(|saved| saved.key == subject.key && saved.run.as_ref() == Some(&run))
+        .ok_or_else(|| WindowStoreError::Invalid {
+            detail: "recovery subject lease changed".to_owned(),
+        })?;
+    let max_time = owned.max_time.unwrap_or(0);
+    let timed = recovery_expiry(max_time).is_some();
+    budget.attempt_limit = if timed { 6 } else { 2 };
+    budget.deadline = budget.deadline.min(
+        Instant::now()
+            + Duration::from_millis(run.run_deadline_ms.saturating_sub(super::store::now_ms()?)),
+    );
+    let mut answers = [OutcomeAnswer::default(), OutcomeAnswer::default()];
+    for (index, client) in [pair.primary, oracle_client].into_iter().enumerate() {
+        budget.context(
+            if index == 0 {
+                RecoveryEndpoint::Primary
+            } else {
+                RecoveryEndpoint::Oracle
+            },
+            RecoveryMethod::GetTransaction,
+            None,
+        );
+        if let Ok(answer) = budget
+            .read(
+                false,
+                client.recovery_transaction(&stellar_xdr::Hash(owned.tx_hash)),
+            )
+            .await
+        {
+            answers[index] = OutcomeAnswer::from_observed(&answer);
+        }
+    }
+    let class = classify_outcome_identity(
+        owned.tx_hash,
+        owned.signed,
+        if owned.signed.is_none() {
+            owned.binding.as_ref()
+        } else {
+            None
+        },
+        &answers,
+    );
+    let mut proof = CheckedSubjectDecision {
+        subject: owned.key,
+        generation,
+        transition: None,
+        sequence: None,
+        digest: outcome_digest(&answers)?,
+        ledgers: (
+            answers[0].latest_ledger.unwrap_or(0),
+            answers[1].latest_ledger.unwrap_or(0),
+        ),
+    };
+    let mut scan_disagreement = false;
+    if let OutcomeClass::Decided(transition) = &class {
+        proof.transition = Some(transition.clone());
+    } else if class == OutcomeClass::Absent
+        && timed
+        && owned.sequence_release.is_none()
+        && budget.failure.is_none()
+        && !primary.stale()
+        && !oracle.stale()
+    {
+        let target = primary
+            .report
+            .latest_ledger
+            .min(oracle.report.latest_ledger);
+        if answers
+            .iter()
+            .all(|answer| answer.latest_ledger.is_some_and(|latest| latest >= target))
+        {
+            let left =
+                history_for_bound(pair.primary, &primary, &mut budget, max_time, true, target)
+                    .await;
+            let right =
+                history_for_bound(oracle_client, &oracle, &mut budget, max_time, false, target)
+                    .await;
+            if let (Ok(Some(left)), Ok(Some(right))) = (left, right) {
+                if let Some(seq) = sequence_from_scans(&left, &right) {
+                    proof.sequence = Some(seq);
+                    proof.digest = answer_digest(&[left.answer, right.answer])?;
+                    proof.ledgers = (seq.primary_ledger, seq.witness_ledger);
+                } else if left.upper.is_some() && right.upper.is_some() {
+                    scan_disagreement = true;
+                }
+            }
+        }
+    }
+    let seq_released_now = proof.sequence.is_some() || owned.sequence_release.is_some();
+    if proof.transition.is_some() {
+        run.phase = RecoveryRunPhase::Resolved;
+        run.consecutive_stops = 0;
+    } else {
+        let (reason, stage) = if matches!(class, OutcomeClass::Disagreement(_)) || scan_disagreement
+        {
+            (RecoveryStopReason::Disagreement, RecoveryStage::Hash)
+        } else if budget.failure.is_some() {
+            (RecoveryStopReason::MissingField, RecoveryStage::Hash)
+        } else if class == OutcomeClass::Absent && !timed {
+            (RecoveryStopReason::Untimed, RecoveryStage::Hash)
+        } else if class == OutcomeClass::Absent && seq_released_now {
+            (RecoveryStopReason::CoverageRequired, RecoveryStage::Target)
+        } else if class == OutcomeClass::Absent && timed {
+            (RecoveryStopReason::AwaitingExpiry, RecoveryStage::Target)
+        } else {
+            (RecoveryStopReason::MissingField, RecoveryStage::Hash)
+        };
+        run.phase = RecoveryRunPhase::Stopped;
+        run.stop = Some(contextual_stop(
+            budget.failure,
+            reason,
+            stage,
+            None,
+            super::store::now_ms()?,
+            run.consecutive_stops,
+            max_time,
+        )?);
+        run.consecutive_stops = run.automatic_runs;
+    }
+    write(generation, &owned, &run, Some(&proof))?;
+    let mut report = RecoveryReport::read(&status, tx_hash, super::store::now_ms()?)?;
+    report.requests = budget.used;
+    report.evaluated = 1;
+    report.missing = budget.failure;
+    if report.missing.is_some() {
+        report.refusal = Some(RecoveryRefusal {
+            code: "recovery.needs_evidence",
+            state_unavailable: false,
+        });
+    }
+    Ok(report)
+}
+
 /// Runs `claim` under the window lock with the committed sequence releases
 /// and the approval carriers of `operation`, the operation the claim
 /// continues. The `_writer` borrow proves the caller holds the audit writer
@@ -2823,6 +3234,7 @@ pub(crate) fn with_sequence_releases<T>(
     store.ensure_parent_dir()?;
     let _window =
         WindowStoreLock::acquire_for_with_retry(store.path(), &profile.policy_window_state_key_id)?;
+    super::OperationStatus::new(store, profile).read_raw()?;
     Ok(claim(&super::ApprovalLineage::new(
         store, profile, operation,
     )))
@@ -3029,12 +3441,14 @@ pub fn canonical_retry_fixture(
         scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
     });
     let mint = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         chain: profile.chain_id,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: [0x6f; 32],
             tx_hash,
             source: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".to_owned(),
             sequence,
+            max_time: None,
         },
         consumer: crate::mainnet::MainnetConsumer::CliPay,
         policy_sequence: pinned.sequence(),
@@ -3150,6 +3564,7 @@ pub fn canonical_retry_fixture(
     let envelope_hash = stellar_agent_core::hex::encode(&signed);
     let claimed = receipts
         .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             &envelope_hash,
             &stellar_agent_core::hex::encode(&tx_hash),
             "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
@@ -3307,17 +3722,42 @@ mod tests {
                 attempt.pre_exposure_ledger = template.pre_exposure_ledger;
                 let auth_id = attempt.authorization_id;
                 if let Some(source) = &template.account {
+                    attempt.exposure.as_mut().unwrap().source = Some(source.clone());
+                    let ExposureIdentity::Classic {
+                        envelope_sha256,
+                        tx_hash: exp_tx_hash,
+                        sequence: exp_sequence,
+                        ..
+                    } = template.exposure
+                    else {
+                        panic!("classic")
+                    };
                     let auth = wire
                         .authorizations
                         .iter_mut()
                         .find(|a| a.id == auth_id)
                         .unwrap();
-                    let super::super::DomainBinding::Transaction { source: stored, .. } =
-                        &mut auth.binding
+                    let super::super::DomainBinding::Transaction {
+                        source: stored,
+                        sequence: stored_sequence,
+                        tx_hash: stored_tx_hash,
+                        ..
+                    } = &mut auth.binding
                     else {
                         panic!("classic")
                     };
                     *stored = source.clone();
+                    *stored_sequence = exp_sequence;
+                    *stored_tx_hash = exp_tx_hash;
+                    auth.content_digest = auth.binding.content_digest();
+                    if let Some(super::super::ledger::ConsumptionBinding::Transaction(consumed)) =
+                        &mut auth.consumption
+                    {
+                        consumed.source = source.clone();
+                        consumed.sequence = exp_sequence;
+                        consumed.tx_hash = exp_tx_hash;
+                        consumed.envelope_hash = envelope_sha256;
+                    }
                 } else {
                     wire.authorizations.retain(|a| a.id != auth_id);
                 }
@@ -3626,6 +4066,100 @@ mod tests {
             latest_ledger: Some(60),
             oldest_ledger: Some(5),
             time_defect: None,
+        }
+    }
+
+    #[test]
+    fn claimed_pair_inclusion_requires_unsigned_identity() {
+        use stellar_xdr::{ReadXdr, WriteXdr};
+        let unsigned = envelope_text(CAP);
+        let mut envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+            &unsigned,
+            stellar_xdr::Limits::none(),
+        )
+        .unwrap();
+        let (digest, source, sequence, max_time) =
+            crate::operation_entry::recovered_unsigned_identity(&envelope).unwrap();
+        let hash = crate::submit::compute_local_tx_hash_hex(
+            &envelope,
+            stellar_agent_core::profile::caip2::Caip2::Mainnet.network_passphrase(),
+        )
+        .unwrap();
+        let tx_hash = stellar_agent_core::hex::decode_hex32(&hash).unwrap();
+        if let stellar_xdr::TransactionEnvelope::Tx(tx) = &mut envelope {
+            tx.signatures = vec![stellar_xdr::DecoratedSignature {
+                hint: stellar_xdr::SignatureHint([1; 4]),
+                signature: stellar_xdr::Signature(vec![2; 64].try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap();
+        }
+        let signed = envelope.to_xdr_base64(stellar_xdr::Limits::none()).unwrap();
+        let binding = super::super::ledger::DomainBinding::Transaction {
+            unsigned_envelope_sha256: digest,
+            tx_hash,
+            source,
+            sequence,
+            max_time: Some(max_time),
+        };
+        for success in [true, false] {
+            let mut answer = included(
+                if success { "SUCCESS" } else { "FAILED" },
+                result_text(success, 70),
+            );
+            answer.tx_hash = Some(hash.clone());
+            answer.envelope_xdr = Some(signed.clone());
+            let answers = [answer.clone(), answer];
+            assert!(matches!(
+                classify_outcome_identity(tx_hash, None, Some(&binding), &answers),
+                OutcomeClass::Decided(_)
+            ));
+            assert!(matches!(
+                classify_outcome_identity(tx_hash, None, None, &answers),
+                OutcomeClass::Pending(_)
+            ));
+            for coordinate in 0..6 {
+                let mut wrong = binding.clone();
+                let super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256,
+                    tx_hash,
+                    source,
+                    sequence,
+                    max_time,
+                } = &mut wrong
+                else {
+                    unreachable!()
+                };
+                match coordinate {
+                    0 => *unsigned_envelope_sha256 = [9; 32],
+                    1 => *tx_hash = [9; 32],
+                    2 => *source = "another account".to_owned(),
+                    3 => *sequence += 1,
+                    4 => *max_time = Some(1),
+                    _ => *max_time = None,
+                }
+                assert!(
+                    matches!(
+                        classify_outcome_identity(
+                            stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
+                            None,
+                            Some(&wrong),
+                            &answers
+                        ),
+                        OutcomeClass::Disagreement(_)
+                    ),
+                    "coordinate {coordinate}"
+                );
+            }
+            assert!(!matches!(
+                classify_outcome_identity(
+                    tx_hash,
+                    None,
+                    Some(&binding),
+                    &[answers[0].clone(), absent(1, 60)]
+                ),
+                OutcomeClass::Decided(_)
+            ));
         }
     }
 
@@ -5666,11 +6200,25 @@ mod tests {
             7
         );
         let unsigned = fixtures::unsigned_envelope();
-        let grant = fx.mint(
+        let mint_refused = fx.try_mint(
             fixtures::tx_binding(unsigned.envelope_xdr(), unsigned.tx_hash_hex()),
             &[],
             None,
             "approval-2",
+        );
+        assert!(
+            matches!(
+                mint_refused,
+                Err(crate::policy_state::WindowStoreError::DuplicateSequence { .. })
+            ),
+            "{mint_refused:?}"
+        );
+        assert_eq!(read()["last_observation"], before);
+        let grant = fx.seed_legacy_v21_grant(
+            fixtures::tx_binding(unsigned.envelope_xdr(), unsigned.tx_hash_hex()),
+            &[],
+            None,
+            None,
         );
         assert!(
             fx.recorder(vec![], Some(Arc::clone(&fx.writer)))
@@ -5749,6 +6297,7 @@ mod tests {
         assert!(matches!(
             fx.receipts
                 .begin_submission_releasing(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &intent.envelope_hash,
                     &intent.tx_hash,
                     &intent.source,
@@ -5764,6 +6313,7 @@ mod tests {
         let nonce_store = ReceiptStore::open_at(fx.dir.path(), "nonce-guard").unwrap();
         nonce_store
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 &intent.envelope_hash,
                 &intent.tx_hash,
                 &intent.source,
@@ -5776,6 +6326,7 @@ mod tests {
         assert!(matches!(
             nonce_store
                 .begin_submission_releasing(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"04".repeat(32),
                     &intent.tx_hash,
                     &intent.source,
@@ -5847,6 +6398,7 @@ mod tests {
                             );
                             fx.receipts
                                 .begin_submission_releasing(
+                                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                                     &stellar_agent_core::hex::encode(&[byte; 32]),
                                     &intent.tx_hash,
                                     &intent.source,
@@ -7813,6 +8365,7 @@ mod tests {
                 missing,
                 attempts: Vec::new(),
                 refusal: None,
+                subject: None,
             };
             assert!(
                 matches!(report.require_evidence(), Err(RecoveryError::NeedsEvidence(failure)) if failure == expected)
@@ -8201,6 +8754,7 @@ mod tests {
                 missing: Some(failure),
                 attempts: Vec::new(),
                 refusal: None,
+                subject: None,
             };
             assert!(
                 matches!(report.require_evidence(), Err(RecoveryError::NeedsEvidence(seen)) if seen == failure)
@@ -8489,6 +9043,37 @@ mod tests {
                 builder.unsigned().build()
             }
         };
+        let unreleased_unsigned = envelope(1, false);
+        let unreleased = fixtures::intent(&envelope(1, true));
+        assert_eq!(
+            (unreleased.source.as_str(), unreleased.sequence),
+            (first.source.as_str(), first.sequence)
+        );
+        let refused = fx
+            .try_mint(
+                fixtures::tx_binding(
+                    unreleased_unsigned.envelope_xdr(),
+                    unreleased_unsigned.tx_hash_hex(),
+                ),
+                &[],
+                None,
+                "approval-unreleased",
+            )
+            .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                crate::policy_state::WindowStoreError::DuplicateSequence { tx_hash }
+                    if stellar_agent_core::hex::encode(&tx_hash) == first.tx_hash
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            fx.receipts
+                .get(&unreleased.envelope_hash)
+                .unwrap()
+                .is_none()
+        );
         let submit = |offset: u64, nonce: &'static str| {
             let unsigned = envelope(offset, false);
             let intent = fixtures::intent(&envelope(offset, true));
@@ -8510,18 +9095,6 @@ mod tests {
                 (intent, result)
             }
         };
-        let (unreleased, refused) = submit(1, "approval-unreleased").await;
-        let refused = refused.unwrap_err();
-        assert!(
-            format!("{refused:?}").contains(&first.tx_hash),
-            "{refused:?}"
-        );
-        assert!(
-            fx.receipts
-                .get(&unreleased.envelope_hash)
-                .unwrap()
-                .is_none()
-        );
         let primary = endpoint(9, later / 1_000).await;
         let oracle = endpoint(10, later / 1_000).await;
         serve_absence(&primary, 9).await;
@@ -8894,6 +9467,2597 @@ mod tests {
                 assert_eq!(observed.pre_exposure_ledger, Some(150), "{label}");
                 assert_eq!(rpc_request_count(&srv, "getLedgers").await, 1, "{label}");
             }
+        }
+    }
+
+    fn build_classic_pair(
+        source_seed: [u8; 32],
+        sequence: i64,
+        max_time: u64,
+        fee: u32,
+    ) -> (String, String, [u8; 32], [u8; 32], [u8; 32], String) {
+        use sha2::{Digest as _, Sha256};
+        use stellar_xdr::{
+            DecoratedSignature, Limits, Memo, MuxedAccount, Operation, OperationBody, PaymentOp,
+            Preconditions, SequenceNumber, Signature, SignatureHint, TimeBounds, TimePoint,
+            Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256,
+            WriteXdr as _,
+        };
+        let source_pk = Uint256(
+            ed25519_dalek::SigningKey::from_bytes(&source_seed)
+                .verifying_key()
+                .to_bytes(),
+        );
+        let source = stellar_strkey::ed25519::PublicKey(source_pk.0)
+            .to_string()
+            .to_string();
+        let dest_pk = Uint256([0x22; 32]);
+        let tx = Transaction {
+            source_account: MuxedAccount::Ed25519(source_pk.clone()),
+            fee,
+            seq_num: SequenceNumber(sequence),
+            cond: if max_time > 0 {
+                Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(0),
+                    max_time: TimePoint(max_time),
+                })
+            } else {
+                Preconditions::None
+            },
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: OperationBody::Payment(PaymentOp {
+                    destination: MuxedAccount::Ed25519(dest_pk),
+                    asset: stellar_xdr::Asset::Native,
+                    amount: 10_000_000,
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let unsigned_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: tx.clone(),
+            signatures: Default::default(),
+        });
+        let unsigned_xdr = unsigned_env.to_xdr_base64(Limits::none()).unwrap();
+        let unsigned_sha = crate::operation_entry::unsigned_envelope_sha256(&unsigned_xdr);
+        let tx_hash_hex = crate::submit::compute_local_tx_hash_hex(
+            &unsigned_env,
+            stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+        )
+        .unwrap();
+        let tx_hash = stellar_agent_core::hex::decode_hex32(&tx_hash_hex).unwrap();
+        let signed_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx,
+            signatures: vec![DecoratedSignature {
+                hint: SignatureHint([1, 2, 3, 4]),
+                signature: Signature(vec![9_u8; 64].try_into().unwrap()),
+            }]
+            .try_into()
+            .unwrap(),
+        });
+        let signed_xdr = signed_env.to_xdr_base64(Limits::none()).unwrap();
+        let signed_sha: [u8; 32] = Sha256::digest(signed_xdr.as_bytes()).into();
+        (
+            source,
+            unsigned_xdr,
+            unsigned_sha,
+            signed_sha,
+            tx_hash,
+            signed_xdr,
+        )
+    }
+
+    fn tx_result_xdr(success: bool) -> String {
+        use stellar_xdr::{
+            Limits, TransactionResult, TransactionResultExt, TransactionResultResult, WriteXdr as _,
+        };
+        TransactionResult {
+            fee_charged: 100,
+            result: if success {
+                TransactionResultResult::TxSuccess(Default::default())
+            } else {
+                TransactionResultResult::TxFailed(Default::default())
+            },
+            ext: TransactionResultExt::V0,
+        }
+        .to_xdr_base64(Limits::none())
+        .unwrap()
+    }
+
+    /// Claimed post-sign/pre-receipt owners (both `operation: None` and
+    /// `Sending` variants, across zero, non-total-only, and mixed holds, before
+    /// and after authorization expiry sweep) recover via authenticated unsigned
+    /// digest matching or paired post-expiry sequence evidence, reject every
+    /// mismatched or unverified input, step `Sending` through legal edges with
+    /// the agreed ledger, and project/acknowledge non-operation decisions
+    /// exactly once without fabricating an operation.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "claimed-owner recovery exercises all positive and negative cells"
+    )]
+    async fn mainnet_pair_admission_survives_restart_and_handoff() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            EnvelopeIdentity, ReceiptStatus, SequenceReleases as _,
+        };
+        use stellar_agent_network_test_helpers_local::*;
+
+        mod stellar_agent_network_test_helpers_local {
+            pub(super) fn ok_tx_json(
+                tx_hash: &[u8; 32],
+                envelope_xdr: &str,
+                result_xdr: &str,
+                ledger: u32,
+                close: u64,
+                success: bool,
+            ) -> serde_json::Value {
+                serde_json::json!({
+                    "status": if success { "SUCCESS" } else { "FAILED" },
+                    "ledger": ledger,
+                    "createdAt": close.to_string(),
+                    "txHash": stellar_agent_core::hex::encode(tx_hash),
+                    "envelopeXdr": envelope_xdr,
+                    "resultXdr": result_xdr,
+                    "latestLedger": ledger + 2,
+                    "oldestLedger": 1,
+                })
+            }
+        }
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+            build_classic_pair([0x41; 32], 101, max_time_s, 100);
+        let (_, _, _, _, _, wrong_fee_xdr) = build_classic_pair([0x41; 32], 101, max_time_s, 200);
+        let (_, _, _, _, _, wrong_source_xdr) =
+            build_classic_pair([0x42; 32], 101, max_time_s, 100);
+        let (_, _, _, _, _, wrong_seq_xdr) = build_classic_pair([0x41; 32], 102, max_time_s, 100);
+        let (_, _, _, _, _, wrong_bound_xdr) =
+            build_classic_pair([0x41; 32], 101, max_time_s + 5, 100);
+
+        let make_non_total = || {
+            WindowEntry::new(
+                StateKey::new("ops", 1, "native", 86_400),
+                NOW,
+                40,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )
+        };
+        let make_total = || {
+            WindowEntry::new(
+                StateKey::new("ops", 1, "total:native", 0),
+                NOW,
+                30,
+                WindowLimit::Total {
+                    asset: "native".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )
+            .with_epoch(Some([7; 32]))
+        };
+
+        // 1. Negative checks on expired Claimed no-operation owner: wrong unsigned digest,
+        //    wrong source, wrong sequence, wrong max_time, single-primary SUCCESS,
+        //    two NOT_FOUNDs with host clock past max_time, and missing legacy max_time.
+        for (label, primary_body, oracle_body, legacy_no_bound) in [
+            (
+                "wrong-unsigned-digest",
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_fee_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_fee_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                false,
+            ),
+            (
+                "wrong-source",
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_source_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_source_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                false,
+            ),
+            (
+                "wrong-sequence",
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_seq_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_seq_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                false,
+            ),
+            (
+                "wrong-max-time",
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_bound_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                ok_tx_json(
+                    &tx_hash,
+                    &wrong_bound_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                false,
+            ),
+            (
+                "single-primary-success",
+                ok_tx_json(
+                    &tx_hash,
+                    &signed_xdr,
+                    &tx_result_xdr(true),
+                    40,
+                    max_time_s - 5,
+                    true,
+                ),
+                json!({"status": "NOT_FOUND", "latestLedger": 42, "oldestLedger": 1}),
+                false,
+            ),
+            (
+                "two-not-found-host-clock-only",
+                json!({"status": "NOT_FOUND", "latestLedger": 42, "oldestLedger": 1, "latestLedgerCloseTime": (max_time_s - 1).to_string(), "oldestLedgerCloseTime": "1"}),
+                json!({"status": "NOT_FOUND", "latestLedger": 42, "oldestLedger": 1, "latestLedgerCloseTime": (max_time_s - 1).to_string(), "oldestLedgerCloseTime": "1"}),
+                false,
+            ),
+            (
+                "missing-legacy-max-time",
+                json!({"status": "NOT_FOUND", "latestLedger": 42, "oldestLedger": 1, "latestLedgerCloseTime": (max_time_s + 20).to_string(), "oldestLedgerCloseTime": "1"}),
+                json!({"status": "NOT_FOUND", "latestLedger": 42, "oldestLedger": 1, "latestLedgerCloseTime": (max_time_s + 20).to_string(), "oldestLedgerCloseTime": "1"}),
+                true,
+            ),
+        ] {
+            let fx = Fx::new();
+            let req = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    tx_hash,
+                    source: source.clone(),
+                    sequence: 101,
+                    max_time: (!legacy_no_bound).then_some(max_time_s),
+                },
+                fx.policy(),
+                vec![make_non_total()],
+            );
+            let minted = fx.store.mint_authorization(&fx.profile, &req).unwrap();
+            fx.claim(&req, &minted);
+            // Advance host clock past authorization expiry and max_time, while ledger close_time controls chain time.
+            let ledger_close = if label == "missing-legacy-max-time" {
+                max_time_s + 20
+            } else {
+                max_time_s - 1
+            };
+            fx.clock.set((max_time_s + 30) * 1_000);
+            let primary = endpoint(42, ledger_close).await;
+            let oracle = endpoint(42, ledger_close).await;
+            mount(&primary, "getTransaction", primary_body).await;
+            mount(&oracle, "getTransaction", oracle_body).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let report = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.subject.as_ref().map(|s| s.chain_status()),
+                Some(("UNKNOWN", None)),
+                "{label}: must remain UNKNOWN: {report:?}"
+            );
+            assert!(
+                !OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                    &source,
+                    101,
+                    EnvelopeIdentity::Unsigned(unsigned_sha),
+                ),
+                "{label}: negative case must never release pair"
+            );
+        }
+
+        // 2. Positive paired inclusion for no-operation Claimed owner across
+        //    zero holds, non-total-only holds, and mixed total + non-total holds,
+        //    both before and after expiry sweep, with crash-safe non-operation projection.
+        for (label, holds, sweep_first) in [
+            ("zero-holds", vec![], false),
+            ("non-total-only-swept", vec![make_non_total()], true),
+            (
+                "mixed-holds-swept",
+                vec![make_non_total(), make_total()],
+                true,
+            ),
+        ] {
+            let fx = Fx::new();
+            let req = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    tx_hash,
+                    source: source.clone(),
+                    sequence: 101,
+                    max_time: Some(max_time_s),
+                },
+                fx.policy(),
+                holds.clone(),
+            );
+            let minted = fx.store.mint_authorization(&fx.profile, &req).unwrap();
+            fx.claim(&req, &minted);
+            if sweep_first {
+                fx.clock.set(minted.expires_at_ms);
+            } else {
+                // Advance to due time (max_time + 6s) for scheduled detached recovery.
+                fx.clock.set((max_time_s + 6) * 1_000);
+            }
+            let head_close_s = crate::clock::now_ms().unwrap() / 1_000 - 5;
+            let primary = endpoint(42, head_close_s).await;
+            let oracle = endpoint(42, head_close_s).await;
+            let ok_body = ok_tx_json(
+                &tx_hash,
+                &signed_xdr,
+                &tx_result_xdr(true),
+                40,
+                max_time_s - 5,
+                true,
+            );
+            mount(&primary, "getTransaction", ok_body.clone()).await;
+            mount(&oracle, "getTransaction", ok_body).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+
+            let report = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                report.subject.as_ref().map(|s| s.chain_status()),
+                Some(("SUCCESS", Some(40))),
+                "{label}: {report:?}"
+            );
+            assert!(
+                fx.store
+                    .read_for_inspection(&fx.profile)
+                    .unwrap()
+                    .unwrap()
+                    .operations
+                    .is_none(),
+                "{label}: must not fabricate an operation record"
+            );
+            assert!(
+                OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                    &source,
+                    101,
+                    EnvelopeIdentity::Unsigned(unsigned_sha),
+                ),
+                "{label}: pair must be released"
+            );
+            // Every hold settled cleanly without stranded active holds.
+            assert!(
+                fx.store
+                    .read_for_inspection(&fx.profile)
+                    .unwrap()
+                    .unwrap()
+                    .holds
+                    .is_empty(),
+                "{label}: no stranded holds"
+            );
+
+            // Crash-safe non-operation projection & acknowledgement after reopen.
+            let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open_at(
+                fx.store.path().parent().unwrap(),
+                "ops",
+            )
+            .unwrap();
+            let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+            assert_eq!(
+                OperationStatus::new(&reopened, &fx.profile)
+                    .detached_projections(Some(&tx_hash))
+                    .unwrap()
+                    .len(),
+                1,
+                "{label}: detached projection must be owed before repair"
+            );
+            crate::submission_flow::recovery::repair_committed_receipts(
+                &reopened,
+                &fx.profile,
+                &receipts,
+                &writer,
+                Some(&tx_hash),
+            )
+            .unwrap();
+            let projected = receipts
+                .get(&stellar_agent_core::hex::encode(&signed_sha))
+                .unwrap()
+                .expect("projected receipt must exist");
+            assert_eq!(projected.status, ReceiptStatus::Success, "{label}");
+            assert_eq!(projected.ledger, Some(40), "{label}");
+            let after_repair = reopened.read_for_inspection(&fx.profile).unwrap().unwrap();
+            assert!(
+                after_repair.detached_recovery[0]
+                    .decision
+                    .as_ref()
+                    .unwrap()
+                    .checked
+                    .projected,
+                "{label}: projection must be acknowledged once"
+            );
+            let gen_after_ack = after_repair.generation;
+            // Repeating repair after reopen is idempotent (no new window generation).
+            crate::submission_flow::recovery::repair_committed_receipts(
+                &reopened,
+                &fx.profile,
+                &receipts,
+                &writer,
+                Some(&tx_hash),
+            )
+            .unwrap();
+            assert_eq!(
+                reopened
+                    .read_for_inspection(&fx.profile)
+                    .unwrap()
+                    .unwrap()
+                    .generation,
+                gen_after_ack,
+                "{label}: repeated repair must be idempotent"
+            );
+        }
+
+        // 3. Separate fixture: paired post-expiry sequence evidence on no-operation Claimed owner
+        //    releases the pair without inventing an outcome or refunding spending.
+        {
+            let fx = Fx::new();
+            let req = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    tx_hash,
+                    source: source.clone(),
+                    sequence: 101,
+                    max_time: Some(max_time_s),
+                },
+                fx.policy(),
+                vec![make_non_total()],
+            );
+            let minted = fx.store.mint_authorization(&fx.profile, &req).unwrap();
+            fx.claim(&req, &minted);
+            let after_expiry = max_time_s + 20;
+            fx.clock.set(after_expiry * 1_000);
+            let primary = endpoint(50, after_expiry).await;
+            let oracle = endpoint(50, after_expiry).await;
+            let nf = json!({"status": "NOT_FOUND", "latestLedger": 50, "oldestLedger": 1, "latestLedgerCloseTime": after_expiry.to_string(), "oldestLedgerCloseTime": "1"});
+            mount(&primary, "getTransaction", nf.clone()).await;
+            mount(&oracle, "getTransaction", nf).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let report = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+            let subj = report.subject.expect("detached subject result");
+            assert!(
+                subj.sequence_released,
+                "paired post-expiry evidence must release sequence"
+            );
+            assert_eq!(subj.chain_status(), ("UNKNOWN", None));
+            assert!(OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                &source,
+                101,
+                EnvelopeIdentity::Unsigned(unsigned_sha),
+            ));
+            // Spending stays held (still in active holds or swept entries)!
+            let wire = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+            let held_amount: i128 = wire
+                .holds
+                .iter()
+                .filter(|h| h.authorization_id == minted.id)
+                .map(|h| h.amount)
+                .chain(
+                    wire.entries
+                        .iter()
+                        .flat_map(|b| &b.records)
+                        .filter(|r| r.authorization_id == Some(minted.id))
+                        .map(|r| r.amount),
+                )
+                .sum();
+            assert_eq!(
+                held_amount, 40,
+                "sequence-only release must keep spending held"
+            );
+        }
+
+        // 4. Sending operation post-sign/pre-receipt Claimed owner:
+        //    (a) paired inclusion steps Sending -> SentOutcomeUnknown -> Succeeded with agreed ledger;
+        //    (b) paired sequence-only keeps Sending with no outcome ledger while freeing pair.
+        for inclusion in [true, false] {
+            let mut fx = Fx::new();
+            let handle = fx.open_new(&super::super::operations::OpenRequest {
+                business_id: Some(
+                    super::super::operations::BusinessId::parse(if inclusion {
+                        "sending-claim-inclusion"
+                    } else {
+                        "sending-claim-sequence"
+                    })
+                    .unwrap(),
+                ),
+                tool: super::super::operations::OperationTool::CliPay,
+                kind: super::super::operations::OperationKind::Pay,
+                intent: super::super::operations::IntentSlot::Envelope {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    intent_digest: unsigned_sha,
+                    max_time: max_time_s,
+                },
+                envelope_xdr: Some(unsigned_xdr.clone()),
+                prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+                rule_ttl_ms: None,
+            });
+            let req = fx.operation_mint_request(
+                &handle,
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    tx_hash,
+                    source: source.clone(),
+                    sequence: 101,
+                    max_time: Some(max_time_s),
+                },
+                fx.policy(),
+                vec![make_non_total()],
+            );
+            let started = fx
+                .recorder()
+                .begin_attempt(
+                    &handle,
+                    &super::super::operations::AttemptRequest {
+                        envelope: Some(super::super::operations::AttemptEnvelope {
+                            xdr: unsigned_xdr.clone(),
+                            unsigned_envelope_sha256: unsigned_sha,
+                        }),
+                        authorization: super::super::operations::AttemptAuthorization::Mint(
+                            Box::new(req.clone()),
+                        ),
+                        send_by_ms: max_time_s * 1_000,
+                    },
+                )
+                .unwrap();
+            let minted = started.minted.unwrap();
+            fx.claim(&req, &minted);
+            assert_eq!(fx.record(handle.id()).state, OperationState::Sending);
+
+            let close = if inclusion {
+                max_time_s - 5
+            } else {
+                max_time_s + 20
+            };
+            fx.clock.set(if inclusion {
+                (max_time_s + 6) * 1_000
+            } else {
+                close * 1_000
+            });
+            let primary = endpoint(55, close).await;
+            let oracle = endpoint(55, close).await;
+            let body = if inclusion {
+                ok_tx_json(&tx_hash, &signed_xdr, &tx_result_xdr(true), 52, close, true)
+            } else {
+                json!({"status": "NOT_FOUND", "latestLedger": 55, "oldestLedger": 1, "latestLedgerCloseTime": close.to_string(), "oldestLedgerCloseTime": "1"})
+            };
+            mount(&primary, "getTransaction", body.clone()).await;
+            mount(&oracle, "getTransaction", body).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let _report = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+            let rec = fx.record(handle.id());
+            if inclusion {
+                assert_eq!(rec.state, OperationState::Succeeded);
+                assert_eq!(rec.result.as_ref().and_then(|r| r.ledger), Some(52));
+                // Verify legal intermediate edge Sending -> SentOutcomeUnknown -> Succeeded.
+                assert!(
+                    rec.history
+                        .iter()
+                        .any(|step| step.to == OperationState::SentOutcomeUnknown),
+                    "Sending must step through SentOutcomeUnknown before final: {:?}",
+                    rec.history
+                );
+            } else {
+                assert_eq!(rec.state, OperationState::Sending);
+                assert_eq!(rec.result.as_ref().and_then(|r| r.ledger), None);
+                assert!(OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                    &source,
+                    101,
+                    EnvelopeIdentity::Unsigned(unsigned_sha),
+                ));
+            }
+        }
+    }
+
+    /// Legacy orphan receipts without operation records (both Unsigned and
+    /// WireRecord-verified LegacySigned identities) block same-pair claims until
+    /// checked recovery through status establishes paired inclusion or paired
+    /// post-expiry sequence evidence; missing/mismatched authenticated material
+    /// stays UNKNOWN and held, primary-only SUCCESS with zero attempts stays
+    /// UNKNOWN, and LegacySigned never releases an Unsigned-bearing record.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises Unsigned, LegacySigned, negatives and zero-attempt primary SUCCESS"
+    )]
+    async fn legacy_orphan_receipt_checked_recovery_releases_pair() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
+            ReceiptStatus, ReceiptStore, SequenceReleases,
+        };
+        struct OptUnsigned(Option<[u8; 32]>);
+        impl SequenceReleases for OptUnsigned {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+            fn unsigned_identity(&self, _: &str, _: i64, _: &str) -> Option<[u8; 32]> {
+                self.0
+            }
+        }
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+            build_classic_pair([0x51; 32], 201, max_time_s, 100);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        let seed_orphan =
+            |fx: &Fx, with_unsigned: bool, with_wire_record: bool, corrupt_wire_digest: bool| {
+                let receipts =
+                    ReceiptStore::open_at(fx.store.path().parent().unwrap(), "ops").unwrap();
+                assert!(matches!(
+                    receipts
+                        .begin_submission_releasing(
+                            PairExclusionPolicy::Ordinary,
+                            &signed_hex,
+                            &tx_hex,
+                            &source,
+                            201,
+                            max_time_s,
+                            10,
+                            None,
+                            &OptUnsigned(with_unsigned.then_some(unsigned_sha)),
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::Recorded
+                ));
+                receipts.mark_submitted(&signed_hex).unwrap();
+                if with_wire_record {
+                    let mut hold = super::super::SubmissionHold {
+                        destinations: Default::default(),
+                        chain_scope: super::super::ChainScope::for_chain(
+                            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                        ),
+                        id: signed_hex.clone(),
+                        tx_hash: tx_hex.clone(),
+                        source: source.clone(),
+                        sequence: 201,
+                        max_time: max_time_s,
+                        pending_since_ms: NOW,
+                        submission_ledger: 10,
+                        submission_anchor: None,
+                        operator_required: false,
+                    };
+                    if corrupt_wire_digest {
+                        hold.id = "aa".repeat(32);
+                    }
+                    let entry = WindowEntry::new(
+                        StateKey::new("ops", 1, "native", 86_400),
+                        NOW,
+                        50,
+                        WindowLimit::Amount {
+                            asset: "native".to_owned(),
+                            window: "1d".to_owned(),
+                            max_stroops: 1_000,
+                        },
+                    );
+                    fx.store
+                        .record_pending(&fx.profile, &[entry], &hold)
+                        .unwrap();
+                    if with_unsigned {
+                        fx.rewrite(|wire| {
+                            for r in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                                r.unsigned_envelope_sha256 = Some(unsigned_sha);
+                                r.signed_envelope_sha256 = Some(signed_sha);
+                            }
+                        });
+                    }
+                }
+                receipts
+            };
+
+        // 1. Missing authenticated WireRecord + primary-only SUCCESS (zero attempts):
+        //    must stay UNKNOWN with MissingProvenance diagnostic, never primary SUCCESS.
+        {
+            let mut fx = Fx::new();
+            let receipts_dir =
+                stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+            fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+            let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+            assert!(matches!(
+                receipts
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Ordinary,
+                        &signed_hex,
+                        &tx_hex,
+                        &source,
+                        201,
+                        max_time_s,
+                        10,
+                        None,
+                        &OptUnsigned(None),
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+            receipts.mark_submitted(&signed_hex).unwrap();
+            let primary = endpoint(60, max_time_s - 5).await;
+            let oracle = endpoint(60, max_time_s - 5).await;
+            mount(
+                &primary,
+                "getTransaction",
+                json!({
+                    "status": "SUCCESS",
+                    "ledger": 59,
+                    "createdAt": (max_time_s - 5).to_string(),
+                    "txHash": tx_hex,
+                    "envelopeXdr": signed_xdr,
+                    "resultXdr": tx_result_xdr(true),
+                    "latestLedger": 60,
+                    "oldestLedger": 1,
+                }),
+            )
+            .await;
+            mount(
+                &oracle,
+                "getTransaction",
+                json!({"status": "NOT_FOUND", "latestLedger": 60, "oldestLedger": 1}),
+            )
+            .await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let outcome = crate::submission_flow::transaction_status(
+                crate::submission_flow::StatusRequest {
+                    profile: &fx.profile,
+                    profile_name: "ops",
+                    tx_hash: &tx_hex,
+                    window: &fx.store,
+                    client: &p_client,
+                    oracle: Some(&o_client),
+                    retry_recovery: true,
+                },
+                || Ok(fx.store.path().parent().unwrap().join("approvals")),
+                || Ok(Arc::clone(&writer)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.chain_status, "UNKNOWN");
+            assert_eq!(outcome.ledger, None);
+            assert_eq!(
+                receipts.get(&signed_hex).unwrap().unwrap().status,
+                ReceiptStatus::Pending
+            );
+            // Same-pair refusal still holds.
+            assert!(matches!(
+                receipts
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Checked,
+                        &"bb".repeat(32),
+                        &"cc".repeat(32),
+                        &source,
+                        201,
+                        0,
+                        20,
+                        None,
+                        &OperationStatus::new(&fx.store, &fx.profile),
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::DuplicateSequence(_)
+            ));
+        }
+
+        // 2. Digest mismatch in WireRecord stays held.
+        {
+            let fx = Fx::new();
+            let _receipts = seed_orphan(&fx, false, true, true);
+            let after_expiry = max_time_s + 20;
+            fx.clock.set(after_expiry * 1_000);
+            let primary = endpoint(65, after_expiry).await;
+            let oracle = endpoint(65, after_expiry).await;
+            let nf = json!({"status": "NOT_FOUND", "latestLedger": 65, "oldestLedger": 1, "latestLedgerCloseTime": after_expiry.to_string(), "oldestLedgerCloseTime": "1"});
+            mount(&primary, "getTransaction", nf.clone()).await;
+            mount(&oracle, "getTransaction", nf).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let _ = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+            assert!(!OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                &source,
+                201,
+                EnvelopeIdentity::LegacySigned(signed_sha),
+            ));
+        }
+
+        // 3. Verified LegacySigned (no unsigned digest) and Unsigned orphan recovery
+        //    under BOTH paired inclusion and paired post-expiry sequence evidence.
+        for with_unsigned in [false, true] {
+            for inclusion in [true, false] {
+                let fx = Fx::new();
+                let receipts = seed_orphan(&fx, with_unsigned, true, false);
+                // Before recovery, checked receipt claim refuses.
+                assert!(matches!(
+                    receipts
+                        .begin_submission_releasing(
+                            PairExclusionPolicy::Checked,
+                            &"dd".repeat(32),
+                            &"ee".repeat(32),
+                            &source,
+                            201,
+                            0,
+                            20,
+                            None,
+                            &OperationStatus::new(&fx.store, &fx.profile),
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::DuplicateSequence(_)
+                ));
+                let close = if inclusion {
+                    max_time_s - 5
+                } else {
+                    max_time_s + 20
+                };
+                fx.clock.set(if inclusion {
+                    (max_time_s + 6) * 1_000
+                } else {
+                    close * 1_000
+                });
+                let primary = endpoint(70, close).await;
+                let oracle = endpoint(70, close).await;
+                let body = if inclusion {
+                    json!({
+                        "status": "SUCCESS",
+                        "ledger": 68,
+                        "createdAt": close.to_string(),
+                        "txHash": tx_hex,
+                        "envelopeXdr": signed_xdr,
+                        "resultXdr": tx_result_xdr(true),
+                        "latestLedger": 70,
+                        "oldestLedger": 1,
+                    })
+                } else {
+                    json!({"status": "NOT_FOUND", "latestLedger": 70, "oldestLedger": 1, "latestLedgerCloseTime": close.to_string(), "oldestLedgerCloseTime": "1"})
+                };
+                mount(&primary, "getTransaction", body.clone()).await;
+                mount(&oracle, "getTransaction", body).await;
+                let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+                let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+                let writer =
+                    crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+                let report = recover_outcomes_committed(
+                    &fx.store,
+                    &fx.profile,
+                    EndpointPair::from_clients(&p_client, Some(&o_client)),
+                    &writer,
+                    Some(&tx_hash),
+                    true,
+                    &mut crate::policy_state::CommittedBatch::default(),
+                )
+                .await
+                .unwrap();
+                let subj = report.subject.expect("subject result");
+                if inclusion {
+                    assert_eq!(subj.chain_status(), ("SUCCESS", Some(68)));
+                } else {
+                    assert_eq!(subj.chain_status(), ("UNKNOWN", None));
+                    assert!(subj.sequence_released);
+                }
+                // Reopen without creating any operation record.
+                let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+                assert!(
+                    reopened
+                        .read_for_inspection(&fx.profile)
+                        .unwrap()
+                        .unwrap()
+                        .operations
+                        .is_none(),
+                    "orphan escape must not fabricate a business-operation record"
+                );
+                let status = OperationStatus::new(&reopened, &fx.profile);
+                if with_unsigned {
+                    assert!(status.pair_released(
+                        &source,
+                        201,
+                        EnvelopeIdentity::Unsigned(unsigned_sha),
+                    ));
+                    assert!(
+                        !status.pair_released(
+                            &source,
+                            201,
+                            EnvelopeIdentity::LegacySigned(signed_sha),
+                        ),
+                        "LegacySigned must not match an Unsigned release"
+                    );
+                } else {
+                    assert!(status.pair_released(
+                        &source,
+                        201,
+                        EnvelopeIdentity::LegacySigned(signed_sha),
+                    ));
+                    assert!(!status.pair_released(
+                        &source,
+                        201,
+                        EnvelopeIdentity::Unsigned(unsigned_sha),
+                    ));
+                }
+                // Real SequenceReleases now admits B at (source, 201)!
+                assert!(matches!(
+                    receipts
+                        .begin_submission_releasing(
+                            PairExclusionPolicy::Checked,
+                            &"dd".repeat(32),
+                            &"ee".repeat(32),
+                            &source,
+                            201,
+                            0,
+                            20,
+                            None,
+                            &status,
+                        )
+                        .unwrap(),
+                    BeginSubmissionOutcome::Recorded
+                ));
+            }
+        }
+    }
+
+    /// Multiple claimants at one `(source, sequence)` (tested in both release
+    /// orders and across store reopen): operator clear alone never releases a
+    /// claimant, a real checked release of only one still blocks on the
+    /// remaining claimant, and a real checked release of both admits a fresh
+    /// independent operation.
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn mainnet_pair_gate_checks_every_claimant_and_release() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            BeginSubmissionOutcome, PairExclusionPolicy, ReceiptStatus, ReceiptStore,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, unsigned_xdr_a, unsigned_a, signed_a, tx_a, _) =
+            build_classic_pair([0x61; 32], 301, max_time_s, 100);
+        let (_, _, unsigned_b, signed_b, tx_b, _) =
+            build_classic_pair([0x61; 32], 301, max_time_s + 5, 200);
+        let (_, _, unsigned_c, signed_c, tx_c, _) =
+            build_classic_pair([0x61; 32], 301, max_time_s + 10, 300);
+
+        let signed_a_hex = stellar_agent_core::hex::encode(&signed_a);
+        let tx_a_hex = stellar_agent_core::hex::encode(&tx_a);
+        let signed_b_hex = stellar_agent_core::hex::encode(&signed_b);
+        let tx_b_hex = stellar_agent_core::hex::encode(&tx_b);
+        let signed_c_hex = stellar_agent_core::hex::encode(&signed_c);
+        let tx_c_hex = stellar_agent_core::hex::encode(&tx_c);
+
+        for reverse in [false, true] {
+            let mut fx = Fx::new();
+            let receipts_dir = fx.store.path().parent().unwrap().to_path_buf();
+            let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+
+            // Claimant A: real operation-linked exposed attempt + receipt.
+            let handle_a = fx.open_new(&super::super::operations::OpenRequest {
+                business_id: Some(
+                    super::super::operations::BusinessId::parse(if reverse {
+                        "multi-a-rev"
+                    } else {
+                        "multi-a-fwd"
+                    })
+                    .unwrap(),
+                ),
+                tool: super::super::operations::OperationTool::CliPay,
+                kind: super::super::operations::OperationKind::Pay,
+                intent: super::super::operations::IntentSlot::Envelope {
+                    unsigned_envelope_sha256: unsigned_a,
+                    intent_digest: unsigned_a,
+                    max_time: max_time_s,
+                },
+                envelope_xdr: Some(unsigned_xdr_a.clone()),
+                prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+                rule_ttl_ms: None,
+            });
+            let req_a = fx.operation_mint_request(
+                &handle_a,
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_a,
+                    tx_hash: tx_a,
+                    source: source.clone(),
+                    sequence: 301,
+                    max_time: Some(max_time_s),
+                },
+                fx.policy(),
+                vec![],
+            );
+            let started_a = fx
+                .recorder()
+                .begin_attempt(
+                    &handle_a,
+                    &super::super::operations::AttemptRequest {
+                        envelope: Some(super::super::operations::AttemptEnvelope {
+                            xdr: unsigned_xdr_a.clone(),
+                            unsigned_envelope_sha256: unsigned_a,
+                        }),
+                        authorization: super::super::operations::AttemptAuthorization::Mint(
+                            Box::new(req_a.clone()),
+                        ),
+                        send_by_ms: max_time_s * 1_000,
+                    },
+                )
+                .unwrap();
+            fx.claim(&req_a, started_a.minted.as_ref().unwrap());
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Ordinary,
+                    &signed_a_hex,
+                    &tx_a_hex,
+                    &source,
+                    301,
+                    max_time_s,
+                    10,
+                    None,
+                    &OperationStatus::new(&fx.store, &fx.profile),
+                )
+                .unwrap();
+            receipts.mark_submitted(&signed_a_hex).unwrap();
+            // Mark A as unchecked Success in the receipt file so Ordinary policy
+            // permits seeding a legacy second claimant B at the same pair while
+            // Checked policy still treats BOTH A and B as unreleased claimants.
+            receipts
+                .finalize(&signed_a_hex, ReceiptStatus::Success, Some(10))
+                .unwrap();
+            fx.recorder()
+                .expose(
+                    handle_a.id(),
+                    1,
+                    &ExposureIdentity::Classic {
+                        envelope_sha256: signed_a,
+                        tx_hash: tx_a,
+                        sequence: 301,
+                        max_time: max_time_s,
+                        receipt: signed_a_hex.clone(),
+                    },
+                    Some(10),
+                )
+                .unwrap();
+            fx.recorder()
+                .transition(
+                    handle_a.id(),
+                    Some(1),
+                    OperationState::SentOutcomeUnknown,
+                    &super::super::operations::TransitionEvidence::default(),
+                )
+                .unwrap();
+
+            // Claimant B: legacy orphan receipt + matching WireRecord hold at the SAME pair.
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Ordinary,
+                    &signed_b_hex,
+                    &tx_b_hex,
+                    &source,
+                    301,
+                    max_time_s + 5,
+                    11,
+                    None,
+                    &OperationStatus::new(&fx.store, &fx.profile),
+                )
+                .unwrap();
+            receipts.mark_submitted(&signed_b_hex).unwrap();
+            let hold_b = super::super::SubmissionHold {
+                destinations: Default::default(),
+                chain_scope: super::super::ChainScope::for_chain(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                ),
+                id: signed_b_hex.clone(),
+                tx_hash: tx_b_hex.clone(),
+                source: source.clone(),
+                sequence: 301,
+                max_time: max_time_s + 5,
+                pending_since_ms: NOW,
+                submission_ledger: 11,
+                submission_anchor: None,
+                operator_required: false,
+            };
+            let entry_b = WindowEntry::new(
+                StateKey::new("ops", 1, "native", 86_400),
+                NOW,
+                50,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            );
+            fx.store
+                .record_pending(&fx.profile, &[entry_b], &hold_b)
+                .unwrap();
+            // Operator clear of B alone must NOT release B.
+            receipts.clear_by_operator(&signed_b_hex).unwrap();
+
+            let req_c = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_c,
+                    tx_hash: tx_c,
+                    source: source.clone(),
+                    sequence: 301,
+                    max_time: Some(max_time_s + 10),
+                },
+                fx.policy(),
+                vec![],
+            );
+            assert!(matches!(
+                fx.store.mint_authorization(&fx.profile, &req_c),
+                Err(WindowStoreError::DuplicateSequence { .. })
+            ));
+
+            let release_a = |fx: &mut Fx| {
+                fx.recorder()
+                    .record_evidence(
+                        handle_a.id(),
+                        1,
+                        &EvidenceInput {
+                            sequence_released: Some(SequenceReleaseInput {
+                                primary_ledger: 300,
+                                witness_ledger: 300,
+                                min_close_time_ms: NOW,
+                            }),
+                            ..EvidenceInput::default()
+                        },
+                    )
+                    .unwrap();
+            };
+            let release_b = |fx: &mut Fx| {
+                let status = OperationStatus::new(&fx.store, &fx.profile);
+                let (generation, subjects) = status.detached_snapshot(Some(&tx_b)).unwrap();
+                let subj = subjects
+                    .into_iter()
+                    .find(|s| s.tx_hash == tx_b)
+                    .expect("legacy claimant B must appear in detached_snapshot");
+                let binding = subj.recovery_binding().expect("B recovery binding");
+                let run = WireRecoveryRun {
+                    version: 1,
+                    exposure: binding,
+                    phase: RecoveryRunPhase::Stopped,
+                    run_started_ms: NOW,
+                    run_deadline_ms: NOW + 60_000,
+                    automatic_runs: 1,
+                    consecutive_stops: 1,
+                    stop: None,
+                    scan: None,
+                };
+                let proof = CheckedSubjectDecision {
+                    subject: subj.key,
+                    generation,
+                    transition: None,
+                    sequence: Some(SequenceReleaseInput {
+                        primary_ledger: 301,
+                        witness_ledger: 301,
+                        min_close_time_ms: NOW,
+                    }),
+                    digest: [0xbb; 32],
+                    ledgers: (301, 301),
+                };
+                fx.recorder()
+                    .write_detached_recovery(generation, &subj, &run, Some(&proof))
+                    .unwrap();
+            };
+
+            if !reverse {
+                release_a(&mut fx);
+                let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+                assert!(matches!(
+                    reopened.mint_authorization(&fx.profile, &req_c),
+                    Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == tx_b
+                ));
+                release_b(&mut fx);
+            } else {
+                release_b(&mut fx);
+                let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+                assert!(matches!(
+                    reopened.mint_authorization(&fx.profile, &req_c),
+                    Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == tx_a
+                ));
+                release_a(&mut fx);
+            }
+
+            // Reopen and confirm fresh independent C mints and claims cleanly.
+            let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+            assert!(reopened.mint_authorization(&fx.profile, &req_c).is_ok());
+            assert!(matches!(
+                receipts
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Checked,
+                        &signed_c_hex,
+                        &tx_c_hex,
+                        &source,
+                        301,
+                        max_time_s + 10,
+                        20,
+                        None,
+                        &OperationStatus::new(&reopened, &fx.profile),
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+            let _ = unsigned_b;
+        }
+
+        // Legacy WireRecord-only claimant (no receipt and no WireAuthorization)
+        // must still block checked pair admission with DuplicateSequence.
+        {
+            let fx = Fx::new();
+            let hold_only = super::super::SubmissionHold {
+                destinations: Default::default(),
+                chain_scope: super::super::ChainScope::for_chain(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                ),
+                id: signed_b_hex.clone(),
+                tx_hash: tx_b_hex.clone(),
+                source: source.clone(),
+                sequence: 302,
+                max_time: max_time_s + 5,
+                pending_since_ms: NOW,
+                submission_ledger: 11,
+                submission_anchor: None,
+                operator_required: false,
+            };
+            let entry_only = WindowEntry::new(
+                StateKey::new("ops", 1, "native", 86_400),
+                NOW,
+                50,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            );
+            fx.store
+                .record_pending(&fx.profile, &[entry_only], &hold_only)
+                .unwrap();
+            let req_d = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_c,
+                    tx_hash: tx_c,
+                    source: source.clone(),
+                    sequence: 302,
+                    max_time: Some(max_time_s + 10),
+                },
+                fx.policy(),
+                vec![],
+            );
+            assert!(
+                matches!(
+                    fx.store.mint_authorization(&fx.profile, &req_d),
+                    Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == tx_b
+                ),
+                "legacy WireRecord-only claimant must refuse checked mint"
+            );
+        }
+    }
+
+    /// An exposed `Sending` attempt crashed before its outcome callback moves
+    /// to `SentOutcomeUnknown` on crash recovery without releasing pair
+    /// ownership or budget holds, and settles once paired finality is proved.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn exposed_sending_crash_recovers_to_unknown_and_settles() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            BeginSubmissionOutcome, PairExclusionPolicy, ReceiptStore,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+            build_classic_pair([0x61; 32], 401, max_time_s, 100);
+        let (_, _, unsigned_b, _, tx_b, _) =
+            build_classic_pair([0x61; 32], 401, max_time_s + 10, 101);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        let mut fx = Fx::new();
+        let receipts_dir = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+        fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+        let handle = fx.open_new(&super::super::operations::OpenRequest {
+            business_id: Some(
+                super::super::operations::BusinessId::parse("exposed-sending-crash").unwrap(),
+            ),
+            tool: super::super::operations::OperationTool::CliPay,
+            kind: super::super::operations::OperationKind::Pay,
+            intent: super::super::operations::IntentSlot::Envelope {
+                unsigned_envelope_sha256: unsigned_sha,
+                intent_digest: unsigned_sha,
+                max_time: max_time_s,
+            },
+            envelope_xdr: Some(unsigned_xdr.clone()),
+            prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+            rule_ttl_ms: None,
+        });
+        let entry = WindowEntry::new(
+            StateKey::new("ops", 1, "native", 86_400),
+            NOW,
+            40,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        );
+        let req = fx.operation_mint_request(
+            &handle,
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha,
+                tx_hash,
+                source: source.clone(),
+                sequence: 401,
+                max_time: Some(max_time_s),
+            },
+            fx.policy(),
+            vec![entry],
+        );
+        let started = fx
+            .recorder()
+            .begin_attempt(
+                &handle,
+                &super::super::operations::AttemptRequest {
+                    envelope: Some(super::super::operations::AttemptEnvelope {
+                        xdr: unsigned_xdr,
+                        unsigned_envelope_sha256: unsigned_sha,
+                    }),
+                    authorization: super::super::operations::AttemptAuthorization::Mint(Box::new(
+                        req.clone(),
+                    )),
+                    send_by_ms: max_time_s * 1_000,
+                },
+            )
+            .unwrap();
+        let minted = started.minted.unwrap();
+        fx.claim(&req, &minted);
+
+        // Persist receipt and exposure while leaving the operation in `Sending`
+        // (simulating crash before the outcome callback).
+        let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Checked,
+                    &signed_hex,
+                    &tx_hex,
+                    &source,
+                    401,
+                    max_time_s,
+                    10,
+                    None,
+                    &OperationStatus::new(&fx.store, &fx.profile),
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        fx.recorder()
+            .expose(
+                handle.id(),
+                1,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: signed_sha,
+                    tx_hash,
+                    sequence: 401,
+                    max_time: max_time_s,
+                    receipt: signed_hex.clone(),
+                },
+                Some(10),
+            )
+            .unwrap();
+        assert_eq!(fx.record(handle.id()).state, OperationState::Sending);
+        assert_eq!(
+            OperationStatus::new(&fx.store, &fx.profile)
+                .outcome_snapshot(Some(&tx_hash))
+                .unwrap()
+                .len(),
+            1,
+            "classic_selectable must directly expose a crashed exposed Sending attempt"
+        );
+
+        // Pre-due recovery promotes exposed Sending -> SentOutcomeUnknown while
+        // keeping pair exclusion and budget holds intact.
+        let primary = endpoint(55, max_time_s - 5).await;
+        let oracle = endpoint(55, max_time_s - 5).await;
+        let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+        let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+        let writer = crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+        let mut committed = crate::policy_state::CommittedBatch::default();
+        let _report = recover_outcomes_committed(
+            &fx.store,
+            &fx.profile,
+            EndpointPair::from_clients(&p_client, Some(&o_client)),
+            &writer,
+            Some(&tx_hash),
+            false,
+            &mut committed,
+        )
+        .await
+        .unwrap();
+        let rec = fx.record(handle.id());
+        assert_eq!(rec.state, OperationState::SentOutcomeUnknown);
+        assert_eq!(
+            rec.attempts[0].outcome,
+            Some(OperationState::SentOutcomeUnknown)
+        );
+        assert_eq!(rec.result.as_ref().and_then(|r| r.tx_hash), Some(tx_hash));
+        let wire = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+        assert!(wire.pair_releases.is_empty());
+        assert_eq!(
+            wire.holds.iter().map(|h| h.amount).sum::<i128>(),
+            40,
+            "budget hold must stay intact before finality"
+        );
+        let req_b = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_b,
+                tx_hash: tx_b,
+                source: source.clone(),
+                sequence: 401,
+                max_time: Some(max_time_s + 10),
+            },
+            fx.policy(),
+            vec![],
+        );
+        assert!(matches!(
+            fx.store.mint_authorization(&fx.profile, &req_b),
+            Err(WindowStoreError::DuplicateSequence { tx_hash: blocking }) if blocking == tx_hash
+        ));
+
+        // At due time with paired inclusion, the recovered attempt settles and frees the pair.
+        fx.clock.set((max_time_s + 6) * 1_000);
+        let primary_ok = endpoint(60, max_time_s - 5).await;
+        let oracle_ok = endpoint(60, max_time_s - 5).await;
+        let agreed = json!({
+            "status": "SUCCESS",
+            "ledger": 58,
+            "createdAt": (max_time_s - 5).to_string(),
+            "txHash": tx_hex,
+            "envelopeXdr": signed_xdr,
+            "resultXdr": tx_result_xdr(true),
+            "latestLedger": 60,
+            "oldestLedger": 1,
+        });
+        mount(&primary_ok, "getTransaction", agreed.clone()).await;
+        mount(&oracle_ok, "getTransaction", agreed).await;
+        let p_ok = StellarRpcClient::new(&primary_ok.uri()).unwrap();
+        let o_ok = StellarRpcClient::new(&oracle_ok.uri()).unwrap();
+        let _settled = recover_outcomes_committed(
+            &fx.store,
+            &fx.profile,
+            EndpointPair::from_clients(&p_ok, Some(&o_ok)),
+            &writer,
+            Some(&tx_hash),
+            false,
+            &mut crate::policy_state::CommittedBatch::default(),
+        )
+        .await
+        .unwrap();
+        let rec = fx.record(handle.id());
+        assert_eq!(rec.state, OperationState::Succeeded);
+        assert_eq!(rec.result.as_ref().and_then(|r| r.ledger), Some(58));
+        assert!(fx.store.mint_authorization(&fx.profile, &req_b).is_ok());
+
+        // Direct commit_decision on a crashed exposed Sending attempt (without
+        // prior pre-due promotion) also steps Sending -> SentOutcomeUnknown -> Succeeded.
+        let max_time_2 = max_time_s + 120;
+        let (_, unsigned_xdr_2, unsigned_sha_2, signed_sha_2, tx_hash_2, _) =
+            build_classic_pair([0x61; 32], 402, max_time_2, 102);
+        let signed_hex_2 = stellar_agent_core::hex::encode(&signed_sha_2);
+        let handle_2 = fx.open_new(&super::super::operations::OpenRequest {
+            business_id: Some(
+                super::super::operations::BusinessId::parse("exposed-sending-direct-decision")
+                    .unwrap(),
+            ),
+            tool: super::super::operations::OperationTool::CliPay,
+            kind: super::super::operations::OperationKind::Pay,
+            intent: super::super::operations::IntentSlot::Envelope {
+                unsigned_envelope_sha256: unsigned_sha_2,
+                intent_digest: unsigned_sha_2,
+                max_time: max_time_2,
+            },
+            envelope_xdr: Some(unsigned_xdr_2.clone()),
+            prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+            rule_ttl_ms: None,
+        });
+        let req_2 = fx.operation_mint_request(
+            &handle_2,
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha_2,
+                tx_hash: tx_hash_2,
+                source: source.clone(),
+                sequence: 402,
+                max_time: Some(max_time_2),
+            },
+            fx.policy(),
+            vec![],
+        );
+        let started_2 = fx
+            .recorder()
+            .begin_attempt(
+                &handle_2,
+                &super::super::operations::AttemptRequest {
+                    envelope: Some(super::super::operations::AttemptEnvelope {
+                        xdr: unsigned_xdr_2,
+                        unsigned_envelope_sha256: unsigned_sha_2,
+                    }),
+                    authorization: super::super::operations::AttemptAuthorization::Mint(Box::new(
+                        req_2.clone(),
+                    )),
+                    send_by_ms: max_time_2 * 1_000,
+                },
+            )
+            .unwrap();
+        fx.claim(&req_2, started_2.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                handle_2.id(),
+                1,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: signed_sha_2,
+                    tx_hash: tx_hash_2,
+                    sequence: 402,
+                    max_time: max_time_2,
+                    receipt: signed_hex_2,
+                },
+                Some(10),
+            )
+            .unwrap();
+        let snap_2 = OperationStatus::new(&fx.store, &fx.profile)
+            .outcome_snapshot(Some(&tx_hash_2))
+            .unwrap()
+            .pop()
+            .expect("exposed Sending attempt selectable for direct decision");
+        let decision_2 = CheckedRecoveryDecision::new(
+            &snap_2,
+            [0x44; 32],
+            (61, 61),
+            DecidedTransition::Succeeded(AgreedOutcome {
+                status: "SUCCESS".to_owned(),
+                ledger: 61,
+                created_at: max_time_s - 5,
+                result_xdr: tx_result_xdr(true),
+                envelope_xdr_sha256: signed_sha_2,
+            }),
+            super::super::operations::RecoveryUpdate::default(),
+        )
+        .expect("checked decision");
+        fx.recorder().commit_decision(&decision_2).unwrap();
+        let rec_2 = fx.record(handle_2.id());
+        assert_eq!(rec_2.state, OperationState::Succeeded);
+        assert!(
+            rec_2
+                .history
+                .iter()
+                .any(|step| step.from == Some(OperationState::Sending)
+                    && step.to == OperationState::SentOutcomeUnknown),
+            "direct commit_decision must step Sending -> SentOutcomeUnknown: {:?}",
+            rec_2.history
+        );
+
+        // Direct record_evidence on a crashed exposed Sending attempt also
+        // promotes it to SentOutcomeUnknown without needing recover_reported first.
+        let max_time_3 = max_time_s + 240;
+        let (_, unsigned_xdr_3, unsigned_sha_3, signed_sha_3, tx_hash_3, _) =
+            build_classic_pair([0x61; 32], 403, max_time_3, 100);
+        let signed_hex_3 = stellar_agent_core::hex::encode(&signed_sha_3);
+        let handle_3 = fx.open_new(&super::super::operations::OpenRequest {
+            business_id: Some(
+                super::super::operations::BusinessId::parse("sending-direct-evidence").unwrap(),
+            ),
+            tool: super::super::operations::OperationTool::CliPay,
+            kind: super::super::operations::OperationKind::Pay,
+            intent: super::super::operations::IntentSlot::Envelope {
+                unsigned_envelope_sha256: unsigned_sha_3,
+                intent_digest: unsigned_sha_3,
+                max_time: max_time_3,
+            },
+            envelope_xdr: Some(unsigned_xdr_3.clone()),
+            prepared_decision: Some(serde_json::json!({ "decision": "allow" })),
+            rule_ttl_ms: None,
+        });
+        let req_3 = fx.operation_mint_request(
+            &handle_3,
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha_3,
+                tx_hash: tx_hash_3,
+                source: source.clone(),
+                sequence: 403,
+                max_time: Some(max_time_3),
+            },
+            fx.policy(),
+            vec![],
+        );
+        let started_3 = fx
+            .recorder()
+            .begin_attempt(
+                &handle_3,
+                &super::super::operations::AttemptRequest {
+                    envelope: Some(super::super::operations::AttemptEnvelope {
+                        xdr: unsigned_xdr_3,
+                        unsigned_envelope_sha256: unsigned_sha_3,
+                    }),
+                    authorization: super::super::operations::AttemptAuthorization::Mint(Box::new(
+                        req_3.clone(),
+                    )),
+                    send_by_ms: max_time_3 * 1_000,
+                },
+            )
+            .unwrap();
+        fx.claim(&req_3, started_3.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                handle_3.id(),
+                1,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: signed_sha_3,
+                    tx_hash: tx_hash_3,
+                    sequence: 403,
+                    max_time: max_time_3,
+                    receipt: signed_hex_3,
+                },
+                Some(10),
+            )
+            .unwrap();
+        fx.recorder()
+            .record_evidence(
+                handle_3.id(),
+                1,
+                &super::super::operations::EvidenceInput::default(),
+            )
+            .unwrap();
+        let rec_3 = fx.record(handle_3.id());
+        assert_eq!(
+            rec_3.state,
+            OperationState::SentOutcomeUnknown,
+            "direct record_evidence on crashed exposed Sending must promote to SentOutcomeUnknown"
+        );
+    }
+
+    /// Legacy v21 consumed orphan recovery (no operation record, binding without
+    /// `max_time`, signed-keyed legacy `WireRecord` and legacy receipt) retains
+    /// both `Unsigned` and `LegacySigned` releases, upgrades the consumed row,
+    /// and unblocks a successor B on the same `(source, sequence)`.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn legacy_consumed_orphan_recovery_upgrades_row_and_unblocks_successor() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
+            ReceiptStore, SequenceReleases,
+        };
+        struct NoUnsigned;
+        impl SequenceReleases for NoUnsigned {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+        }
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+            build_classic_pair([0x62; 32], 402, max_time_s, 100);
+        let (_, _, unsigned_b, _, tx_b, _) =
+            build_classic_pair([0x62; 32], 402, max_time_s + 10, 101);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        let mut fx = Fx::new();
+        let receipts_dir = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+        fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+        let entry = WindowEntry::new(
+            StateKey::new("ops", 1, "native", 86_400),
+            NOW,
+            50,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        );
+        let req_a = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha,
+                tx_hash,
+                source: source.clone(),
+                sequence: 402,
+                max_time: Some(max_time_s),
+            },
+            fx.policy(),
+            vec![entry],
+        );
+        let minted_a = fx.store.mint_authorization(&fx.profile, &req_a).unwrap();
+        fx.claim(&req_a, &minted_a);
+        let submission = super::super::ledger::SubmissionBinding {
+            destinations: Default::default(),
+            chain_scope: Some(super::super::ChainScope::for_chain(
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            )),
+            fee_bump: None,
+            envelope_hash: signed_sha,
+            tx_hash,
+            source: source.clone(),
+            sequence: 402,
+            max_time: max_time_s,
+            pending_since_ms: NOW,
+            submission_ledger: 10,
+            submission_anchor: None,
+        };
+        fx.store
+            .consume_authorization(
+                &fx.profile,
+                minted_a.id,
+                &fx.consume_expect(&req_a, &minted_a),
+                &super::super::ledger::ConsumptionBinding::Transaction(submission),
+            )
+            .unwrap();
+
+        // Downgrade to exact legacy v21 shape: no binding max_time, no pair_owned,
+        // legacy signed-keyed WireRecord without unsigned/signed/authorization_id,
+        // and legacy receipt without unsigned_envelope_sha256.
+        fx.rewrite(|wire| {
+            wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+            for auth in &mut wire.authorizations {
+                auth.pair_owned = false;
+                if let super::super::ledger::DomainBinding::Transaction { max_time, .. } =
+                    &mut auth.binding
+                {
+                    *max_time = None;
+                }
+            }
+            for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                row.unsigned_envelope_sha256 = None;
+                row.signed_envelope_sha256 = None;
+                row.authorization_id = None;
+            }
+        });
+        let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Ordinary,
+                    &signed_hex,
+                    &tx_hex,
+                    &source,
+                    402,
+                    max_time_s,
+                    10,
+                    None,
+                    &NoUnsigned,
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted(&signed_hex).unwrap();
+
+        let req_b = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_b,
+                tx_hash: tx_b,
+                source: source.clone(),
+                sequence: 402,
+                max_time: Some(max_time_s + 10),
+            },
+            fx.policy(),
+            vec![],
+        );
+        assert!(matches!(
+            fx.store.mint_authorization(&fx.profile, &req_b),
+            Err(WindowStoreError::DuplicateSequence { tx_hash: blocking }) if blocking == tx_hash
+        ));
+
+        // Checked paired inclusion recovers the legacy orphan, upgrades the row,
+        // retains both Unsigned and LegacySigned tags, and unblocks B.
+        fx.clock.set((max_time_s + 6) * 1_000);
+        let primary = endpoint(70, max_time_s - 5).await;
+        let oracle = endpoint(70, max_time_s - 5).await;
+        let agreed = json!({
+            "status": "SUCCESS",
+            "ledger": 68,
+            "createdAt": (max_time_s - 5).to_string(),
+            "txHash": tx_hex,
+            "envelopeXdr": signed_xdr,
+            "resultXdr": tx_result_xdr(true),
+            "latestLedger": 70,
+            "oldestLedger": 1,
+        });
+        mount(&primary, "getTransaction", agreed.clone()).await;
+        mount(&oracle, "getTransaction", agreed).await;
+        let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+        let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+        let writer = crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+        let report = recover_outcomes_committed(
+            &fx.store,
+            &fx.profile,
+            EndpointPair::from_clients(&p_client, Some(&o_client)),
+            &writer,
+            Some(&tx_hash),
+            true,
+            &mut crate::policy_state::CommittedBatch::default(),
+        )
+        .await
+        .unwrap();
+        let subj = report.subject.expect("detached subject result");
+        assert_eq!(subj.chain_status(), ("SUCCESS", Some(68)));
+
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert!(status.pair_released(&source, 402, EnvelopeIdentity::Unsigned(unsigned_sha)));
+        assert!(status.pair_released(&source, 402, EnvelopeIdentity::LegacySigned(signed_sha)));
+        let wire = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+        let row = wire
+            .entries
+            .iter()
+            .flat_map(|b| &b.records)
+            .find(|r| r.id == signed_hex)
+            .expect("consumed row retained");
+        assert_eq!(row.signed_envelope_sha256, Some(signed_sha));
+        assert_eq!(row.unsigned_envelope_sha256, Some(unsigned_sha));
+        assert_eq!(row.authorization_id, Some(minted_a.id));
+
+        assert!(
+            fx.store.mint_authorization(&fx.profile, &req_b).is_ok(),
+            "checked legacy orphan recovery must unblock B"
+        );
+    }
+
+    /// Legacy v21 consumed orphan recovery keeps the authenticated `max_time`
+    /// bound from consumption and `WireRecord` so timed sequence-only recovery
+    /// releases both tags and unblocks B, while conflicting bounds fail closed.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn legacy_consumed_orphan_timed_sequence_only_recovery_keeps_bound() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
+            ReceiptStore, SequenceReleases,
+        };
+        struct NoUnsigned;
+        impl SequenceReleases for NoUnsigned {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+        }
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, _signed_xdr) =
+            build_classic_pair([0x63; 32], 403, max_time_s, 100);
+        let (_, _, unsigned_b, _, tx_b, _) =
+            build_classic_pair([0x63; 32], 403, max_time_s + 10, 101);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        let mut fx = Fx::new();
+        let receipts_dir = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+        fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+        let entry = WindowEntry::new(
+            StateKey::new("ops", 1, "native", 86_400),
+            NOW,
+            50,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        );
+        let req_a = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha,
+                tx_hash,
+                source: source.clone(),
+                sequence: 403,
+                max_time: Some(max_time_s),
+            },
+            fx.policy(),
+            vec![entry],
+        );
+        let minted_a = fx.store.mint_authorization(&fx.profile, &req_a).unwrap();
+        fx.claim(&req_a, &minted_a);
+        let submission = super::super::ledger::SubmissionBinding {
+            destinations: Default::default(),
+            chain_scope: Some(super::super::ChainScope::for_chain(
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            )),
+            fee_bump: None,
+            envelope_hash: signed_sha,
+            tx_hash,
+            source: source.clone(),
+            sequence: 403,
+            max_time: max_time_s,
+            pending_since_ms: NOW,
+            submission_ledger: 10,
+            submission_anchor: None,
+        };
+        fx.store
+            .consume_authorization(
+                &fx.profile,
+                minted_a.id,
+                &fx.consume_expect(&req_a, &minted_a),
+                &super::super::ledger::ConsumptionBinding::Transaction(submission),
+            )
+            .unwrap();
+        fx.rewrite(|wire| {
+            wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+            for auth in &mut wire.authorizations {
+                auth.pair_owned = false;
+                if let super::super::ledger::DomainBinding::Transaction { max_time, .. } =
+                    &mut auth.binding
+                {
+                    *max_time = None;
+                }
+            }
+            for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                row.unsigned_envelope_sha256 = None;
+                row.signed_envelope_sha256 = None;
+                row.authorization_id = None;
+            }
+        });
+        let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Ordinary,
+                    &signed_hex,
+                    &tx_hex,
+                    &source,
+                    403,
+                    max_time_s,
+                    10,
+                    None,
+                    &NoUnsigned,
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted(&signed_hex).unwrap();
+
+        let after_expiry = max_time_s + 20;
+        fx.clock.set(after_expiry * 1_000);
+        let primary = endpoint(75, after_expiry).await;
+        let oracle = endpoint(75, after_expiry).await;
+        let not_found = json!({
+            "status": "NOT_FOUND",
+            "latestLedger": 75,
+            "oldestLedger": 1,
+            "latestLedgerCloseTime": after_expiry.to_string(),
+            "oldestLedgerCloseTime": "1",
+        });
+        mount(&primary, "getTransaction", not_found.clone()).await;
+        mount(&oracle, "getTransaction", not_found).await;
+        let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+        let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+        let writer = crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+        let report = recover_outcomes_committed(
+            &fx.store,
+            &fx.profile,
+            EndpointPair::from_clients(&p_client, Some(&o_client)),
+            &writer,
+            Some(&tx_hash),
+            true,
+            &mut crate::policy_state::CommittedBatch::default(),
+        )
+        .await
+        .unwrap();
+        let subj = report.subject.expect("detached subject result");
+        assert_eq!(subj.chain_status(), ("UNKNOWN", None));
+        assert!(subj.sequence_released);
+
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert!(status.pair_released(&source, 403, EnvelopeIdentity::Unsigned(unsigned_sha)));
+        assert!(status.pair_released(&source, 403, EnvelopeIdentity::LegacySigned(signed_sha)));
+
+        let req_b = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_b,
+                tx_hash: tx_b,
+                source: source.clone(),
+                sequence: 403,
+                max_time: Some(max_time_s + 10),
+            },
+            fx.policy(),
+            vec![],
+        );
+        assert!(
+            fx.store.mint_authorization(&fx.profile, &req_b).is_ok(),
+            "timed sequence-only recovery with retained bound must unblock B"
+        );
+
+        // Negative: conflicting bounds between consumption and WireRecord fail closed.
+        let fx_bad = Fx::new();
+        let req_bad = fx_bad.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha,
+                tx_hash,
+                source: source.clone(),
+                sequence: 403,
+                max_time: Some(max_time_s),
+            },
+            fx_bad.policy(),
+            vec![WindowEntry::new(
+                StateKey::new("ops", 1, "native", 86_400),
+                NOW,
+                50,
+                WindowLimit::Amount {
+                    asset: "native".to_owned(),
+                    window: "1d".to_owned(),
+                    max_stroops: 1_000,
+                },
+            )],
+        );
+        let minted_bad = fx_bad
+            .store
+            .mint_authorization(&fx_bad.profile, &req_bad)
+            .unwrap();
+        fx_bad.claim(&req_bad, &minted_bad);
+        fx_bad
+            .store
+            .consume_authorization(
+                &fx_bad.profile,
+                minted_bad.id,
+                &fx_bad.consume_expect(&req_bad, &minted_bad),
+                &super::super::ledger::ConsumptionBinding::Transaction(
+                    super::super::ledger::SubmissionBinding {
+                        destinations: Default::default(),
+                        chain_scope: Some(super::super::ChainScope::for_chain(
+                            stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                        )),
+                        fee_bump: None,
+                        envelope_hash: signed_sha,
+                        tx_hash,
+                        source: source.clone(),
+                        sequence: 403,
+                        max_time: max_time_s,
+                        pending_since_ms: NOW,
+                        submission_ledger: 10,
+                        submission_anchor: None,
+                    },
+                ),
+            )
+            .unwrap();
+        fx_bad.rewrite(|wire| {
+            wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+            for auth in &mut wire.authorizations {
+                auth.pair_owned = false;
+                if let super::super::ledger::DomainBinding::Transaction { max_time, .. } =
+                    &mut auth.binding
+                {
+                    *max_time = None;
+                }
+            }
+            for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                row.unsigned_envelope_sha256 = None;
+                row.signed_envelope_sha256 = None;
+                row.authorization_id = None;
+                row.max_time = max_time_s + 99;
+            }
+        });
+        let (_, bad_subjects) = OperationStatus::new(&fx_bad.store, &fx_bad.profile)
+            .detached_snapshot(Some(&tx_hash))
+            .unwrap();
+        assert!(
+            bad_subjects.is_empty(),
+            "conflicting bounds between consumption and WireRecord must not build any detached subject: {bad_subjects:?}"
+        );
+    }
+
+    /// A pre-v22 (`!pair_owned`) consumed orphan with no window entry row still
+    /// emits a `LegacySigned` release tag so its legacy receipt on disk releases
+    /// and unblocks a successor on the same `(source, sequence)`.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn legacy_stateless_consumed_orphan_releases_legacy_signed_receipt() {
+        use stellar_agent_core::profile::receipt::{
+            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
+            ReceiptStore, SequenceReleases,
+        };
+        struct NoUnsigned;
+        impl SequenceReleases for NoUnsigned {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+        }
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let max_time_s = NOW / 1_000 + 60;
+        let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+            build_classic_pair([0x65; 32], 405, max_time_s, 100);
+        let (_, _, unsigned_b, _, tx_b, _) =
+            build_classic_pair([0x65; 32], 405, max_time_s + 10, 101);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        let mut fx = Fx::new();
+        let receipts_dir = stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+        fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+        let req_a = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_sha,
+                tx_hash,
+                source: source.clone(),
+                sequence: 405,
+                max_time: Some(max_time_s),
+            },
+            fx.policy(),
+            vec![],
+        );
+        let minted_a = fx.store.mint_authorization(&fx.profile, &req_a).unwrap();
+        fx.claim(&req_a, &minted_a);
+        let submission = super::super::ledger::SubmissionBinding {
+            destinations: Default::default(),
+            chain_scope: Some(super::super::ChainScope::for_chain(
+                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+            )),
+            fee_bump: None,
+            envelope_hash: signed_sha,
+            tx_hash,
+            source: source.clone(),
+            sequence: 405,
+            max_time: max_time_s,
+            pending_since_ms: NOW,
+            submission_ledger: 10,
+            submission_anchor: None,
+        };
+        fx.store
+            .consume_authorization(
+                &fx.profile,
+                minted_a.id,
+                &fx.consume_expect(&req_a, &minted_a),
+                &super::super::ledger::ConsumptionBinding::Transaction(submission),
+            )
+            .unwrap();
+        fx.rewrite(|wire| {
+            wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+            wire.entries.clear();
+            for auth in &mut wire.authorizations {
+                auth.pair_owned = false;
+                if let super::super::ledger::DomainBinding::Transaction { max_time, .. } =
+                    &mut auth.binding
+                {
+                    *max_time = None;
+                }
+            }
+        });
+        let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+        assert!(matches!(
+            receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Ordinary,
+                    &signed_hex,
+                    &tx_hex,
+                    &source,
+                    405,
+                    max_time_s,
+                    10,
+                    None,
+                    &NoUnsigned,
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::Recorded
+        ));
+        receipts.mark_submitted(&signed_hex).unwrap();
+
+        let req_b = fx.mint_request(
+            super::super::ledger::DomainBinding::Transaction {
+                unsigned_envelope_sha256: unsigned_b,
+                tx_hash: tx_b,
+                source: source.clone(),
+                sequence: 405,
+                max_time: Some(max_time_s + 10),
+            },
+            fx.policy(),
+            vec![],
+        );
+        assert!(matches!(
+            fx.store.mint_authorization(&fx.profile, &req_b),
+            Err(WindowStoreError::DuplicateSequence { tx_hash: blocking }) if blocking == tx_hash
+        ));
+
+        fx.clock.set((max_time_s + 6) * 1_000);
+        let primary = endpoint(70, max_time_s - 5).await;
+        let oracle = endpoint(70, max_time_s - 5).await;
+        let agreed = json!({
+            "status": "SUCCESS",
+            "ledger": 68,
+            "createdAt": (max_time_s - 5).to_string(),
+            "txHash": tx_hex,
+            "envelopeXdr": signed_xdr,
+            "resultXdr": tx_result_xdr(true),
+            "latestLedger": 70,
+            "oldestLedger": 1,
+        });
+        mount(&primary, "getTransaction", agreed.clone()).await;
+        mount(&oracle, "getTransaction", agreed).await;
+        let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+        let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+        let writer = crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+        let report = recover_outcomes_committed(
+            &fx.store,
+            &fx.profile,
+            EndpointPair::from_clients(&p_client, Some(&o_client)),
+            &writer,
+            Some(&tx_hash),
+            true,
+            &mut crate::policy_state::CommittedBatch::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report.subject.expect("detached subject").chain_status(),
+            ("SUCCESS", Some(68))
+        );
+
+        let status = OperationStatus::new(&fx.store, &fx.profile);
+        assert!(status.pair_released(&source, 405, EnvelopeIdentity::Unsigned(unsigned_sha)));
+        assert!(
+            status.pair_released(&source, 405, EnvelopeIdentity::LegacySigned(signed_sha)),
+            "pre-v22 stateless consumed orphan must emit LegacySigned release for legacy receipt"
+        );
+        assert!(
+            fx.store.mint_authorization(&fx.profile, &req_b).is_ok(),
+            "checked recovery of stateless legacy orphan must release its legacy receipt and unblock B"
+        );
+    }
+
+    /// Conflicting authorization/consumption/row bounds must never fall through
+    /// to row-only detached recovery, record a pair release, or release holds.
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn conflicting_authorization_bounds_yield_no_row_only_release() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::receipt::{
+            BeginSubmissionOutcome, PairExclusionPolicy, ReceiptStore,
+        };
+
+        struct NoUnsigned;
+        impl stellar_agent_core::profile::receipt::SequenceReleases for NoUnsigned {
+            fn sequence_released(
+                &self,
+                _: &stellar_agent_core::profile::receipt::AttemptRef,
+            ) -> bool {
+                false
+            }
+        }
+
+        let max_time_s = (NOW / 1_000) + 60;
+        let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, _signed_xdr) =
+            build_classic_pair([0x47; 32], 406, max_time_s, 100);
+        let (_, _, unsigned_b, _, tx_b, _) =
+            build_classic_pair([0x47; 32], 406, max_time_s + 10, 101);
+        let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+
+        for case in ["row_vs_consumption", "binding_vs_consumption"] {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let mut fx = Fx::new();
+            let receipts_dir =
+                stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+            fx.store = fx.store.with_receipts_dir(receipts_dir.clone());
+            let req_a = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_sha,
+                    tx_hash,
+                    source: source.clone(),
+                    sequence: 406,
+                    max_time: Some(max_time_s),
+                },
+                fx.policy(),
+                vec![WindowEntry::new(
+                    StateKey::new("ops", 1, "native", 86_400),
+                    NOW,
+                    50,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 1_000,
+                    },
+                )],
+            );
+            let minted_a = fx.store.mint_authorization(&fx.profile, &req_a).unwrap();
+            fx.claim(&req_a, &minted_a);
+            fx.store
+                .consume_authorization(
+                    &fx.profile,
+                    minted_a.id,
+                    &fx.consume_expect(&req_a, &minted_a),
+                    &super::super::ledger::ConsumptionBinding::Transaction(
+                        super::super::ledger::SubmissionBinding {
+                            destinations: Default::default(),
+                            chain_scope: Some(super::super::ChainScope::for_chain(
+                                stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                            )),
+                            fee_bump: None,
+                            envelope_hash: signed_sha,
+                            tx_hash,
+                            source: source.clone(),
+                            sequence: 406,
+                            max_time: max_time_s,
+                            pending_since_ms: NOW,
+                            submission_ledger: 10,
+                            submission_anchor: None,
+                        },
+                    ),
+                )
+                .unwrap();
+
+            fx.rewrite(|wire| {
+                if case == "row_vs_consumption" {
+                    wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+                    for auth in &mut wire.authorizations {
+                        auth.pair_owned = false;
+                        if let super::super::ledger::DomainBinding::Transaction {
+                            max_time, ..
+                        } = &mut auth.binding
+                        {
+                            *max_time = None;
+                        }
+                    }
+                    for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                        row.unsigned_envelope_sha256 = None;
+                        row.signed_envelope_sha256 = None;
+                        row.authorization_id = None;
+                        row.max_time = max_time_s + 99;
+                    }
+                } else {
+                    for auth in &mut wire.authorizations {
+                        if let Some(super::super::ledger::ConsumptionBinding::Transaction(
+                            consumed,
+                        )) = &mut auth.consumption
+                        {
+                            consumed.max_time = max_time_s + 99;
+                        }
+                    }
+                    for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                        row.unsigned_envelope_sha256 = None;
+                        row.signed_envelope_sha256 = None;
+                        row.authorization_id = None;
+                        row.max_time = max_time_s + 99;
+                    }
+                }
+            });
+
+            let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+            assert!(matches!(
+                receipts
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Ordinary,
+                        &signed_hex,
+                        &tx_hex,
+                        &source,
+                        406,
+                        max_time_s,
+                        10,
+                        None,
+                        &NoUnsigned,
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+            receipts.mark_submitted(&signed_hex).unwrap();
+
+            // Drive recovery past both bounds with paired sequence evidence so a
+            // leaked row-only subject would commit a sequence release.
+            let close_after = max_time_s + 150;
+            fx.clock.set((close_after + 6) * 1_000);
+            let primary = endpoint(80, close_after).await;
+            let oracle = endpoint(80, close_after).await;
+            let not_found = json!({
+                "status": "NOT_FOUND",
+                "latestLedger": 80,
+                "oldestLedger": 1,
+                "latestLedgerCloseTime": close_after.to_string(),
+                "oldestLedgerCloseTime": "1",
+            });
+            mount(&primary, "getTransaction", not_found.clone()).await;
+            mount(&oracle, "getTransaction", not_found).await;
+            let p_client = StellarRpcClient::new(&primary.uri()).unwrap();
+            let o_client = StellarRpcClient::new(&oracle.uri()).unwrap();
+            let writer =
+                crate::submission_flow::recovery::tests::writer_at(&fx.profile.audit_log_path);
+            let _report = recover_outcomes_committed(
+                &fx.store,
+                &fx.profile,
+                EndpointPair::from_clients(&p_client, Some(&o_client)),
+                &writer,
+                Some(&tx_hash),
+                true,
+                &mut crate::policy_state::CommittedBatch::default(),
+            )
+            .await
+            .unwrap();
+
+            let wire_after = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+            assert!(
+                wire_after.pair_releases.is_empty(),
+                "{case}: conflicting bounds must record no pair release: {:?}",
+                wire_after.pair_releases
+            );
+            assert!(
+                wire_after.detached_recovery.is_empty(),
+                "{case}: conflicting bounds must persist no detached recovery record"
+            );
+            let (_, subjects) = OperationStatus::new(&fx.store, &fx.profile)
+                .detached_snapshot(Some(&tx_hash))
+                .unwrap();
+            assert!(
+                subjects.is_empty(),
+                "{case}: conflicting bounds must not rebuild a row-only detached subject: {subjects:?}"
+            );
+            let holds = fx.store.pending_reservations(&fx.profile).unwrap();
+            assert_eq!(holds.len(), 1, "{case}: exposure hold must stay");
+            assert_eq!(holds[0].tx_hash, tx_hex, "{case}: hold tx_hash must stay");
+            assert!(
+                wire_after
+                    .entries
+                    .iter()
+                    .flat_map(|b| &b.records)
+                    .any(|r| r.tx_hash == tx_hex && r.amount == 50),
+                "{case}: 50-stroop exposure row must remain intact"
+            );
+            let req_b = fx.mint_request(
+                super::super::ledger::DomainBinding::Transaction {
+                    unsigned_envelope_sha256: unsigned_b,
+                    tx_hash: tx_b,
+                    source: source.clone(),
+                    sequence: 406,
+                    max_time: Some(close_after + 60),
+                },
+                fx.policy(),
+                vec![],
+            );
+            assert!(
+                matches!(
+                    fx.store.mint_authorization(&fx.profile, &req_b),
+                    Err(WindowStoreError::DuplicateSequence { tx_hash: blocking }) if blocking == tx_hash
+                ),
+                "{case}: same-pair successor B must remain blocked"
+            );
         }
     }
 }

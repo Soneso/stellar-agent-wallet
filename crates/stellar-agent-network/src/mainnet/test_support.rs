@@ -158,6 +158,33 @@ pub fn consume_minted(
         .map(|_| ())
 }
 
+/// Durably claims `minted`, the window store's mint record for `request`, as
+/// its signing boundary does before a signature is attached.
+///
+/// # Errors
+///
+/// Every refusal of
+/// [`crate::policy_state::PersistedWindowStore::claim_authorization`].
+pub fn claim_minted(
+    store: &crate::policy_state::PersistedWindowStore,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    request: &crate::policy_state::MintRequest,
+    minted: &crate::policy_state::MintedRecord,
+) -> Result<u64, crate::policy_state::WindowStoreError> {
+    let expect = crate::policy_state::ClaimExpect {
+        operation: request.operation,
+        intent_digest: request.intent_digest,
+        predecessor: request.predecessor,
+        domain: request.binding.domain(),
+        consumer: request.consumer,
+        bindings_digest: minted.bindings_digest,
+        policy_sequence: request.policy_sequence,
+        policy_digest: request.policy_digest,
+        authority: request.authority.clone(),
+    };
+    store.claim_authorization(profile, minted.id, &expect)
+}
+
 /// The signed envelope a test submits and the unsigned envelope a grant
 /// binds, built from the fixture's source and sequence.
 #[derive(Debug)]
@@ -255,6 +282,52 @@ impl AuthorizedSubmissionFixture {
             &self.holds(hold_stroops),
             Some((client.url.authority(), client.id())),
             nonce,
+        );
+        (authorization.id(), MainnetSubmitGrant::Tx(authorization))
+    }
+
+    /// [`Self::grant`] returning the underlying store error rather than panicking.
+    ///
+    /// # Errors
+    /// Returns every refusal from [`crate::policy_state::PersistedWindowStore::mint_authorization`].
+    pub fn try_grant(
+        &self,
+        envelope: &FixtureEnvelope,
+        client: &StellarRpcClient,
+        hold_stroops: Option<i128>,
+        nonce: &str,
+    ) -> Result<(AuthorizationId, MainnetSubmitGrant), crate::policy_state::WindowStoreError> {
+        let binding = fixtures::tx_binding(
+            envelope.unsigned.envelope_xdr(),
+            envelope.unsigned.tx_hash_hex(),
+        );
+        let authorization = self.fx.try_mint(
+            binding,
+            &self.holds(hold_stroops),
+            Some((client.url.authority(), client.id())),
+            nonce,
+        )?;
+        Ok((authorization.id(), MainnetSubmitGrant::Tx(authorization)))
+    }
+
+    /// Seeds an authenticated legacy v21 snapshot with an open grant legitimately
+    /// representable before v22 pair ownership, for testing later-stage recorder defenses.
+    #[must_use]
+    pub fn seed_legacy_v21_grant(
+        &self,
+        envelope: &FixtureEnvelope,
+        client: &StellarRpcClient,
+        hold_stroops: Option<i128>,
+    ) -> (AuthorizationId, MainnetSubmitGrant) {
+        let binding = fixtures::tx_binding(
+            envelope.unsigned.envelope_xdr(),
+            envelope.unsigned.tx_hash_hex(),
+        );
+        let authorization = self.fx.seed_legacy_v21_grant(
+            binding,
+            &self.holds(hold_stroops),
+            Some((client.url.authority(), client.id())),
+            None,
         );
         (authorization.id(), MainnetSubmitGrant::Tx(authorization))
     }
