@@ -110,6 +110,12 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
     pub fn ephemeral_public_key(&self) -> [u8; 32] {
         self.0.facts.ephemeral_public_key
     }
+
+    /// The consumed authorization's header, whose profile and chain an
+    /// authenticated payment compares with its own context.
+    pub(crate) fn header(&self) -> &super::authorization::Header<C> {
+        &self.0.inner.header
+    }
 }
 
 impl<C: CheckedChain> std::fmt::Debug for MessageUseReceipt<C> {

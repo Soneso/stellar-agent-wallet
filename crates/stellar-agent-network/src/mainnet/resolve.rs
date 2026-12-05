@@ -1,12 +1,16 @@
-//! Checked-chain requests and admission, mainnet resolution and one-use continuation.
+//! Checked-chain requests and admission, resolution and one-use continuation.
 //!
 //! Requests combine proposed work with checked configuration identity. They
 //! grant no approval, freshness, endpoint evidence or signing authority.
 //! Shared checks bind policies, endpoints, decisions, witnesses and final proofs
 //! to protected checked contexts in both builds. Audit evidence cannot be dated
 //! after resolution; enablement must agree with the signed policy before mint.
-//! Classic resolution and atomic canonical mint work on both checked chains.
-//! Specialized execution and receipt production remain concrete mainnet operations.
+//! Classic resolution and atomic canonical mint work on both checked chains, and
+//! so do Soroban intent resolution, intent consumption, submission derivation
+//! and payload-release consumption. These library entries bind the actual
+//! network, payer, invocation, nonce and signature expiration ledger; the public
+//! protected Testnet workflows that would call them stay latched. Message
+//! execution and message receipt production remain concrete mainnet operations.
 //!
 //! Public type controls (no execution or receipt production):
 //! ```
@@ -36,13 +40,32 @@
 //!     let _: Option<MessageUseReceipt<C>> = None;
 //! }
 //! types::<Mainnet>(); types::<Testnet>();
+//! use stellar_agent_network::mainnet::authorization::{
+//!     MainnetSignedSorobanIntent, MainnetSubmitAuthorization, SignedSorobanIntent, X402Submit,
+//! };
 //! async fn compatibility(tx: TxSignRequest<'_>, canonical: TxSignRequest<'_>,
-//!     intent: SorobanIntentRequest<'_>, message: MessageSignRequest<'_>, submit: SorobanSubmitRequest<'_>) {
+//!     intent: SorobanIntentRequest<'_>, message: MessageSignRequest<'_>, submit: SorobanSubmitRequest<'_>,
+//!     context: &stellar_agent_network::MainnetWriteContext, signed: MainnetSignedSorobanIntent,
+//!     release: MainnetSubmitAuthorization, payload: &SorobanIntent<'_>,
+//!     store: &stellar_agent_network::policy_state::PersistedWindowStore) {
 //!     let _ = resolve_tx_sign(tx).await;
 //!     let _ = resolve_canonical_tx_sign(canonical).await;
 //!     let _ = resolve_soroban_intent(intent).await;
 //!     let _ = resolve_message_sign(message);
 //!     let _ = resolve_soroban_submit(submit);
+//!     let _: Result<IntentUseReceipt, _> = consume_soroban_intent(context, signed, payload, store);
+//!     let _ = consume_soroban_submit(context, release, "final", store);
+//! }
+//! async fn checked_testnet<'a>(intent: SorobanIntentRequest<'a, Testnet>,
+//!     context: &'a CheckedWriteContext<Testnet>, signed: Authorization<Testnet, SignedSorobanIntent>,
+//!     payload: &SorobanIntent<'_>, submit: SorobanSubmitRequest<'a, Testnet>,
+//!     release: Authorization<Testnet, X402Submit>,
+//!     store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     use stellar_agent_network::mainnet::authorization::SorobanIntent as IntentUse;
+//!     let _: Result<Authorization<Testnet, IntentUse>, _> = resolve_soroban_intent(intent).await;
+//!     let _: Result<IntentUseReceipt<Testnet>, _> = consume_soroban_intent(context, signed, payload, store);
+//!     let _: Result<Authorization<Testnet, X402Submit>, _> = resolve_soroban_submit(submit);
+//!     let _ = consume_soroban_submit(context, release, "final", store);
 //! }
 //! ```
 //!
@@ -333,13 +356,82 @@
 //! fn requires_clone<T: Clone>() {}
 //! requires_clone::<IntentUseReceipt>();
 //! ```
+//!
+//! Intent consumption requires the context's chain:
+//! ```compile_fail,E0308
+//! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::mainnet::resolve::{SorobanIntent, consume_soroban_intent};
+//! fn mixed(context: &CheckedWriteContext<Testnet>, signed: Authorization<Mainnet, SignedSorobanIntent>,
+//!     intent: &SorobanIntent<'_>, store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     let _ = consume_soroban_intent(context, signed, intent, store);
+//! }
+//! ```
+//!
+//! Intent consumption requires the context's chain:
+//! ```compile_fail,E0308
+//! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::mainnet::resolve::{SorobanIntent, consume_soroban_intent};
+//! fn mixed(context: &CheckedWriteContext<Mainnet>, signed: Authorization<Testnet, SignedSorobanIntent>,
+//!     intent: &SorobanIntent<'_>, store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     let _ = consume_soroban_intent(context, signed, intent, store);
+//! }
+//! ```
+//!
+//! Intent consumption returns a receipt of the consumed chain only:
+//! ```compile_fail,E0308
+//! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SignedSorobanIntent};
+//! use stellar_agent_network::mainnet::resolve::{IntentUseReceipt, SorobanIntent, consume_soroban_intent};
+//! fn mixed(context: &CheckedWriteContext<Testnet>, signed: Authorization<Testnet, SignedSorobanIntent>,
+//!     intent: &SorobanIntent<'_>, store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     let _: Result<IntentUseReceipt<Mainnet>, _> = consume_soroban_intent(context, signed, intent, store);
+//! }
+//! ```
+//!
+//! Intent consumption takes the relinquished signing authority, never the signing authority:
+//! ```compile_fail,E0308
+//! use stellar_agent_network::{CheckedWriteContext, Testnet};
+//! use stellar_agent_network::mainnet::authorization::{Authorization, SorobanIntent as IntentUse};
+//! use stellar_agent_network::mainnet::resolve::{SorobanIntent, consume_soroban_intent};
+//! fn unsigned(context: &CheckedWriteContext<Testnet>, auth: Authorization<Testnet, IntentUse>,
+//!     intent: &SorobanIntent<'_>, store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     let _ = consume_soroban_intent(context, auth, intent, store);
+//! }
+//! ```
+//!
+//! Payload release requires the context's chain:
+//! ```compile_fail,E0308
+//! use stellar_agent_network::{CheckedWriteContext, Mainnet, Testnet};
+//! use stellar_agent_network::mainnet::authorization::{Authorization, X402Submit};
+//! use stellar_agent_network::mainnet::resolve::consume_soroban_submit;
+//! fn mixed(context: &CheckedWriteContext<Testnet>, release: Authorization<Mainnet, X402Submit>,
+//!     store: &stellar_agent_network::policy_state::PersistedWindowStore) {
+//!     let _ = consume_soroban_submit(context, release, "final", store);
+//! }
+//! ```
+//!
+//! A release authorization cannot be copied into a second release:
+//! ```compile_fail,E0277
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::authorization::{Authorization, X402Submit};
+//! fn required<T: Clone>() {}
+//! required::<Authorization<Testnet, X402Submit>>();
+//! ```
+//!
+//! A consumed receipt is not release authority:
+//! ```compile_fail,E0277
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::{authorization::{Authorization, X402Submit}, resolve::IntentUseReceipt};
+//! fn convert(receipt: IntentUseReceipt<Testnet>) -> Authorization<Testnet, X402Submit> { receipt.into() }
+//! ```
 
 use super::MainnetPrecondition;
 use super::audit_readiness::AuditReadiness;
 use super::authority::MainnetAuthority;
 use super::authorization::{
-    Authorization, MainnetMessageSignAuthorization, MainnetSignedSorobanIntent,
-    MainnetSorobanIntentAuthorization, MainnetSubmitAuthorization, Transaction,
+    Authorization, MainnetMessageSignAuthorization, SignedSorobanIntent, Transaction, X402Submit,
 };
 use super::message::{MessageFacts, MessageUseReceipt};
 use super::{AuthorizationId, MainnetAuthorizationError, MainnetConsumer};
@@ -521,10 +613,6 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
-    )]
     fn intent(
         context: &'a CheckedWriteContext<C>,
         consumer: MainnetConsumer,
@@ -553,7 +641,7 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
 
     #[allow(
         dead_code,
-        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
+        reason = "used by the concrete message resolver until its checked-chain migration"
     )]
     fn message(
         context: &'a CheckedWriteContext<C>,
@@ -572,10 +660,6 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
-    )]
     fn network(&self, proposed: [u8; 32]) -> Result<(), MainnetAuthorizationError> {
         super::refusal::require(
             proposed == network_id(self.context),
@@ -584,10 +668,6 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
     }
 
     /// The invocation parser supplies the payer. Only a canonical account pays.
-    #[allow(
-        dead_code,
-        reason = "used by the concrete Soroban and message resolvers until their checked-chain migration"
-    )]
     fn payer(
         &self,
         from: &stellar_xdr::ScAddress,
@@ -609,20 +689,13 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "shared network identity precedes Testnet execution"
-)]
 fn network_id<C: CheckedChain>(context: &CheckedWriteContext<C>) -> [u8; 32] {
-    use sha2::{Digest as _, Sha256};
-    Sha256::digest(context.network_passphrase().as_bytes()).into()
+    super::soroban::chain_network_id(context.chain())
 }
 
-/// A continuation keeps its consumed header's profile and actual checked chain.
-#[allow(
-    dead_code,
-    reason = "shared receipt identity precedes Testnet submission"
-)]
+/// A continuation keeps its consumed header's profile (`ProfileMismatch`) and
+/// actual checked chain (`ChainNotMainnet` for a foreign chain on mainnet,
+/// otherwise `ChainMismatch`).
 fn receipt_context<C: CheckedChain>(
     context: &CheckedWriteContext<C>,
     header: &super::authorization::Header<C>,
@@ -773,18 +846,20 @@ pub struct MessageSignRequest<'a, C: CheckedChain = Mainnet> {
 }
 
 /// Same-chain consumed intent evidence, retaining its audit lease and debit.
-/// Only concrete mainnet consumption produces receipts. Generic storage grants
-/// no Testnet receipt producer or execution entry.
-#[allow(
-    dead_code,
-    reason = "private continuation fields are consumed by Soroban submission"
-)]
+///
+/// Only [`consume_soroban_intent`] produces a receipt, on either checked chain.
+/// It keeps the consumed header, whose signer names the enrolled account, and
+/// the intent and root digests, the binding facts, the lifetime, and the
+/// entry's nonce and signature expiration ledger, which
+/// [`resolve_soroban_submit`] compares with the final entry's credentials.
 pub struct IntentUseReceipt<C: CheckedChain = Mainnet> {
     header: super::authorization::Header<C>,
     intent: [u8; 32],
     root: [u8; 32],
     facts: super::digest::BindingFacts,
     authorization_ttl_ms: u64,
+    nonce: i64,
+    signature_expiration_ledger: u32,
 }
 
 impl<C: CheckedChain> std::fmt::Debug for IntentUseReceipt<C> {
@@ -899,50 +974,53 @@ pub async fn resolve_canonical_tx_sign<C: CheckedChain>(
     report_detail("resolve_canonical_tx_sign", result, detail.as_deref())
 }
 
-/// Resolves checked proofs into authority to sign one Soroban payment intent.
+/// Resolves checked proofs into authority to sign one Soroban payment intent
+/// on the context's checked chain.
+///
+/// The clock, the policy body, the consumer and its message receipt pairing,
+/// and an authenticated payment's receipt profile and chain are checked
+/// before the endpoint probe, the payer account read and the floor read. The
+/// network id, the invocation shape and the payer then bind the intent to the
+/// checked network and the enrolled account; the policy evaluates the
+/// consumer's tool under the checked chain after every read.
 ///
 /// # Errors
 /// Returns a logged authorization refusal or the policy's denial code.
-pub async fn resolve_soroban_intent(
-    req: SorobanIntentRequest<'_>,
-) -> Result<MainnetSorobanIntentAuthorization, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report("resolve_soroban_intent", enabled::intent(req).await)
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        req.context.absurd()
-    }
+pub async fn resolve_soroban_intent<C: CheckedChain>(
+    req: SorobanIntentRequest<'_, C>,
+) -> Result<Authorization<C, super::authorization::SorobanIntent>, MainnetAuthorizationError> {
+    report("resolve_soroban_intent", enabled::intent(req).await)
 }
 
 /// Consumes a signed intent once and retains its debit before payload
 /// construction.
 ///
-/// It takes the [`MainnetSignedSorobanIntent`] the authorized signing
-/// returned, so the intent it consumes is one whose single signature was
-/// produced.
+/// It takes the relinquished signing authority, which the authorized signing
+/// returns in place of the authorization it signed under; holding it does not
+/// prove that a signature was produced. The checks run in this order: the
+/// header's profile (`ProfileMismatch`) and chain (`ChainNotMainnet` for a
+/// foreign chain on mainnet, otherwise `ChainMismatch`); `store` is the
+/// claim store (`StoreMismatch`); the intent's network id is the context's
+/// (`IntentNetworkMismatch`); the intent's consumer is the bound one
+/// (`ConsumerMismatch`); the intent digest encodes (`IntentShape`) and is
+/// the bound one (`IntentDigest`); the root digest encodes (`IntentShape`);
+/// the audit facts are fresh; then the store's retained-intent consumption.
+/// The receipt keeps the header, the digests, the binding facts, the lifetime
+/// and the entry's nonce and signature expiration ledger. A refusal returns
+/// no receipt.
 ///
 /// # Errors
-/// Refuses changed intent or audit facts, and failed store transitions.
-pub fn consume_soroban_intent(
-    context: &MainnetWriteContext,
-    auth: MainnetSignedSorobanIntent,
+/// Refuses changed identity, intent or audit facts, and failed store transitions.
+pub fn consume_soroban_intent<C: CheckedChain>(
+    context: &CheckedWriteContext<C>,
+    auth: Authorization<C, SignedSorobanIntent>,
     intent: &SorobanIntent<'_>,
     store: &PersistedWindowStore,
-) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report(
-            "consume_soroban_intent",
-            enabled::consume_intent(context, auth, intent, store),
-        )
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = (auth, intent, store);
-        context.absurd()
-    }
+) -> Result<IntentUseReceipt<C>, MainnetAuthorizationError> {
+    report(
+        "consume_soroban_intent",
+        enabled::consume_intent(context, auth, intent, store),
+    )
 }
 
 /// Resolves checked proofs into authority to sign one SEP-10 challenge for an
@@ -1027,57 +1105,55 @@ pub fn consume_message_sign(
 
 /// Derives a one-use final payload authorization from the consumed intent.
 ///
+/// The checks run in this order: the receipt header's profile
+/// (`ProfileMismatch`) and chain (`ChainNotMainnet` for a foreign chain on
+/// mainnet, otherwise `ChainMismatch`); `store` is the claim store
+/// (`StoreMismatch`); the final envelope decodes as a transaction with one
+/// contract invocation (`DerivationMismatch`); its authorization entries are
+/// the expected ones (`AuthEntriesMismatch`); there is exactly one entry
+/// (`DerivationMismatch`); its root invocation is the consumed intent under
+/// the context's network, invokes the envelope's function and has the
+/// consumed root digest (`DerivationMismatch`); its credentials are address
+/// credentials (`AuthEntriesMismatch`) of the enrolled account
+/// (`PreimageAddress`) with the consumed nonce (`EntryNonce`) and signature
+/// expiration ledger (`EntryExpiration`). The store's child mint then admits
+/// one child of the used intent record, with no holds and no new debit.
+///
 /// # Errors
-/// Refuses a changed derivation, authorization entries, or parent record.
-#[cfg_attr(
-    not(feature = "mainnet-write"),
-    expect(
-        clippy::needless_pass_by_value,
-        reason = "the receipt is consumed by the enabled API"
-    )
-)]
-pub fn resolve_soroban_submit(
-    req: SorobanSubmitRequest<'_>,
-) -> Result<MainnetSubmitAuthorization, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report("resolve_soroban_submit", enabled::submit(req))
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        req.context.absurd()
-    }
+/// Refuses changed identity, derivation, authorization entries, or parent record.
+pub fn resolve_soroban_submit<C: CheckedChain>(
+    req: SorobanSubmitRequest<'_, C>,
+) -> Result<Authorization<C, X402Submit>, MainnetAuthorizationError> {
+    report("resolve_soroban_submit", enabled::submit(req))
 }
 
 /// Consumes the final payload authorization before releasing its bytes.
 ///
+/// The checks run in this order: the header's profile (`ProfileMismatch`) and
+/// chain (`ChainNotMainnet` for a foreign chain on mainnet, otherwise
+/// `ChainMismatch`); `store` is the claim store (`StoreMismatch`); the
+/// binding is a final payload binding (`BindingMismatch`) for this envelope
+/// text (`FinalEnvelope`); the audit facts are fresh; then the store's
+/// payload-release consumption, bound to the used intent record and the root
+/// invocation digest. The release frees no exposure: the intent's spend stays
+/// retained.
+///
 /// # Errors
-/// Refuses changed payload or audit facts, and failed store transitions.
-#[cfg_attr(
-    feature = "mainnet-write",
-    expect(
-        clippy::needless_pass_by_value,
-        reason = "taking the authorization by value makes it one-use"
-    )
+/// Refuses changed identity, payload or audit facts, and failed store transitions.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "taking the authorization by value makes it one-use"
 )]
-pub fn consume_soroban_submit(
-    context: &MainnetWriteContext,
-    auth: MainnetSubmitAuthorization,
+pub fn consume_soroban_submit<C: CheckedChain>(
+    context: &CheckedWriteContext<C>,
+    auth: Authorization<C, X402Submit>,
     final_envelope_xdr: &str,
     store: &PersistedWindowStore,
 ) -> Result<(), MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report(
-            "consume_soroban_submit",
-            enabled::consume_submit(context, &auth, final_envelope_xdr, store),
-        )
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = (auth, final_envelope_xdr, store);
-        context.absurd()
-    }
+    report(
+        "consume_soroban_submit",
+        enabled::consume_submit(context, &auth, final_envelope_xdr, store),
+    )
 }
 
 /// The stage at which an unused authorization became unusable.
@@ -1705,10 +1781,6 @@ mod accounting_checks {
     };
 
     /// Account read failures are unavailable; projection preserves the store refusal.
-    #[allow(
-        dead_code,
-        reason = "shared floor reads precede protected Testnet execution"
-    )]
     pub(super) fn floor_refusal(error: FloorSourceError) -> MainnetAuthorizationError {
         match error {
             FloorSourceError::Read(_) => MainnetAuthorizationError::Refused(P::AccountUnavailable),
@@ -1734,10 +1806,6 @@ mod accounting_checks {
     }
 
     /// Native SAC intent amounts use the checked actual network; the facilitator pays fees.
-    #[allow(
-        dead_code,
-        reason = "shared intent reservations precede protected Testnet intent execution"
-    )]
     pub(super) fn intent_native_reservation<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         asset: &str,
@@ -1765,10 +1833,6 @@ mod accounting_checks {
 
     /// Locked admission reprojects the observed source with this request's native amounts.
     /// Without a floor, the restriction binding and end must still agree in presence.
-    #[allow(
-        dead_code,
-        reason = "shared singleton floors precede protected Testnet intent execution"
-    )]
     pub(super) fn bind_floor<C: CheckedChain>(
         floor: Option<&FloorSource>,
         (context, policy, signer): (&CheckedWriteContext<C>, &VerifiedPolicy, &EnrolledSigner),
@@ -2455,34 +2519,47 @@ mod enabled {
             })
         }
     }
+    pub(super) use soroban_use::*;
     #[cfg(feature = "mainnet-write")]
     pub(super) use specialized::*;
-    #[cfg(feature = "mainnet-write")]
-    mod specialized {
+
+    /// Soroban intent resolution, intent consumption, submission derivation
+    /// and payload release on the context's checked chain.
+    mod soroban_use {
         use super::super::super::{
             AuthorizationDomain, RecomputedFacts,
-            authorization::{SorobanIntentInner, SubmitInner},
+            authorization::{SorobanIntent as IntentUse, SorobanIntentInner, SubmitInner},
             digest::{content_digest, entries_digest},
+            soroban::check_signer_address,
         };
         use super::*;
-        use crate::policy_state::{ApprovalStatus, ConsumptionBinding, floor_rule_matches};
+        use crate::policy_state::{ConsumptionBinding, floor_rule_matches};
         use stellar_agent_core::{
             approval::subject::{
                 approval_subject_x402, approval_subject_x402_authenticated, root_invocation_digest,
                 soroban_intent_digest,
             },
-            mainnet::decision::AuthorityScope,
             policy::v1::{ActionKind, ValueClass, ValueLeg},
         };
+        use stellar_agent_soroban_auth::credentials_version;
         use stellar_xdr::{HostFunction, ScAddress, ScVal, SorobanAuthorizedFunction};
 
         fn address_string(address: &ScAddress) -> Result<String, MainnetAuthorizationError> {
             stellar_agent_core::sc_address::scaddress_destination_strkey(address)
                 .map_err(|_| refused(P::IntentShape))
         }
-        pub(in crate::mainnet::resolve) async fn intent(
-            req: SorobanIntentRequest<'_>,
-        ) -> Result<MainnetSorobanIntentAuthorization, MainnetAuthorizationError> {
+
+        /// The arguments an intent's policy evaluation reads: the checked
+        /// chain, which the evaluated descriptor names as well.
+        pub(in crate::mainnet::resolve) fn evaluation_args<C: CheckedChain>(
+            context: &CheckedWriteContext<C>,
+        ) -> serde_json::Value {
+            serde_json::json!({"chain_id": context.chain().caip2_str()})
+        }
+
+        pub(in crate::mainnet::resolve) async fn intent<C: CheckedChain>(
+            req: SorobanIntentRequest<'_, C>,
+        ) -> Result<Authorization<C, IntentUse>, MainnetAuthorizationError> {
             // An unreadable clock refuses before any request.
             now()?;
             let deadline = tokio::time::Instant::now() + req.probe_deadline;
@@ -2492,6 +2569,11 @@ mod enabled {
             let identity =
                 OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
             let authenticated = req.authenticated;
+            // The consumed message names this profile and chain before any
+            // request or store read.
+            if let Some(receipt) = authenticated {
+                receipt_context(req.context, receipt.header())?;
+            }
             let endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
             identity.network(req.intent.network_id)?;
             let root = req.intent.root_invocation;
@@ -2567,7 +2649,7 @@ mod enabled {
             let evaluation = engine
                 .evaluate_with_value_full(
                     &descriptor,
-                    &serde_json::json!({"chain_id": "stellar:mainnet"}),
+                    &evaluation_args(req.context),
                     req.context.profile(),
                     value.clone(),
                     Some(account_view),
@@ -2662,7 +2744,7 @@ mod enabled {
                 req.witness,
                 req.audit,
             )?;
-            Ok(MainnetSorobanIntentAuthorization {
+            Ok(Authorization {
                 header,
                 payload: SorobanIntentInner {
                     binding: request.binding,
@@ -2674,6 +2756,213 @@ mod enabled {
                 },
             })
         }
+        pub(in crate::mainnet::resolve) fn consume_intent<C: CheckedChain>(
+            context: &CheckedWriteContext<C>,
+            auth: Authorization<C, SignedSorobanIntent>,
+            intent: &SorobanIntent<'_>,
+            store: &PersistedWindowStore,
+        ) -> Result<IntentUseReceipt<C>, MainnetAuthorizationError> {
+            receipt_context(context, &auth.header)?;
+            auth.header.check_store(store)?;
+            require(
+                intent.network_id == network_id(context),
+                P::IntentNetworkMismatch,
+            )?;
+            auth.header.check_consumer(intent.consumer)?;
+            let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
+                .map_err(|_| refused(P::IntentShape))?;
+            auth.payload.check_intent_digest(&digest)?;
+            let root = root_invocation_digest(intent.root_invocation)
+                .map_err(|_| refused(P::IntentShape))?;
+            let facts = RecomputedFacts {
+                content_digest: content_digest(AuthorizationDomain::Soroban, &digest),
+                entries_digest: entries_digest(&auth.payload.entries),
+                audit: auth.header.audit.fresh_facts()?,
+            };
+            let id = auth.id();
+            let expect = auth
+                .header
+                .consume_expect(auth.payload.binding.clone(), &facts);
+            let receipt = IntentUseReceipt {
+                header: auth.header,
+                intent: digest,
+                root,
+                facts: auth.payload.facts,
+                authorization_ttl_ms: auth.payload.authorization_ttl_ms,
+                nonce: auth.payload.nonce,
+                signature_expiration_ledger: auth.payload.signature_expiration_ledger,
+            };
+            store
+                .consume_authorization(
+                    context.profile(),
+                    id,
+                    &expect,
+                    &ConsumptionBinding::RetainedIntent {
+                        intent_digest: digest,
+                    },
+                )
+                .map_err(crate::mainnet::refusal::store_error)?;
+            Ok(receipt)
+        }
+        pub(in crate::mainnet::resolve) fn submit<C: CheckedChain>(
+            req: SorobanSubmitRequest<'_, C>,
+        ) -> Result<Authorization<C, X402Submit>, MainnetAuthorizationError> {
+            receipt_context(req.context, &req.receipt.header)?;
+            req.receipt.header.check_store(req.store)?;
+            let envelope = decode(req.final_envelope_xdr, P::DerivationMismatch)?;
+            let TransactionEnvelope::Tx(tx) = envelope else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let [operation] = tx.tx.operations.as_slice() else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let HostFunction::InvokeContract(args) = &invoke.host_function else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            require(
+                invoke.auth.as_slice() == req.signed_auth_entries,
+                P::AuthEntriesMismatch,
+            )?;
+            // The payload carries the wallet's signed entry and nothing else
+            // the consumed intent did not approve.
+            let [entry] = req.signed_auth_entries else {
+                return Err(refused(P::DerivationMismatch));
+            };
+            let root = &entry.root_invocation;
+            let digest = soroban_intent_digest(&network_id(req.context), root)
+                .map_err(|_| refused(P::IntentShape))?;
+            require(digest == req.receipt.intent, P::DerivationMismatch)?;
+            require(
+                matches!(&root.function, SorobanAuthorizedFunction::ContractFn(function) if function == args),
+                P::DerivationMismatch,
+            )?;
+            let root_digest = root_invocation_digest(root).map_err(|_| refused(P::IntentShape))?;
+            require(root_digest == req.receipt.root, P::DerivationMismatch)?;
+            let (_, credentials) =
+                credentials_version(&entry.credentials).ok_or(refused(P::AuthEntriesMismatch))?;
+            check_signer_address(&credentials.address, &req.receipt.header.signer.public_key)?;
+            require(credentials.nonce == req.receipt.nonce, P::EntryNonce)?;
+            require(
+                credentials.signature_expiration_ledger == req.receipt.signature_expiration_ledger,
+                P::EntryExpiration,
+            )?;
+            let mut header = req.receipt.header;
+            let parent = header.id;
+            let request = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: None,
+                chain: header.chain,
+                binding: DomainBinding::X402Submit {
+                    final_envelope_sha256: approval_subject_classic(req.final_envelope_xdr),
+                    root_invocation_digest: root_digest,
+                },
+                consumer: header.consumer,
+                policy_sequence: header.policy.sequence,
+                policy_digest: header.policy.digest,
+                authority: header.authority.mint_authority(),
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: req.receipt.authorization_ttl_ms,
+                bindings: req.receipt.facts,
+                holds: vec![],
+                parent: Some(parent),
+                operation: None,
+                floor: None,
+                native_reservation: None,
+            };
+            let minted = req
+                .store
+                .mint_authorization(req.context.profile(), &request)
+                .map_err(crate::mainnet::refusal::store_error)?;
+            header.id = minted.id;
+            header.domain = AuthorizationDomain::X402Submit;
+            header.issued_at_ms = minted.issued_at_ms;
+            header.expires_at_ms = minted.expires_at_ms;
+            header.reservation = minted.reservation;
+            header.bindings_digest = minted.bindings_digest;
+            Ok(Authorization {
+                header,
+                payload: SubmitInner {
+                    binding: request.binding,
+                    intent_record: parent,
+                },
+            })
+        }
+        pub(in crate::mainnet::resolve) fn consume_submit<C: CheckedChain>(
+            context: &CheckedWriteContext<C>,
+            auth: &Authorization<C, X402Submit>,
+            envelope: &str,
+            store: &PersistedWindowStore,
+        ) -> Result<(), MainnetAuthorizationError> {
+            receipt_context(context, &auth.header)?;
+            auth.header.check_store(store)?;
+            let (digest, root) = auth.final_envelope(&approval_subject_classic(envelope))?;
+            let facts = RecomputedFacts {
+                content_digest: content_digest(AuthorizationDomain::X402Submit, &digest),
+                entries_digest: entries_digest(&[]),
+                audit: auth.header.audit.fresh_facts()?,
+            };
+            store
+                .consume_authorization(
+                    context.profile(),
+                    auth.id(),
+                    &auth.consume_expect(&facts),
+                    &ConsumptionBinding::PayloadRelease {
+                        intent_record: Some(auth.payload.intent_record),
+                        final_envelope_sha256: digest,
+                        root_invocation_digest: Some(root),
+                    },
+                )
+                .map_err(crate::mainnet::refusal::store_error)?;
+            Ok(())
+        }
+
+        /// A writer that commits between this process's floor read and its
+        /// locked mint, as a second process can.
+        #[cfg(test)]
+        pub(in crate::mainnet::resolve) mod competing_writer {
+            use std::sync::{Mutex, PoisonError};
+
+            type Writer = Box<dyn FnOnce() + Send>;
+            static NEXT: Mutex<Option<Writer>> = Mutex::new(None);
+
+            /// Runs `writer` once, just before the next mint.
+            #[allow(
+                dead_code,
+                reason = "only the mainnet floor contention tests arm a writer; the intent mint runs it in both builds"
+            )]
+            pub(in crate::mainnet) fn arm(writer: impl FnOnce() + Send + 'static) {
+                *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(writer));
+            }
+
+            pub(in crate::mainnet::resolve) fn run() {
+                let writer = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if let Some(writer) = writer {
+                    writer();
+                }
+            }
+        }
+    }
+
+    /// Message execution and message receipt production, concrete on mainnet.
+    #[cfg(feature = "mainnet-write")]
+    mod specialized {
+        use super::super::super::{
+            AuthorizationDomain, RecomputedFacts,
+            digest::{content_digest, entries_digest},
+        };
+        use super::*;
+        use crate::policy_state::{ApprovalStatus, ConsumptionBinding};
+        use stellar_agent_core::{
+            approval::subject::{approval_subject_x402_authenticated, soroban_intent_digest},
+            mainnet::decision::AuthorityScope,
+        };
+
         pub(in crate::mainnet::resolve) fn message(
             req: MessageSignRequest<'_>,
         ) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
@@ -2836,190 +3125,16 @@ mod enabled {
                 }
             }
         }
-        pub(in crate::mainnet::resolve) fn consume_intent(
-            context: &MainnetWriteContext,
-            auth: MainnetSignedSorobanIntent,
-            intent: &SorobanIntent<'_>,
-            store: &PersistedWindowStore,
-        ) -> Result<IntentUseReceipt, MainnetAuthorizationError> {
-            let digest = soroban_intent_digest(&intent.network_id, intent.root_invocation)
-                .map_err(|_| refused(P::IntentShape))?;
-            auth.payload.check_intent_digest(&digest)?;
-            let root = root_invocation_digest(intent.root_invocation)
-                .map_err(|_| refused(P::IntentShape))?;
-            let facts = RecomputedFacts {
-                content_digest: content_digest(AuthorizationDomain::Soroban, &digest),
-                entries_digest: entries_digest(&auth.payload.entries),
-                audit: auth.header.audit.fresh_facts()?,
-            };
-            let id = auth.id();
-            let expect = auth
-                .header
-                .consume_expect(auth.payload.binding.clone(), &facts);
-            let receipt = IntentUseReceipt {
-                header: auth.header,
-                intent: digest,
-                root,
-                facts: auth.payload.facts,
-                authorization_ttl_ms: auth.payload.authorization_ttl_ms,
-            };
-            store
-                .consume_authorization(
-                    context.profile(),
-                    id,
-                    &expect,
-                    &ConsumptionBinding::RetainedIntent {
-                        intent_digest: digest,
-                    },
-                )
-                .map_err(crate::mainnet::refusal::store_error)?;
-            Ok(receipt)
-        }
-        pub(in crate::mainnet::resolve) fn submit(
-            req: SorobanSubmitRequest<'_>,
-        ) -> Result<MainnetSubmitAuthorization, MainnetAuthorizationError> {
-            let envelope = decode(req.final_envelope_xdr, P::DerivationMismatch)?;
-            let TransactionEnvelope::Tx(tx) = envelope else {
-                return Err(refused(P::DerivationMismatch));
-            };
-            let [operation] = tx.tx.operations.as_slice() else {
-                return Err(refused(P::DerivationMismatch));
-            };
-            let OperationBody::InvokeHostFunction(invoke) = &operation.body else {
-                return Err(refused(P::DerivationMismatch));
-            };
-            let HostFunction::InvokeContract(args) = &invoke.host_function else {
-                return Err(refused(P::DerivationMismatch));
-            };
-            require(
-                invoke.auth.as_slice() == req.signed_auth_entries,
-                P::AuthEntriesMismatch,
-            )?;
-            let mut roots = Vec::new();
-            for entry in req.signed_auth_entries {
-                let digest =
-                    soroban_intent_digest(&network_id(req.context), &entry.root_invocation)
-                        .map_err(|_| refused(P::IntentShape))?;
-                if digest == req.receipt.intent {
-                    roots.push(&entry.root_invocation);
-                }
-            }
-            let [root] = roots.as_slice() else {
-                return Err(refused(P::DerivationMismatch));
-            };
-            require(
-                matches!(&root.function, SorobanAuthorizedFunction::ContractFn(function) if function == args),
-                P::DerivationMismatch,
-            )?;
-            let root_digest = root_invocation_digest(root).map_err(|_| refused(P::IntentShape))?;
-            require(root_digest == req.receipt.root, P::DerivationMismatch)?;
-            let mut header = req.receipt.header;
-            receipt_context(req.context, &header)?;
-            let parent = header.id;
-            let request = MintRequest {
-                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
-                intent_digest: None,
-                predecessor: None,
-                approval_operation: None,
-                chain: header.chain,
-                binding: DomainBinding::X402Submit {
-                    final_envelope_sha256: approval_subject_classic(req.final_envelope_xdr),
-                    root_invocation_digest: root_digest,
-                },
-                consumer: header.consumer,
-                policy_sequence: header.policy.sequence,
-                policy_digest: header.policy.digest,
-                authority: header.authority.mint_authority(),
-                chain_deadline_ms: None,
-                restriction_end_ms: None,
-                authorization_ttl_ms: req.receipt.authorization_ttl_ms,
-                bindings: req.receipt.facts,
-                holds: vec![],
-                parent: Some(parent),
-                operation: None,
-                floor: None,
-                native_reservation: None,
-            };
-            let minted = req
-                .store
-                .mint_authorization(req.context.profile(), &request)
-                .map_err(crate::mainnet::refusal::store_error)?;
-            header.id = minted.id;
-            header.domain = AuthorizationDomain::X402Submit;
-            header.issued_at_ms = minted.issued_at_ms;
-            header.expires_at_ms = minted.expires_at_ms;
-            header.reservation = minted.reservation;
-            header.bindings_digest = minted.bindings_digest;
-            Ok(MainnetSubmitAuthorization {
-                header,
-                payload: SubmitInner {
-                    binding: request.binding,
-                    intent_record: parent,
-                },
-            })
-        }
-        pub(in crate::mainnet::resolve) fn consume_submit(
-            context: &MainnetWriteContext,
-            auth: &MainnetSubmitAuthorization,
-            envelope: &str,
-            store: &PersistedWindowStore,
-        ) -> Result<(), MainnetAuthorizationError> {
-            let digest = approval_subject_classic(envelope);
-            auth.check_final_envelope(&digest)?;
-            let DomainBinding::X402Submit {
-                root_invocation_digest: root,
-                ..
-            } = &auth.payload.binding
-            else {
-                return Err(refused(P::FinalEnvelope));
-            };
-            let facts = RecomputedFacts {
-                content_digest: content_digest(AuthorizationDomain::X402Submit, &digest),
-                entries_digest: entries_digest(&[]),
-                audit: auth.header.audit.fresh_facts()?,
-            };
-            store
-                .consume_authorization(
-                    context.profile(),
-                    auth.id(),
-                    &auth.consume_expect(&facts),
-                    &ConsumptionBinding::PayloadRelease {
-                        intent_record: Some(auth.payload.intent_record),
-                        final_envelope_sha256: digest,
-                        root_invocation_digest: Some(*root),
-                    },
-                )
-                .map_err(crate::mainnet::refusal::store_error)?;
-            Ok(())
-        }
-
-        /// A writer that commits between this process's floor read and its
-        /// locked mint, as a second process can.
-        #[cfg(test)]
-        pub(in crate::mainnet::resolve) mod competing_writer {
-            use std::sync::{Mutex, PoisonError};
-
-            type Writer = Box<dyn FnOnce() + Send>;
-            static NEXT: Mutex<Option<Writer>> = Mutex::new(None);
-
-            /// Runs `writer` once, just before the next mint.
-            pub(in crate::mainnet) fn arm(writer: impl FnOnce() + Send + 'static) {
-                *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(writer));
-            }
-
-            pub(in crate::mainnet::resolve) fn run() {
-                let writer = NEXT.lock().unwrap_or_else(PoisonError::into_inner).take();
-                if let Some(writer) = writer {
-                    writer();
-                }
-            }
-        }
     }
 }
 
 #[cfg(test)]
 #[path = "resolve_accounting_tests.rs"]
 mod accounting_tests;
+
+#[cfg(test)]
+#[path = "resolve_soroban_tests.rs"]
+mod soroban_tests;
 
 #[cfg(test)]
 #[path = "resolve_identity_tests.rs"]
@@ -3036,7 +3151,9 @@ mod final_tests;
 #[cfg(all(test, feature = "mainnet-write"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
-    use super::super::authorization::MainnetTxSignAuthorization;
+    use super::super::authorization::{
+        MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
+    };
     use super::super::{AccountingRefusal, MainnetPrecondition as P, fixtures::ResolverFixture};
     use super::*;
     use stellar_agent_core::approval::witness::ApprovalWitness;
@@ -4087,15 +4204,37 @@ mod tests {
         .await
         .unwrap()
     }
+    /// The final envelope of the resolved intent: one invocation carrying the
+    /// wallet's signed entry, address credentials of the enrolled account
+    /// under the intent's nonce and signature expiration ledger.
     fn final_envelope(
         f: &ResolverFixture,
         root: &SorobanAuthorizedInvocation,
+    ) -> (String, Vec<SorobanAuthorizationEntry>) {
+        final_envelope_with(f, root, INTENT_NONCE, INTENT_EXPIRATION_LEDGER)
+    }
+    fn final_envelope_with(
+        f: &ResolverFixture,
+        root: &SorobanAuthorizedInvocation,
+        nonce: i64,
+        signature_expiration_ledger: u32,
     ) -> (String, Vec<SorobanAuthorizationEntry>) {
         let SorobanAuthorizedFunction::ContractFn(args) = &root.function else {
             unreachable!()
         };
         let entries = vec![SorobanAuthorizationEntry {
-            credentials: stellar_xdr::SorobanCredentials::SourceAccount,
+            credentials: stellar_xdr::SorobanCredentials::Address(
+                stellar_xdr::SorobanAddressCredentials {
+                    address: ScAddress::Account(stellar_xdr::AccountId(
+                        stellar_xdr::PublicKey::PublicKeyTypeEd25519(stellar_xdr::Uint256(
+                            f.signer.public_key(),
+                        )),
+                    )),
+                    nonce,
+                    signature_expiration_ledger,
+                    signature: ScVal::Void,
+                },
+            ),
             root_invocation: root.clone(),
         }];
         let envelope = changed_envelope(f, |tx| {
@@ -4110,6 +4249,18 @@ mod tests {
             .unwrap();
         });
         (envelope, entries)
+    }
+
+    /// The intent's evaluation arguments name the checked Mainnet chain.
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn intent_evaluation_args_name_mainnet() {
+        let f = ResolverFixture::new();
+        assert_eq!(
+            enabled::evaluation_args(&f.context),
+            serde_json::json!({"chain_id": "stellar:mainnet"})
+        );
     }
 
     #[tokio::test]
@@ -4570,7 +4721,7 @@ mod tests {
                 changed.sub_invocations = vec![root.clone()].try_into().unwrap();
                 let before = f.wire();
                 assert_refused(
-                    enabled::consume_intent(
+                    consume_soroban_intent(
                         &f.context,
                         auth.into_signed(),
                         &intent(&changed),
@@ -4583,7 +4734,7 @@ mod tests {
                 continue;
             }
             let receipt =
-                enabled::consume_intent(&f.context, auth.into_signed(), &candidate, &f.window);
+                consume_soroban_intent(&f.context, auth.into_signed(), &candidate, &f.window);
             assert!(receipt.is_ok(), "signed intent consumption: {receipt:?}");
             let mut receipt = receipt.unwrap();
             assert_eq!(receipt.header.id, id);
@@ -4594,11 +4745,16 @@ mod tests {
             assert_eq!(receipt.root, root_invocation_digest(&root).unwrap());
             assert_eq!(receipt.facts, request.bindings);
             assert_eq!(receipt.authorization_ttl_ms, request.authorization_ttl_ms);
+            assert_eq!(
+                (receipt.nonce, receipt.signature_expiration_ledger),
+                (-73, 79)
+            );
             assert_eq!(f.wire()["authorizations"][0]["state"], "used");
             f.clock.set(f.now + 100);
             receipt.header.bindings_digest = [0xdd; 32];
-            let (envelope, entries) = final_envelope(&f, &root);
-            let child = enabled::submit(SorobanSubmitRequest {
+            // The final entry carries the consumed entry's nonce and ledger.
+            let (envelope, entries) = final_envelope_with(&f, &root, -73, 79);
+            let child = resolve_soroban_submit(SorobanSubmitRequest {
                 context: &f.context,
                 receipt,
                 final_envelope_xdr: &envelope,
@@ -4632,7 +4788,7 @@ mod tests {
                 f.wire()["authorizations"][1]["parent"],
                 serde_json::to_value(id).unwrap()
             );
-            let consumed = enabled::consume_submit(&f.context, &child, &envelope, &f.window);
+            let consumed = consume_soroban_submit(&f.context, child, &envelope, &f.window);
             assert!(consumed.is_ok(), "submit consumption: {consumed:?}");
             assert_eq!(f.wire()["authorizations"][1]["state"], "used");
             assert_eq!(
@@ -4763,7 +4919,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    async fn submit_derivation_precedes_receipt_profile_and_chain() {
+    async fn submit_receipt_profile_and_chain_precede_derivation() {
+        // Case 0 pairs a foreign profile and chain with a malformed envelope:
+        // the receipt's identity is checked before the envelope decodes.
         for case in 0..3 {
             let f = soroban_fixture();
             let root = root(&f);
@@ -4787,11 +4945,7 @@ mod tests {
                     signed_auth_entries: &entries,
                     store: &f.window,
                 }),
-                [
-                    P::DerivationMismatch,
-                    P::ProfileMismatch,
-                    P::ChainNotMainnet,
-                ][case],
+                [P::ProfileMismatch, P::ProfileMismatch, P::ChainNotMainnet][case],
                 &f,
                 &before,
             );

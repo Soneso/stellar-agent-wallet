@@ -12,10 +12,10 @@ use stellar_agent_soroban_auth::{AuthCredentialsVersion, build_auth_preimage};
 use stellar_xdr::{
     ContractId, ContractIdPreimage, ContractIdPreimageFromAddress, FeeBumpTransaction,
     FeeBumpTransactionEnvelope, FeeBumpTransactionExt, FeeBumpTransactionInnerTx,
-    HashIdPreimageContractId, InvokeContractArgs, Memo, MuxedAccount, Preconditions,
+    HashIdPreimageContractId, InvokeContractArgs, Memo, MuxedAccount, Preconditions, ScAddress,
     SequenceNumber, SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Transaction,
     TransactionExt, TransactionV0, TransactionV0Envelope, TransactionV0Ext, TransactionV1Envelope,
-    VecM,
+    Uint256, VecM,
 };
 
 use super::*;
@@ -366,7 +366,9 @@ mod authorized {
     }
 
     fn account_of(key: [u8; 32]) -> ScAddress {
-        account_address(&key)
+        ScAddress::Account(stellar_xdr::AccountId(
+            stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(key)),
+        ))
     }
 
     /// A mainnet Soroban preimage of `version`, bound to `address` when

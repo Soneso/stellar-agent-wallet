@@ -27,7 +27,7 @@ use stellar_agent_test_support::webauthn::fixture_authenticator;
 
 include!("resolve_canonical_fold_tests.rs");
 
-fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
+pub(super) fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
     NetworkContext::testnet_write(
         f.profile(),
         &ResolvedProfileName::from_flag(f.name()),
@@ -37,7 +37,11 @@ fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
     .unwrap()
 }
 
-fn enabled(f: &MainnetConsentFixture, policy: &VerifiedPolicy, nonce: &str) -> EnablementRecord {
+pub(super) fn enabled(
+    f: &MainnetConsentFixture,
+    policy: &VerifiedPolicy,
+    nonce: &str,
+) -> EnablementRecord {
     verify_enablement(
         policy,
         f.name(),
@@ -96,7 +100,7 @@ fn signer(f: &MainnetConsentFixture, role: EnrolledRole) -> EnrolledSigner {
     .unwrap()
 }
 
-fn audit(f: &MainnetConsentFixture) -> AuditReadiness {
+pub(super) fn audit(f: &MainnetConsentFixture) -> AuditReadiness {
     let key = &f.profile().audit_log_hash_chain_key_id;
     crate::keyring::load_or_mint_secret_32(key).unwrap();
     crate::mainnet::audit_readiness::audit_readiness(f.profile(), f.name()).unwrap()
@@ -380,7 +384,7 @@ pub(super) fn consent(
     (proof, inbox.get(&entry.approval_nonce).unwrap().clone())
 }
 
-fn retain(
+pub(super) fn retain(
     f: &MainnetConsentFixture,
     store: &PersistedWindowStore,
     proof: &ApprovalWitness,
@@ -1292,11 +1296,11 @@ fn resolver_approval_kinds_follow_protected_testnet() {
     }
 }
 
-const CONSUMER_SIGNER_SEED: [u8; 32] = [0x2a; 32];
-const CONSUMER_HOME_DOMAIN: &str = "anchor.example.com";
-const CONSUMER_EPHEMERAL: [u8; 32] = [0xe1; 32];
+pub(super) const CONSUMER_SIGNER_SEED: [u8; 32] = [0x2a; 32];
+pub(super) const CONSUMER_HOME_DOMAIN: &str = "anchor.example.com";
+pub(super) const CONSUMER_EPHEMERAL: [u8; 32] = [0xe1; 32];
 
-fn consumer_protect(name: &str, p: &mut stellar_agent_core::profile::schema::Profile) {
+pub(super) fn consumer_protect(name: &str, p: &mut stellar_agent_core::profile::schema::Profile) {
     let audit_path = p.audit_log_path.clone();
     let account =
         stellar_agent_test_support::signed_envelope::account_id_for_seed(CONSUMER_SIGNER_SEED);
@@ -1314,7 +1318,7 @@ fn consumer_protect(name: &str, p: &mut stellar_agent_core::profile::schema::Pro
     stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(p);
 }
 
-fn consumer_signer(f: &MainnetConsentFixture, role: EnrolledRole) -> EnrolledSigner {
+pub(super) fn consumer_signer(f: &MainnetConsentFixture, role: EnrolledRole) -> EnrolledSigner {
     use stellar_agent_core::profile::{
         schema::signer_identity_entry_ref, signer_identity::SignerIdentityRecord,
     };
@@ -1373,7 +1377,7 @@ fn changed_fee_enablement(f: &MainnetConsentFixture, raw: &str) -> EnablementRec
     enabled(f, &changed_policy, ENABLEMENT_NONCE)
 }
 
-async fn testnet_server(
+pub(super) async fn testnet_server(
     source: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
 ) -> wiremock::MockServer {
     use stellar_agent_test_support::{EchoIdResponder, signed_envelope::get_network_result};
@@ -2996,7 +3000,7 @@ async fn run_intent_shared_checks(
     enablement_agreement(req.context, body, req.enablement)
 }
 
-fn testnet_x402_root(
+pub(super) fn testnet_x402_root(
     signer: [u8; 32],
     destination: &str,
 ) -> stellar_xdr::SorobanAuthorizedInvocation {
