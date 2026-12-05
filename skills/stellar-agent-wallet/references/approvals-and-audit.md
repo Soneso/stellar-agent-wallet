@@ -676,7 +676,8 @@ Revoked records, and consumed records whose window ended, return their view with
 Revocation sets the record's closure time to the revocation time and preserves consent, every other clock, operation history and accounting.
 A consent commit under a revoked record refuses with `approval.revoked`.
 It prevents every later mint at the durable check: first mints, unused-carrier remints, the payment mint under a used SEP-10 message authorization, and the x402 payload-release mint under a used Soroban intent authorization.
-It does not affect an authorization minted before it, which keeps its lifetime, or submissions already sent.
+An x402 payload-release authorization minted before it releases no payload.
+It does not affect any other authorization minted before it, which keeps its lifetime, or submissions already sent.
 
 The state commits before the `approval.revoked` row with event kind `approval_revoked`.
 Rows contain the durable record's kind, nonce prefix and origin; signed-origin rows add a credential pseudonym.

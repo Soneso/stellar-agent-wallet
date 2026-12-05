@@ -180,8 +180,9 @@ pub enum MainnetPrecondition {
     /// The authorization entry's signature expiration ledger differs from
     /// the bound one.
     EntryExpiration,
-    /// A type 10 Soroban preimage is bound to another address than the
-    /// account of the authorization's signer.
+    /// A type 10 Soroban preimage, or the credentials of the final
+    /// authorization entry a submission derives from, are bound to another
+    /// address than the account of the authorization's signer.
     PreimageAddress,
     /// The parent intent record differs or does not qualify.
     IntentRecordMismatch,
@@ -273,6 +274,8 @@ pub enum MainnetPrecondition {
     ToolsetRestrictionMismatch,
     /// The restricting toolset grant's original end has passed.
     ToolsetGrantExpired,
+    /// The store differs from the one whose ledger minted the authorization.
+    StoreMismatch,
 }
 
 impl MainnetPrecondition {
@@ -399,6 +402,7 @@ impl MainnetPrecondition {
             Self::ToolsetRestrictionConsumer => "toolset_restriction_consumer",
             Self::ToolsetRestrictionMismatch => "toolset_restriction_mismatch",
             Self::ToolsetGrantExpired => "toolset_grant_expired",
+            Self::StoreMismatch => "store_mismatch",
         }
     }
 }
@@ -1247,6 +1251,7 @@ mod tests {
             P::ToolsetRestrictionConsumer,
             P::ToolsetRestrictionMismatch,
             P::ToolsetGrantExpired,
+            P::StoreMismatch,
         ];
         for precondition in all {
             match precondition {
@@ -1367,7 +1372,8 @@ mod tests {
                 | P::AuthorityMismatch
                 | P::ToolsetRestrictionConsumer
                 | P::ToolsetRestrictionMismatch
-                | P::ToolsetGrantExpired => {}
+                | P::ToolsetGrantExpired
+                | P::StoreMismatch => {}
             }
         }
         all.to_vec()
@@ -1499,6 +1505,7 @@ mod tests {
             "toolset_restriction_consumer",
             "toolset_restriction_mismatch",
             "toolset_grant_expired",
+            "store_mismatch",
         ];
         assert_eq!(all.iter().map(|p| p.label()).collect::<Vec<_>>(), expected);
         let mut labels: Vec<_> = all.iter().map(|p| p.label()).collect();

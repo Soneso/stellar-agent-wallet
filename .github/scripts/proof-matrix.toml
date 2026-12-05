@@ -164,6 +164,17 @@
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
+# Actual-chain Soroban intent use and release through the library entries, in both builds.
+# No public route reaches them on protected Testnet; x402 and MCP callers stay concrete Mainnet.
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_checked_entries_are_chain_typed (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::intent_evaluation_args_name_the_checked_chain (both)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_intent_evaluates_and_mints_on_actual_chain (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_intent_refuses_before_mint_on_actual_chain (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::soroban::checked_tests::soroban_preimage_binds_address_network_invocation_and_entry (both)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_consumption_retains_entry_and_use_identity (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_submit_rejects_substituted_entry_facts (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_continuation_consumes_once_without_cross_chain_release (both; transport fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_migration_keeps_public_and_backend_barriers (both)
 #
 # Mainnet resolver evidence with mainnet-write enabled:
 # stellar-agent-network / lib / mainnet::resolve::tests::resolver_mainnet_compatibility_and_order_are_preserved (feature-on)
@@ -172,7 +183,10 @@
 # stellar-agent-network / lib / mainnet::resolve::tests::classic_identity_reaches_fee_stage_for_each_consumer (feature-on; identity/fee boundary only)
 # stellar-agent-network / lib / mainnet::resolve::tests::classic_checked_consumer_preserves_memo_witness_requirement (feature-on)
 # stellar-agent-network / lib / mainnet::resolve::tests::specialized_identity_checks_keep_execution_order (feature-on)
-# stellar-agent-network / lib / mainnet::resolve::tests::submit_derivation_precedes_receipt_profile_and_chain (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::submit_receipt_profile_and_chain_precede_derivation (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::intent_evaluation_args_name_mainnet (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::authorization_mainnet_compatibility_contract (feature-on)
+# stellar-agent-network / lib / mainnet::soroban::tests::mainnet_preimage_address_and_stored_chain_refuse (feature-on)
 # Mainnet operational checks require their transport and storage fixtures.
 # Public-route cells and pending protected execution claims remain unchanged.
 #

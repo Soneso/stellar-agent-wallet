@@ -23167,6 +23167,62 @@ pub(super) mod restricted_nonce_tests {
         assert_eq!(window.lock().await.len(), 1);
     }
 
+    /// A rebuilt candidate under a live toolset restriction is timed on the
+    /// same clock read after the replay lock: a deadline inside the send
+    /// margin and an unreadable clock each refuse and record nothing, and a
+    /// timely candidate records the nonce once.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn restricted_candidate_is_timed_after_the_replay_lock() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let root = sandbox.path().join("toolsets");
+        let (live, grants, end) = lease(&root);
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let max_time_s = (now + 90_000) / 1000;
+        let verify_candidate = || {
+            commit_envelope_and_verify_nonce_with_candidate(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                Some(&live),
+                Some((max_time_s, end)),
+            )
+        };
+        let code = |result: Result<(), ToolError>| match result {
+            Ok(()) => panic!("the candidate must refuse"),
+            Err(ToolError::Business(result)) => assert_business_envelope(&result).0,
+            Err(ToolError::Protocol(error)) => panic!("unexpected protocol error: {error:?}"),
+        };
+        clock.set(max_time_s * 1000 - 30_000);
+        assert_eq!(
+            code(verify_candidate().await),
+            "network.mainnet_authorization_refused"
+        );
+        assert!(window.lock().await.is_empty());
+        {
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(code(verify_candidate().await), "wallet.clock_error");
+            assert!(window.lock().await.is_empty());
+        }
+        clock.set(now);
+        verify_candidate().await.unwrap();
+        assert_eq!(window.lock().await.len(), 1);
+        drop(live);
+        drop(stellar_agent_core::approval::ToolsetGrantStore::open(grants, now).unwrap());
+        drop(stellar_agent_toolsets_install::lock_toolsets(&root).unwrap());
+    }
+
     async fn nonce_wait_case(during_hmac: bool) {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());

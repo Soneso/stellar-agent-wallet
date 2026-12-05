@@ -44,14 +44,17 @@
 //! [`MainnetSignedSorobanIntent`] in its place. The signed intent carries the
 //! same bound facts, exposes its identity, and has no signing method; the
 //! intent's consumption takes it. A second signature needs a second
-//! authorization.
+//! authorization. `into_signed` makes the same one-way ownership transition
+//! without signing, so holding a signed intent does not prove that a
+//! signature was produced.
 //!
 //! # Without mainnet writes
 //!
 //! The mandatory stored Mainnet marker is uninhabited without `mainnet-write`.
 //! Testnet storage, observations, binding checks, expiry, claim adapters and
-//! consumption expectations and classic capability resolution work in both builds;
-//! protected Testnet execution stays latched. Chain checks require the stored chain
+//! consumption expectations work in both builds, and so do the library's
+//! classic capability resolution and its Soroban intent resolution, use and
+//! release; the public protected Testnet workflows stay latched. Chain checks require the stored chain
 //! and candidate to match the sealed identity. A mismatch on Testnet returns `ChainMismatch`; a non-Mainnet
 //! candidate on Mainnet retains `ChainNotMainnet`.
 //!
@@ -807,6 +810,15 @@ impl<C: CheckedChain> Header<C> {
         require(self.profile == profile, P::ProfileMismatch)
     }
 
+    /// Requires `store` to be the claim store, the store whose ledger minted
+    /// the record (`StoreMismatch`).
+    pub(crate) fn check_store(
+        &self,
+        store: &crate::policy_state::PersistedWindowStore,
+    ) -> Result<(), MainnetAuthorizationError> {
+        require(self.claim.store.path() == store.path(), P::StoreMismatch)
+    }
+
     pub(crate) fn check_chain(&self, chain: Caip2) -> Result<(), MainnetAuthorizationError> {
         require(
             !C::CHAIN.is_mainnet() || (chain.is_mainnet() && self.chain.is_mainnet()),
@@ -977,24 +989,14 @@ pub struct TxSignInner {
 /// fields the signed preimage must carry.
 ///
 /// The nonce and the signature expiration ledger stay in memory: the ledger
-/// record binds the intent digest, and the signing check compares the
-/// preimage's entry fields with these.
+/// record binds the intent digest, the signing check compares the preimage's
+/// entry fields with these, and the intent consumption keeps them in its
+/// receipt, so the submission derivation compares the final entry's
+/// credentials with the same values.
 #[doc(hidden)]
 pub struct SorobanIntentInner {
-    #[allow(
-        dead_code,
-        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
-    )]
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,
-    #[allow(
-        dead_code,
-        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
-    )]
     pub(crate) facts: crate::mainnet::digest::BindingFacts,
-    #[allow(
-        dead_code,
-        reason = "retained for the signed Soroban continuation, whose consumers require mainnet-write"
-    )]
     pub(crate) authorization_ttl_ms: u64,
     pub(crate) binding: DomainBinding,
     pub(crate) nonce: i64,
@@ -1364,8 +1366,10 @@ pub type MainnetSorobanIntentAuthorization = Authorization<crate::Mainnet, Sorob
 
 /// A Soroban intent whose signing authority has been relinquished.
 ///
-/// It carries the authorization's bound facts for the intent's consumption
-/// and has no signing method.
+/// It carries the authorization's bound facts, including the entry's nonce
+/// and signature expiration ledger, for the intent's consumption and has no
+/// signing method. Relinquishing the authority does not itself produce a
+/// signature.
 pub type MainnetSignedSorobanIntent = Authorization<crate::Mainnet, SignedSorobanIntent>;
 
 /// Authority to release one signed x402 payment payload on mainnet.
@@ -1481,7 +1485,8 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
     }
 
     /// Relinquishes signing authority while retaining the same bound facts.
-    /// Calling this method need not produce a signature.
+    /// This one-way ownership transition produces no signature and proves
+    /// none.
     #[must_use]
     pub fn into_signed(self) -> Authorization<C, SignedSorobanIntent> {
         Authorization {
@@ -1541,11 +1546,24 @@ impl<C: CheckedChain> Authorization<C, X402Submit> {
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
     pub fn check_final_envelope(&self, sha256: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+        self.final_envelope(sha256).map(|_| ())
+    }
+
+    /// The bound final envelope identity and root invocation digest, once
+    /// `sha256` is that identity: a binding of another domain refuses
+    /// `BindingMismatch`, another identity `FinalEnvelope`.
+    pub(crate) fn final_envelope(
+        &self,
+        sha256: &[u8; 32],
+    ) -> Result<([u8; 32], [u8; 32]), MainnetAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::X402Submit {
                 final_envelope_sha256,
-                ..
-            } => require(sha256 == final_envelope_sha256, P::FinalEnvelope),
+                root_invocation_digest,
+            } => {
+                require(sha256 == final_envelope_sha256, P::FinalEnvelope)?;
+                Ok((*final_envelope_sha256, *root_invocation_digest))
+            }
             _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }

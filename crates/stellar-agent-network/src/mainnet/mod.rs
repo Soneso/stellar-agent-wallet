@@ -23,13 +23,14 @@
 //! - [`resolve`]: proposed requests retaining checked chain configuration and
 //!   same-chain continuation ownership. Shared identity comparisons retain the
 //!   transaction's unmuxed source restriction and the operation source's account
-//!   key equality. Concrete mainnet engines produce and consume authority;
-//!   generic request storage grants no protected Testnet execution.
+//!   key equality. Classic resolution and Soroban intent resolution, use and
+//!   release run on both checked chains; message execution stays a concrete
+//!   mainnet engine, and the public protected Testnet workflows stay latched.
 //!   Accounting, restriction and unused-record invalidation checks share checked chains.
 //! - [`restriction`]: the live toolset grant evidence a restricted classic
 //!   payment binds to its checked profile, chain and protection requirements.
 //! - [`soroban`]: the check of a Soroban authorization preimage against an
-//!   intent authorization.
+//!   intent authorization of either checked chain.
 //!
 //! The authorization ledger lives in the window-state store,
 //! [`crate::policy_state::ledger`]. The proofs core owns are in
