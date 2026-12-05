@@ -2578,6 +2578,22 @@ mainnet_clock_case!(
 );
 
 mainnet_clock_case!(
+    mainnet_clock_envelope_lease_resolution,
+    "envelope commit grant lease read",
+    "allow",
+    4,
+    18
+);
+
+mainnet_clock_case!(
+    mainnet_clock_envelope_lease_recheck,
+    "envelope commit grant lease recheck",
+    "allow",
+    4,
+    19
+);
+
+mainnet_clock_case!(
     mainnet_clock_c3_direct_envelope_commit,
     "C3 direct envelope commit",
     "allow",

@@ -46,6 +46,7 @@ landed = [
   "rule-read-source",
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
+  "soroban-authorization-use",
   "strict-funding-entries",
   "toolset-grant-evidence",
   "typed-authorization-header",

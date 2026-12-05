@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 121, negative = 15, mixed = 0, cfg_attr = 4, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 117, negative = 11, mixed = 0, cfg_attr = 2, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -259,6 +259,10 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/operations::impl OperationStatus<'a>::fn intent_for_resolution", change = "classic-authorization-mint"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/store::impl SubmissionAnchor::fn from_witness", change = "classic-authorization-mint"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/policy_state/store::mod tests::fn submission_anchor_requires_the_checked_subject", change = "classic-authorization-mint"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn resolve_soroban_intent", change = "soroban-authorization-use"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn consume_soroban_intent", change = "soroban-authorization-use"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn resolve_soroban_submit", change = "soroban-authorization-use"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/resolve::fn consume_soroban_submit", change = "soroban-authorization-use"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

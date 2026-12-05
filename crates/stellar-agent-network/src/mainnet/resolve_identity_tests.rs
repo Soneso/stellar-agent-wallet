@@ -354,6 +354,8 @@ fn resolver_continuation_types_keep_chain_and_ownership() {
             root: [82; 32],
             facts: request.bindings,
             authorization_ttl_ms: 83,
+            nonce: -84,
+            signature_expiration_ledger: 85,
         };
         assert_eq!(format!("{receipt:?}"), "IntentUseReceipt { .. }");
         let entries = Vec::new();

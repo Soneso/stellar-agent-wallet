@@ -209,8 +209,8 @@ use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_agent_core::profile::caip2::Caip2;
 use stellar_agent_soroban_auth::{AuthPreimageError, auth_signature_payload, preimage_parts};
 use stellar_xdr::{
-    AccountId, Hash, HashIdPreimage, Limits, PublicKey, ScAddress, TransactionEnvelope,
-    TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction, Uint256, WriteXdr,
+    Hash, HashIdPreimage, Limits, TransactionEnvelope, TransactionSignaturePayload,
+    TransactionSignaturePayloadTaggedTransaction, WriteXdr,
 };
 
 use crate::mainnet::authorization::{
@@ -218,7 +218,7 @@ use crate::mainnet::authorization::{
     check_validity,
 };
 use crate::mainnet::refusal::{AuthorizedPathError, require};
-use crate::mainnet::soroban::check_preimage_against_authorization;
+use crate::mainnet::soroban::{check_preimage_against_authorization, check_signer_address};
 use crate::mainnet::{
     MainnetAuthorizationError, MainnetConsumer, MainnetPrecondition as P, SignerRole,
 };
@@ -516,9 +516,11 @@ impl SorobanAuthPayload {
     ///    ([`MainnetPrecondition::SignerKeyMismatch`]).
     /// 3. The preimage must be the one the authorization covers, for
     ///    `consumer`, on the mainnet clock [`crate::clock::now_ms`]:
-    ///    its type, chain, consuming verb, expiry, the intent digest of its
-    ///    invocation, and the entry's nonce and signature expiration ledger,
-    ///    through [`check_preimage_against_authorization`].
+    ///    its type, network and chain, type 10 address, consuming verb,
+    ///    expiry, the intent digest of its invocation, and the entry's nonce
+    ///    and signature expiration ledger, through
+    ///    [`check_preimage_against_authorization`]. Step 1 and the checker
+    ///    share one address comparison.
     ///
     /// On a refusal the authorization is dropped. On success the returned
     /// payload carries it; [`MainnetSorobanAuthPayload::sign`] is the only
@@ -544,7 +546,7 @@ impl SorobanAuthPayload {
         };
         let bound_key = authorization.signer_public_key();
         if let Some(address) = bound_address {
-            require(*address == account_address(&bound_key), P::PreimageAddress)?;
+            check_signer_address(address, &bound_key)?;
         }
         require(*expected_signer == bound_key, P::SignerKeyMismatch)?;
         let now_ms = crate::clock::now_ms()?;
@@ -810,11 +812,6 @@ fn refuse_mainnet_preimage(preimage: &HashIdPreimage) -> Result<(), WalletError>
         return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
     }
     Ok(())
-}
-
-/// The account address of an ed25519 key.
-fn account_address(key: &[u8; 32]) -> ScAddress {
-    ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(*key))))
 }
 
 /// `SHA-256` of the XDR of `preimage`.

@@ -1725,13 +1725,23 @@ mod tests {
     #[test]
     fn lease_non_clock_errors_keep_the_runtime_code() {
         use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
-        for error in [
-            ToolsetRuntimeError::GrantChanged,
-            ToolsetRuntimeError::GrantExpired,
-            ToolsetRuntimeError::Io("clock_unavailable".to_owned()),
+        for (error, code, message) in [
+            (
+                ToolsetRuntimeError::GrantChanged,
+                "toolset.grant_changed",
+                "the verified grant or its installation changed; resolve the invocation again",
+            ),
+            (
+                ToolsetRuntimeError::GrantExpired,
+                "toolset.grant_expired",
+                "the verified grant has expired; the first-invoke approval is required again",
+            ),
+            (
+                ToolsetRuntimeError::Io("clock_unavailable".to_owned()),
+                "toolset.io_error",
+                "clock_unavailable",
+            ),
         ] {
-            let text = error.to_string();
-            let (code, message) = text.split_once(": ").unwrap();
             let result = super::grant_lease_error_result(error);
             assert_eq!(result.is_error, Some(true));
             let body: serde_json::Value =
