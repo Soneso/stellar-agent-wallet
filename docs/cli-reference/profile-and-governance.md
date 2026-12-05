@@ -1526,7 +1526,8 @@ Both windows exclude their expiry boundary. Revocation sets the record's closure
 
 After a revocation, a consent commit under the record refuses with `approval.revoked`.
 Revocation prevents every later mint under the record: first mints, unused-carrier remints, the payment mint under a used SEP-10 message authorization, and the x402 payload-release mint under a used Soroban intent authorization.
-It does not affect an authorization minted before it, which keeps its lifetime, or submissions already sent.
+An x402 payload-release authorization minted before it releases no payload.
+It does not affect any other authorization minted before it, which keeps its lifetime, or submissions already sent.
 After a revocation commits, the wallet appends an `approval_revoked` audit event with tool `approval.revoked`.
 It carries the durable record's approval kind, eight-character nonce prefix and origin, also after inbox collection.
 Only signed-origin rows carry a credential pseudonym.

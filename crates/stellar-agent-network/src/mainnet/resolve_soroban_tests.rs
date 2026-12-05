@@ -518,7 +518,7 @@ impl Payment {
     }
 
     /// The receipt of the message record the authenticated payment
-    /// continues, minted under the payment's approval and consumed in the
+    /// continues, minted under the payment's authority and consumed in the
     /// payment's store, with the header the checked context assembles.
     fn message_receipt(&self) -> MessageUseReceipt<Testnet> {
         use crate::mainnet::{
@@ -2652,10 +2652,13 @@ async fn soroban_continuation_expiry_refuses_each_boundary() {
     }
 }
 
-/// Revocation at each boundary refuses, for both consumers: an invalidated
-/// intent is not consumed, a revoked approval mints no child of the used
-/// intent, and an invalidated child releases nothing. The used intent keeps
-/// its spend and the consent record, and after reopening it keeps its one
+/// Revocation at each boundary gives no release or new authority, for both
+/// consumers. An invalidated intent is not consumed. An intent whose
+/// approval is revoked before its consumption is consumed and mints no
+/// child. A revoked approval mints no child of the used intent. An
+/// invalidated child releases nothing. A child whose approval is revoked
+/// after its mint releases nothing from a reopened store and stays open. The
+/// used intent keeps its spend and the consent record, and keeps its one
 /// child, so a second child refuses.
 #[tokio::test]
 #[serial_test::serial(keyring)]
@@ -2663,7 +2666,7 @@ async fn soroban_continuation_expiry_refuses_each_boundary() {
 #[serial_test::serial]
 async fn soroban_continuation_revocation_refuses_each_boundary() {
     for consumer in CONSUMERS {
-        // Intent consumption.
+        // Intent consumption of an invalidated intent.
         let p = Payment::new(&label("soroban-revoke-use", consumer), consumer).await;
         let signed_intent = p.resolved().await.into_signed();
         let id = signed_intent.id();
@@ -2688,6 +2691,36 @@ async fn soroban_continuation_revocation_refuses_each_boundary() {
         );
         assert_eq!(p.bytes(), before, "{consumer:?}: nothing is consumed");
         assert_eq!(p.record(id)["state"], "invalidated", "{consumer:?}");
+        drop(p);
+
+        // Intent consumption after the approval is revoked. The entry is
+        // already signed, so the consumption retains its spend instead of
+        // freeing it; the revoked approval then mints no child.
+        let p = Payment::new(&label("soroban-revoke-approval-use", consumer), consumer).await;
+        let signed_intent = p.resolved().await.into_signed();
+        let id = signed_intent.id();
+        p.revoke_approval();
+        assert_eq!(
+            p.wire()["approvals"]["records"][0]["state"],
+            "revoked",
+            "{consumer:?}"
+        );
+        let intent = p.intent_for(&p.root);
+        let receipt = consume_soroban_intent(&p.context, signed_intent, &intent, &p.store)
+            .unwrap_or_else(|error| {
+                panic!("{consumer:?}: the consumption retains the spend, got {error:?}")
+            });
+        let kept = p.retained(id);
+        assert_eq!(kept["intent"]["state"], "used", "{consumer:?}");
+        let before = p.bytes();
+        assert_eq!(
+            refused(derive_in(&p, receipt, &p.store)),
+            P::ApprovalRevoked,
+            "{consumer:?}"
+        );
+        assert_eq!(p.bytes(), before, "{consumer:?}: no child");
+        assert!(p.children(id).is_empty(), "{consumer:?}");
+        assert_eq!(p.retained(id), kept, "{consumer:?}");
         drop(p);
 
         // Child derivation.
@@ -2716,7 +2749,7 @@ async fn soroban_continuation_revocation_refuses_each_boundary() {
         assert!(p.children(parent).is_empty(), "{consumer:?}");
         drop(p);
 
-        // Release.
+        // Release of an invalidated child.
         let p = Payment::new(&label("soroban-revoke-release", consumer), consumer).await;
         let receipt = p.consumed().await;
         let parent = receipt.header.id;
@@ -2752,6 +2785,55 @@ async fn soroban_continuation_revocation_refuses_each_boundary() {
         );
         assert_eq!(p.bytes(), before, "{consumer:?}");
         assert_eq!(p.record(child_id)["state"], "invalidated", "{consumer:?}");
+        assert_eq!(p.children(parent).len(), 1, "{consumer:?}");
+        drop(p);
+
+        // Release after the approval is revoked once the child is minted.
+        let p = Payment::new(
+            &label("soroban-revoke-approval-release", consumer),
+            consumer,
+        )
+        .await;
+        let receipt = p.consumed().await;
+        let parent = receipt.header.id;
+        let second = p.replay_receipt(&receipt);
+        let (child, envelope) = derive(&p, receipt);
+        let child_id = child.id();
+        let consent = p.wire()["approvals"]["records"][0]["consent"].clone();
+        assert!(consent.is_object(), "{consumer:?}");
+        p.revoke_approval();
+        let wire = p.wire();
+        let approval = &wire["approvals"]["records"][0];
+        assert_eq!(approval["state"], "revoked", "{consumer:?}");
+        assert_eq!(
+            approval["consent"], consent,
+            "{consumer:?}: the consent stays"
+        );
+        let kept = p.retained(parent);
+        assert_eq!(kept["intent"]["state"], "used", "{consumer:?}");
+        let open = p.record(child_id);
+        assert_eq!(open["state"], "open", "{consumer:?}");
+        let before = p.bytes();
+        let reopened = PersistedWindowStore::at_path(p.store.path().to_path_buf());
+        assert_eq!(
+            refused(consume_soroban_submit(
+                &p.context, child, &envelope, &reopened
+            )),
+            P::ApprovalRevoked,
+            "{consumer:?}: a revoked approval releases nothing"
+        );
+        assert_eq!(p.record(child_id), open, "{consumer:?}: the child stays");
+        assert_eq!(
+            p.retained(parent),
+            kept,
+            "{consumer:?}: the parent, its spend and the consent stay"
+        );
+        assert_eq!(
+            refused(derive_in(&p, second, &reopened)),
+            P::ApprovalRevoked,
+            "{consumer:?}: no second child"
+        );
+        assert_eq!(p.bytes(), before, "{consumer:?}: nothing is written");
         assert_eq!(p.children(parent).len(), 1, "{consumer:?}");
     }
 }

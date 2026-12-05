@@ -1531,7 +1531,7 @@ Revoked records, and consumed records whose window ended, return a view without 
 The result excludes consent payloads and includes state, expiry, both deadlines and consent, revoked and closed times.
 Unknown nonces return `approval.not_found` and exit 1; successful views exit 0.
 Revocation blocks every later mint, the payment mint under a used SEP-10 message authorization and the x402 payload-release mint under a used Soroban intent authorization included. The record's closure time takes the revocation time; every other clock and the operation state stay.
-A later consent commit refuses with `approval.revoked`. An authorization minted before the revocation and submissions already sent retain their behavior.
+A later consent commit refuses with `approval.revoked`. An x402 payload-release authorization minted before the revocation releases no payload; every other authorization minted before it and submissions already sent retain their behavior.
 The `approval_revoked` audit event follows the state commit and names the durable record's approval kind.
 If its append fails, the error states that the record is revoked. Retrying does not repair that row.
 

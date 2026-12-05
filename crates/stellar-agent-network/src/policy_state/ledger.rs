@@ -3025,6 +3025,8 @@ impl PersistedWindowStore {
     /// profile's name and chain must be the record's. Every expectation must equal
     /// the record. The policy pin, read under the same lock, must still equal the
     /// record's policy. The binding must match the domain's consumption and facts.
+    /// The payload release of an x402 submission then refuses while the record
+    /// of its approval is revoked.
     /// Both supported chains use this storage transition in either build;
     /// invalid profile passphrases refuse before filesystem and key effects.
     ///
@@ -3111,6 +3113,16 @@ impl PersistedWindowStore {
             pin::compare(&lock, &scope, auth.policy_sequence, &auth.policy_digest)
                 .map_err(pin_refusal)?;
             check_consumption(&wire, auth, binding)?;
+            // The release returns the signed payload, so a revoked approval
+            // refuses it. Its used parent keeps its spend and consent.
+            if auth.domain == AuthorizationDomain::X402Submit
+                && let Some(nonce) = &auth.approval_nonce
+            {
+                check(
+                    !super::approvals::is_revoked(&wire, nonce),
+                    P::ApprovalRevoked,
+                )?;
+            }
             let domain = auth.domain;
             apply_consumption(&mut wire, *id, binding, now)?;
             receipts.push(ConsumeReceipt {
@@ -7618,6 +7630,72 @@ pub(crate) mod tests {
             &release(Some(parent.id), [1; 32], Some([0x41; 32])),
         )
         .unwrap();
+    }
+
+    /// A payload release refuses while the record of its own approval is
+    /// revoked, after the store's earlier refusals, and writes nothing.
+    /// Another approval's revoked record does not refuse it.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn a_release_refuses_its_revoked_approval() {
+        use super::super::approvals::{ApprovalRecorder, tests::Rows};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        use MainnetPrecondition as P;
+        let revoke = |l: &Ledger, nonce: &str| {
+            let id = l
+                .wire()
+                .approvals
+                .unwrap()
+                .records
+                .into_iter()
+                .find(|record| record.nonce == nonce)
+                .unwrap()
+                .id;
+            let mut rows = Rows::default();
+            ApprovalRecorder::new(&l.store, &l.profile, &mut rows, "revoke")
+                .revoke(id)
+                .unwrap();
+        };
+        let release =
+            |parent: &MintedRecord, final_envelope_sha256| ConsumptionBinding::PayloadRelease {
+                intent_record: Some(parent.id),
+                final_envelope_sha256,
+                root_invocation_digest: Some([0x41; 32]),
+            };
+        // Its own approval.
+        {
+            let l = Ledger::with_approvals();
+            let (_, parent, child) = used_intent(&l);
+            let minted = l.mint(&child).unwrap();
+            revoke(&l, child.authority.nonce());
+            let before = l.bytes();
+            assert_eq!(
+                refusal(l.consume(&child, &minted, &release(&parent, [2; 32]))),
+                P::FinalEnvelope,
+                "the earlier refusal"
+            );
+            assert_eq!(
+                refusal(l.consume(&child, &minted, &release(&parent, [1; 32]))),
+                P::ApprovalRevoked
+            );
+            assert_eq!(l.bytes(), before);
+            assert_eq!(l.record(minted.id).state, AuthorizationState::Open);
+        }
+        // Another approval's revoked record.
+        {
+            let l = Ledger::with_approvals();
+            let other = l.approved(soroban(9), vec![]);
+            revoke(&l, other.authority.nonce());
+            let (_, parent, child) = used_intent(&l);
+            assert_ne!(other.authority.nonce(), child.authority.nonce());
+            let minted = l.mint(&child).unwrap();
+            let released = l.consume(&child, &minted, &release(&parent, [1; 32]));
+            assert!(released.is_ok(), "{released:?}");
+            assert_eq!(l.record(minted.id).state, AuthorizationState::Used);
+        }
     }
 
     // ── fee bumps and batches ───────────────────────────────────────────

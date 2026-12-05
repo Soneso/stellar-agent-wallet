@@ -2183,6 +2183,14 @@ pub(super) fn continuation_cap(
     Ok(cap_of(record))
 }
 
+/// Whether the retained record of the approval `nonce` is revoked on the
+/// caller's authenticated image.
+pub(super) fn is_revoked(wire: &WireFile, nonce: &str) -> bool {
+    records(wire)
+        .iter()
+        .any(|r| r.nonce == nonce && r.state == ApprovalState::Revoked)
+}
+
 /// Checks retained approval state on the caller's authenticated image.
 /// A missing record refuses `ApprovalNotFound`: no mint admits an approval
 /// on inbox material alone.
