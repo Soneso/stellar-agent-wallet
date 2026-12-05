@@ -1,0 +1,1 @@
+- Document SEP-47 discovery failures and empty results.
