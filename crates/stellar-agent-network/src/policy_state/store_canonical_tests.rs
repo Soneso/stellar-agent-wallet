@@ -19,9 +19,10 @@ fn canonical_wire_compatibility_and_lifecycle() {
     let (_dir, profile, store, clock) = operation_store();
     let old = store.mint_authorization(&profile, &policy_mint(1)).unwrap();
     let mut original = store.read_for_inspection(&profile).unwrap().unwrap();
-    let legacy_bytes = serde_json::to_vec(&original.authorizations[0]).unwrap();
     original.version = WIRE_VERSION_TOTAL_INTENTS;
     strip_native_coverage_for_test(&mut original);
+    original.authorizations[0].pair_owned = false;
+    let legacy_bytes = serde_json::to_vec(&original.authorizations[0]).unwrap();
     store.seal_unchecked_for_test(&profile, &original);
     let mut audit = OperationRows::default();
     let handle = open_operation(&store, &profile, &mut audit, "canonical", 2);
@@ -49,11 +50,14 @@ fn canonical_wire_compatibility_and_lifecycle() {
         .unwrap();
     let wire = store.read_for_inspection(&profile).unwrap().unwrap();
     assert_eq!(
-        wire.version, WIRE_VERSION_OPERATION_PROVENANCE,
-        "a newly opened canonical operation carries explicit provenance at version 20"
+        wire.version, WIRE_VERSION_PAIR_OWNERSHIP,
+        "a newly opened canonical mainnet attempt records pair ownership at version 22"
     );
     let mut unmarked = wire.clone();
     strip_native_coverage_for_test(&mut unmarked);
+    for auth in &mut unmarked.authorizations {
+        auth.pair_owned = false;
+    }
     assert_eq!(
         select_wire_version(&unmarked, Some(WIRE_VERSION_TOTAL_INTENTS)),
         WIRE_VERSION_OPERATION_PROVENANCE,
@@ -101,6 +105,9 @@ fn canonical_wire_compatibility_and_lifecycle() {
         let mut earlier = wire.clone();
         earlier.version = WIRE_VERSION_TOTAL_INTENTS;
         strip_native_coverage_for_test(&mut earlier);
+        for auth in &mut earlier.authorizations {
+            auth.pair_owned = false;
+        }
         let auth = earlier
             .authorizations
             .iter_mut()
@@ -160,7 +167,7 @@ fn canonical_wire_compatibility_and_lifecycle() {
         "expired authorizations are collected"
     );
     assert_eq!(
-        collected.version, WIRE_VERSION_OPERATION_PROVENANCE,
+        collected.version, WIRE_VERSION_PAIR_OWNERSHIP,
         "collection retains the version floor"
     );
     let mut unmarked = collected.clone();

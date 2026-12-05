@@ -268,7 +268,10 @@ pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
 /// A file written by a newer build carries records this one cannot account
 /// for, so it is refused rather than read with the fields it happens to
 /// recognise.
-pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_APPROVAL_PROVENANCE;
+pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_PAIR_OWNERSHIP;
+
+/// Authenticated pair ownership, envelope identities and checked release provenance.
+pub(crate) const WIRE_VERSION_PAIR_OWNERSHIP: u32 = 22;
 
 /// Wire version binding the accounting network on every snapshot.
 #[cfg_attr(
@@ -366,10 +369,15 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 ///
 /// Every committed write carries the native coverage marker, so it selects
 /// at least version 18. Canonical C provenance requires version 19. Explicit
-/// operation provenance requires version 20; approval provenance requires version 21.
+/// operation provenance requires version 20; approval provenance requires version 21;
+/// pair ownership and checked sequence release provenance require version 22.
 /// The lower branches serve only an unmarked image.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
-    if committed.is_some_and(|version| version >= WIRE_VERSION_APPROVAL_PROVENANCE)
+    if committed.is_some_and(|version| version >= WIRE_VERSION_PAIR_OWNERSHIP)
+        || ledger::has_pair_material(wire)
+    {
+        WIRE_VERSION_PAIR_OWNERSHIP
+    } else if committed.is_some_and(|version| version >= WIRE_VERSION_APPROVAL_PROVENANCE)
         || super::approvals::has_explicit_provenance(wire)
     {
         WIRE_VERSION_APPROVAL_PROVENANCE
@@ -940,6 +948,18 @@ impl AccountingExpiryRecord {
 /// confirmed record with no reservation to reconcile.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireRecord {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::ledger::opt_hex32"
+    )]
+    pub(super) unsigned_envelope_sha256: Option<[u8; 32]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "super::ledger::opt_hex32"
+    )]
+    pub(super) signed_envelope_sha256: Option<[u8; 32]>,
     #[serde(default, skip_serializing_if = "StoredDestinations::is_missing")]
     pub(super) destinations: StoredDestinations,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1016,6 +1036,8 @@ impl WireRecord {
     /// timestamp and amount at the call site.
     pub(super) fn confirmed_defaults() -> Self {
         Self {
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: None,
             signed_intent: None,
             destinations: StoredDestinations::Missing,
             chain_scope: None,
@@ -1278,11 +1300,19 @@ pub(super) struct WireTotalSum {
 /// [`WIRE_VERSION_OPERATION_PROVENANCE`] carries explicit operation provenance
 /// at version 20.
 /// [`WIRE_VERSION_APPROVAL_PROVENANCE`] carries retained approval origin at version 21.
+/// [`WIRE_VERSION_PAIR_OWNERSHIP`] carries pair ownership, envelope identities,
+/// detached recovery obligations, and checked pair releases at version 22.
 /// Optional fields
 /// preserve the serialized shape of legacy snapshots for integrity checks;
 /// missing network provenance refuses at the authenticated read boundary.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireFile {
+    /// Recovery and projection obligations independent of business-operation retention.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) detached_recovery: Vec<operations::DetachedRecovery>,
+    /// Checked releases outlive operation attempts, accounting rows and tombstones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) pair_releases: Vec<ledger::PairRelease>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) chain_scope: Option<ChainScope>,
     pub(super) version: u32,
@@ -1870,6 +1900,7 @@ pub struct PersistedWindowStore {
     path: PathBuf,
     profile_name: Option<String>,
     profile_dir: Option<PathBuf>,
+    receipts_dir: Option<PathBuf>,
 }
 
 /// What the reset established before either callback runs.
@@ -1897,6 +1928,8 @@ struct ResetSnapshot {
     retained_sums: Vec<WireTotalSum>,
     /// The retired total-budget digest the successor keeps.
     retired_total_epoch: Option<[u8; 32]>,
+    /// Verified checked pair releases, including any backfilled from legacy decisions.
+    retained_pair_releases: Vec<ledger::PairRelease>,
 }
 
 /// Whether protected integrity rules apply to `profile`: any profile whose
@@ -2037,6 +2070,7 @@ impl PersistedWindowStore {
             path: default_policy_window_state_path_for(profile_name),
             profile_name: Some(profile_name.into()),
             profile_dir: None,
+            receipts_dir: None,
         }
     }
 
@@ -2046,10 +2080,12 @@ impl PersistedWindowStore {
     #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn at_path(path: PathBuf) -> Self {
+        let receipts_dir = path.parent().map(Path::to_path_buf);
         Self {
             path,
             profile_name: None,
             profile_dir: None,
+            receipts_dir,
         }
     }
 
@@ -2060,6 +2096,99 @@ impl PersistedWindowStore {
         self.profile_name = Some(name.into());
         self.profile_dir = Some(dir);
         self
+    }
+
+    /// Selects the fixture receipt directory paired with this window store.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[must_use]
+    pub fn with_receipts_dir(mut self, dir: PathBuf) -> Self {
+        self.receipts_dir = Some(dir);
+        self
+    }
+
+    /// Seals an authenticated legacy v21 snapshot containing an open authorization
+    /// legitimately representable before v22 pair ownership. For tests that verify
+    /// later consumption, window, and audit defenses on upgraded legacy state.
+    ///
+    /// # Errors
+    /// Returns every lock, keyring, validation, and mint error.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(
+        dead_code,
+        reason = "used by mainnet-write test fixtures and unit tests"
+    )]
+    pub(crate) fn seed_legacy_v21_open_authorization(
+        &self,
+        profile: &Profile,
+        request: &ledger::MintRequest,
+    ) -> Result<ledger::MintedRecord, WindowStoreError> {
+        let approval_identity = request.approval_identity()?;
+        check_total_shape(&request.holds)?;
+        self.ensure_parent_dir()?;
+        let lock = WindowStoreLock::acquire_for(&self.path, &profile.policy_window_state_key_id)?;
+        let now = now_ms()?;
+        let mut legacy_request = request.clone();
+        legacy_request.pair_policy =
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary;
+        if let ledger::DomainBinding::Transaction { max_time, .. } = &mut legacy_request.binding {
+            *max_time = None;
+        }
+        let cap = self.mint_record_checks(profile, &legacy_request, approval_identity, now)?;
+        let expires = self.mint_prechecks(&lock, profile, &legacy_request, now, cap)?;
+        let (key, _) = self.load_or_mint_key(profile)?;
+        let gen_entry = generation_entry_ref(profile);
+        let original = self.read_verified(profile, &key, &gen_entry)?;
+        let mut wire = original.clone();
+        wire.prepared = None;
+        wire.version = WIRE_VERSION_APPROVAL_PROVENANCE;
+        wire.pair_releases.clear();
+        wire.detached_recovery.clear();
+        for auth in &mut wire.authorizations {
+            auth.pair_owned = false;
+            if let ledger::DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                *max_time = None;
+            }
+        }
+        for bucket in &mut wire.entries {
+            let total = is_total_budget_bucket(bucket);
+            for record in &mut bucket.records {
+                record.unsigned_envelope_sha256 = None;
+                record.signed_envelope_sha256 = None;
+                if !total {
+                    record.authorization_id = None;
+                }
+            }
+        }
+        ledger::sweep_expired(&mut wire, now);
+        let minted = ledger::mint_into(
+            &mut wire,
+            profile,
+            Some(self),
+            &legacy_request,
+            now,
+            expires,
+            ledger::MintOptions::default(),
+        )?;
+        wire.generation = increment_generation(original.generation)?;
+        check_snapshot(&wire)?;
+        self.write_atomic(&key, &wire)?;
+        write_generation(&gen_entry, &wire)?;
+        drop(lock);
+        Ok(minted)
+    }
+
+    /// Opens the profile's receipt store paired with this window store.
+    pub(super) fn open_receipt_store(
+        &self,
+        profile: &Profile,
+    ) -> Result<ReceiptStore, stellar_agent_core::profile::receipt::ReceiptStoreError> {
+        let name = self.profile_name.clone().unwrap_or_else(|| {
+            stellar_agent_core::profile::name::profile_name_for_approval(profile)
+        });
+        match &self.receipts_dir {
+            Some(dir) => ReceiptStore::open_at(dir, &name),
+            None => ReceiptStore::open(&name),
+        }
     }
 
     fn stored_endpoints(
@@ -3740,13 +3869,17 @@ impl PersistedWindowStore {
     ///
     /// A window that holds an operation record that has not ended refuses with
     /// [`WindowStoreError::OperationsOpen`] before either callback runs. The
-    /// successor keeps terminal operation records, tombstones and every
-    /// authorization without a release row that an operation links. It keeps
-    /// every value-holding or fee-holding authorization without a release row,
-    /// except an unused one that no operation links and that was never
-    /// claimed. It keeps the admissible floors, raised by the release bounds
-    /// of the records it drops. It keeps the native coverage marker unless it
-    /// drops such an unused record, which clears the marker.
+    /// successor keeps terminal operation records, tombstones, checked pair
+    /// releases, detached recovery obligations, every unresolved pair-owning
+    /// authorization, and every authorization without a release row that an
+    /// operation links. On mainnet, reset backfills verified legacy decisions
+    /// into checked pair releases before sweeping, and retains any settled
+    /// authorization whose backfill fails. It keeps every value-holding or fee-holding
+    /// authorization without a release row, except an unused one that no
+    /// operation links and that was never claimed. It keeps the admissible
+    /// floors, raised by the release bounds of the records it drops. It keeps
+    /// the native coverage marker unless it drops such an unused record, which
+    /// clears the marker.
     ///
     /// Any verifiable store in either build also refuses while an effective
     /// open or claimed authorization remains. Expiry releases unclaimed holds
@@ -3849,6 +3982,12 @@ impl PersistedWindowStore {
                 }
             };
             let successor = WireFile {
+                detached_recovery: snapshot
+                    .original
+                    .as_ref()
+                    .map(|wire| operations::detached_subjects(wire, None))
+                    .unwrap_or_default(),
+                pair_releases: snapshot.retained_pair_releases,
                 chain_scope: Some(ChainScope::for_chain(profile.chain_id)),
                 entries: snapshot.retained_totals,
                 total_sums: snapshot.retained_sums,
@@ -3931,6 +4070,7 @@ impl PersistedWindowStore {
                 retained_totals: Vec::new(),
                 retained_sums: Vec::new(),
                 retired_total_epoch: None,
+                retained_pair_releases: Vec::new(),
             });
         };
         let key = crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id)
@@ -4023,6 +4163,8 @@ impl PersistedWindowStore {
         if open > 0 {
             return Err(WindowStoreError::OpenAuthorizations { open });
         }
+        backfill_mainnet_pair_releases(&mut wire);
+        let retained_pair_releases = wire.pair_releases.clone();
         ledger::sweep_expired(&mut wire, clock);
         let retained_authorizations = ledger::reset_survivors(&mut wire, clock);
         // Any surviving non-effective authorization holds count as pending spend in the reset row.
@@ -4055,6 +4197,7 @@ impl PersistedWindowStore {
             retained_totals,
             retained_sums,
             retired_total_epoch,
+            retained_pair_releases,
         })
     }
 
@@ -5500,13 +5643,19 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// Canonical C destination provenance requires version 19.
 /// Explicit operation protection provenance requires version 20.
 /// Explicit approval protection provenance requires version 21.
-fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
+pub(super) fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
     let max_version = READER_VERSION_CAP.get().unwrap_or(max_version);
     if wire.version > max_version {
         return Err(WindowStoreError::UnsupportedVersion);
     }
+    if wire.version < WIRE_VERSION_PAIR_OWNERSHIP && ledger::has_pair_material(wire) {
+        return Err(WindowStoreError::Invalid {
+            detail: "pair ownership and envelope identities require wire version 22".to_owned(),
+        });
+    }
+    ledger::validate_pair_releases(wire)?;
     if wire.version < WIRE_VERSION_OPERATION_PROVENANCE && operations::has_explicit_provenance(wire)
     {
         return Err(WindowStoreError::Invalid {
@@ -5606,7 +5755,8 @@ fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
 ///
 /// Total holds are never negative. A negative stored total row refuses
 /// only admissions in its bucket ([`total_in_file`]). Only a total row carries an
-/// epoch or an authorization link, and only a total hold carries an epoch.
+/// epoch, and only a total hold carries an epoch. Version 22 also retains
+/// authorization links on windowed rows so checked claim recovery settles every hold.
 /// Below version 12 no row or hold carries these fields, no row is
 /// `proved_unspent`, and no digest is retired. At version 12 a total row or
 /// hold without an epoch needs a retired digest.
@@ -5655,7 +5805,11 @@ fn check_total_fields(wire: &WireFile) -> Result<(), WindowStoreError> {
             {
                 return refuse("total-budget record fields require wire version 12");
             }
-            if !total && (record.epoch.is_some() || record.authorization_id.is_some()) {
+            if !total
+                && (record.epoch.is_some()
+                    || (record.authorization_id.is_some()
+                        && wire.version < WIRE_VERSION_PAIR_OWNERSHIP))
+            {
                 return refuse("a windowed record carries a total-budget field");
             }
             if total && current && record.epoch.is_none() && wire.retired_total_epoch.is_none() {
@@ -6391,14 +6545,27 @@ fn add_total_sum(
     Ok(())
 }
 
+/// Backfills verified legacy pair releases only on mainnet snapshots.
+fn backfill_mainnet_pair_releases(wire: &mut WireFile) {
+    if wire
+        .chain_scope
+        .is_some_and(|scope| scope.chain().is_mainnet())
+    {
+        operations::backfill_pair_releases(wire);
+    }
+}
+
 /// The lifecycle pruning of [`prune_stale`] without promotion or folding:
 /// what a read-only view applies to its in-memory copy.
 ///
 /// A counted total-budget row stays whatever its age. A released one ages
 /// out like any other row once its release is final. It is final when no
 /// retained attempt of its authorization owes the receipt projection of the
-/// decision that released it.
+/// decision that released it. On mainnet, verified legacy decisions backfill
+/// into checked pair releases before history pruning; any settled
+/// authorization whose backfill fails stays retained.
 pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
+    backfill_mainnet_pair_releases(wire);
     let cutoff = now_ms.saturating_sub(RETENTION_MS);
     let owed = operations::projection_owed(wire);
     for bucket in &mut wire.entries {
@@ -7569,7 +7736,13 @@ fn check_accounting_evidence(
                     .iter()
                     .flat_map(|b| &b.records)
                     .filter(|r| r.id == id)
-                    .all(|r| is_exposure(r) || r.status == RecordStatus::AccountingExpired)
+                    .all(|r| {
+                        is_exposure(r)
+                            || matches!(
+                                r.status,
+                                RecordStatus::AccountingExpired | RecordStatus::OperatorCleared
+                            )
+                    })
         }
         AccountingEvidence::PreExposureCancellation => {
             file_holds_id(wire, id)
@@ -8879,6 +9052,12 @@ mod tests {
         let mut current = fx.wire();
         current.version = WIRE_VERSION_TOTAL_EPOCH;
         strip_native_coverage_for_test(&mut current);
+        for auth in &mut current.authorizations {
+            auth.pair_owned = false;
+            if let ledger::DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                *max_time = None;
+            }
+        }
         if let Some(section) = current.operations.as_mut() {
             for record in &mut section.records {
                 record.provenance = None;
@@ -13247,6 +13426,34 @@ mod tests {
     }
 
     #[test]
+    fn cleared_unknown_receipt_remains_recoverable() {
+        for transition in [
+            ChainTransition::Succeeded,
+            ChainTransition::Failed {
+                fee_charged: 4,
+                close_time: 3,
+            },
+            ChainTransition::NotIncluded,
+        ] {
+            let mut wire = reset_wire();
+            wire.entries[0].records[0].id = "cleared".into();
+            wire.entries[0].records[0].status = RecordStatus::OperatorCleared;
+            wire.entries[0].records[0].max_time = 0;
+            let before = serde_json::to_value(&wire.entries).unwrap();
+            let result = apply_chain_accounting(&mut wire, "cleared", transition, [1; 32]);
+            assert!(
+                result.is_ok(),
+                "a checked decision must accept already-cleared accounting: {result:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(&wire.entries).unwrap(),
+                before,
+                "checked recovery must not charge or release cleared rows twice"
+            );
+        }
+    }
+
+    #[test]
     fn legacy_eligibility_values_are_exact() {
         assert!(!clear_releases_counted(&WireFile::default(), "subject").unwrap());
         let mut wire = reset_wire();
@@ -15693,7 +15900,7 @@ mod tests {
                 .unwrap();
             let after = store.read_for_inspection(&profile).unwrap().unwrap();
             assert_eq!(after.generation, before.generation + 1);
-            assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
+            assert_eq!(after.version, WIRE_VERSION_PAIR_OWNERSHIP);
             assert_eq!(
                 serde_json::to_vec(&after.operations).unwrap(),
                 serde_json::to_vec(&before.operations).unwrap()
@@ -19769,6 +19976,7 @@ mod tests {
             intent_digest: [n; 32],
         };
         ledger::WireAuthorization {
+            pair_owned: false,
             intent_digest: None,
             predecessor: None,
             id: crate::mainnet::AuthorizationId::from_bytes([n; 32]),
@@ -19889,6 +20097,7 @@ mod tests {
             tx_hash: [3; 32],
             source: "synthetic-source".to_owned(),
             sequence: 1,
+            max_time: None,
         };
         anchored.domain = crate::mainnet::AuthorizationDomain::Transaction;
         anchored.consumer = crate::mainnet::MainnetConsumer::CliPay;
@@ -20170,9 +20379,11 @@ mod tests {
             tx_hash: [0x32; 32],
             source: "GSOURCE".to_owned(),
             sequence: 11,
+            max_time: None,
         };
         let open_id = crate::mainnet::AuthorizationId::from_bytes([0x33; 32]);
         wire.authorizations.push(ledger::WireAuthorization {
+            pair_owned: false,
             intent_digest: None,
             predecessor: None,
             id: open_id,
@@ -20649,6 +20860,7 @@ mod tests {
     fn policy_mint(n: u8) -> ledger::MintRequest {
         let now = now_ms().unwrap();
         ledger::MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             intent_digest: None,
             predecessor: None,
             approval_operation: None,
@@ -20659,6 +20871,7 @@ mod tests {
                 tx_hash: [n ^ 0x80; 32],
                 source: "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM".to_owned(),
                 sequence: 100 + i64::from(n),
+                max_time: None,
             },
             policy_sequence: 7,
             policy_digest: [7; 32],
@@ -20834,7 +21047,7 @@ mod tests {
             .unwrap();
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
         assert_eq!(after.generation, before.generation + 1);
-        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
+        assert_eq!(after.version, WIRE_VERSION_PAIR_OWNERSHIP);
         assert_eq!(after.operations, before.operations);
         let section = after.operations.as_ref().unwrap();
         let mut kept: Vec<_> = section
@@ -21147,9 +21360,10 @@ mod tests {
         });
         store.mint_authorization(&profile, &held).unwrap();
         let wire = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(wire.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(wire.version, WIRE_VERSION_PAIR_OWNERSHIP);
         let mut native_only = wire.clone();
         native_only.native_coverage = None;
+        native_only.authorizations[0].pair_owned = false;
         native_only.authorizations[0].policy_authority = None;
         assert_eq!(
             select_wire_version(&native_only, None),
@@ -21161,6 +21375,7 @@ mod tests {
             WIRE_VERSION_TOTAL_EPOCH
         );
         let mut lowered = wire.clone();
+        lowered.authorizations[0].pair_owned = false;
         lowered.authorizations[0].policy_authority = None;
         lowered.version = WIRE_VERSION_POLICY_AUTHORITY - 1;
         let refusal = |wire: &WireFile| match check_snapshot(wire) {
@@ -21174,13 +21389,14 @@ mod tests {
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let eleven = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(eleven.version, WIRE_VERSION_OPERATION_PROVENANCE);
+        assert_eq!(eleven.version, WIRE_VERSION_PAIR_OWNERSHIP);
         assert_eq!(
             eleven.authorizations[0].native_reservation,
             held.native_reservation
         );
         let mut emptied = eleven.clone();
         emptied.native_coverage = None;
+        emptied.authorizations[0].pair_owned = false;
         emptied.operations = None;
         assert_eq!(
             select_wire_version(&emptied, Some(WIRE_VERSION_OPERATIONS)),
@@ -21211,13 +21427,13 @@ mod tests {
         held.holds = vec![entry(key("ops-store", "native", 86_400), OPERATION_T0, 9)];
         store.mint_authorization(&profile, &held).unwrap();
         let before = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(before.version, WIRE_VERSION_NATIVE_COVERAGE);
+        assert_eq!(before.version, WIRE_VERSION_PAIR_OWNERSHIP);
         assert_eq!(before.holds.len(), 1);
 
         let mut audit = OperationRows::default();
         open_operation(&store, &profile, &mut audit, "order-1", 1);
         let after = store.read_for_inspection(&profile).unwrap().unwrap();
-        assert_eq!(after.version, WIRE_VERSION_OPERATION_PROVENANCE);
+        assert_eq!(after.version, WIRE_VERSION_PAIR_OWNERSHIP);
         assert_eq!(after.generation, before.generation + 1);
         assert_eq!(after.chain_scope, before.chain_scope);
         for (stored, kept) in [
@@ -22498,6 +22714,7 @@ mod tests {
             tx_hash: [3; 32],
             source: "synthetic-source".to_owned(),
             sequence: 1,
+            max_time: None,
         };
         auth.domain = crate::mainnet::AuthorizationDomain::Transaction;
         auth.consumer = crate::mainnet::MainnetConsumer::CliPay;
@@ -24631,7 +24848,7 @@ mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             assert_eq!(WIRE_VERSION_TOTAL_EPOCH, 12);
             assert_eq!(WIRE_VERSION_TOTAL_SUMS, WIRE_VERSION_DESTINATION + 1);
-            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_APPROVAL_PROVENANCE);
+            assert_eq!(WIRE_VERSION_MAX, WIRE_VERSION_PAIR_OWNERSHIP);
             let f = fx("total-sums-version");
             let mut marked = version_twelve();
             f.push_final(&mut marked, 1, "total:native", 1, D1);
@@ -26326,6 +26543,14 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let f = ResetFixture::new();
+        assert!(
+            f.store
+                .reset_snapshot_locked(&f.profile, 100_000)
+                .unwrap()
+                .retained_pair_releases
+                .is_empty(),
+            "a first reset has no checked pair release to retain"
+        );
         let gen_entry = generation_entry_ref(&f.profile);
         let armed = fail_commit_at(CommitStep::PreparedImage, &gen_entry);
         let result = reset_unsigned(&f.store, &f.profile, 100_000, |_| Ok::<_, ()>(()));

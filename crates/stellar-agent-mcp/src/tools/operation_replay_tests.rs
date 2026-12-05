@@ -1162,7 +1162,10 @@ async fn compacted_run(
     tool: Tool,
     business_id: &str,
     fee: Option<&'static str>,
-) -> (ClassicRun, stellar_agent_network::clock::TestClockGuard) {
+) -> (
+    ClassicRun,
+    std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
+) {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     let id = business_id.to_owned();
     let run = ClassicRun::with(
@@ -1187,21 +1190,44 @@ async fn compacted_run(
     });
     let business_id = run.args["business_id"].as_str().unwrap().to_owned();
     let business_id = business_id.as_str();
-    let key = &run.f.server.security_profile().mcp_signer_default;
-    let seed = keyring_core::Entry::new(&key.service, &key.account).unwrap();
-    let stored = seed.get_password().unwrap();
-    seed.delete_credential().unwrap();
+    // Advance the authorization clock during the pre-sign oracle observation
+    // (after `begin_attempt`, before `authorization.claim()`) so the attempt
+    // ends `NotSent` while still unclaimed (`claimed_ms == None`) and can
+    // legitimately compact into a tombstone once retention passes.
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let clock = std::sync::Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+        now + 10_000,
+    ));
+    let advance = std::sync::Arc::downgrade(&clock);
+    let hook_store = run.f.server.window_store.clone();
+    let hook_profile = run.f.server.security_profile().clone();
+    let hook_id = BusinessId::parse(business_id).unwrap();
+    run.oracle_control.on_request(move |method| {
+        if method == "getLatestLedger"
+            && OperationStatus::new(&hook_store, &hook_profile)
+                .view(&hook_id)
+                .ok()
+                .flatten()
+                .is_some_and(|view| {
+                    view.state == stellar_agent_network::policy_state::OperationState::Sending
+                })
+            && let Some(clock) = advance.upgrade()
+        {
+            clock.set(now + 3_600_000);
+        }
+    });
     let first = run.commit().await;
-    seed.set_password(&stored).unwrap();
+    run.oracle_control.clear();
     assert_eq!(
-        first["error"]["code"], "auth.keyring_not_found",
+        first["error"]["code"], "network.mainnet_authorization_refused",
         "{tool:?}: {first}"
     );
     assert_eq!(record(&run.f, business_id)["state"], "not_sent", "{tool:?}");
 
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let clock = stellar_agent_network::clock::set_now_ms_for_test(
-        now + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS + 60_000,
+    clock.set(
+        now + 3_600_000
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000,
     );
     let view = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
         .view(&BusinessId::parse(business_id).unwrap())

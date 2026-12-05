@@ -2005,6 +2005,7 @@ mod enabled {
         chain_deadline_ms: Option<u64>,
     ) -> MintRequest {
         MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             intent_digest: None,
             predecessor: None,
             approval_operation: None,
@@ -2421,6 +2422,7 @@ mod enabled {
                 tx_hash,
                 source: identity.source,
                 sequence: tx.tx.seq_num.0,
+                max_time: Some(chain_deadline),
             },
             identity.consumer,
             req.policy,
@@ -2789,6 +2791,7 @@ mod enabled {
         enablement_agreement(req.context, body, req.enablement)?;
         let message = req.message;
         let request = MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             intent_digest: None,
             predecessor: None,
             approval_operation: req.approval_operation,
@@ -2965,6 +2968,7 @@ mod enabled {
         receipt_context(req.context, &header)?;
         let parent = header.id;
         let request = MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             intent_digest: None,
             predecessor: None,
             approval_operation: None,
@@ -4542,6 +4546,7 @@ mod tests {
             authority.policy_digest = f.policy.digest();
             authority.policy_sequence = f.policy.sequence();
             let request = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 chain: f.context.chain(),
                 binding: DomainBinding::Soroban {
                     intent_digest: digest,
@@ -5780,7 +5785,8 @@ mod tests {
         .await
         .unwrap();
         let other = changed_envelope(&f, |tx| {
-            tx.tx.memo = stellar_xdr::Memo::Text(b"second".to_vec().try_into().unwrap())
+            tx.tx.memo = stellar_xdr::Memo::Text(b"second".to_vec().try_into().unwrap());
+            tx.tx.seq_num = stellar_xdr::SequenceNumber(tx.tx.seq_num.0 + 1);
         });
         let approval = f.approval(&other, f.now, 600_000);
         let before = f.wire();
@@ -6770,7 +6776,10 @@ mod tests {
         let client = context.primary_client().unwrap();
         for n in 0..=crate::policy_state::MAX_OPEN_AUTHORIZATIONS {
             let envelope = changed_envelope(&f, |tx| {
-                tx.tx.memo = stellar_xdr::Memo::Text(n.to_string().into_bytes().try_into().unwrap())
+                tx.tx.memo =
+                    stellar_xdr::Memo::Text(n.to_string().into_bytes().try_into().unwrap());
+                tx.tx.seq_num =
+                    stellar_xdr::SequenceNumber(tx.tx.seq_num.0 + i64::try_from(n).unwrap() + 1);
             });
             let approval = f.approval(&envelope, f.now, 600_000);
             let before = f.wire();
@@ -6937,6 +6946,7 @@ mod tests {
                         tx_hash,
                         source,
                         sequence,
+                        max_time,
                         ..
                     } = &auth.payload.binding
                     else {
@@ -6965,7 +6975,7 @@ mod tests {
                                 tx_hash: *tx_hash,
                                 source: source.clone(),
                                 sequence: *sequence,
-                                max_time: 0,
+                                max_time: max_time.unwrap(),
                                 pending_since_ms: f.now,
                                 submission_ledger: 100,
                                 submission_anchor: None,
@@ -9129,7 +9139,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             f.wire()["version"],
-            crate::policy_state::store::WIRE_VERSION_APPROVAL_PROVENANCE
+            crate::policy_state::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         auth.check_not_expired(f.now).unwrap();
         auth.header.expires_at_ms = f.now + 30_001;
@@ -9181,7 +9191,7 @@ mod tests {
             let wire = f.wire();
             assert_eq!(
                 wire["version"],
-                crate::policy_state::store::WIRE_VERSION_APPROVAL_PROVENANCE
+                crate::policy_state::store::WIRE_VERSION_PAIR_OWNERSHIP
             );
             let record = wire["authorizations"]
                 .as_array()
@@ -9614,6 +9624,7 @@ mod tests {
         // mint requires; `label` keeps each retained content distinct.
         let held = f.approval(&f.envelope, f.now, 600_000);
         crate::policy_state::MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             chain: f.profile.chain_id,
             binding: crate::policy_state::DomainBinding::Transaction {
                 unsigned_envelope_sha256: Sha256::digest(label.as_bytes()).into(),
@@ -9622,6 +9633,7 @@ mod tests {
                     .to_string()
                     .to_string(),
                 sequence: 1,
+                max_time: None,
             },
             consumer: MainnetConsumer::CliPay,
             policy_sequence: f.policy.sequence(),

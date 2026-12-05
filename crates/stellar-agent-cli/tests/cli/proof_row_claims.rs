@@ -828,7 +828,15 @@ fn seed_expired_hold(home: &RowHome, index: usize) -> (String, String) {
     let source = signer().public().to_owned();
     let receipts = stellar_agent_core::profile::receipt::ReceiptStore::open(&home.name).unwrap();
     receipts
-        .begin_submission(&envelope_hash, &tx_hash, &source, 7, 1, 1_000)
+        .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            &envelope_hash,
+            &tx_hash,
+            &source,
+            7,
+            1,
+            1_000,
+        )
         .unwrap();
     receipts.mark_submitted(&envelope_hash).unwrap();
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();

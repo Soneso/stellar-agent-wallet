@@ -999,10 +999,11 @@ refuses reset with `profile.reset_window_state_open_authorizations` before any
 sweep or mutation. Nonterminal operations refuse with `reset.operations_open`
 and pending approvals with `reset.approvals_pending`. Once authorizations have
 expired, the successor keeps every authorization record whose approval can still
-be presented on the store clock and every unreleased obligation.
+be presented on the store clock, every unreleased obligation, every unresolved
+pair-owning record, checked pair releases, and detached recovery obligations.
 It converts claimed total-budget holds once, preserves terminal operations,
 tombstones, provenance, and protected approval history on either chain, and settles already-expired records.
-A reset preserves nonce reuse checks and prevents a completed continuation from
+A reset preserves nonce reuse checks and sequence-pair exclusion, and prevents a completed continuation from
 being repeated. `wiped.retained_authorizations` counts the kept records and is
 absent when the reset keeps none.
 

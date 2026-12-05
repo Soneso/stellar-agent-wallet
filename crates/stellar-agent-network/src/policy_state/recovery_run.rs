@@ -256,6 +256,30 @@ impl PartialEq for RecoveryRunSnapshot {
 impl Eq for RecoveryRunSnapshot {}
 
 impl RecoveryRunSnapshot {
+    /// Interprets an authenticated non-operation subject using the same lease and stop rules.
+    pub(super) fn for_subject(
+        run: Option<&WireRecoveryRun>,
+        binding: &str,
+        max_time: u64,
+        account: &str,
+        decided: bool,
+    ) -> Option<Self> {
+        let run = run?;
+        let raw: RawRecoveryRun = serde_json::from_str(&serde_json::to_string(run).ok()?).ok()?;
+        let valid = validate_run_fields(
+            run,
+            binding,
+            max_time,
+            Some(account),
+            decided,
+            run.version == 1 && run.scan.is_none(),
+        );
+        Some(Self {
+            raw,
+            run: valid.then(|| run.clone()),
+            spent: Some(run.automatic_runs),
+        })
+    }
     /// The interpreted record, absent when its metadata is unusable.
     #[must_use]
     pub fn record(&self) -> Option<&WireRecoveryRun> {
@@ -620,10 +644,24 @@ fn validate_run(
         ),
         _ => false,
     };
+    let Ok(binding) = recovery_exposure_digest(id, index, exposure) else {
+        return false;
+    };
+    validate_run_fields(run, &binding, *max_time, account, decision, scan_valid)
+}
+
+fn validate_run_fields(
+    run: &WireRecoveryRun,
+    binding: &str,
+    max_time: u64,
+    account: Option<&str>,
+    decision: bool,
+    scan_valid: bool,
+) -> bool {
     if !scan_valid
         || !(1..=16).contains(&run.automatic_runs)
         || run.consecutive_stops > 16
-        || recovery_exposure_digest(id, index, exposure).ok().as_ref() != Some(&run.exposure)
+        || binding != run.exposure
         || recovery_deadline(run.run_started_ms).ok() != Some(run.run_deadline_ms)
     {
         return false;
@@ -637,10 +675,10 @@ fn validate_run(
         (RecoveryRunPhase::Stopped, Some(stop)) => {
             run.consecutive_stops == run.automatic_runs
                 && stop.stopped_at_ms >= run.run_started_ms
-                && valid_context(stop, recovery_expiry(*max_time).is_some(), account)
+                && valid_context(stop, recovery_expiry(max_time).is_some(), account)
                 && (legacy_coverage(run, stop)
                     || (stop.class == classify_recovery_stop(stop.reason, stop.stage)
-                        && stop_schedule(stop, run.consecutive_stops - 1, *max_time).ok()
+                        && stop_schedule(stop, run.consecutive_stops - 1, max_time).ok()
                             == Some(stop.earliest_retry_ms)))
         }
         _ => false,

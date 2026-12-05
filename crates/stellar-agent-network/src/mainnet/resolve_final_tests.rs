@@ -1723,6 +1723,7 @@ fn testnet_message_receipt(
     };
     use crate::policy_state::{DomainBinding, MintAuthority, MintRequest, MintedRecord};
     let request = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         intent_digest: None,
         predecessor: None,
         approval_operation: None,

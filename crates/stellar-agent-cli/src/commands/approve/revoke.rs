@@ -766,6 +766,7 @@ pub(super) mod tests {
         pub(in crate::commands::approve) fn mint(&self) -> MintRequest {
             let policy = self.core.current_policy();
             MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -776,7 +777,8 @@ pub(super) mod tests {
                     tx_hash: [2; 32],
                     source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
                     sequence: 1,
-                },
+                        max_time: None,
+},
                 policy_sequence: policy.sequence(),
                 policy_digest: policy.digest(),
                 authority: MintAuthority::Approval {

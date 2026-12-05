@@ -994,6 +994,10 @@ impl WalletServer {
     #[tool(
         name = "stellar_create_account_commit",
         description = "Sign and submit a CreateAccount transaction (commit step). \
+                       On mainnet, ok:true and ledger describe the primary endpoint observation; \
+                       the receipt stays unresolved until checked stellar_transaction_status recovery. \
+                       An unresolved source and sequence refuses before signing with \
+                       submission.tx_already_submitted and the blocking transaction hash. \
                        Takes the nonce, expires_at_unix_ms, and envelope_xdr returned \
                        by stellar_create_account. A mainnet commit of an intent stored \
                        under business_id needs none of the three and rebuilds the envelope \

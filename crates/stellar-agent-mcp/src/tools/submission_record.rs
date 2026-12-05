@@ -396,7 +396,7 @@ pub(crate) async fn sign_and_submit_classic(
             submit_transaction_and_wait,
         },
     };
-    let render = |error: WalletError| submission_error_result(&error, envelope);
+    let render = |error: WalletError| submission_error_result(&error, "");
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope)
         .map_err(render)?;
     let timeout = super::common::submit_timeout(record.profile);

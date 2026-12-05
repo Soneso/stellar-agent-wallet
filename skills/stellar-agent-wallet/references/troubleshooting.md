@@ -313,9 +313,10 @@ tool.
    - URL: endpoint identity, protocol version.
    - Entry: the remaining input decoding (CLI, classic MCP).
    - Policy: the engine rebuilt after the reconcile pass (CLI), the rebuilt envelope (classic MCP), the policy evaluation, and the fee cap and the operation conditions (CLI, classic MCP). Policy also checks the required witness, the oracle's ledger bound below the threshold on mainnet, and the health read (x402).
+   - Pair admission: classic mainnet mint atomically owns the final source and sequence before signing. An unresolved owner refuses with `submission.tx_already_submitted` and only its blocking `details.tx_hash`.
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
    - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
-   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `network.mainnet_authorization_refused`.
+   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.mainnet_authorization_refused`.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
@@ -552,17 +553,22 @@ transaction hash the message redacts.
 
 The rule for all of them is the same: **reconcile, never rebuild or resubmit.**
 At most one transaction per source account and sequence can ever apply, and the
-wallet cannot tell whether the recorded one did. A second submission at that
-sequence is refused while the first one's receipt remains pending, and a
-different fee does not get around it. No recovery path sends a transaction
-again.
+wallet cannot tell whether the recorded one did. On standard testnet, a second
+submission at that sequence is refused while the first one's receipt remains
+pending; on mainnet, any unresolved owner (receipt or claimed authorization
+without checked release evidence) refuses before signing with
+`submission.tx_already_submitted`, carrying only the blocking owner's
+`details.tx_hash` and `retry_time_unavailable: "MissingBound"`, even after a
+primary-only success report, failure report, accounting expiry, or operator
+clear. A different fee does not get around it. No recovery path sends a
+transaction again.
 
 | Code | Meaning | Agent action |
 |---|---|---|
 | `submission.intent_record_unavailable` | Intent recording is unavailable for a smart-account signing. Existing exposed charges remain. | Report it to the operator. Retry after the repair. |
 | `submission.intent_binding_mismatch` | A signing request or final transaction differs from its admitted intent. Existing exposed charges remain. | Report it to the operator. Do not resubmit that transaction. |
 | `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a failure or a refusal the primary endpoint reported and the oracle did not confirm. It may still apply; the message says to settle it by its transaction hash and not to resubmit. `details` carries `tx_hash`, `timeout_seconds`, `outcome: "unknown"`, `reconcile_with`, and `envelope_hash` where the reporting surface holds the signed bytes. | Call `stellar_transaction_status` with `details.tx_hash` (CLI: `stellar-agent tx status <HASH>`). Do not re-simulate, rebuild, or resubmit. |
-| `submission.tx_already_submitted` | A pending record already holds this transaction's source account and sequence, or the spending window already holds these signed bytes. Nothing was sent. `details.tx_hash` names the transaction to reconcile. | Reconcile `details.tx_hash` first. Once its receipt is no longer pending, that receipt no longer holds the source account and sequence. A fresh simulate-and-commit must still pass the spending window's duplicate and cap checks. |
+| `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. Nothing was sent. `details.tx_hash` names the transaction to reconcile. | Reconcile `details.tx_hash` first. On mainnet only checked evidence for that receipt identity releases its source and sequence. A terminal display status or operator clear does not release the pair. Standard testnet retains the pending-only rule. A fresh simulate-and-commit must still pass the spending window's duplicate and cap checks. |
 | `submission.hash_mismatch` | The endpoint reported a transaction hash that does not describe the transaction that was sent. `details` carries both hashes. | Reconcile `details.tx_hash`. Report the mismatch to the operator: the endpoint is not describing what it was handed. |
 | `submission.record_unavailable` | A receipt, spending-window, or audit-record failure. Before submission, this means that attempt sent nothing; a pending-row anchor failure carries `audit.tip_anchor_unavailable` in the message. During status recovery, it concerns an existing submission and does not establish whether it was sent. From `stellar_sep43_sign_transaction`, it means the approval could not be spent, so no signature was returned. | Report to the operator. After repair, repeat `stellar_transaction_status` for an existing submission; do not rebuild or resubmit it. Retry submission only when the failure precedes exposure and every send. |
 | `submission.tx_malformed` | The endpoint refused the transaction outright, reporting a validation error for the envelope (for example the fee was below the current floor). The wallet never sends those bytes again. A reported failure or missing transaction does not release possible spending: the record stays `pending`. Unlinked window entries keep counting through their accounting horizon or, without a time bound, until the operator clears them with both acknowledgement flags. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely. On a mainnet profile a refusal is reported as `submission.tx_timeout` instead, because no second endpoint confirms it. | The error carries no `details` object. Report it to the operator. Once the accounting horizon has passed or the operator has cleared the record, a fresh attempt must still pass the spending window's duplicate and cap checks. Do not resubmit the same bytes. |
@@ -611,16 +617,17 @@ The endpoint-report cases below apply without a checked recovery decision.
   primary endpoint and the oracle, and the profile's audit writer.
   Checked success projects a `success` receipt; checked failure projects `failed`.
   Checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
-  These decisions govern accounting and audit obligations. An unmanaged
-  record gets only a primary status lookup, with no oracle lookup. That answer
-  does not settle its mainnet reservation; the legacy reconciliation pass keeps
-  unexpired mainnet reservations pending without a chain request.
+  These decisions govern accounting and audit obligations. Every wallet-owned
+  mainnet subject without a checked decision, including orphan receipts,
+  cleared receipts, claims without receipts, and unenabled profiles, reports
+  `UNKNOWN` without falling back to a primary-only answer; only an unrecorded
+  hash uses the primary lookup. The legacy reconciliation pass keeps unexpired
+  mainnet reservations pending without a chain request.
   Reconciliation runs only after the
   enablement verifies: a stored `rpc_url` or `oracle_provider_url` removed or
   moved to another host refuses with `profile.mainnet_enablement_invalid`
   (`network.mainnet_write_forbidden` on a running server), and a profile
-  without an enablement record answers from the stored state and the
-  primary's lookup, keeping the receipt status and the reservation. A time-bounded
+  without an enablement record uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup, keeping the receipt status and the reservation. A time-bounded
   reservation ends at its accounting horizon. Once its execution bound has
   passed, an eligible receipt clears with `stellar-agent tx receipt clear
   <ENVELOPE_HASH> --acknowledge`, and the bounded spend stays charged through
@@ -716,7 +723,10 @@ operation. An otherwise clearable receipt linked to an untimed unknown operation
 requires `--acknowledge-unbounded`, even without a hold and whatever time bound
 the receipt records; the prompt names that flag for it. Cancellation follows the receipt mark and commits an
 `unknown` native release, timed at `max_time` or unconditional when untimed.
-The receipt remains as `cleared_by_operator`, and the operation record remains.
+The receipt remains as `cleared_by_operator`, and the operation record remains
+`cancelled` permanently without granting retry under its business id. Clearing
+does not prove sequence release; checked recovery of the unknown exposure
+remains available without changing the `cancelled` state or business history.
 Any pending value-action row stays owed. Spent approval stays spent, and deferred
 consumption stays owed. Total-budget debits remain charged.
 Bounded window entries keep their accounting horizon.
@@ -1209,7 +1219,7 @@ When an intent is open and the profile stores no `secondary_rpc_url`, the intent
 
 When an intent is open and the stored endpoint configuration cannot load, the intent view reports that only stored endpoints that load close retained intents.
 
-Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21; pair ownership and checked sequence release provenance require version 22. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
 
 An unavailable observation leaves retained charges unchanged while the policy check continues. Read only tools and preparation requests acquire no charge closure witnesses.
 

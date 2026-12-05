@@ -28,10 +28,11 @@
 //! Each linked authorization carries a release row once its native
 //! reservation is released. A record, or an authorization it links, is
 //! compacted or pruned only after every linked authorization has a release
-//! row. Removing an authorization whose release row has a ledger or
-//! close-time bound raises the window's admissible floors in the same
-//! commit; an `Always` bound raises nothing. Floors never decrease; a window
-//! reset clears both.
+//! row and no unresolved mainnet classic pair remains. Removing an
+//! authorization whose release row has a ledger or close-time bound raises
+//! the window's admissible floors in the same commit; an `Always` bound
+//! raises nothing. Floors never decrease; a window reset keeps both, raised
+//! by the release bounds of any removed records.
 //!
 //! # Retention
 //!
@@ -1732,6 +1733,9 @@ fn exposed(wire: &WireFile, id: AuthorizationId) -> bool {
             .attempts
             .iter()
             .any(|attempt| attempt.authorization_id == id && attempt.exposure.is_some())
+    }) || wire.detached_recovery.iter().any(|subject| {
+        subject.authorization == Some(id)
+            && (subject.signed.is_some() || subject.decision.is_some())
     })
 }
 
@@ -1742,6 +1746,12 @@ pub(super) fn exposed_authorizations(wire: &WireFile) -> Vec<AuthorizationId> {
         .flat_map(|record| &record.attempts)
         .filter(|attempt| attempt.exposure.is_some())
         .map(|attempt| attempt.authorization_id)
+        .chain(
+            wire.detached_recovery
+                .iter()
+                .filter(|subject| subject.signed.is_some() || subject.decision.is_some())
+                .filter_map(|subject| subject.authorization),
+        )
         .collect()
 }
 
@@ -1758,6 +1768,17 @@ pub(super) fn projection_owed(wire: &WireFile) -> Vec<AuthorizationId> {
                 .is_some_and(|decision| !decision.projected)
         })
         .map(|attempt| attempt.authorization_id)
+        .chain(
+            wire.detached_recovery
+                .iter()
+                .filter(|subject| {
+                    subject
+                        .decision
+                        .as_ref()
+                        .is_some_and(|decision| !decision.checked.projected)
+                })
+                .filter_map(|subject| subject.authorization),
+        )
         .collect()
 }
 
@@ -1771,6 +1792,17 @@ pub(super) fn checked_successes(wire: &WireFile) -> Vec<AuthorizationId> {
             attempt.decision.is_some() && attempt.outcome == Some(OperationState::Succeeded)
         })
         .map(|attempt| attempt.authorization_id)
+        .chain(
+            wire.detached_recovery
+                .iter()
+                .filter(|subject| {
+                    subject
+                        .decision
+                        .as_ref()
+                        .is_some_and(|decision| decision.state == OperationState::Succeeded)
+                })
+                .filter_map(|subject| subject.authorization),
+        )
         .collect()
 }
 
@@ -2599,7 +2631,8 @@ fn validate_record(record: &WireOperation) -> Result<(), WindowStoreError> {
 
 /// Prunes tombstones, then compacts terminal records past retention or above
 /// the terminal cap. A record compacts only when every authorization it
-/// links has a release row; the linked authorizations ordinary pruning would
+/// links has a release row and no unresolved mainnet classic pair remains;
+/// the linked authorizations ordinary pruning would
 /// drop are removed through [`remove_authorizations`]. A compacted record
 /// without a business id is removed and leaves no tombstone.
 fn prune_section(wire: &mut WireFile, now_ms: u64) {
@@ -2631,7 +2664,8 @@ fn prune_section(wire: &mut WireFile, now_ms: u64) {
             && !wire.authorizations.iter().any(|auth| {
                 auth.operation
                     .is_some_and(|link| link.operation_id == record.id)
-                    && auth.native_release.is_none()
+                    && (auth.native_release.is_none()
+                        || super::ledger::unresolved_classic(auth, &wire.pair_releases))
             })
     };
     let mut compact: Vec<OperationId> = records(wire)
@@ -2912,7 +2946,7 @@ pub struct EvidenceRowInput {
 }
 
 /// The first proof that an attempt's sequence was released.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SequenceReleaseInput {
     /// The primary endpoint's release ledger.
     pub primary_ledger: u32,
@@ -2920,6 +2954,315 @@ pub struct SequenceReleaseInput {
     pub witness_ledger: u32,
     /// The release's minimum close time, in Unix milliseconds.
     pub min_close_time_ms: u64,
+}
+
+/// Authenticated recovery material for a claim or exposure without a recoverable operation attempt.
+/// Its key is the authorization or original signed identity, never an invented operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DetachedRecovery {
+    #[serde(with = "hex32")]
+    pub(super) key: [u8; 32],
+    pub(super) authorization: Option<AuthorizationId>,
+    pub(super) operation: Option<OperationLink>,
+    pub(super) binding: Option<DomainBinding>,
+    pub(super) source: String,
+    pub(super) sequence: i64,
+    pub(super) max_time: Option<u64>,
+    #[serde(with = "hex32")]
+    pub(super) tx_hash: [u8; 32],
+    #[serde(with = "super::ledger::opt_hex32")]
+    pub(super) signed: Option<[u8; 32]>,
+    pub(super) send_by_ms: u64,
+    pub(super) pre_exposure_ledger: Option<u32>,
+    pub(super) approval_nonce: Option<String>,
+    pub(super) run: Option<super::WireRecoveryRun>,
+    pub(super) decision: Option<DetachedDecision>,
+    pub(super) sequence_release: Option<SequenceReleaseInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DetachedDecision {
+    pub(super) checked: WireDecision,
+    pub(super) state: OperationState,
+    pub(super) outcome: WireAgreedOutcome,
+}
+
+/// Receipt repair for a subject that has no business operation.
+#[derive(Debug, Clone)]
+pub(crate) struct DetachedProjection {
+    pub(crate) subject: [u8; 32],
+    pub(crate) commit: CommitId,
+    pub(crate) projection: CheckedReceiptProjection,
+    pub(crate) state: OperationState,
+    pub(crate) ledger: u32,
+}
+
+impl DetachedRecovery {
+    pub(super) fn identity(
+        &self,
+    ) -> Option<stellar_agent_core::profile::receipt::EnvelopeIdentity> {
+        use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+        match self.binding {
+            Some(DomainBinding::Transaction {
+                unsigned_envelope_sha256,
+                ..
+            }) => Some(EnvelopeIdentity::Unsigned(unsigned_envelope_sha256)),
+            _ => self.signed.map(EnvelopeIdentity::LegacySigned),
+        }
+    }
+
+    pub(super) fn recovery_binding(&self) -> Option<String> {
+        let encoded = serde_json::to_vec(&(
+            self.key,
+            &self.source,
+            self.sequence,
+            self.max_time,
+            self.tx_hash,
+            self.identity(),
+        ))
+        .ok()?;
+        Some(stellar_agent_core::hex::encode(&Sha256::digest(encoded)))
+    }
+
+    fn projection(&self) -> Option<DetachedProjection> {
+        let decision = self.decision.as_ref()?;
+        let signed = self.signed?;
+        let status = match decision.state {
+            OperationState::Succeeded => ReceiptStatus::Success,
+            OperationState::Failed => ReceiptStatus::Failed {
+                code: decision.checked.failure_code.clone()?,
+            },
+            _ => return None,
+        };
+        let unsigned = match self.identity()? {
+            stellar_agent_core::profile::receipt::EnvelopeIdentity::Unsigned(hash) => Some(hash),
+            stellar_agent_core::profile::receipt::EnvelopeIdentity::LegacySigned(_) => None,
+        };
+        Some(DetachedProjection {
+            subject: self.key,
+            commit: decision.checked.commit_id,
+            state: decision.state,
+            ledger: decision.outcome.ledger,
+            projection: CheckedReceiptProjection::new(
+                stellar_agent_core::hex::encode(&signed),
+                stellar_agent_core::hex::encode(&self.tx_hash),
+                self.source.clone(),
+                self.sequence,
+                self.max_time.unwrap_or(0),
+                decision.outcome.ledger,
+                status,
+                Some(decision.outcome.ledger),
+                self.approval_nonce.clone(),
+                decision.checked.commit_id.to_hex(),
+            )
+            .with_envelope_identity(unsigned, signed),
+        })
+    }
+}
+
+/// Reconstructs only subjects supported by authenticated authorization or reservation material.
+/// An authorization whose authenticated time bounds conflict with its consumption or a window
+/// row also blocks the row-only fallback for the same transaction hash.
+pub(super) fn detached_subjects(wire: &WireFile, tx: Option<&[u8; 32]>) -> Vec<DetachedRecovery> {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+    let outcome_checked =
+        |chain: ChainScope, source: &str, sequence: i64, identity: EnvelopeIdentity| {
+            wire.pair_releases.iter().any(|release| {
+                release.outcome_checked
+                    && release.chain == chain
+                    && release.source == source
+                    && release.sequence == sequence
+                    && release.identity == identity
+            })
+        };
+    let mut subjects = wire.detached_recovery.clone();
+    let mut conflicted_tx: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+    for auth in &wire.authorizations {
+        if !auth.chain.is_mainnet() {
+            continue;
+        }
+        let DomainBinding::Transaction {
+            tx_hash,
+            source,
+            sequence,
+            max_time,
+            unsigned_envelope_sha256,
+        } = &auth.binding
+        else {
+            continue;
+        };
+        if auth.claimed_ms.is_none() && auth.consumption.is_none() {
+            continue;
+        }
+        if outcome_checked(
+            ChainScope::for_chain(auth.chain),
+            source,
+            *sequence,
+            EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
+        ) {
+            continue;
+        }
+        if records(wire)
+            .iter()
+            .flat_map(|record| &record.attempts)
+            .any(|attempt| attempt.authorization_id == auth.id && attempt.exposure.is_some())
+        {
+            continue;
+        }
+        let key = *auth.id.as_bytes();
+        if subjects.iter().any(|subject| subject.key == key) {
+            continue;
+        }
+        let auth_chain = ChainScope::for_chain(auth.chain);
+        let consumption = match &auth.consumption {
+            Some(super::ledger::ConsumptionBinding::Transaction(value)) => Some(value),
+            _ => None,
+        };
+        let mut bound = *max_time;
+        if let Some(value) = consumption {
+            if value.source != *source
+                || value.sequence != *sequence
+                || value.tx_hash != *tx_hash
+                || value.chain_scope.is_some_and(|scope| scope != auth_chain)
+                || bound.is_some_and(|stored| stored != value.max_time)
+            {
+                conflicted_tx.insert(*tx_hash);
+                continue;
+            }
+            bound = Some(value.max_time);
+        }
+        let old_id = auth.reservation.map(|id| id.to_hex());
+        let signed = consumption.map(|value| value.envelope_hash);
+        let signed_hex = signed
+            .as_ref()
+            .map(|bytes| stellar_agent_core::hex::encode(bytes));
+        let tx_hex = stellar_agent_core::hex::encode(tx_hash);
+        let mut bound_conflict = false;
+        for row in wire.entries.iter().flat_map(|bucket| &bucket.records) {
+            if row.chain_scope.or(wire.chain_scope) != Some(auth_chain)
+                || row.source != *source
+                || row.sequence != *sequence
+                || row.tx_hash != tx_hex
+                || row.id.is_empty()
+                || old_id.as_deref() == Some(row.id.as_str())
+                || row.authorization_id.is_some_and(|linked| linked != auth.id)
+                || row
+                    .unsigned_envelope_sha256
+                    .is_some_and(|stored| stored != *unsigned_envelope_sha256)
+                || signed_hex.as_deref().is_some_and(|hex| row.id != hex)
+                || signed.is_some_and(|digest| {
+                    row.signed_envelope_sha256
+                        .is_some_and(|stored| stored != digest)
+                })
+            {
+                continue;
+            }
+            if bound.is_some_and(|stored| stored != row.max_time) {
+                bound_conflict = true;
+                break;
+            }
+            bound = Some(row.max_time);
+        }
+        if bound_conflict {
+            conflicted_tx.insert(*tx_hash);
+            continue;
+        }
+        let send_by_ms = auth
+            .operation
+            .and_then(|link| {
+                records(wire)
+                    .iter()
+                    .find(|record| record.id == link.operation_id)
+                    .and_then(|record| {
+                        record
+                            .attempts
+                            .iter()
+                            .find(|attempt| attempt.index == link.attempt_index)
+                    })
+                    .map(|attempt| attempt.send_by_ms)
+            })
+            .unwrap_or(auth.expires_ms);
+        subjects.push(DetachedRecovery {
+            key,
+            authorization: Some(auth.id),
+            operation: auth.operation,
+            binding: Some(auth.binding.clone()),
+            source: source.clone(),
+            sequence: *sequence,
+            max_time: bound,
+            tx_hash: *tx_hash,
+            signed,
+            send_by_ms,
+            pre_exposure_ledger: None,
+            approval_nonce: auth.approval_nonce.clone(),
+            run: None,
+            decision: None,
+            sequence_release: None,
+        });
+    }
+    if let Some(chain) = wire.chain_scope.filter(|scope| scope.chain().is_mainnet()) {
+        for row in wire.entries.iter().flat_map(|bucket| &bucket.records) {
+            let (Ok(signed), Ok(tx_hash)) = (
+                stellar_agent_core::hex::decode_hex32(&row.id),
+                stellar_agent_core::hex::decode_hex32(&row.tx_hash),
+            ) else {
+                continue;
+            };
+            let identity = row.unsigned_envelope_sha256.map_or(
+                EnvelopeIdentity::LegacySigned(signed),
+                EnvelopeIdentity::Unsigned,
+            );
+            if row.source.is_empty()
+                || row.chain_scope.or(wire.chain_scope) != Some(chain)
+                || row.signed_envelope_sha256.is_some_and(|stored| stored != signed)
+                || conflicted_tx.contains(&tx_hash)
+                || outcome_checked(chain, &row.source, row.sequence, identity)
+                || subjects
+                    .iter()
+                    .any(|subject| subject.tx_hash == tx_hash || subject.signed == Some(signed))
+                || records(wire)
+                    .iter()
+                    .flat_map(|record| &record.attempts)
+                    .any(|attempt| {
+                        matches!(
+                            attempt.exposure.as_ref().map(|exposure| &exposure.identity),
+                            Some(ExposureIdentity::Classic { tx_hash: hash, .. }) if *hash == tx_hash
+                        )
+                    })
+            {
+                continue;
+            }
+            subjects.push(DetachedRecovery {
+                key: signed,
+                authorization: row.authorization_id,
+                operation: None,
+                binding: row
+                    .unsigned_envelope_sha256
+                    .map(|unsigned_envelope_sha256| DomainBinding::Transaction {
+                        unsigned_envelope_sha256,
+                        tx_hash,
+                        source: row.source.clone(),
+                        sequence: row.sequence,
+                        max_time: Some(row.max_time),
+                    }),
+                source: row.source.clone(),
+                sequence: row.sequence,
+                max_time: Some(row.max_time),
+                tx_hash,
+                signed: Some(signed),
+                send_by_ms: row.pending_since_ms,
+                pre_exposure_ledger: None,
+                approval_nonce: None,
+                run: None,
+                decision: None,
+                sequence_release: None,
+            });
+        }
+    }
+    subjects.retain(|subject| tx.is_none_or(|hash| *hash == subject.tx_hash));
+    subjects
 }
 
 /// What [`OperationRecorder::record_evidence`] commits.
@@ -3698,6 +4041,7 @@ impl Session<'_> {
                 let record = super::ledger::mint_into(
                     &mut self.wire,
                     self.profile,
+                    self.held.map(|(_, store)| store),
                     &mint,
                     now,
                     expires,
@@ -4032,8 +4376,7 @@ impl Session<'_> {
                 .ok_or_else(|| invalid("recovery snapshot names an unknown attempt"))?;
             if expected.operation_id != id
                 || expected.attempt_index != attempt_index
-                || record.state != OperationState::SentOutcomeUnknown
-                || attempt.outcome != Some(OperationState::SentOutcomeUnknown)
+                || !classic_selectable(record, attempt)
                 || attempt.exposure.as_ref().map(|exposure| &exposure.identity)
                     != Some(&expected.exposure)
                 || attempt.pre_exposure_ledger != expected.pre_exposure_ledger
@@ -4051,6 +4394,13 @@ impl Session<'_> {
         let commit = self.audit.commit;
         let now = self.now;
         let mut record = records(&self.wire)[index].clone();
+        let mut mutable = promote_exposed_sending_record(
+            &mut record,
+            attempt_index,
+            now,
+            commit,
+            &mut self.audit,
+        )?;
         let mut seq = record.evidence_committed_seq;
         let mut added = Vec::new();
         let attempt = record.attempt_mut(attempt_index)?;
@@ -4107,7 +4457,6 @@ impl Session<'_> {
                 proof.min_close_time_ms,
             ));
         }
-        let mut mutable = false;
         if let Some(update) = &input.recovery {
             let before = attempt.recovery.clone();
             attempt.recovery.get_or_insert_default().apply(update)?;
@@ -4144,6 +4493,32 @@ impl Session<'_> {
                 commit.to_hex(),
                 self.audit.request_id,
             ));
+        }
+        if release.is_some()
+            && let Some(proof) = input.sequence_released
+            && proof.primary_ledger > 0
+            && proof.primary_ledger == proof.witness_ledger
+        {
+            let attempt = record
+                .attempts
+                .iter()
+                .find(|attempt| attempt.index == attempt_index)
+                .ok_or_else(|| invalid("a release names no attempt"))?;
+            let mut digest = Sha256::new();
+            for row in &input.rows {
+                digest.update(row.digest);
+            }
+            digest.update(proof.primary_ledger.to_be_bytes());
+            digest.update(proof.witness_ledger.to_be_bytes());
+            digest.update(proof.min_close_time_ms.to_be_bytes());
+            retain_pair_release(
+                &mut self.wire,
+                attempt,
+                commit,
+                digest.finalize().into(),
+                (proof.primary_ledger, proof.witness_ledger),
+                false,
+            )?;
         }
         section_mut(&mut self.wire).records[index] = record;
         if let Some(observation) = input.observation {
@@ -4192,8 +4567,7 @@ impl Session<'_> {
         let (envelope_sha256, tx_hash) = (*envelope_sha256, *tx_hash);
         if record.kind.is_x402()
             || envelope_sha256 != decision.envelope_sha256()
-            || record.state != S::SentOutcomeUnknown
-            || attempt.outcome != Some(S::SentOutcomeUnknown)
+            || !classic_selectable(&record, attempt)
             || record.current_attempt().map(|current| current.index) != Some(attempt_index)
         {
             return Err(invalid("recovery snapshot is stale"));
@@ -4237,9 +4611,24 @@ impl Session<'_> {
                 "a non-inclusion needs the attempt's committed sequence release",
             ));
         }
-        check_edge(Some(record.state), to)?;
         let commit = self.audit.commit;
         let now = self.now;
+        let cancelled = record.state == S::Cancelled;
+        if !cancelled {
+            let effective_state = if record.state == S::Sending {
+                S::SentOutcomeUnknown
+            } else {
+                record.state
+            };
+            check_edge(Some(effective_state), to)?;
+        }
+        let _ = promote_exposed_sending_record(
+            &mut record,
+            attempt_index,
+            now,
+            commit,
+            &mut self.audit,
+        )?;
         let (primary_ledger, witness_ledger) = decision.ledgers();
         // The complete result decides the stable code before the stored
         // copy is bounded; an undecodable result stores no code.
@@ -4273,14 +4662,23 @@ impl Session<'_> {
         let result = record.result.get_or_insert_default();
         result.tx_hash = Some(tx_hash);
         result.ledger = outcome.map(|outcome| outcome.ledger);
-        record.step(to, now, None, commit)?;
-        self.audit.transition(
-            &record,
-            Some(attempt_index),
-            Some(S::SentOutcomeUnknown),
-            to.wire_name(),
-        );
-        if let Some(entry) = self.audit.entries.pop() {
+        if cancelled {
+            record.note_commit(commit)?;
+            self.audit.entries.push(checked_subject_audit(
+                self.audit.chain_id,
+                self.audit.request_id,
+                &record.id.to_hex(),
+                commit,
+                decision.evidence_digest(),
+                (primary_ledger, witness_ledger),
+            ));
+        } else {
+            let from = record.state;
+            record.step(to, now, None, commit)?;
+            self.audit
+                .transition(&record, Some(attempt_index), Some(from), to.wire_name());
+        }
+        if !cancelled && let Some(entry) = self.audit.entries.pop() {
             let code = (to == S::NotIncluded)
                 .then_some(stellar_agent_core::profile::receipt::RELEASED_ON_EVIDENCE_CODE);
             self.audit.entries.push(entry.with_recovery_decision(
@@ -4289,6 +4687,19 @@ impl Session<'_> {
                 code,
             ));
         }
+        let attempt = record
+            .attempts
+            .iter()
+            .find(|attempt| attempt.index == attempt_index)
+            .ok_or_else(|| invalid("a decision names no attempt"))?;
+        retain_pair_release(
+            &mut self.wire,
+            attempt,
+            commit,
+            decision.evidence_digest(),
+            (primary_ledger, witness_ledger),
+            true,
+        )?;
         section_mut(&mut self.wire).records[index] = record;
         super::store::apply_chain_accounting(
             &mut self.wire,
@@ -5177,7 +5588,8 @@ impl<'a> OperationRecorder<'a> {
     }
 
     /// Commits new evidence rows, the first sequence release and the
-    /// attempt's recovery state without changing the operation's state.
+    /// attempt's recovery state, promoting a crashed exposed classic `Sending`
+    /// attempt to `SentOutcomeUnknown` when present.
     ///
     /// New rows take contiguous sequence numbers from the record's committed
     /// sequence plus one. A commit that adds rows or first records a release
@@ -5225,6 +5637,325 @@ impl<'a> OperationRecorder<'a> {
                 .attempt_mut(expected.attempt_index)?
                 .recovery_run = Some(raw);
             session.changed = true;
+            Ok(())
+        })
+    }
+
+    /// Moves crashed exposed classic `Sending` attempts to `SentOutcomeUnknown`
+    /// without releasing pair ownership or budget holds.
+    pub(super) fn promote_exposed_sending(
+        &mut self,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Result<usize, WindowStoreError> {
+        self.run(None, |session| {
+            session.sweep_and_adopt()?;
+            let targets: Vec<(OperationId, u32)> = records(&session.wire)
+                .iter()
+                .filter(|record| record.state == OperationState::Sending && !record.kind.is_x402())
+                .filter_map(|record| {
+                    let attempt = record.current_attempt()?;
+                    if attempt.decision.is_some() {
+                        return None;
+                    }
+                    matches!(
+                        attempt.exposure.as_ref().map(|exposure| &exposure.identity),
+                        Some(ExposureIdentity::Classic { tx_hash: stored, .. })
+                            if tx_hash.is_none_or(|hash| hash == stored)
+                    )
+                    .then_some((record.id, attempt.index))
+                })
+                .collect();
+            let mut promoted = 0;
+            for (id, attempt_index) in targets {
+                let index = record_index(&session.wire, id)?;
+                let mut record = records(&session.wire)[index].clone();
+                if promote_exposed_sending_record(
+                    &mut record,
+                    attempt_index,
+                    session.now,
+                    session.audit.commit,
+                    &mut session.audit,
+                )? {
+                    section_mut(&mut session.wire).records[index] = record;
+                    session.changed = true;
+                    promoted += 1;
+                }
+            }
+            Ok(promoted)
+        })
+    }
+
+    /// Commits a reservation or checked result for an authenticated non-operation subject.
+    pub(super) fn write_detached_recovery(
+        &mut self,
+        generation: u64,
+        expected: &DetachedRecovery,
+        run: &super::WireRecoveryRun,
+        proof: Option<&super::recovery::CheckedSubjectDecision>,
+    ) -> Result<(), WindowStoreError> {
+        self.run(None, |session| {
+            if session
+                .wire
+                .detached_recovery
+                .iter()
+                .any(|stored| stored.key == expected.key && stored.decision.is_some())
+            {
+                return Ok(());
+            }
+            if session.original.generation != generation
+                || !detached_subjects(&session.wire, Some(&expected.tx_hash)).contains(expected)
+            {
+                return Err(invalid("recovery subject snapshot is stale"));
+            }
+            let mut subject = expected.clone();
+            subject.run = Some(run.clone());
+            let mut promoted_to_operation = false;
+            if let Some(proof) = proof {
+                if proof.subject != subject.key || proof.generation != generation {
+                    return Err(invalid("a checked result names another recovery subject"));
+                }
+                if let Some(seq) = proof.sequence
+                    && (seq.primary_ledger == 0 || seq.primary_ledger != seq.witness_ledger)
+                {
+                    return Err(invalid("a sequence release requires matched ledgers"));
+                }
+                if proof.transition.is_some()
+                    && (proof.ledgers.0 == 0 || proof.ledgers.1 == 0 || proof.digest == [0; 32])
+                {
+                    return Err(invalid(
+                        "a checked decision requires both ledgers and digest",
+                    ));
+                }
+                let outcome_signed = match &proof.transition {
+                    Some(
+                        DecidedTransition::Succeeded(outcome)
+                        | DecidedTransition::Failed { outcome, .. },
+                    ) => Some(outcome.envelope_xdr_sha256),
+                    _ => None,
+                };
+                if let Some(signed) = outcome_signed
+                    && subject.signed.is_some_and(|stored| stored != signed)
+                {
+                    return Err(invalid("a checked result names another signed envelope"));
+                }
+                let verified_signed = subject.signed.or(outcome_signed);
+                let verified_unsigned = match &subject.binding {
+                    Some(DomainBinding::Transaction {
+                        unsigned_envelope_sha256,
+                        ..
+                    }) => Some(*unsigned_envelope_sha256),
+                    _ => None,
+                };
+                let commit = session.audit.commit;
+                let op_transition = subject.operation.is_some() && proof.transition.is_some();
+                if !op_transition && (proof.transition.is_some() || proof.sequence.is_some()) {
+                    session.audit.entries.push(checked_subject_audit(
+                        session.audit.chain_id,
+                        session.audit.request_id,
+                        &stellar_agent_core::hex::encode(&subject.key),
+                        commit,
+                        proof.digest,
+                        proof.ledgers,
+                    ));
+                    retain_verified_pair_releases(
+                        &mut session.wire,
+                        &VerifiedReleaseTarget {
+                            authorization_id: subject.authorization,
+                            source: &subject.source,
+                            sequence: subject.sequence,
+                            tx_hash: subject.tx_hash,
+                            unsigned_envelope_sha256: verified_unsigned,
+                            signed_envelope_sha256: verified_signed,
+                        },
+                        PairReleaseProof {
+                            commit_id: commit,
+                            evidence_digest: proof.digest,
+                            ledgers: proof.ledgers,
+                            outcome_checked: proof.transition.is_some(),
+                        },
+                    )?;
+                }
+                if let Some(sequence) = proof.sequence {
+                    subject.sequence_release = Some(sequence);
+                }
+                if let Some(transition) = &proof.transition {
+                    let (state, outcome, chain, fee) = match transition {
+                        DecidedTransition::Succeeded(outcome) => (
+                            OperationState::Succeeded,
+                            outcome,
+                            ChainTransition::Succeeded,
+                            None,
+                        ),
+                        DecidedTransition::Failed {
+                            outcome,
+                            fee_charged,
+                        } => (
+                            OperationState::Failed,
+                            outcome,
+                            ChainTransition::Failed {
+                                fee_charged: *fee_charged,
+                                close_time: outcome.created_at,
+                            },
+                            Some(*fee_charged),
+                        ),
+                        DecidedTransition::NotIncluded(_) => {
+                            return Err(invalid(
+                                "a detached subject has no complete-history decision",
+                            ));
+                        }
+                    };
+                    let signed = outcome.envelope_xdr_sha256;
+                    subject.signed = Some(signed);
+                    if let Some(id) = subject.authorization {
+                        super::ledger::bind_recovered_claim(
+                            &mut session.wire,
+                            id,
+                            &super::ledger::SubmissionBinding {
+                                destinations: Default::default(),
+                                chain_scope: Some(ChainScope::for_chain(session.profile.chain_id)),
+                                fee_bump: None,
+                                envelope_hash: signed,
+                                tx_hash: subject.tx_hash,
+                                source: subject.source.clone(),
+                                sequence: subject.sequence,
+                                max_time: subject.max_time.unwrap_or(0),
+                                pending_since_ms: session.now,
+                                submission_ledger: outcome.ledger,
+                                submission_anchor: None,
+                            },
+                            session.now,
+                        )?;
+                    }
+                    if let Some(link) = subject.operation {
+                        let index = record_index(&session.wire, link.operation_id)?;
+                        let mut record = records(&session.wire)[index].clone();
+                        if record.state != OperationState::Sending {
+                            return Err(invalid(
+                                "a claimed recovery operation is no longer sending",
+                            ));
+                        }
+                        let attempt = record.attempt_mut(link.attempt_index)?;
+                        if Some(attempt.authorization_id) != subject.authorization
+                            || attempt.exposure.is_some()
+                        {
+                            return Err(invalid("a claimed recovery attempt changed"));
+                        }
+                        attempt.exposure = Some(WireExposure {
+                            identity: ExposureIdentity::Classic {
+                                envelope_sha256: signed,
+                                tx_hash: subject.tx_hash,
+                                sequence: subject.sequence,
+                                max_time: subject.max_time.unwrap_or(0),
+                                receipt: stellar_agent_core::hex::encode(&signed),
+                            },
+                            commit_id: commit,
+                            exposed_at_ms: session.now,
+                            source: Some(subject.source.clone()),
+                            submission_ledger: Some(outcome.ledger),
+                        });
+                        attempt.outcome = Some(OperationState::SentOutcomeUnknown);
+                        record.step(
+                            OperationState::SentOutcomeUnknown,
+                            session.now,
+                            None,
+                            commit,
+                        )?;
+                        session.audit.transition(
+                            &record,
+                            Some(link.attempt_index),
+                            Some(OperationState::Sending),
+                            OperationState::SentOutcomeUnknown.wire_name(),
+                        );
+                        section_mut(&mut session.wire).records[index] = record;
+                        let decision = CheckedRecoveryDecision::from_claim(proof, link, signed)
+                            .ok_or_else(|| invalid("a claimed recovery has no included outcome"))?;
+                        session.commit_decision(&decision)?;
+                        promoted_to_operation = true;
+                    } else {
+                        super::store::apply_chain_accounting(
+                            &mut session.wire,
+                            &stellar_agent_core::hex::encode(&signed),
+                            chain,
+                            proof.digest,
+                        )?;
+                        if let Some(id) = subject.authorization {
+                            if state == OperationState::Failed {
+                                super::ledger::release_total_debits(
+                                    &mut session.wire,
+                                    id,
+                                    session.now,
+                                );
+                            }
+                            if let Some(auth) = session
+                                .wire
+                                .authorizations
+                                .iter_mut()
+                                .find(|auth| auth.id == id)
+                                && auth.native_release.is_none()
+                            {
+                                auth.native_release = Some(ReleaseRow {
+                                    class: ReleaseClass::Settled,
+                                    bound: ReleaseBound::Ledger(outcome.ledger),
+                                    observed_ledger: Some(proof.ledgers.0.max(proof.ledgers.1)),
+                                    commit_id: commit,
+                                });
+                            }
+                        }
+                        subject.decision = Some(DetachedDecision {
+                            checked: WireDecision {
+                                commit_id: commit,
+                                evidence_digest: proof.digest,
+                                primary_ledger: proof.ledgers.0,
+                                witness_ledger: proof.ledgers.1,
+                                fee_charged: fee,
+                                projected: false,
+                                failure_code: fee
+                                    .and_then(|_| failure_code_of(&outcome.result_xdr)),
+                            },
+                            state,
+                            outcome: WireAgreedOutcome::from_input(outcome),
+                        });
+                    }
+                }
+            }
+            if promoted_to_operation {
+                session
+                    .wire
+                    .detached_recovery
+                    .retain(|stored| stored.key != subject.key);
+            } else if let Some(stored) = session
+                .wire
+                .detached_recovery
+                .iter_mut()
+                .find(|stored| stored.key == subject.key)
+            {
+                *stored = subject;
+            } else {
+                session.wire.detached_recovery.push(subject);
+            }
+            session.changed = true;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn acknowledge_detached_projection(
+        &mut self,
+        subject: [u8; 32],
+        commit: CommitId,
+    ) -> Result<(), WindowStoreError> {
+        self.run(None, |session| {
+            let decision = session
+                .wire
+                .detached_recovery
+                .iter_mut()
+                .find(|stored| stored.key == subject)
+                .and_then(|stored| stored.decision.as_mut())
+                .filter(|decision| decision.checked.commit_id == commit)
+                .ok_or_else(|| invalid("the projection names no checked subject decision"))?;
+            if !decision.checked.projected {
+                decision.checked.projected = true;
+                session.changed = true;
+            }
             Ok(())
         })
     }
@@ -5307,6 +6038,7 @@ impl<'a> OperationRecorder<'a> {
         commit_id: CommitId,
     ) -> Result<(), WindowStoreError> {
         self.run(None, |session| {
+            session.changed |= backfill_pair_releases(&mut session.wire);
             let index = record_index(&session.wire, operation_id)?;
             let record = &mut section_mut(&mut session.wire).records[index];
             let decision = record
@@ -5507,11 +6239,14 @@ pub struct CommittedDecision {
 /// the matching consumption or the matching reservation, and every present
 /// source agrees. The submission ledger comes from the consumption commit's
 /// exposure, then the attempt authorization's consumption when it names the
-/// same transaction, then the matching reservation. Every source is a field
+/// same transaction, then the matching reservation, then an agreed outcome's
+/// ledger. Every source is a field
 /// of the verified window. The nonce comes from the attempt's authority; a
 /// policy authority authenticates its absence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptProjectionIdentity {
+    /// The original unsigned envelope identity, when authenticated material retains it.
+    pub unsigned_envelope_sha256: Option<[u8; 32]>,
     /// Payment provenance from agreeing authenticated sources.
     pub destinations: stellar_agent_core::profile::receipt::PaymentDestinations,
     /// The account whose sequence the transaction consumes.
@@ -5594,7 +6329,8 @@ impl CommittedDecision {
             identity.approval_nonce.clone(),
             self.commit_id.to_hex(),
         )
-        .with_destinations(identity.destinations.clone()))
+        .with_destinations(identity.destinations.clone())
+        .with_envelope_identity(identity.unsigned_envelope_sha256, self.envelope_sha256))
     }
 }
 
@@ -5681,6 +6417,10 @@ fn projection_identity(
         .submission_ledger
         .or(consumption.map(|submission| submission.submission_ledger))
         .or(reservation.map(|record| record.submission_ledger))
+        .or(attempt
+            .agreed_outcome
+            .as_ref()
+            .map(|outcome| outcome.ledger))
         .ok_or("submission_ledger")?;
     let approval_nonce = match &attempt.authority {
         OperationAuthority::Policy { .. } => None,
@@ -5699,6 +6439,13 @@ fn projection_identity(
         first
     };
     Ok(ReceiptProjectionIdentity {
+        unsigned_envelope_sha256: auth.and_then(|auth| match auth.binding {
+            DomainBinding::Transaction {
+                unsigned_envelope_sha256,
+                ..
+            } => Some(unsigned_envelope_sha256),
+            _ => None,
+        }),
         destinations,
         source: source.to_owned(),
         sequence,
@@ -5771,10 +6518,376 @@ fn committed_decision(
     })
 }
 
+/// Backfills retained checked outcomes and matched sequence releases under the same authenticated commit path.
+pub(super) fn backfill_pair_releases(wire: &mut WireFile) -> bool {
+    let before = wire.pair_releases.clone();
+    let decisions: Vec<_> = records(wire)
+        .iter()
+        .flat_map(|record| &record.attempts)
+        .filter_map(|attempt| {
+            attempt
+                .decision
+                .as_ref()
+                .map(|decision| (attempt.clone(), decision.clone()))
+        })
+        .collect();
+    for (attempt, decision) in decisions {
+        // Historical decisions without retained identity material remain held.
+        // They do not prevent an independent pair from being evaluated.
+        let _ = retain_pair_release(
+            wire,
+            &attempt,
+            decision.commit_id,
+            decision.evidence_digest,
+            (decision.primary_ledger, decision.witness_ledger),
+            true,
+        );
+    }
+    let sequences: Vec<_> = records(wire)
+        .iter()
+        .flat_map(|record| &record.attempts)
+        .filter_map(|attempt| {
+            attempt
+                .sequence_released
+                .as_ref()
+                .filter(|seq| seq.is_matched() && seq.primary_ledger > 0)
+                .map(|seq| (attempt.clone(), seq.clone()))
+        })
+        .collect();
+    for (attempt, seq) in sequences {
+        let mut digest = Sha256::new();
+        digest.update(seq.commit_id.as_bytes());
+        digest.update(seq.primary_ledger.to_be_bytes());
+        digest.update(seq.witness_ledger.to_be_bytes());
+        digest.update(seq.min_close_time_ms.to_be_bytes());
+        let _ = retain_pair_release(
+            wire,
+            &attempt,
+            seq.commit_id,
+            digest.finalize().into(),
+            (seq.primary_ledger, seq.witness_ledger),
+            false,
+        );
+    }
+    before != wire.pair_releases
+}
+
+struct VerifiedReleaseTarget<'a> {
+    authorization_id: Option<AuthorizationId>,
+    source: &'a str,
+    sequence: i64,
+    tx_hash: [u8; 32],
+    unsigned_envelope_sha256: Option<[u8; 32]>,
+    signed_envelope_sha256: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Copy)]
+struct PairReleaseProof {
+    commit_id: CommitId,
+    evidence_digest: [u8; 32],
+    ledgers: (u32, u32),
+    outcome_checked: bool,
+}
+
+fn retain_pair_release(
+    wire: &mut WireFile,
+    attempt: &WireAttempt,
+    commit_id: CommitId,
+    evidence_digest: [u8; 32],
+    ledgers: (u32, u32),
+    outcome_checked: bool,
+) -> Result<(), WindowStoreError> {
+    let Some(ExposureIdentity::Classic {
+        envelope_sha256,
+        tx_hash,
+        sequence,
+        ..
+    }) = attempt.exposure.as_ref().map(|exposure| &exposure.identity)
+    else {
+        return Err(invalid("a pair release needs a classic exposure"));
+    };
+    let source = attempt
+        .exposure
+        .as_ref()
+        .and_then(|exposure| exposure.source.as_deref())
+        .unwrap_or("");
+    retain_verified_pair_releases(
+        wire,
+        &VerifiedReleaseTarget {
+            authorization_id: Some(attempt.authorization_id),
+            source,
+            sequence: *sequence,
+            tx_hash: *tx_hash,
+            unsigned_envelope_sha256: None,
+            signed_envelope_sha256: Some(*envelope_sha256),
+        },
+        PairReleaseProof {
+            commit_id,
+            evidence_digest,
+            ledgers,
+            outcome_checked,
+        },
+    )
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "single verified pair-release construction shared by operation and detached recovery"
+)]
+fn retain_verified_pair_releases(
+    wire: &mut WireFile,
+    target: &VerifiedReleaseTarget<'_>,
+    proof: PairReleaseProof,
+) -> Result<(), WindowStoreError> {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+    if proof.ledgers.0 == 0
+        || proof.ledgers.1 == 0
+        || (!proof.outcome_checked && proof.ledgers.0 != proof.ledgers.1)
+        || proof.evidence_digest == [0; 32]
+    {
+        return Err(invalid(
+            "a pair release requires matched checked provenance",
+        ));
+    }
+    let chain = wire
+        .chain_scope
+        .ok_or_else(|| invalid("a pair release has no chain"))?;
+    let auth = target.authorization_id.and_then(|id| {
+        wire.authorizations
+            .iter()
+            .find(|auth| auth.id == id)
+            .cloned()
+    });
+    let mut source = target.source.to_owned();
+    let mut verified_unsigned = target.unsigned_envelope_sha256;
+    let mut verified_signed = target.signed_envelope_sha256;
+    let mut identities: Vec<EnvelopeIdentity> = Vec::new();
+    let mut push_identity = |identity: EnvelopeIdentity| {
+        if !identities.contains(&identity) {
+            identities.push(identity);
+        }
+    };
+
+    if let Some(auth) = &auth
+        && let DomainBinding::Transaction {
+            source: auth_source,
+            sequence: bound_sequence,
+            tx_hash: bound_hash,
+            unsigned_envelope_sha256,
+            ..
+        } = &auth.binding
+    {
+        if ChainScope::for_chain(auth.chain) != chain
+            || *bound_sequence != target.sequence
+            || *bound_hash != target.tx_hash
+        {
+            return Err(invalid(
+                "a pair release disagrees with its transaction binding",
+            ));
+        }
+        if !source.is_empty() && source != *auth_source {
+            return Err(invalid("a pair release has conflicting sources"));
+        }
+        source.clone_from(auth_source);
+        if verified_unsigned.is_some_and(|stored| stored != *unsigned_envelope_sha256) {
+            return Err(invalid(
+                "a pair release has conflicting unsigned identities",
+            ));
+        }
+        verified_unsigned = Some(*unsigned_envelope_sha256);
+        if let Some(super::ledger::ConsumptionBinding::Transaction(consumed)) = &auth.consumption {
+            if consumed.source != source
+                || consumed.sequence != target.sequence
+                || consumed.tx_hash != target.tx_hash
+                || consumed.chain_scope.is_some_and(|scope| scope != chain)
+            {
+                return Err(invalid(
+                    "a pair release disagrees with its transaction consumption",
+                ));
+            }
+            if verified_signed.is_some_and(|stored| stored != consumed.envelope_hash) {
+                return Err(invalid("a pair release has conflicting signed identities"));
+            }
+            verified_signed = Some(consumed.envelope_hash);
+        }
+    }
+
+    let tx_hex = stellar_agent_core::hex::encode(&target.tx_hash);
+    let auth_reservation_hex = auth
+        .as_ref()
+        .and_then(|auth| auth.reservation)
+        .map(|id| id.to_hex());
+    let signed_hex = verified_signed
+        .as_ref()
+        .map(|bytes| stellar_agent_core::hex::encode(bytes));
+    for row in wire.entries.iter().flat_map(|bucket| &bucket.records) {
+        if row.chain_scope.or(wire.chain_scope) != Some(chain)
+            || row.sequence != target.sequence
+            || row.tx_hash != tx_hex
+            || row.id.is_empty()
+            || auth_reservation_hex.as_deref() == Some(row.id.as_str())
+        {
+            continue;
+        }
+        let row_matches_signed = signed_hex.as_deref() == Some(row.id.as_str());
+        let row_matches_auth = target
+            .authorization_id
+            .is_some_and(|id| row.authorization_id == Some(id));
+        let row_matches_unsigned = verified_unsigned
+            .is_some_and(|unsigned| row.unsigned_envelope_sha256 == Some(unsigned));
+        let row_matches_legacy = row.authorization_id.is_none()
+            && row.unsigned_envelope_sha256.is_none()
+            && verified_signed.is_none();
+        if !(row_matches_signed || row_matches_auth || row_matches_unsigned || row_matches_legacy) {
+            continue;
+        }
+        if !source.is_empty() && row.source != source {
+            return Err(invalid("a pair release has conflicting sources"));
+        }
+        if source.is_empty() && !row.source.is_empty() {
+            source.clone_from(&row.source);
+        }
+        if row
+            .signed_envelope_sha256
+            .is_some_and(|signed| verified_signed.is_some_and(|expected| signed != expected))
+        {
+            return Err(invalid("a pair release has conflicting signed identities"));
+        }
+        if let Some(unsigned) = row.unsigned_envelope_sha256 {
+            if verified_unsigned.is_some_and(|expected| expected != unsigned) {
+                return Err(invalid(
+                    "a pair release has conflicting unsigned identities",
+                ));
+            }
+            verified_unsigned = Some(unsigned);
+            push_identity(EnvelopeIdentity::Unsigned(unsigned));
+        } else if let Ok(row_signed) = stellar_agent_core::hex::decode_hex32(&row.id)
+            && row
+                .signed_envelope_sha256
+                .is_none_or(|stored| stored == row_signed)
+            && verified_signed.is_none_or(|expected| expected == row_signed)
+        {
+            push_identity(EnvelopeIdentity::LegacySigned(row_signed));
+        }
+    }
+
+    if source.is_empty() {
+        return Err(invalid(
+            "a pair release lacks authenticated source material",
+        ));
+    }
+    if let Some(unsigned) = verified_unsigned {
+        push_identity(EnvelopeIdentity::Unsigned(unsigned));
+    }
+    if let Some(signed) = verified_signed
+        && (verified_unsigned.is_none() || auth.as_ref().is_some_and(|auth| !auth.pair_owned))
+    {
+        push_identity(EnvelopeIdentity::LegacySigned(signed));
+    }
+    if identities.is_empty() {
+        return Err(invalid("a recovery subject lacks its envelope identity"));
+    }
+
+    for identity in identities {
+        let release = super::ledger::PairRelease {
+            chain,
+            source: source.clone(),
+            sequence: target.sequence,
+            identity,
+            tx_hash: target.tx_hash,
+            commit_id: proof.commit_id,
+            evidence_digest: proof.evidence_digest,
+            primary_ledger: proof.ledgers.0,
+            witness_ledger: proof.ledgers.1,
+            outcome_checked: proof.outcome_checked,
+        };
+        if let Some(existing) = wire.pair_releases.iter_mut().find(|existing| {
+            existing.chain == release.chain
+                && existing.source == source
+                && existing.sequence == target.sequence
+                && existing.identity == identity
+        }) {
+            if proof.outcome_checked && !existing.outcome_checked {
+                *existing = release;
+            }
+        } else {
+            wire.pair_releases.push(release);
+        }
+    }
+    Ok(())
+}
+
+fn promote_exposed_sending_record(
+    record: &mut WireOperation,
+    attempt_index: u32,
+    now: u64,
+    commit: CommitId,
+    audit: &mut AuditBatch<'_>,
+) -> Result<bool, WindowStoreError> {
+    use OperationState as S;
+    if record.state != S::Sending || record.kind.is_x402() {
+        return Ok(false);
+    }
+    let attempt = record.attempt_mut(attempt_index)?;
+    if attempt.decision.is_some() {
+        return Ok(false);
+    }
+    let Some(ExposureIdentity::Classic { tx_hash, .. }) =
+        attempt.exposure.as_ref().map(|exposure| &exposure.identity)
+    else {
+        return Ok(false);
+    };
+    let tx_hash = *tx_hash;
+    attempt.outcome = Some(S::SentOutcomeUnknown);
+    record.result.get_or_insert_default().tx_hash = Some(tx_hash);
+    record.step(S::SentOutcomeUnknown, now, None, commit)?;
+    audit.transition(
+        record,
+        Some(attempt_index),
+        Some(S::Sending),
+        S::SentOutcomeUnknown.wire_name(),
+    );
+    Ok(true)
+}
+
+fn checked_subject_audit(
+    chain: &str,
+    request: &str,
+    subject: &str,
+    commit: CommitId,
+    digest: [u8; 32],
+    ledgers: (u32, u32),
+) -> AuditEntry {
+    let mut entry = stellar_agent_core::audit_log::NewToolInvocation::new(
+        "tx status",
+        chain,
+        Vec::new(),
+        PolicyDecision::Allow,
+        request,
+    );
+    entry.decision_reason = Some(format!(
+        "checked recovery subject {subject}; commit {}; evidence {}; primary ledger {}; oracle ledger {}",
+        commit.to_hex(),
+        stellar_agent_core::hex::encode(&digest),
+        ledgers.0,
+        ledgers.1
+    ));
+    AuditEntry::new_tool_invocation(entry)
+}
+
 fn classic_selectable(record: &WireOperation, attempt: &WireAttempt) -> bool {
     !record.kind.is_x402()
-        && record.state == OperationState::SentOutcomeUnknown
-        && attempt.outcome == Some(OperationState::SentOutcomeUnknown)
+        && matches!(
+            record.state,
+            OperationState::Sending
+                | OperationState::SentOutcomeUnknown
+                | OperationState::Cancelled
+        )
+        && attempt.decision.is_none()
+        && matches!(
+            attempt.exposure.as_ref().map(|exposure| &exposure.identity),
+            Some(ExposureIdentity::Classic { .. })
+        )
 }
 
 fn attempt_runnable(
@@ -5864,6 +6977,49 @@ pub struct RecoveryAttempt {
 }
 
 impl<'a> OperationStatus<'a> {
+    pub(super) fn has_exposed_sending(
+        &self,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Result<bool, WindowStoreError> {
+        let Some(wire) = self.read_raw()? else {
+            return Ok(false);
+        };
+        Ok(records(&wire).iter().any(|record| {
+            record.state == OperationState::Sending
+                && !record.kind.is_x402()
+                && record.current_attempt().is_some_and(|attempt| {
+                    attempt.decision.is_none()
+                        && matches!(
+                            attempt.exposure.as_ref().map(|exposure| &exposure.identity),
+                            Some(ExposureIdentity::Classic { tx_hash: stored, .. })
+                                if tx_hash.is_none_or(|hash| hash == stored)
+                        )
+                })
+        }))
+    }
+
+    pub(super) fn detached_snapshot(
+        &self,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Result<(u64, Vec<DetachedRecovery>), WindowStoreError> {
+        let Some(wire) = self.read_raw()? else {
+            return Ok((0, Vec::new()));
+        };
+        Ok((wire.generation, detached_subjects(&wire, tx_hash)))
+    }
+
+    pub(crate) fn detached_projections(
+        &self,
+        tx_hash: Option<&[u8; 32]>,
+    ) -> Result<Vec<DetachedProjection>, WindowStoreError> {
+        Ok(self
+            .detached_snapshot(tx_hash)?
+            .1
+            .iter()
+            .filter_map(DetachedRecovery::projection)
+            .collect())
+    }
+
     /// Reads scheduling advice for a retained classic attempt, including committed decisions.
     ///
     /// # Errors
@@ -5944,6 +7100,47 @@ impl<'a> OperationStatus<'a> {
             provenance::check_records_profile(wire, self.profile)?;
         }
         Ok(wire)
+    }
+
+    /// Whether authenticated wallet material records this transaction, even without an operation.
+    ///
+    /// # Errors
+    /// Returns integrity and storage errors without falling back to an endpoint.
+    pub fn owns_transaction(&self, tx_hash: &[u8; 32]) -> Result<bool, WindowStoreError> {
+        let Some(wire) = self.read_raw()? else {
+            return Ok(false);
+        };
+        let tx_hex = stellar_agent_core::hex::encode(tx_hash);
+        Ok(wire.authorizations.iter().any(|auth| {
+            matches!(
+                auth.binding,
+                DomainBinding::Transaction { tx_hash: stored, .. } if stored == *tx_hash
+            )
+        }) || wire
+            .entries
+            .iter()
+            .flat_map(|bucket| &bucket.records)
+            .any(|row| row.tx_hash == tx_hex)
+            || wire
+                .detached_recovery
+                .iter()
+                .any(|subject| subject.tx_hash == *tx_hash)
+            || wire
+                .pair_releases
+                .iter()
+                .any(|release| release.tx_hash == *tx_hash)
+            || records(&wire).iter().any(|record| {
+                record.result.as_ref().and_then(|r| r.tx_hash) == Some(*tx_hash)
+                    || record.attempts.iter().any(|attempt| {
+                        matches!(
+                            attempt.exposure.as_ref().map(|e| &e.identity),
+                            Some(ExposureIdentity::Classic { tx_hash: stored, .. }) if stored == tx_hash
+                        )
+                    })
+            })
+            || tombstones(&wire).iter().any(|tombstone| {
+                tombstone.result.as_ref().and_then(|r| r.tx_hash) == Some(*tx_hash)
+            }))
     }
 
     /// The verified window, pruned in memory on the store clock. A read
@@ -6135,11 +7332,11 @@ impl<'a> OperationStatus<'a> {
         let configuration = super::recovery_run::recovery_configuration_digest(self.profile);
         let mut candidates = Vec::new();
         for record in records(&wire) {
-            if record.state != OperationState::SentOutcomeUnknown || record.kind.is_x402() {
+            if record.kind.is_x402() {
                 continue;
             }
             for attempt in &record.attempts {
-                if attempt.outcome != Some(OperationState::SentOutcomeUnknown) {
+                if !classic_selectable(record, attempt) {
                     continue;
                 }
                 let Some(WireExposure {
@@ -6195,8 +7392,9 @@ impl<'a> OperationStatus<'a> {
             .collect())
     }
 
-    /// Reads the four oldest exposed classic attempts with unknown
-    /// outcomes for the outcome stage, attempts with a recorded sequence
+    /// Reads the four oldest selectable exposed classic attempts
+    /// (`SentOutcomeUnknown`, exposed `Sending`, or `Cancelled` without a
+    /// decision) for the outcome stage, attempts with a recorded sequence
     /// release included. A transaction hash selects only its matching
     /// attempt, released or not.
     ///
@@ -6214,7 +7412,8 @@ impl<'a> OperationStatus<'a> {
     }
 
     /// Every retained classic attempt, each with whether the driver can select
-    /// it: its record and attempt both have an unknown outcome.
+    /// it: an undecided classic exposure in `Sending`, `SentOutcomeUnknown`,
+    /// or `Cancelled`.
     pub(super) fn reporting_snapshot(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -6232,9 +7431,7 @@ impl<'a> OperationStatus<'a> {
         };
         let mut attempts = Vec::new();
         for record in records(&wire) {
-            if (!reporting && record.state != OperationState::SentOutcomeUnknown)
-                || record.kind.is_x402()
-            {
+            if record.kind.is_x402() {
                 continue;
             }
             for attempt in &record.attempts {
@@ -6604,6 +7801,32 @@ impl<'a> OperationStatus<'a> {
 }
 
 impl SequenceReleases for OperationStatus<'_> {
+    fn pair_released(
+        &self,
+        source: &str,
+        sequence: i64,
+        identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
+    ) -> bool {
+        self.read_raw().ok().flatten().is_some_and(|mut wire| {
+            if wire.version < super::store::WIRE_VERSION_PAIR_OWNERSHIP {
+                backfill_pair_releases(&mut wire);
+            }
+            super::ledger::PairReleases {
+                wire: &wire,
+                chain: ChainScope::for_chain(self.profile.chain_id),
+            }
+            .pair_released(source, sequence, identity)
+        })
+    }
+
+    fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
+        let wire = self.read_raw().ok().flatten()?;
+        super::ledger::PairReleases {
+            wire: &wire,
+            chain: ChainScope::for_chain(self.profile.chain_id),
+        }
+        .unsigned_identity(source, sequence, tx_hash)
+    }
     fn sequence_released(&self, attempt: &AttemptRef) -> bool {
         self.sequence_released_unlocked(attempt)
             .unwrap_or_else(|error| {
@@ -6684,6 +7907,18 @@ impl OperationStatus<'_> {
 }
 
 impl SequenceReleases for ApprovalLineage<'_> {
+    fn pair_released(
+        &self,
+        source: &str,
+        sequence: i64,
+        identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
+    ) -> bool {
+        self.status.pair_released(source, sequence, identity)
+    }
+
+    fn unsigned_identity(&self, source: &str, sequence: i64, tx_hash: &str) -> Option<[u8; 32]> {
+        self.status.unsigned_identity(source, sequence, tx_hash)
+    }
     fn sequence_released(&self, attempt: &AttemptRef) -> bool {
         self.status.sequence_released(attempt)
     }
@@ -7263,7 +8498,7 @@ pub(crate) mod tests {
             self.recorder().open(request)
         }
 
-        fn open_new(&mut self, request: &OpenRequest) -> OperationHandle {
+        pub(crate) fn open_new(&mut self, request: &OpenRequest) -> OperationHandle {
             match self.open(request).unwrap() {
                 OpenOutcome::New(handle) => handle,
                 other => panic!("expected a new record, got {other:?}"),
@@ -7376,6 +8611,7 @@ pub(crate) mod tests {
             holds: Vec<WindowEntry>,
         ) -> MintRequest {
             MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -7432,7 +8668,7 @@ pub(crate) mod tests {
             request
         }
 
-        fn claim(&self, request: &MintRequest, minted: &MintedRecord) {
+        pub(crate) fn claim(&self, request: &MintRequest, minted: &MintedRecord) {
             self.store
                 .claim_authorization(
                     &self.profile,
@@ -7450,6 +8686,39 @@ pub(crate) mod tests {
                     },
                 )
                 .unwrap();
+        }
+
+        pub(crate) fn consume_expect(
+            &self,
+            request: &MintRequest,
+            minted: &MintedRecord,
+        ) -> super::super::ledger::ConsumeExpect {
+            use super::super::ledger::ConsumeExpect;
+            use crate::mainnet::digest::entries_digest;
+            use crate::mainnet::types::{AuditFacts, RecomputedFacts};
+            let audit = AuditFacts {
+                segment: [0; 32],
+                log_path_digest: [5; 32],
+                anchored_count: 10,
+            };
+            let recomputed = RecomputedFacts {
+                content_digest: request.binding.content_digest(),
+                entries_digest: entries_digest(&request.holds),
+                audit,
+            };
+            ConsumeExpect::new(
+                stellar_agent_core::profile::name::profile_name_for_approval(&self.profile),
+                request.chain,
+                request.consumer,
+                request.binding.clone(),
+                request.policy_sequence,
+                request.policy_digest,
+                request.authority.clone(),
+                minted.reservation.as_ref().map(|r| r.id()),
+                minted.bindings_digest,
+                audit,
+                &recomputed,
+            )
         }
 
         /// Opens the next attempt of `handle` under a fresh mint of `binding`.
@@ -7551,6 +8820,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
+            max_time: None,
         }
     }
 
@@ -8844,7 +10114,7 @@ pub(crate) mod tests {
             });
             assert_eq!(
                 fx.wire().version,
-                super::super::store::WIRE_VERSION_OPERATION_PROVENANCE
+                super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
             );
             let error = fx.open(&request("capacity", canonical(2))).unwrap_err();
             assert_eq!(code(&error), "operation.capacity");
@@ -9249,7 +10519,7 @@ pub(crate) mod tests {
         let wire = fx.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         assert!(wire.holds.is_empty());
         let unused = fx.auth(unused.id);
@@ -9936,6 +11206,7 @@ pub(crate) mod tests {
     fn unreleased(id: OperationId) -> WireAuthorization {
         let binding = tx(1);
         WireAuthorization {
+            pair_owned: false,
             intent_digest: None,
             predecessor: None,
             id: AuthorizationId::from_bytes([0x61; 32]),
@@ -12265,6 +13536,7 @@ pub(crate) mod tests {
             tx_hash: [7 ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 107,
+            max_time: None,
         };
         let mint = fx.operation_mint_request(&handle, binding, fx.policy(), vec![]);
         let started = fx.begin_mint(&handle, &mint).unwrap();
@@ -12708,6 +13980,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence,
+            max_time: None,
         };
         let attempt = decidable_attempt(fx, &handle, n, binding, authority);
         (handle, attempt)
@@ -12774,6 +14047,7 @@ pub(crate) mod tests {
                         tx_hash: stellar_agent_core::hex::encode(&[n ^ 0x80; 32]),
                         source: SOURCE.to_owned(),
                         sequence,
+                        max_time: T0 / 1_000 + 60,
                         pending_since_ms: T0,
                         ..super::super::store::WireRecord::confirmed_defaults()
                     });
@@ -12798,6 +14072,134 @@ pub(crate) mod tests {
             .unwrap()
             .pop()
             .unwrap()
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn claimed_pair_recovery_preserves_holds_and_projection() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for linked in [false, true] {
+            for swept in [false, true] {
+                for holds in [vec![], vec![hold(70)]] {
+                    let mut fx = Fx::new();
+                    let handle = linked.then(|| fx.open_new(&request("claimed", canonical(1))));
+                    let binding = DomainBinding::Transaction {
+                        unsigned_envelope_sha256: [1; 32],
+                        tx_hash: [0x81; 32],
+                        source: SOURCE.to_owned(),
+                        sequence: 101,
+                        max_time: Some(T0 / 1_000 + 60),
+                    };
+                    let mint = match &handle {
+                        Some(handle) => {
+                            fx.operation_mint_request(handle, binding, fx.policy(), holds.clone())
+                        }
+                        None => fx.mint_request(binding, fx.policy(), holds.clone()),
+                    };
+                    let minted = match &handle {
+                        Some(handle) => fx.begin_mint(handle, &mint).unwrap().minted.unwrap(),
+                        None => fx.store.mint_authorization(&fx.profile, &mint).unwrap(),
+                    };
+                    fx.claim(&mint, &minted);
+                    if swept {
+                        fx.clock.set(T0 + TTL_MS + 1);
+                        fx.prune_now();
+                    }
+                    let (generation, subjects) = OperationStatus::new(&fx.store, &fx.profile)
+                        .detached_snapshot(Some(&[0x81; 32]))
+                        .unwrap();
+                    assert_eq!(subjects.len(), 1);
+                    let subject = &subjects[0];
+                    assert_eq!(subject.authorization, Some(minted.id));
+                    assert_eq!(subject.signed, None);
+                    assert_eq!(subject.max_time, Some(T0 / 1_000 + 60));
+                    let run = super::super::WireRecoveryRun {
+                        version: 1,
+                        exposure: "01".repeat(32),
+                        phase: super::super::RecoveryRunPhase::Resolved,
+                        run_started_ms: fx.now(),
+                        run_deadline_ms: fx.now() + 20_000,
+                        automatic_runs: 1,
+                        consecutive_stops: 0,
+                        stop: None,
+                        scan: None,
+                    };
+                    let proof = super::super::recovery::CheckedSubjectDecision {
+                        subject: subject.key,
+                        generation,
+                        transition: Some(DecidedTransition::Succeeded(agreed(1, "SUCCESS"))),
+                        sequence: None,
+                        digest: [0xd1; 32],
+                        ledgers: (130, 131),
+                    };
+                    fx.recorder()
+                        .write_detached_recovery(generation, subject, &run, Some(&proof))
+                        .unwrap();
+                    let wire = fx.wire();
+                    assert!(
+                        wire.holds
+                            .iter()
+                            .all(|hold| hold.authorization_id != minted.id)
+                    );
+                    let rows: Vec<_> = wire
+                        .entries
+                        .iter()
+                        .flat_map(|bucket| &bucket.records)
+                        .filter(|row| row.authorization_id == Some(minted.id))
+                        .collect();
+                    assert_eq!(rows.len(), holds.len());
+                    for row in rows {
+                        assert_eq!(row.id, envelope_id(1));
+                        assert_eq!(row.unsigned_envelope_sha256, Some([1; 32]));
+                        assert_eq!(
+                            row.signed_envelope_sha256,
+                            Some(Sha256::digest(envelope_text(1)).into())
+                        );
+                    }
+                    if let Some(handle) = handle {
+                        let record = fx.record(handle.id());
+                        assert_eq!(record.state, OperationState::Succeeded);
+                        assert!(
+                            record
+                                .history
+                                .iter()
+                                .any(|step| step.to == OperationState::SentOutcomeUnknown)
+                        );
+                        assert!(
+                            OperationStatus::new(&fx.store, &fx.profile)
+                                .detached_projections(Some(&[0x81; 32]))
+                                .unwrap()
+                                .is_empty()
+                        );
+                        let projections = OperationStatus::new(&fx.store, &fx.profile)
+                            .committed_decisions(Some(&[0x81; 32]))
+                            .unwrap();
+                        assert_eq!(projections.len(), 1);
+                        assert_eq!(projections[0].ledger, Some(120));
+                        fx.recorder()
+                            .acknowledge_projection(handle.id(), 1, projections[0].commit_id)
+                            .unwrap();
+                    } else {
+                        assert!(records(&wire).is_empty());
+                        let projections = OperationStatus::new(&fx.store, &fx.profile)
+                            .detached_projections(Some(&[0x81; 32]))
+                            .unwrap();
+                        assert_eq!(projections.len(), 1);
+                        assert_eq!(projections[0].ledger, 120);
+                        fx.recorder()
+                            .acknowledge_detached_projection(subject.key, projections[0].commit)
+                            .unwrap();
+                        let bytes = std::fs::read(fx.store.path()).unwrap();
+                        fx.recorder()
+                            .acknowledge_detached_projection(subject.key, projections[0].commit)
+                            .unwrap();
+                        assert_eq!(std::fs::read(fx.store.path()).unwrap(), bytes);
+                    }
+                }
+            }
+        }
     }
 
     /// The outcome both endpoints agree on for attempt `n`.
@@ -14090,6 +15492,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
+            max_time: None,
         };
         decidable_attempt(fx, &handle, n, binding, authority);
         let commit = commit_on(
@@ -14152,6 +15555,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
+            max_time: None,
         };
         decidable_attempt(fx, handle, n, binding, authority);
         checked.map(|checked| {
@@ -14220,6 +15624,7 @@ pub(crate) mod tests {
             tx_hash: [m ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence,
+            max_time: None,
         };
         let authority = fx.policy();
         decidable_attempt(fx, handle, m, binding, authority);
@@ -14378,6 +15783,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence,
+            max_time: None,
         };
         let authority = if approval {
             fx.approve(handle.id())
@@ -14873,6 +16279,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
+            max_time: None,
         };
         let policy = fx.policy();
         decidable_attempt(fx, &handle, n, binding, policy);
@@ -18263,6 +19670,1178 @@ pub(crate) mod tests {
             assert!(replay.get("destination").is_none(), "{replay}");
             assert!(replay.get("destinations").is_none(), "{replay}");
         }
+    }
+
+    /// Checked outcomes and sequence-only releases persist durable tagged
+    /// pair-release evidence that survives age compaction, cap compaction,
+    /// tombstone pruning, reopen, and store reset, while enforcing exact key
+    /// coordinates, tagged Unsigned vs LegacySigned isolation, wire-version
+    /// upgrades/floors, downgrade rejection, and malformed-index refusal.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "lifecycle test covers compaction, reset, identity and versioning"
+    )]
+    fn mainnet_pair_release_survives_compaction() {
+        use stellar_agent_core::profile::receipt::{
+            BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
+            SequenceReleases as _,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let mut fx = Fx::new();
+        let receipts_dir = fx.store.path().parent().unwrap().to_path_buf();
+        let receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+
+        struct UnsignedTag([u8; 32]);
+        impl stellar_agent_core::profile::receipt::SequenceReleases for UnsignedTag {
+            fn sequence_released(
+                &self,
+                _: &stellar_agent_core::profile::receipt::AttemptRef,
+            ) -> bool {
+                false
+            }
+            fn unsigned_identity(&self, _: &str, _: i64, _: &str) -> Option<[u8; 32]> {
+                Some(self.0)
+            }
+        }
+
+        let seed_receipt = |store: &ReceiptStore, n: u8, seq: i64| {
+            let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+            let unsigned = [n; 32];
+            let tx_h = [n ^ 0x80; 32];
+            let signed_hex = stellar_agent_core::hex::encode(&signed);
+            let tx_hex = stellar_agent_core::hex::encode(&tx_h);
+            assert!(matches!(
+                store
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Ordinary,
+                        &signed_hex,
+                        &tx_hex,
+                        SOURCE,
+                        seq,
+                        0,
+                        10,
+                        None,
+                        &UnsignedTag(unsigned),
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+            store.mark_submitted(&signed_hex).unwrap();
+            (signed, unsigned, tx_h)
+        };
+
+        // 1. Sequence-only release -> NotIncluded -> Expired (seq 101).
+        let op_a = fx.open_new(&request("compact-not-inc", canonical(1)));
+        fx.not_included_attempt(&op_a, 1);
+        let (signed_a, unsigned_a, tx_a) = seed_receipt(&receipts, 1, 101);
+        fx.recorder()
+            .transition(
+                op_a.id(),
+                Some(1),
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+
+        let matched_exposure = |n: u8, max_time: u64| {
+            let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+            ExposureIdentity::Classic {
+                envelope_sha256: signed,
+                tx_hash: [n ^ 0x80; 32],
+                sequence: 100 + i64::from(n),
+                max_time,
+                receipt: stellar_agent_core::hex::encode(&signed),
+            }
+        };
+
+        // 2. Checked Succeeded WITHOUT prior sequence_released marker (seq 102).
+        let op_b = fx.open_new(&request("compact-succ", canonical(2)));
+        let req_b = fx.operation_mint_request(&op_b, tx(2), fx.policy(), vec![]);
+        let started_b = fx.begin_mint(&op_b, &req_b).unwrap();
+        fx.claim(&req_b, started_b.minted.as_ref().unwrap());
+        let (signed_b, unsigned_b, tx_b) = seed_receipt(&receipts, 2, 102);
+        fx.recorder()
+            .expose(op_b.id(), 1, &matched_exposure(2, 0), Some(10))
+            .unwrap();
+        fx.recorder()
+            .transition(
+                op_b.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        assert!(fx.record(op_b.id()).attempts[0].sequence_released.is_none());
+        let att_b = OperationStatus::new(&fx.store, &fx.profile)
+            .outcome_snapshot(Some(&tx_b))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let commit_b = fx
+            .recorder()
+            .commit_decision(&decide(
+                &att_b,
+                DecidedTransition::Succeeded(agreed(2, "SUCCESS")),
+            ))
+            .unwrap();
+        assert!(
+            OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                SOURCE,
+                102,
+                EnvelopeIdentity::Unsigned(unsigned_b),
+            ),
+            "checked Succeeded decision must publish durable pair release immediately on commit"
+        );
+        // Idempotent projection acknowledgement survives crash/re-acknowledgement.
+        fx.recorder()
+            .acknowledge_projection(op_b.id(), 1, commit_b)
+            .unwrap();
+        fx.recorder()
+            .acknowledge_projection(op_b.id(), 1, commit_b)
+            .unwrap();
+
+        // 3. Checked Failed WITHOUT prior sequence_released marker (seq 103).
+        let op_c = fx.open_new(&request("compact-fail", canonical(3)));
+        let req_c = fx.operation_mint_request(&op_c, tx(3), fx.policy(), vec![]);
+        let started_c = fx.begin_mint(&op_c, &req_c).unwrap();
+        fx.claim(&req_c, started_c.minted.as_ref().unwrap());
+        let (_signed_c, unsigned_c, tx_c) = seed_receipt(&receipts, 3, 103);
+        fx.recorder()
+            .expose(op_c.id(), 1, &matched_exposure(3, 0), Some(10))
+            .unwrap();
+        fx.recorder()
+            .transition(
+                op_c.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let att_c = OperationStatus::new(&fx.store, &fx.profile)
+            .outcome_snapshot(Some(&tx_c))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let commit_c = fx
+            .recorder()
+            .commit_decision(&decide(
+                &att_c,
+                DecidedTransition::Failed {
+                    outcome: agreed(3, "FAILED"),
+                    fee_charged: 100,
+                },
+            ))
+            .unwrap();
+        fx.recorder()
+            .acknowledge_projection(op_c.id(), 1, commit_c)
+            .unwrap();
+
+        // 4. Unreleased sibling (seq 104) stays exposed & unknown.
+        let op_d = fx.open_new(&request("compact-unreleased", canonical(4)));
+        let req_d = fx.operation_mint_request(&op_d, tx(4), fx.policy(), vec![]);
+        let started_d = fx.begin_mint(&op_d, &req_d).unwrap();
+        fx.claim(&req_d, started_d.minted.as_ref().unwrap());
+        let (_signed_d, _unsigned_d, _tx_d) = seed_receipt(&receipts, 4, 104);
+        fx.recorder()
+            .expose(op_d.id(), 1, &matched_exposure(4, 0), Some(10))
+            .unwrap();
+        fx.recorder()
+            .transition(
+                op_d.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+
+        // Cap compaction (>256 terminal records) AND 7-day age compaction + tombstone prune.
+        fx.rewrite(|wire| {
+            {
+                let section = section_mut(wire);
+                for i in 0..=u16::try_from(TERMINAL_RECORDS_MAX).unwrap() {
+                    section.records.push(terminal_record(i, T0));
+                }
+            }
+            Operations::prune(wire, T0 + 1);
+            assert!(
+                records(wire).len() <= TERMINAL_RECORDS_MAX + 1,
+                "cap compaction must evict excess terminal records"
+            );
+            // Age compaction past 7 days, then tombstone prune past tombstone retention.
+            let after_age = T0 + TERMINAL_RETENTION_MS + 1;
+            Operations::prune(wire, after_age);
+            let after_tomb = after_age + TOMBSTONE_RETENTION_MS + 1;
+            Operations::prune(wire, after_tomb);
+            let remaining = section_mut(wire);
+            assert!(
+                !remaining
+                    .records
+                    .iter()
+                    .any(|r| r.id == op_a.id() || r.id == op_b.id() || r.id == op_c.id()),
+                "A/B/C records must be compacted away"
+            );
+            assert!(
+                remaining.tombstones.is_empty(),
+                "tombstones must be pruned away"
+            );
+        });
+
+        // Reopen store after compaction & tombstone pruning.
+        let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+        let status = OperationStatus::new(&reopened, &fx.profile);
+        let reopened_receipts = ReceiptStore::open_at(&receipts_dir, "ops").unwrap();
+        for (seq, unsigned, signed, fresh_n) in [
+            (101, unsigned_a, signed_a, 0x91_u8),
+            (102, unsigned_b, signed_b, 0x92_u8),
+            (103, unsigned_c, [0x43; 32], 0x93_u8),
+        ] {
+            assert!(
+                status.pair_released(SOURCE, seq, EnvelopeIdentity::Unsigned(unsigned)),
+                "released seq {seq} must survive compaction & tombstone prune"
+            );
+            // Wrong identity kind (LegacySigned vs Unsigned), wrong sequence, wrong source, wrong digest all fail.
+            assert!(
+                !status.pair_released(SOURCE, seq, EnvelopeIdentity::LegacySigned(signed)),
+                "LegacySigned must never release an Unsigned-bearing record"
+            );
+            assert!(!status.pair_released(SOURCE, seq + 10, EnvelopeIdentity::Unsigned(unsigned)));
+            assert!(!status.pair_released(
+                "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H",
+                seq,
+                EnvelopeIdentity::Unsigned(unsigned),
+            ));
+            assert!(!status.pair_released(SOURCE, seq, EnvelopeIdentity::Unsigned([0xff; 32])));
+            // Fresh independent receipt claim succeeds through real SequenceReleases.
+            let fresh_env = stellar_agent_core::hex::encode(&[fresh_n; 32]);
+            let fresh_tx = stellar_agent_core::hex::encode(&[fresh_n ^ 0x55; 32]);
+            assert!(matches!(
+                reopened_receipts
+                    .begin_submission_releasing(
+                        PairExclusionPolicy::Checked,
+                        &fresh_env,
+                        &fresh_tx,
+                        SOURCE,
+                        seq,
+                        0,
+                        20,
+                        None,
+                        &status,
+                    )
+                    .unwrap(),
+                BeginSubmissionOutcome::Recorded
+            ));
+        }
+        // Unreleased sibling (seq 104) STILL blocks.
+        assert!(matches!(
+            reopened_receipts
+                .begin_submission_releasing(
+                    PairExclusionPolicy::Checked,
+                    &"94".repeat(32),
+                    &"c4".repeat(32),
+                    SOURCE,
+                    104,
+                    0,
+                    20,
+                    None,
+                    &status,
+                )
+                .unwrap(),
+            BeginSubmissionOutcome::DuplicateSequence(_)
+        ));
+        // Wrong chain scope (Testnet) releases nothing.
+        let testnet = Profile::builder_testnet_named("ops-tn", "s", "a", "n", "a").build();
+        assert!(!OperationStatus::new(&reopened, &testnet).pair_released(
+            SOURCE,
+            101,
+            EnvelopeIdentity::Unsigned(unsigned_a),
+        ));
+
+        // Open-operation reset still refuses while op_d is SentOutcomeUnknown.
+        let reset_refused = reopened.reset(
+            &fx.profile,
+            "ops",
+            T0 + 10_000,
+            "repair",
+            "req-reset-refused",
+            |row| Ok::<_, ()>(signed_by(11, row)),
+            |_, _| Ok(()),
+        );
+        assert!(
+            reset_refused.is_err(),
+            "open operation must still refuse reset"
+        );
+
+        // Now test permitted reset retention: fresh store with a released pair,
+        // an expired claimed no-operation owner, and a Cancelled unknown owner.
+        let mut rfx = Fx::new();
+        // 1. Committed release.
+        let op_rel = rfx.open_new(&request("reset-rel", canonical(10)));
+        rfx.not_included_attempt(&op_rel, 10);
+        rfx.recorder()
+            .transition(
+                op_rel.id(),
+                Some(1),
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        // 2. Claimed no-operation owner that expires before reset.
+        let claimed_req = rfx.mint_request(tx(11), rfx.policy(), vec![]);
+        let claimed_minted = rfx
+            .store
+            .mint_authorization(&rfx.profile, &claimed_req)
+            .unwrap();
+        rfx.claim(&claimed_req, &claimed_minted);
+        // 3. Cancelled unknown owner.
+        let op_can = rfx.open_new(&request("reset-can", canonical(12)));
+        let mut binding_can = tx(12);
+        if let DomainBinding::Transaction { max_time, .. } = &mut binding_can {
+            *max_time = Some(T0 / 1_000 + 60);
+        }
+        let req_can = rfx.operation_mint_request(&op_can, binding_can, rfx.policy(), vec![]);
+        let started_can = rfx.begin_mint(&op_can, &req_can).unwrap();
+        rfx.claim(&req_can, started_can.minted.as_ref().unwrap());
+        let mut exp_can = classic_exposure(12);
+        if let ExposureIdentity::Classic { max_time, .. } = &mut exp_can {
+            *max_time = T0 / 1_000 + 60;
+        }
+        rfx.recorder()
+            .expose(op_can.id(), 1, &exp_can, Some(10))
+            .unwrap();
+        rfx.recorder()
+            .transition(
+                op_can.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        rfx.recorder()
+            .transition(
+                op_can.id(),
+                Some(1),
+                OperationState::Cancelled,
+                &TransitionEvidence {
+                    clear: Some(ClearForm::Timed),
+                    ..TransitionEvidence::default()
+                },
+            )
+            .unwrap();
+
+        // Advance past claimed authority expiry and execute permitted reset.
+        let reset_now = T0 + APPROVAL_MS + 1;
+        rfx.clock.set(reset_now);
+        rfx.store
+            .reset(
+                &rfx.profile,
+                "ops",
+                reset_now,
+                "repair",
+                "req-reset-ok",
+                |row| Ok::<_, ()>(signed_by(11, row)),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let after_reset = PersistedWindowStore::at_path(rfx.store.path().to_path_buf());
+        let wire_after = after_reset
+            .read_for_inspection(&rfx.profile)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            wire_after.version,
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP,
+            "committed v22 floor must survive reset"
+        );
+        assert!(
+            OperationStatus::new(&after_reset, &rfx.profile).pair_released(
+                SOURCE,
+                110,
+                EnvelopeIdentity::Unsigned([10; 32]),
+            ),
+            "pair_releases must survive reset"
+        );
+        assert!(
+            wire_after
+                .authorizations
+                .iter()
+                .any(|a| a.id == claimed_minted.id),
+            "unresolved claimed no-operation owner must survive reset"
+        );
+        assert!(
+            wire_after
+                .authorizations
+                .iter()
+                .any(|a| a.id == started_can.minted.as_ref().unwrap().id),
+            "unresolved Cancelled owner must survive reset"
+        );
+        // Second reset on empty pair-owned entries still preserves v22 floor.
+        let mut empty_v22 = wire_after.clone();
+        empty_v22.pair_releases.clear();
+        empty_v22.detached_recovery.clear();
+        empty_v22.authorizations.clear();
+        empty_v22.entries.clear();
+        empty_v22.operations = None;
+        assert_eq!(
+            super::super::store::select_wire_version(&empty_v22, Some(wire_after.version)),
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP,
+            "committed v22 floor must hold even when new fields are empty"
+        );
+
+        // Downgrade rejection & malformed pair_releases index validation.
+        let mut downgraded = wire_after.clone();
+        downgraded.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+        assert!(
+            super::super::store::check_snapshot(&downgraded).is_err(),
+            "v22 pair_releases under v21 must be refused"
+        );
+        let mut future_ver = wire_after.clone();
+        future_ver.version = super::super::store::WIRE_VERSION_MAX + 1;
+        assert!(matches!(
+            super::super::store::check_snapshot(&future_ver),
+            Err(WindowStoreError::UnsupportedVersion)
+        ));
+        for mut bad in [
+            wire_after.clone(),
+            wire_after.clone(),
+            wire_after.clone(),
+            wire_after,
+        ] {
+            let idx = 0;
+            if bad.pair_releases[idx].primary_ledger != 0 {
+                // Case 1: zero ledger
+                bad.pair_releases[idx].primary_ledger = 0;
+                assert!(super::super::store::check_snapshot(&bad).is_err());
+            }
+            // Case 2: unmatched ledgers when !outcome_checked
+            bad.pair_releases[idx].primary_ledger = 10;
+            bad.pair_releases[idx].witness_ledger = 11;
+            bad.pair_releases[idx].outcome_checked = false;
+            assert!(super::super::store::check_snapshot(&bad).is_err());
+            // Case 3: empty source
+            bad.pair_releases[idx].witness_ledger = 10;
+            bad.pair_releases[idx].source.clear();
+            assert!(super::super::store::check_snapshot(&bad).is_err());
+            // Case 4: non-mainnet chain
+            bad.pair_releases[idx].source = SOURCE.to_owned();
+            bad.pair_releases[idx].chain = ChainScope::for_chain(Caip2::Testnet);
+            assert!(super::super::store::check_snapshot(&bad).is_err());
+        }
+        let _ = tx_a;
+    }
+
+    /// Operator clear leaves the business operation Cancelled and non-resumable,
+    /// does not unlock its pair, retains its unknown exposure and authorization across
+    /// prune_history, allows checked recovery (including legacy attempt.outcome=Cancelled),
+    /// commits truthful decision audit and commit_ids without fabricating a transition,
+    /// and projects the checked outcome while keeping the operation Cancelled.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers timed/untimed clear, legacy Cancelled, recovery transitions and prune_history"
+    )]
+    fn cleared_unknown_receipt_remains_recoverable() {
+        use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let transitions = [
+            (
+                "succeeded",
+                ClearForm::Timed,
+                false,
+                DecidedTransition::Succeeded(agreed(21, "SUCCESS")),
+            ),
+            (
+                "failed-untimed",
+                ClearForm::Untimed,
+                false,
+                DecidedTransition::Failed {
+                    outcome: agreed(21, "FAILED"),
+                    fee_charged: 100,
+                },
+            ),
+            (
+                "not-included-legacy-cancelled",
+                ClearForm::Timed,
+                true,
+                DecidedTransition::NotIncluded(proof()),
+            ),
+        ];
+
+        for (label, form, legacy_attempt_cancelled, transition) in transitions {
+            let mut fx = Fx::new();
+            let bid = format!("cleared-rec-{label}");
+            let handle = fx.open_new(&request(&bid, canonical(21)));
+            let timed_bound = matches!(form, ClearForm::Timed).then_some(T0 / 1_000 + 60);
+            let mut binding_21 = tx(21);
+            if let DomainBinding::Transaction { max_time, .. } = &mut binding_21 {
+                *max_time = timed_bound;
+            }
+            let mut req =
+                fx.operation_mint_request(&handle, binding_21, fx.policy(), vec![hold(50)]);
+            req.native_reservation = Some(super::super::ledger::NativeReservation {
+                debit_stroops: 10_000_000,
+                fee_stroops: 100,
+            });
+            let started = fx.begin_mint(&handle, &req).unwrap();
+            let minted = started.minted.unwrap();
+            fx.claim(&req, &minted);
+            let signed_21: [u8; 32] = Sha256::digest(envelope_text(21)).into();
+            let exp_21 = ExposureIdentity::Classic {
+                envelope_sha256: signed_21,
+                tx_hash: [21 ^ 0x80; 32],
+                sequence: 121,
+                max_time: timed_bound.unwrap_or(0),
+                receipt: stellar_agent_core::hex::encode(&signed_21),
+            };
+            fx.recorder()
+                .expose(handle.id(), 1, &exp_21, Some(10))
+                .unwrap();
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::SentOutcomeUnknown,
+                    &TransitionEvidence::default(),
+                )
+                .unwrap();
+            fx.recorder()
+                .transition(
+                    handle.id(),
+                    Some(1),
+                    OperationState::Cancelled,
+                    &TransitionEvidence {
+                        clear: Some(form),
+                        ..TransitionEvidence::default()
+                    },
+                )
+                .unwrap();
+            if legacy_attempt_cancelled {
+                fx.rewrite(|wire| {
+                    wire.operations.as_mut().unwrap().records[0].attempts[0].outcome =
+                        Some(OperationState::Cancelled);
+                });
+            }
+
+            // Clear alone does NOT release pair and leaves business op Cancelled & non-resumable.
+            let view_before = OperationStatus::new(&fx.store, &fx.profile)
+                .view(&BusinessId::parse(&bid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view_before.state, OperationState::Cancelled, "{label}");
+            assert!(!view_before.state.resumes(), "{label}");
+            assert_eq!(
+                crate::operation_entry::replay_next(&view_before),
+                "none",
+                "{label}"
+            );
+            assert!(
+                !OperationStatus::new(&fx.store, &fx.profile).pair_released(
+                    SOURCE,
+                    121,
+                    EnvelopeIdentity::Unsigned([21; 32]),
+                ),
+                "{label}: clear alone must not release pair"
+            );
+            // Second distinct operation at same pair is refused at mint.
+            let mut b_binding = tx(22);
+            if let DomainBinding::Transaction { sequence, .. } = &mut b_binding {
+                *sequence = 121;
+            }
+            let b_req = fx.mint_request(b_binding.clone(), fx.policy(), vec![]);
+            assert!(
+                matches!(
+                    fx.store.mint_authorization(&fx.profile, &b_req),
+                    Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == [21 ^ 0x80; 32]
+                ),
+                "{label}: cleared unknown exposure must still block same-pair mint"
+            );
+
+            // prune_history at age boundary must retain cleared unresolved authorization
+            // despite clear having installed a native release row.
+            fx.rewrite(|wire| {
+                let auth = wire
+                    .authorizations
+                    .iter()
+                    .find(|a| a.id == minted.id)
+                    .unwrap();
+                assert!(
+                    auth.native_release.is_some(),
+                    "{label}: clear writes native release"
+                );
+                super::super::ledger::prune_history(
+                    wire,
+                    T0 + RETENTION_MS + 10_000,
+                    T0 + RETENTION_MS + 10_000,
+                );
+                assert!(
+                    wire.authorizations.iter().any(|a| a.id == minted.id),
+                    "{label}: prune_history must retain unresolved cleared authorization"
+                );
+            });
+
+            // Unknown exposure remains selectable for checked recovery.
+            let snap = OperationStatus::new(&fx.store, &fx.profile)
+                .outcome_snapshot(Some(&[21 ^ 0x80; 32]))
+                .unwrap();
+            assert_eq!(
+                snap.len(),
+                1,
+                "{label}: cleared unknown exposure must be selectable"
+            );
+
+            // Sequence-only evidence on Cancelled op releases pair while keeping outcome obligation & Cancelled state.
+            if matches!(transition, DecidedTransition::NotIncluded(_)) {
+                fx.recorder()
+                    .record_evidence(
+                        handle.id(),
+                        1,
+                        &EvidenceInput {
+                            sequence_released: Some(SequenceReleaseInput {
+                                primary_ledger: 300,
+                                witness_ledger: 300,
+                                min_close_time_ms: T0,
+                            }),
+                            ..EvidenceInput::default()
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(fx.record(handle.id()).state, OperationState::Cancelled);
+                // Authorization must still survive prune_history while outcome obligation remains.
+                fx.rewrite(|wire| {
+                    super::super::ledger::prune_history(
+                        wire,
+                        T0 + RETENTION_MS + 10_000,
+                        T0 + RETENTION_MS + 10_000,
+                    );
+                    assert!(
+                        wire.authorizations.iter().any(|a| a.id == minted.id),
+                        "{label}: sequence-only release must keep authorization until outcome resolves"
+                    );
+                });
+            }
+
+            let history_before = fx.record(handle.id()).history.clone();
+            let audit_before = fx.sink.entries.len();
+            let attempt = OperationStatus::new(&fx.store, &fx.profile)
+                .outcome_snapshot(Some(&[21 ^ 0x80; 32]))
+                .unwrap()
+                .pop()
+                .unwrap();
+            let commit = fx
+                .recorder()
+                .commit_decision(&decide(&attempt, transition.clone()))
+                .unwrap();
+
+            // Reopen and verify Cancelled state/history preserved, commit_ids updated,
+            // truthful decision audit emitted without fabricated SentOutcomeUnknown->to transition.
+            let reopened = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+            let wire_after = reopened.read_for_inspection(&fx.profile).unwrap().unwrap();
+            let rec_after = wire_after
+                .operations
+                .as_ref()
+                .unwrap()
+                .records
+                .iter()
+                .find(|r| r.id == handle.id())
+                .unwrap();
+            assert_eq!(
+                rec_after.state,
+                OperationState::Cancelled,
+                "{label}: Cancelled must stay sticky"
+            );
+            assert_eq!(
+                rec_after.history, history_before,
+                "{label}: history must stay unchanged"
+            );
+            assert!(
+                rec_after.commit_ids.contains(&commit),
+                "{label}: decision commit must be recorded in commit_ids"
+            );
+            let new_audits: Vec<_> = fx.sink.entries[audit_before..]
+                .iter()
+                .map(|entry| serde_json::to_value(entry).unwrap())
+                .collect();
+            assert!(
+                new_audits
+                    .iter()
+                    .all(|row| row["from_state"] != "sent_outcome_unknown"
+                        && row["to_state"] != "cancelled"),
+                "{label}: must not fabricate SentOutcomeUnknown->final transition or duplicate clear row: {new_audits:?}"
+            );
+            assert!(
+                new_audits.iter().any(|row| {
+                    row["decision_reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains(&commit.to_hex()))
+                }),
+                "{label}: must emit truthful decision audit row with commit_id: {new_audits:?}"
+            );
+            let view_after = OperationStatus::new(&reopened, &fx.profile)
+                .view(&BusinessId::parse(&bid).unwrap())
+                .unwrap()
+                .unwrap();
+            assert_eq!(view_after.state, OperationState::Cancelled, "{label}");
+            assert!(!view_after.state.resumes(), "{label}");
+            assert_eq!(
+                crate::operation_entry::replay_next(&view_after),
+                "none",
+                "{label}"
+            );
+
+            // Projection uses checked attempt decision despite Cancelled state.
+            let owed = OperationStatus::new(&reopened, &fx.profile)
+                .committed_decisions(Some(&[21 ^ 0x80; 32]))
+                .unwrap();
+            assert_eq!(
+                owed.len(),
+                1,
+                "{label}: projection must be owed for recovered Cancelled op"
+            );
+            assert_eq!(owed[0].commit_id, commit, "{label}");
+            assert!(!owed[0].projected, "{label}");
+            fx.recorder()
+                .acknowledge_projection(handle.id(), 1, commit)
+                .unwrap();
+            let after_ack = OperationStatus::new(&reopened, &fx.profile)
+                .committed_decisions(Some(&[21 ^ 0x80; 32]))
+                .unwrap();
+            assert_eq!(after_ack.len(), 1, "{label}");
+            assert!(
+                after_ack[0].projected,
+                "{label}: projection must be acknowledged"
+            );
+
+            // Durable pair release now admits a fresh independent operation B at seq 121.
+            assert!(
+                OperationStatus::new(&reopened, &fx.profile).pair_released(
+                    SOURCE,
+                    121,
+                    EnvelopeIdentity::Unsigned([21; 32]),
+                ),
+                "{label}: checked decision must publish durable pair release"
+            );
+            assert!(
+                reopened.mint_authorization(&fx.profile, &b_req).is_ok(),
+                "{label}: fresh independent B must now be admitted"
+            );
+        }
+    }
+
+    /// Aged pre-v22 settled rows backfill verified pair releases before
+    /// ordinary pruning and reset so durable proof survives, while a row whose
+    /// backfill fails stays retained across both pruning and reset.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn aged_pre_v22_settled_backfills_before_pruning_and_retains_on_failure() {
+        use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let matched_exposure = |n: u8| {
+            let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+            ExposureIdentity::Classic {
+                envelope_sha256: signed,
+                tx_hash: [n ^ 0x80; 32],
+                sequence: 100 + i64::from(n),
+                max_time: 0,
+                receipt: stellar_agent_core::hex::encode(&signed),
+            }
+        };
+
+        let seed_settled_pre_v22 = |fx: &mut Fx, n_ok: u8, n_bad: u8| {
+            let mut ids = Vec::new();
+            for (label, n) in [("pre-v22-ok", n_ok), ("pre-v22-bad", n_bad)] {
+                let op = fx.open_new(&request(label, canonical(n)));
+                let req = fx.operation_mint_request(&op, tx(n), fx.policy(), vec![]);
+                let started = fx.begin_mint(&op, &req).unwrap();
+                let minted = started.minted.as_ref().unwrap();
+                let auth_id = minted.id;
+                fx.claim(&req, minted);
+                let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+                fx.store
+                    .consume_authorization(
+                        &fx.profile,
+                        auth_id,
+                        &fx.consume_expect(&req, minted),
+                        &super::super::ledger::ConsumptionBinding::Transaction(
+                            super::super::ledger::SubmissionBinding {
+                                destinations: Default::default(),
+                                chain_scope: Some(ChainScope::for_chain(fx.profile.chain_id)),
+                                fee_bump: None,
+                                envelope_hash: signed,
+                                tx_hash: [n ^ 0x80; 32],
+                                source: SOURCE.to_owned(),
+                                sequence: 100 + i64::from(n),
+                                max_time: 0,
+                                pending_since_ms: T0,
+                                submission_ledger: 10,
+                                submission_anchor: None,
+                            },
+                        ),
+                    )
+                    .unwrap();
+                fx.recorder()
+                    .expose(op.id(), 1, &matched_exposure(n), Some(10))
+                    .unwrap();
+                fx.recorder()
+                    .transition(
+                        op.id(),
+                        Some(1),
+                        OperationState::SentOutcomeUnknown,
+                        &TransitionEvidence::default(),
+                    )
+                    .unwrap();
+                let tx_h = [n ^ 0x80; 32];
+                let att = OperationStatus::new(&fx.store, &fx.profile)
+                    .outcome_snapshot(Some(&tx_h))
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let commit = fx
+                    .recorder()
+                    .commit_decision(&decide(
+                        &att,
+                        DecidedTransition::Succeeded(agreed(n, "SUCCESS")),
+                    ))
+                    .unwrap();
+                fx.recorder()
+                    .acknowledge_projection(op.id(), 1, commit)
+                    .unwrap();
+                ids.push((op.id(), auth_id, n));
+            }
+            let (ok_op, ok_auth, _) = ids[0];
+            let (bad_op, bad_auth, _) = ids[1];
+            // Rewrite into a pre-v22 snapshot carrying ReleaseClass::Settled without
+            // pair_releases; corrupt the second operation's exposure source so its
+            // backfill refuses.
+            fx.rewrite(|wire| {
+                wire.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+                wire.pair_releases.clear();
+                wire.detached_recovery.clear();
+                for auth in &mut wire.authorizations {
+                    auth.pair_owned = false;
+                    if let DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                        *max_time = None;
+                    }
+                }
+                for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                    row.unsigned_envelope_sha256 = None;
+                    row.signed_envelope_sha256 = None;
+                }
+                if let Some(section) = wire.operations.as_mut()
+                    && let Some(bad) = section.records.iter_mut().find(|r| r.id == bad_op)
+                    && let Some(exposure) = bad.attempts[0].exposure.as_mut()
+                {
+                    exposure.source = Some(
+                        stellar_strkey::ed25519::PublicKey([0x77; 32])
+                            .to_string()
+                            .to_string(),
+                    );
+                }
+            });
+            ((ok_op, ok_auth), (bad_op, bad_auth))
+        };
+
+        // 1. Ordinary pruning past retention backfills verified proof and keeps
+        //    the row whose backfill fails.
+        let mut fx_prune = Fx::new();
+        let ((ok_op, ok_auth), (bad_op, bad_auth)) = seed_settled_pre_v22(&mut fx_prune, 31, 32);
+        let aged = T0 + TERMINAL_RETENTION_MS + super::super::store::RETENTION_MS + 10_000;
+        fx_prune.clock.set(aged);
+        fx_prune
+            .store
+            .record_and_persist(&fx_prune.profile, &[])
+            .unwrap();
+        let wire_pruned = fx_prune
+            .store
+            .read_for_inspection(&fx_prune.profile)
+            .unwrap()
+            .unwrap();
+        assert!(
+            wire_pruned.pair_releases.iter().any(|release| {
+                release.source == SOURCE
+                    && release.sequence == 131
+                    && release.identity == EnvelopeIdentity::Unsigned([31; 32])
+                    && release.outcome_checked
+            }),
+            "ordinary pruning must backfill verified pre-v22 checked decisions before dropping material"
+        );
+        assert!(
+            !wire_pruned.authorizations.iter().any(|a| a.id == ok_auth),
+            "verified backfilled settled authorization leaves on pruning"
+        );
+        assert!(
+            !records(&wire_pruned).iter().any(|r| r.id == ok_op),
+            "verified backfilled settled operation compacts on pruning"
+        );
+        assert!(
+            !wire_pruned
+                .pair_releases
+                .iter()
+                .any(|release| release.sequence == 132),
+            "failed backfill must write no pair release"
+        );
+        assert!(
+            wire_pruned.authorizations.iter().any(|a| a.id == bad_auth),
+            "failed backfill must keep the settled authorization across pruning"
+        );
+        assert!(
+            records(&wire_pruned).iter().any(|r| r.id == bad_op),
+            "failed backfill must keep the settled operation across pruning"
+        );
+
+        // 2. Permitted reset backfills verified proof into the successor and
+        //    retains the row whose backfill fails.
+        let mut fx_reset = Fx::new();
+        let ((_ok_op2, ok_auth2), (_bad_op2, bad_auth2)) =
+            seed_settled_pre_v22(&mut fx_reset, 33, 34);
+        let reset_at = T0 + APPROVAL_MS + 1;
+        fx_reset.clock.set(reset_at);
+        fx_reset
+            .store
+            .reset(
+                &fx_reset.profile,
+                "ops",
+                reset_at,
+                "repair",
+                "req-pre-v22-reset",
+                |row| Ok::<_, ()>(signed_by(11, row)),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let wire_reset = fx_reset
+            .store
+            .read_for_inspection(&fx_reset.profile)
+            .unwrap()
+            .unwrap();
+        assert!(
+            wire_reset.pair_releases.iter().any(|release| {
+                release.source == SOURCE
+                    && release.sequence == 133
+                    && release.identity == EnvelopeIdentity::Unsigned([33; 32])
+                    && release.outcome_checked
+            }),
+            "reset must preserve backfilled pre-v22 checked pair release in successor"
+        );
+        assert!(
+            !wire_reset.authorizations.iter().any(|a| a.id == ok_auth2),
+            "verified backfilled settled authorization leaves on reset"
+        );
+        assert!(
+            !wire_reset
+                .pair_releases
+                .iter()
+                .any(|release| release.sequence == 134),
+            "failed backfill must write no pair release on reset"
+        );
+        assert!(
+            wire_reset.authorizations.iter().any(|a| a.id == bad_auth2),
+            "failed backfill must keep the settled authorization across reset"
+        );
+    }
+
+    /// `write_detached_recovery` rejects a checked outcome whose signed
+    /// envelope digest disagrees with the subject's authenticated signed
+    /// digest before writing any pair release or detached record.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn write_detached_recovery_rejects_mismatched_signed_envelope() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let mut fx = Fx::new();
+        let signed_a: [u8; 32] = Sha256::digest(envelope_text(40)).into();
+        let tx_a = [40 ^ 0x80; 32];
+        let signed_hex = stellar_agent_core::hex::encode(&signed_a);
+        let tx_hex = stellar_agent_core::hex::encode(&tx_a);
+        fx.store.record_and_persist(&fx.profile, &[]).unwrap();
+        fx.rewrite(|wire| {
+            wire.entries.push(super::super::store::WireBucket {
+                scope_specificity: 1,
+                bucket: "native".to_owned(),
+                window_secs: 86_400,
+                records: vec![super::super::store::WireRecord {
+                    id: signed_hex.clone(),
+                    tx_hash: tx_hex.clone(),
+                    source: SOURCE.to_owned(),
+                    sequence: 140,
+                    max_time: 0,
+                    pending_since_ms: T0,
+                    ts_ms: T0,
+                    amount: 50,
+                    status: super::super::store::RecordStatus::Exposure,
+                    chain_scope: Some(ChainScope::for_chain(fx.profile.chain_id)),
+                    ..super::super::store::WireRecord::confirmed_defaults()
+                }],
+            });
+        });
+
+        let (generation, subjects) = OperationStatus::new(&fx.store, &fx.profile)
+            .detached_snapshot(Some(&tx_a))
+            .unwrap();
+        assert_eq!(subjects.len(), 1);
+        let subject = &subjects[0];
+        assert_eq!(subject.signed, Some(signed_a));
+
+        let mut wrong_outcome = agreed(40, "SUCCESS");
+        wrong_outcome.envelope_xdr_sha256 = [0xEE; 32];
+        assert_ne!(wrong_outcome.envelope_xdr_sha256, signed_a);
+
+        let run = super::super::WireRecoveryRun {
+            version: 1,
+            exposure: subject.recovery_binding().unwrap(),
+            phase: super::super::RecoveryRunPhase::Resolved,
+            run_started_ms: T0,
+            run_deadline_ms: T0 + 20_000,
+            automatic_runs: 1,
+            consecutive_stops: 0,
+            stop: None,
+            scan: None,
+        };
+        let proof = super::super::recovery::CheckedSubjectDecision {
+            subject: subject.key,
+            generation,
+            digest: [0x94; 32],
+            ledgers: (50, 50),
+            transition: Some(DecidedTransition::Succeeded(wrong_outcome)),
+            sequence: None,
+        };
+        let err = fx
+            .recorder()
+            .write_detached_recovery(generation, subject, &run, Some(&proof))
+            .unwrap_err();
+        assert!(
+            matches!(&err, WindowStoreError::Invalid { detail } if detail.contains("another signed envelope")),
+            "expected signed-envelope mismatch refusal, got {err:?}"
+        );
+        let wire_after = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+        assert!(
+            wire_after.pair_releases.is_empty(),
+            "rejected signed mismatch must write no pair release"
+        );
+        assert!(
+            wire_after.detached_recovery.is_empty(),
+            "rejected signed mismatch must write no detached recovery record"
+        );
+    }
+
+    /// Non-mainnet snapshots do not backfill mainnet checked pair releases during pruning.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn testnet_prune_skips_pair_release_backfill() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let mut fx = Fx::new();
+        let n: u8 = 45;
+        let op = fx.open_new(&request("testnet-skip-backfill", canonical(n)));
+        let req = fx.operation_mint_request(&op, tx(n), fx.policy(), vec![]);
+        let started = fx.begin_mint(&op, &req).unwrap();
+        let minted = started.minted.as_ref().unwrap();
+        let auth_id = minted.id;
+        fx.claim(&req, minted);
+        let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+        fx.store
+            .consume_authorization(
+                &fx.profile,
+                auth_id,
+                &fx.consume_expect(&req, minted),
+                &super::super::ledger::ConsumptionBinding::Transaction(
+                    super::super::ledger::SubmissionBinding {
+                        destinations: Default::default(),
+                        chain_scope: Some(ChainScope::for_chain(fx.profile.chain_id)),
+                        fee_bump: None,
+                        envelope_hash: signed,
+                        tx_hash: [n ^ 0x80; 32],
+                        source: SOURCE.to_owned(),
+                        sequence: 100 + i64::from(n),
+                        max_time: 0,
+                        pending_since_ms: T0,
+                        submission_ledger: 10,
+                        submission_anchor: None,
+                    },
+                ),
+            )
+            .unwrap();
+        fx.recorder()
+            .expose(
+                op.id(),
+                1,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: signed,
+                    tx_hash: [n ^ 0x80; 32],
+                    sequence: 100 + i64::from(n),
+                    max_time: 0,
+                    receipt: stellar_agent_core::hex::encode(&signed),
+                },
+                Some(10),
+            )
+            .unwrap();
+        fx.recorder()
+            .transition(
+                op.id(),
+                Some(1),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+        let tx_h = [n ^ 0x80; 32];
+        let att = OperationStatus::new(&fx.store, &fx.profile)
+            .outcome_snapshot(Some(&tx_h))
+            .unwrap()
+            .pop()
+            .unwrap();
+        let commit = fx
+            .recorder()
+            .commit_decision(&decide(
+                &att,
+                DecidedTransition::Succeeded(agreed(n, "SUCCESS")),
+            ))
+            .unwrap();
+        fx.recorder()
+            .acknowledge_projection(op.id(), 1, commit)
+            .unwrap();
+
+        let mut wire = fx.store.read_for_inspection(&fx.profile).unwrap().unwrap();
+        let testnet = ChainScope::for_chain(Caip2::Testnet);
+        wire.chain_scope = Some(testnet);
+        wire.pair_releases.clear();
+        for auth in &mut wire.authorizations {
+            auth.chain = Caip2::Testnet;
+            if let Some(super::super::ledger::ConsumptionBinding::Transaction(sub)) =
+                &mut auth.consumption
+            {
+                sub.chain_scope = Some(testnet);
+            }
+        }
+        for row in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+            row.chain_scope = Some(testnet);
+        }
+        super::super::store::prune_lifecycle(
+            &mut wire,
+            T0 + TERMINAL_RETENTION_MS + super::super::store::RETENTION_MS + 10_000,
+        );
+        assert!(
+            wire.pair_releases.is_empty(),
+            "non-mainnet pruning must not backfill pair_releases: {:?}",
+            wire.pair_releases
+        );
     }
 
     include!("budget_tests.rs");

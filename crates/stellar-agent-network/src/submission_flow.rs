@@ -228,8 +228,12 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
 ///
 /// Returns `None` for every error other than a submission timeout, an
 /// already-submitted transaction and a hash mismatch: those are the
-/// submissions whose outcome the wallet does not know. `reconcile_with`
-/// names the tool or verb that resolves the outcome.
+/// submissions whose outcome the wallet does not know. For
+/// `TxAlreadySubmitted`, `envelope_hash` and the retry bound are populated
+/// only when `signed_xdr` is a signed envelope whose local transaction hash
+/// matches the blocking hash; sequence conflicts emit only `tx_hash` and
+/// `MissingBound`. `reconcile_with` names the tool or verb that resolves the
+/// outcome.
 pub fn submission_details(
     err: &WalletError,
     signed_xdr: &str,
@@ -254,8 +258,17 @@ pub fn submission_details(
         _ => return None,
     }
     // The envelope hash names the submission record the operator verbs
-    // address. A caller that does not hold the signed bytes reports the
-    // transaction hash alone rather than a hash of nothing.
+    // address. A caller that does not hold the blocking transaction's own
+    // signed bytes reports the transaction hash alone rather than metadata
+    // derived from an unsigned envelope or another conflicting transaction.
+    let signed_xdr = match submission {
+        SubmissionError::TxAlreadySubmitted { hash }
+            if !signed_envelope_matches_tx_hash(signed_xdr, hash) =>
+        {
+            ""
+        }
+        _ => signed_xdr,
+    };
     if !signed_xdr.is_empty() {
         details.insert(
             "envelope_hash".to_owned(),
@@ -266,6 +279,35 @@ pub fn submission_details(
     details.insert("outcome".to_owned(), "unknown".into());
     details.insert("reconcile_with".to_owned(), reconcile_with.into());
     Some(serde_json::Value::Object(details))
+}
+
+fn signed_envelope_matches_tx_hash(signed_xdr: &str, expected_tx_hash: &str) -> bool {
+    if signed_xdr.is_empty() || expected_tx_hash.is_empty() {
+        return false;
+    }
+    let limits = stellar_agent_xdr_limits::untrusted_decode_limits(signed_xdr.len());
+    let Ok(envelope) = <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+        signed_xdr, limits,
+    ) else {
+        return false;
+    };
+    let has_signature = match &envelope {
+        stellar_xdr::TransactionEnvelope::TxV0(env) => !env.signatures.is_empty(),
+        stellar_xdr::TransactionEnvelope::Tx(env) => !env.signatures.is_empty(),
+        stellar_xdr::TransactionEnvelope::TxFeeBump(env) => !env.signatures.is_empty(),
+    };
+    if !has_signature {
+        return false;
+    }
+    [
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    ]
+    .iter()
+    .any(|chain| {
+        crate::submit::compute_local_tx_hash_hex(&envelope, chain.network_passphrase())
+            .is_ok_and(|local| local == expected_tx_hash)
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -896,11 +938,11 @@ pub struct StatusRequest<'a> {
 /// The chain observation and the records after reconciliation and delivery.
 #[derive(Debug)]
 pub struct StatusOutcome {
-    /// Recovery results for authenticated mainnet classic attempts.
+    /// Recovery results for authenticated mainnet classic attempts and detached subjects.
     pub recovery: crate::policy_state::RecoveryReport,
     /// Authenticated progress after repair, with any current repair failure marked pending.
     pub progress: Option<crate::policy_state::operations::SubmissionProgress>,
-    /// Managed cached status or UNKNOWN; otherwise the endpoint's status.
+    /// Checked recovery status or UNKNOWN for wallet-owned mainnet subjects; otherwise the endpoint's status.
     pub chain_status: String,
     /// The including ledger, when known.
     pub ledger: Option<u32>,
@@ -1047,8 +1089,8 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
 }
 
 /// Reconciles one transaction and reads its resulting receipt and reservation.
-/// Managed hashes use cached recovery evidence or UNKNOWN without an extra RPC.
-/// Unmanaged hashes retain the primary lookup.
+/// Wallet-owned mainnet hashes use checked recovery evidence or UNKNOWN without a primary lookup.
+/// Unrecorded hashes and testnet hashes retain the primary lookup.
 ///
 /// Mainnet recovery and accounting delivery use the caller's audit writer.
 /// After reconciliation, recovery, the drain and receipt repair share one
@@ -1098,8 +1140,9 @@ pub async fn transaction_status_committed(
 /// It runs no reconciliation, no recovery stage, and no release, so no
 /// reservation, hold, or outcome changes. It reads the cached recovery
 /// results, delivers owed accounting obligations, repairs the receipts of
-/// committed decisions, and asks the primary endpoint for a hash with no
-/// cached result.
+/// committed decisions, reports `UNKNOWN` for every wallet-owned mainnet
+/// subject without a checked decision, and asks the primary endpoint only for
+/// a genuinely unrecorded hash.
 ///
 /// # Errors
 /// The errors of [`transaction_status`], except a reconciliation refusal.
@@ -1146,6 +1189,15 @@ async fn status_lookup(
     let receipt = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
+    let wallet_owned = profile.chain_id.is_mainnet()
+        && (receipt.is_some()
+            || held.is_some()
+            || match stellar_agent_core::hex::decode_hex32(tx_hash) {
+                Ok(hash) => crate::policy_state::OperationStatus::new(window, profile)
+                    .owns_transaction(&hash)
+                    .map_err(StatusFailure::WindowUnreadable)?,
+                Err(_) => false,
+            });
     let envelope_hash = receipt
         .as_ref()
         .map(|r| r.envelope_hash.as_str())
@@ -1333,6 +1385,40 @@ async fn status_lookup(
         .is_some_and(|r| r.state_unavailable)
     {
         ("UNKNOWN".to_owned(), None)
+    } else if wallet_owned {
+        if let Some(subject) = &recovery_report.subject {
+            let (status, ledger) = subject.chain_status();
+            (status.to_owned(), ledger)
+        } else {
+            let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
+            let checked = crate::policy_state::OperationStatus::new(window, profile)
+                .detached_projections(hash.as_ref())
+                .map_err(StatusFailure::WindowUnreadable)?;
+            match checked.first() {
+                Some(decision) => (
+                    if decision.state == crate::policy_state::OperationState::Succeeded {
+                        "SUCCESS"
+                    } else {
+                        "FAILED"
+                    }
+                    .to_owned(),
+                    Some(decision.ledger),
+                ),
+                None => {
+                    let reason = if settle {
+                        crate::policy_state::recovery::RecoveryReason::MissingProvenance
+                    } else {
+                        crate::policy_state::recovery::RecoveryReason::ConfigurationRequired
+                    };
+                    recovery_report.subject = Some(
+                        crate::policy_state::RecoverySubjectResult::missing_evidence(
+                            tx_hash, reason,
+                        ),
+                    );
+                    ("UNKNOWN".to_owned(), None)
+                }
+            }
+        }
     } else {
         let chain = client
             .get_transaction_status(tx_hash)
@@ -1575,29 +1661,38 @@ mod tests {
     #[test]
     fn submission_details_recovery_required() {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
-        let errors = [
-            SubmissionError::TxTimeout {
-                tx_hash: "ab".repeat(32),
-                seconds: 30,
-            },
-            SubmissionError::TxAlreadySubmitted {
-                hash: "ab".repeat(32),
-            },
-            SubmissionError::HashMismatch {
-                local: "ab".repeat(32),
-                server: "cd".repeat(32),
-            },
-        ];
         let edge = u64::MAX / 1000 - 6;
-        for error in errors {
-            let error = WalletError::Submission(error);
-            for bound in [0, 1, edge, edge + 1, u64::MAX - 1, u64::MAX] {
-                let signed = SignedTestEnvelope::builder([1; 32])
-                    .time_bounds(0, bound)
-                    .build();
+        for bound in [0, 1, edge, edge + 1, u64::MAX - 1, u64::MAX] {
+            let signed = SignedTestEnvelope::builder([1; 32])
+                .time_bounds(0, bound)
+                .build();
+            let matching_errors = [
+                (
+                    SubmissionError::TxTimeout {
+                        tx_hash: "ab".repeat(32),
+                        seconds: 30,
+                    },
+                    "ab".repeat(32),
+                ),
+                (
+                    SubmissionError::TxAlreadySubmitted {
+                        hash: signed.tx_hash_hex().to_owned(),
+                    },
+                    signed.tx_hash_hex().to_owned(),
+                ),
+                (
+                    SubmissionError::HashMismatch {
+                        local: "ab".repeat(32),
+                        server: "cd".repeat(32),
+                    },
+                    "ab".repeat(32),
+                ),
+            ];
+            for (error, expected_tx_hash) in matching_errors {
+                let error = WalletError::Submission(error);
                 let details = submission_details(&error, signed.envelope_xdr(), "status").unwrap();
                 let recovery = &details["recovery"];
-                assert_eq!(details["tx_hash"], "ab".repeat(32));
+                assert_eq!(details["tx_hash"], expected_tx_hash);
                 assert_eq!(
                     details["envelope_hash"],
                     envelope_hash_hex(signed.envelope_xdr())
@@ -1621,6 +1716,72 @@ mod tests {
                 }
                 assert!(recovery.get("attempt_index").is_none());
             }
+
+            // A sequence conflict names another transaction hash than the supplied
+            // signed envelope, so losing envelope_hash and retry bounds are omitted.
+            let conflict = WalletError::Submission(SubmissionError::TxAlreadySubmitted {
+                hash: "ab".repeat(32),
+            });
+            let conflict_details =
+                submission_details(&conflict, signed.envelope_xdr(), "status").unwrap();
+            assert_eq!(conflict_details["tx_hash"], "ab".repeat(32));
+            assert!(conflict_details.get("envelope_hash").is_none());
+            assert_eq!(
+                conflict_details["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert!(
+                conflict_details["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+
+            // An unsigned envelope omits envelope_hash and retry bounds even when
+            // its transaction hash matches the blocking hash.
+            let mut env =
+                <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+                    signed.envelope_xdr(),
+                    stellar_xdr::Limits::none(),
+                )
+                .unwrap();
+            if let stellar_xdr::TransactionEnvelope::Tx(inner) = &mut env {
+                inner.signatures = Default::default();
+            }
+            let unsigned_xdr =
+                stellar_xdr::WriteXdr::to_xdr_base64(&env, stellar_xdr::Limits::none()).unwrap();
+            let unsigned_conflict = WalletError::Submission(SubmissionError::TxAlreadySubmitted {
+                hash: signed.tx_hash_hex().to_owned(),
+            });
+            let unsigned_details =
+                submission_details(&unsigned_conflict, &unsigned_xdr, "status").unwrap();
+            assert_eq!(unsigned_details["tx_hash"], signed.tx_hash_hex());
+            assert!(unsigned_details.get("envelope_hash").is_none());
+            assert_eq!(
+                unsigned_details["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert!(
+                unsigned_details["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+        }
+
+        let empty_cases = [
+            SubmissionError::TxTimeout {
+                tx_hash: "ab".repeat(32),
+                seconds: 30,
+            },
+            SubmissionError::TxAlreadySubmitted {
+                hash: "ab".repeat(32),
+            },
+            SubmissionError::HashMismatch {
+                local: "ab".repeat(32),
+                server: "cd".repeat(32),
+            },
+        ];
+        for error in empty_cases {
+            let error = WalletError::Submission(error);
             for text in ["", "malformed"] {
                 let details = submission_details(&error, text, "status").unwrap();
                 assert_eq!(
@@ -2006,6 +2167,7 @@ mod tests {
         let tx_hash = "d".repeat(64);
         fx.receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 &envelope_hash,
                 &tx_hash,
                 &source,

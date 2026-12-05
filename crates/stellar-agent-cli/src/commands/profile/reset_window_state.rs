@@ -1565,6 +1565,7 @@ mod tests {
                 tx_hash: [2; 32],
                 source: "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM".to_owned(),
                 sequence: 7,
+                max_time: None,
             };
             let auth_json = serde_json::json!({
                 "id": hex::encode([0x44u8; 32]),

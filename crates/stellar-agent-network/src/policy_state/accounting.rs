@@ -1117,6 +1117,7 @@ mod floor_source_tests {
             intent_digest: [7; 32],
         };
         wire.authorizations.push(ledger::WireAuthorization {
+            pair_owned: false,
             intent_digest: None,
             predecessor: None,
             id: crate::mainnet::AuthorizationId::from_bytes([7; 32]),

@@ -176,6 +176,9 @@ pub enum DomainBinding {
         source: String,
         /// The sequence the transaction consumes.
         sequence: i64,
+        /// The final envelope execution bound, absent in legacy authorizations.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_time: Option<u64>,
     },
     /// The inner transaction of a fee bump, before the outer exists.
     FeeBumpInner {
@@ -517,6 +520,9 @@ impl HoldKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct WireAuthorization {
+    /// Mint acquired the classic pair before returning signing authority.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) pair_owned: bool,
     pub(super) id: AuthorizationId,
     pub(super) profile: String,
     pub(super) chain: Caip2,
@@ -967,7 +973,8 @@ fn sweep(wire: &mut WireFile, now_ms: u64, commit: CommitId, scope: SweepScope) 
                         ts_ms: spent_ms,
                         amount: hold.amount,
                         epoch: hold.epoch,
-                        authorization_id: hold.epoch.map(|_| auth.id),
+                        id: auth.reservation.map(|id| id.to_hex()).unwrap_or_default(),
+                        authorization_id: Some(auth.id),
                         ..WireRecord::confirmed_defaults()
                     },
                 );
@@ -1008,12 +1015,14 @@ pub(super) fn prunable(auth: &WireAuthorization, cutoff: u64, now_ms: u64) -> bo
 /// Drops settled authorization history older than `cutoff` whose authority
 /// ends at or before `now_ms`: the approval's expiry, or a policy authority's
 /// governing end. Open and claimed records stay whatever their age, and so
-/// does an authorization an operation links, or one of a value-holding or
-/// fee-holding domain, until it has a release row. The removal raises the
-/// window's admissible floors.
+/// does an unresolved mainnet classic authorization, an authorization an
+/// operation links, or one of a value-holding or fee-holding domain until it
+/// has a release row. The removal raises the window's admissible floors.
 pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
+    let releases = wire.pair_releases.clone();
     operations::remove_authorizations(wire, |auth| {
         prunable(auth, cutoff, now_ms)
+            && !unresolved_classic(auth, &releases)
             && !operations::unreleased_link(auth)
             && !operations::unreleased_native(auth)
     });
@@ -1021,7 +1030,8 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 
 /// The authorization records a window state reset keeps. It keeps every
 /// record whose authority can still be presented at `now_ms`, by the
-/// approval's expiry or a policy authority's governing end, and every record
+/// approval's expiry or a policy authority's governing end, every unresolved
+/// mainnet classic authorization, and every record
 /// without a release row that an operation links. It keeps every
 /// value-holding or fee-holding record without a release row, except an
 /// unused one that no operation links and that was never claimed. The other
@@ -1035,6 +1045,7 @@ pub(super) fn prune_history(wire: &mut WireFile, cutoff: u64, now_ms: u64) {
 /// A record linking a retained operation that has not ended stays as it is,
 /// since the reset keeps no operation audit.
 pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAuthorization> {
+    let releases = wire.pair_releases.clone();
     let commit = CommitId::random();
     let exposed = operations::exposed_authorizations(wire);
     let live = operations::live_operations(wire);
@@ -1047,6 +1058,7 @@ pub(super) fn reset_survivors(wire: &mut WireFile, now_ms: u64) -> Vec<WireAutho
     };
     operations::remove_authorizations(wire, |auth| {
         !serves_live(auth)
+            && !unresolved_classic(auth, &releases)
             && auth.authority_end_ms() <= now_ms
             && !operations::unreleased_link(auth)
             && (unused(auth) || !operations::unreleased_native(auth))
@@ -1114,7 +1126,14 @@ pub(super) fn release_total_debits(wire: &mut WireFile, auth_id: AuthorizationId
                         RecordStatus::Confirmed
                     },
                     epoch: hold.epoch,
-                    authorization_id: hold.epoch.map(|_| auth_id),
+                    id: wire
+                        .authorizations
+                        .iter()
+                        .find(|auth| auth.id == auth_id)
+                        .and_then(|auth| auth.reservation)
+                        .map(|id| id.to_hex())
+                        .unwrap_or_default(),
+                    authorization_id: Some(auth_id),
                     ..WireRecord::confirmed_defaults()
                 },
             );
@@ -1212,6 +1231,8 @@ pub(super) fn effective_open_count(wire: &WireFile, now_ms: u64) -> usize {
 /// What a mint records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MintRequest {
+    /// Whether admission requires checked unresolved-pair exclusion.
+    pub pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy,
     /// The chain the authorization is for: the profile's actual Stellar chain.
     pub chain: Caip2,
     /// The domain facts.
@@ -1754,12 +1775,17 @@ fn check_consumption(
                 tx_hash,
                 source,
                 sequence,
+                max_time,
                 ..
             },
         ) => {
             check(submission.fee_bump.is_none(), P::BindingMismatch)?;
             check(submission.tx_hash == *tx_hash, P::TxHash)?;
             check(submission.source == *source, P::SourceAccount)?;
+            check(
+                max_time.is_none_or(|bound| bound == submission.max_time),
+                P::BindingMismatch,
+            )?;
             check(submission.sequence == *sequence, P::Sequence)
         }
         (
@@ -1899,6 +1925,17 @@ fn apply_consumption(
         submission.destinations = (&submission.destinations.project()).into();
     }
     let binding = &binding;
+    let unsigned = wire
+        .authorizations
+        .iter()
+        .find(|auth| auth.id == id)
+        .and_then(|auth| match auth.binding {
+            DomainBinding::Transaction {
+                unsigned_envelope_sha256,
+                ..
+            } => Some(unsigned_envelope_sha256),
+            _ => None,
+        });
     let holds: Vec<WireAuthorizationHold> = wire
         .holds
         .iter()
@@ -1918,6 +1955,8 @@ fn apply_consumption(
     for (hold, (bound, window, until)) in holds.into_iter().zip(horizons) {
         let record = match binding {
             ConsumptionBinding::Transaction(submission) => WireRecord {
+                unsigned_envelope_sha256: unsigned,
+                signed_envelope_sha256: Some(submission.envelope_hash),
                 destinations: submission.destinations.clone(),
                 chain_scope: submission.chain_scope,
                 ts_ms: hold.ts_ms,
@@ -1936,7 +1975,7 @@ fn apply_consumption(
                 admitted_window_ms: Some(window),
                 accounting_until_ms: until,
                 epoch: hold.epoch,
-                authorization_id: hold.epoch.map(|_| id),
+                authorization_id: Some(id),
                 ..WireRecord::confirmed_defaults()
             },
             // Retained authorized spend: confirmed at the moment the store
@@ -1968,6 +2007,337 @@ fn apply_consumption(
     Ok(())
 }
 
+/// Binds every surviving hold and swept row to the signed identity proved by recovery.
+pub(super) fn bind_recovered_claim(
+    wire: &mut WireFile,
+    id: AuthorizationId,
+    submission: &SubmissionBinding,
+    now: u64,
+) -> Result<(), WindowStoreError> {
+    let auth = wire.authorizations.iter().find(|auth| auth.id == id);
+    let unsigned = auth.and_then(|auth| match auth.binding {
+        DomainBinding::Transaction {
+            unsigned_envelope_sha256,
+            ..
+        } => Some(unsigned_envelope_sha256),
+        _ => None,
+    });
+    let old_id = auth.and_then(|auth| auth.reservation).map(|id| id.to_hex());
+    let already_consumed = auth.is_some_and(|auth| auth.consumption.is_some());
+    if !already_consumed {
+        apply_consumption(
+            wire,
+            id,
+            &ConsumptionBinding::Transaction(submission.clone()),
+            now,
+        )?;
+    }
+    let signed_hex = stellar_agent_core::hex::encode(&submission.envelope_hash);
+    let tx_hex = stellar_agent_core::hex::encode(&submission.tx_hash);
+    let chain_scope = submission.chain_scope.or(wire.chain_scope);
+    for row in wire
+        .entries
+        .iter_mut()
+        .flat_map(|bucket| &mut bucket.records)
+    {
+        let reservation_match = row.authorization_id == Some(id)
+            && (old_id.as_ref().is_some_and(|old| row.id == *old) || row.id.is_empty());
+        let signed_match = row.id == signed_hex
+            && row.tx_hash == tx_hex
+            && row.source == submission.source
+            && row.sequence == submission.sequence
+            && row.chain_scope.or(wire.chain_scope) == chain_scope
+            && row.authorization_id.is_none_or(|linked| linked == id)
+            && row
+                .signed_envelope_sha256
+                .is_none_or(|stored| stored == submission.envelope_hash)
+            && row
+                .unsigned_envelope_sha256
+                .is_none_or(|stored| unsigned.is_none_or(|u| stored == u));
+        if reservation_match || signed_match {
+            row.id.clone_from(&signed_hex);
+            row.signed_envelope_sha256 = Some(submission.envelope_hash);
+            row.unsigned_envelope_sha256 = unsigned;
+            row.tx_hash.clone_from(&tx_hex);
+            row.source.clone_from(&submission.source);
+            row.sequence = submission.sequence;
+            if reservation_match || row.max_time == 0 {
+                row.max_time = submission.max_time;
+            }
+            row.authorization_id = Some(id);
+            if reservation_match && row.status == RecordStatus::Confirmed {
+                row.status = RecordStatus::Exposure;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Durable provenance written only by a checked recovery commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PairRelease {
+    pub(super) chain: super::store::ChainScope,
+    pub(super) source: String,
+    pub(super) sequence: i64,
+    pub(super) identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
+    #[serde(with = "hex32")]
+    pub(super) tx_hash: [u8; 32],
+    pub(super) commit_id: CommitId,
+    #[serde(with = "hex32")]
+    pub(super) evidence_digest: [u8; 32],
+    pub(super) primary_ledger: u32,
+    pub(super) witness_ledger: u32,
+    pub(super) outcome_checked: bool,
+}
+
+pub(super) fn has_pair_material(wire: &WireFile) -> bool {
+    !wire.pair_releases.is_empty()
+        || !wire.detached_recovery.is_empty()
+        || wire.authorizations.iter().any(|auth| {
+            auth.pair_owned
+                || matches!(
+                    auth.binding,
+                    DomainBinding::Transaction {
+                        max_time: Some(_),
+                        ..
+                    }
+                )
+        })
+        || wire
+            .entries
+            .iter()
+            .flat_map(|bucket| &bucket.records)
+            .any(|record| {
+                record.unsigned_envelope_sha256.is_some() || record.signed_envelope_sha256.is_some()
+            })
+        || wire.entries.iter().any(|bucket| {
+            !super::store::is_total_budget_bucket(bucket)
+                && bucket
+                    .records
+                    .iter()
+                    .any(|row| row.authorization_id.is_some())
+        })
+}
+
+pub(super) fn validate_pair_releases(wire: &WireFile) -> Result<(), WindowStoreError> {
+    for (index, release) in wire.pair_releases.iter().enumerate() {
+        if Some(release.chain) != wire.chain_scope
+            || release.source.is_empty()
+            || release.primary_ledger == 0
+            || release.witness_ledger == 0
+            || (!release.outcome_checked && release.primary_ledger != release.witness_ledger)
+            || release.evidence_digest == [0; 32]
+            || wire.pair_releases[..index].iter().any(|earlier| {
+                earlier.chain == release.chain
+                    && earlier.source == release.source
+                    && earlier.sequence == release.sequence
+                    && earlier.identity == release.identity
+            })
+        {
+            return Err(WindowStoreError::Invalid {
+                detail: "invalid checked pair release provenance".to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A read of an already authenticated image while its window lock is held.
+pub(super) struct PairReleases<'a> {
+    pub(super) wire: &'a WireFile,
+    pub(super) chain: super::store::ChainScope,
+}
+
+impl stellar_agent_core::profile::receipt::SequenceReleases for PairReleases<'_> {
+    fn sequence_released(&self, _: &stellar_agent_core::profile::receipt::AttemptRef) -> bool {
+        false
+    }
+
+    fn pair_released(
+        &self,
+        source: &str,
+        sequence: i64,
+        identity: stellar_agent_core::profile::receipt::EnvelopeIdentity,
+    ) -> bool {
+        self.wire.pair_releases.iter().any(|release| {
+            release.chain == self.chain
+                && release.source == source
+                && release.sequence == sequence
+                && release.identity == identity
+        })
+    }
+
+    fn unsigned_identity(&self, source: &str, sequence: i64, tx: &str) -> Option<[u8; 32]> {
+        let tx = stellar_agent_core::hex::decode_hex32(tx).ok()?;
+        let match_auth = |auth: &WireAuthorization| match &auth.binding {
+            DomainBinding::Transaction {
+                source: stored,
+                sequence: seq,
+                tx_hash,
+                unsigned_envelope_sha256,
+                ..
+            } if super::store::ChainScope::for_chain(auth.chain) == self.chain
+                && stored == source
+                && *seq == sequence
+                && *tx_hash == tx =>
+            {
+                Some(*unsigned_envelope_sha256)
+            }
+            _ => None,
+        };
+        self.wire
+            .authorizations
+            .iter()
+            .rev()
+            .filter(|auth| auth.state.holds() || auth.consumption.is_some())
+            .find_map(match_auth)
+            .or_else(|| self.wire.authorizations.iter().rev().find_map(match_auth))
+    }
+}
+
+/// Claimed or exposed mainnet classic authority keeps recovery material until a checked outcome pair release is recorded.
+pub(super) fn unresolved_classic(auth: &WireAuthorization, releases: &[PairRelease]) -> bool {
+    if !auth.chain.is_mainnet() {
+        return false;
+    }
+    let DomainBinding::Transaction {
+        source,
+        sequence,
+        unsigned_envelope_sha256,
+        ..
+    } = &auth.binding
+    else {
+        return false;
+    };
+    (auth.claimed_ms.is_some() || auth.consumption.is_some())
+        && !releases.iter().any(|release| {
+            release.outcome_checked
+                && release.chain == super::store::ChainScope::for_chain(auth.chain)
+                && release.source == *source
+                && release.sequence == *sequence
+                && release.identity
+                    == stellar_agent_core::profile::receipt::EnvelopeIdentity::Unsigned(
+                        *unsigned_envelope_sha256,
+                    )
+        })
+}
+
+fn check_pair_admission(
+    wire: &WireFile,
+    profile: &Profile,
+    store: Option<&PersistedWindowStore>,
+    request: &MintRequest,
+) -> Result<(), WindowStoreError> {
+    use stellar_agent_core::profile::receipt::{
+        EnvelopeIdentity, PairExclusionPolicy, SequenceReleases,
+    };
+    if request.pair_policy == PairExclusionPolicy::Ordinary {
+        return Ok(());
+    }
+    let DomainBinding::Transaction {
+        source, sequence, ..
+    } = &request.binding
+    else {
+        return Ok(());
+    };
+    let reader = PairReleases {
+        wire,
+        chain: super::store::ChainScope::for_chain(request.chain),
+    };
+    for subject in &wire.detached_recovery {
+        if subject.source == *source
+            && subject.sequence == *sequence
+            && !subject
+                .identity()
+                .is_some_and(|identity| reader.pair_released(source, *sequence, identity))
+        {
+            return Err(WindowStoreError::DuplicateSequence {
+                tx_hash: subject.tx_hash,
+            });
+        }
+    }
+    for auth in &wire.authorizations {
+        let DomainBinding::Transaction {
+            source: held,
+            sequence: seq,
+            unsigned_envelope_sha256,
+            tx_hash,
+            ..
+        } = &auth.binding
+        else {
+            continue;
+        };
+        if auth.chain == request.chain
+            && held == source
+            && seq == sequence
+            && (auth.state.holds() || auth.claimed_ms.is_some() || auth.consumption.is_some())
+            && !reader.pair_released(
+                source,
+                *sequence,
+                EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
+            )
+        {
+            return Err(WindowStoreError::DuplicateSequence { tx_hash: *tx_hash });
+        }
+    }
+    let store = store.ok_or_else(|| WindowStoreError::Invalid {
+        detail: "checked pair admission requires the persisted receipt store".to_owned(),
+    })?;
+    let receipts =
+        store
+            .open_receipt_store(profile)
+            .map_err(|error| WindowStoreError::Invalid {
+                detail: error.to_string(),
+            })?;
+    if let Some(receipt) = receipts
+        .find_unreleased_pair(request.pair_policy, source, *sequence, &reader)
+        .map_err(|error| WindowStoreError::Invalid {
+            detail: error.to_string(),
+        })?
+    {
+        let tx_hash = stellar_agent_core::hex::decode_hex32(&receipt.tx_hash).map_err(|_| {
+            WindowStoreError::Invalid {
+                detail: "an unresolved receipt has an invalid transaction identity".to_owned(),
+            }
+        })?;
+        return Err(WindowStoreError::DuplicateSequence { tx_hash });
+    }
+    for row in wire.entries.iter().flat_map(|bucket| &bucket.records) {
+        if row.chain_scope.or(wire.chain_scope) == Some(reader.chain)
+            && row.source == *source
+            && row.sequence == *sequence
+            && !row.id.is_empty()
+        {
+            let identity = if let Some(unsigned) = row.unsigned_envelope_sha256 {
+                Some(EnvelopeIdentity::Unsigned(unsigned))
+            } else {
+                match stellar_agent_core::hex::decode_hex32(&row.id) {
+                    Ok(signed)
+                        if row
+                            .signed_envelope_sha256
+                            .is_none_or(|stored| stored == signed) =>
+                    {
+                        Some(EnvelopeIdentity::LegacySigned(signed))
+                    }
+                    _ => None,
+                }
+            };
+            if !identity.is_some_and(|identity| reader.pair_released(source, *sequence, identity)) {
+                return Err(WindowStoreError::DuplicateSequence {
+                    tx_hash: stellar_agent_core::hex::decode_hex32(&row.tx_hash).map_err(|_| {
+                        WindowStoreError::Invalid {
+                            detail: "an unresolved exposure has an invalid transaction identity"
+                                .to_owned(),
+                        }
+                    })?,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Records a checked mint in `wire`: the authorization, its holds and its
 /// reservation, expiring at `expires`, on the store clock `now`.
 ///
@@ -1983,15 +2353,18 @@ fn apply_consumption(
 /// # Errors
 ///
 /// [`WindowStoreError::AuthorizationRefused`] naming the broken
-/// precondition, [`WindowStoreError::PolicyDenied`] when the window cannot
-/// admit the holds, [`WindowStoreError::UnlistedApprovalRequired`] when a
-/// policy authority finds the unlisted allowance spent, and
+/// precondition, [`WindowStoreError::DuplicateSequence`] when checked pair
+/// admission finds an unresolved owner on the same source and sequence after
+/// the `DuplicateOpen` check, [`WindowStoreError::PolicyDenied`] when the
+/// window cannot admit the holds, [`WindowStoreError::UnlistedApprovalRequired`]
+/// when a policy authority finds the unlisted allowance spent, and
 /// [`WindowStoreError::UnexpectedState`] for a link to an operation the
 /// window does not hold open. An approval authority admits holds beyond the
 /// unlisted allowance; every other limit applies to both authorities.
 pub(super) fn mint_into(
     wire: &mut WireFile,
     profile: &Profile,
+    store: Option<&PersistedWindowStore>,
     request: &MintRequest,
     now: u64,
     expires: u64,
@@ -2017,6 +2390,10 @@ pub(super) fn mint_into(
         }),
         P::DuplicateOpen,
     )?;
+    if request.pair_policy == stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked {
+        operations::backfill_pair_releases(wire);
+    }
+    check_pair_admission(wire, profile, store, request)?;
     match request.parent {
         Some(parent_id) => {
             let parent = wire.authorizations.iter().find(|auth| auth.id == parent_id);
@@ -2135,6 +2512,9 @@ pub(super) fn mint_into(
     let (approval_nonce, approval_expires_ms, policy_authority) =
         wire_authority(&request.authority);
     wire.authorizations.push(WireAuthorization {
+        pair_owned: request.pair_policy
+            == stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+            && matches!(request.binding, DomainBinding::Transaction { .. }),
         id,
         profile: profile_name.clone(),
         chain: request.chain,
@@ -2317,6 +2697,7 @@ impl PersistedWindowStore {
         let minted = mint_into(
             &mut wire,
             profile,
+            Some(self),
             request,
             now,
             expires,
@@ -3201,6 +3582,11 @@ pub(crate) mod tests {
             let n = self.nonces.get() + 1;
             self.nonces.set(n);
             MintRequest {
+                pair_policy: if self.profile.chain_id.is_mainnet() {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked
+                } else {
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary
+                },
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -3502,6 +3888,262 @@ pub(crate) mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
+    fn mainnet_pair_admission_survives_restart_and_handoff() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let total_entry = |amount: i128| {
+            WindowEntry::new(
+                StateKey::new("ledger", 1, "total:native", 0),
+                T0,
+                amount,
+                WindowLimit::Total {
+                    asset: "native".to_owned(),
+                    max_stroops: CAP,
+                },
+            )
+            .with_epoch(Some([7; 32]))
+        };
+        let mut binding_a = tx(1);
+        let a_tx_hash = match &mut binding_a {
+            DomainBinding::Transaction {
+                tx_hash, max_time, ..
+            } => {
+                *max_time = Some(T0 / 1000 + 120);
+                *tx_hash
+            }
+            _ => unreachable!(),
+        };
+        let mut binding_b = tx(2);
+        match &mut binding_b {
+            DomainBinding::Transaction {
+                sequence, max_time, ..
+            } => {
+                *sequence = 101;
+                *max_time = Some(T0 / 1000 + 240);
+            }
+            _ => unreachable!(),
+        }
+        // Crash points before receipt (unclaimed Open and post-sign Claimed)
+        // across zero, non-total-only, and mixed total/non-total holds.
+        for claimed in [false, true] {
+            for entries in [vec![], vec![hold(70)], vec![hold(40), total_entry(30)]] {
+                let l = Ledger::new();
+                let request = l.request(binding_a.clone(), entries.clone());
+                let minted = l.mint(&request).unwrap();
+                assert!(l.record(minted.id).pair_owned);
+                if claimed {
+                    l.claim(&request, &minted).unwrap();
+                }
+                let second = l.request(binding_b.clone(), entries.clone());
+                let before = l.bytes();
+                let reopened = PersistedWindowStore::at_path(l.store.path().to_path_buf());
+                let result = reopened.mint_authorization(&l.profile, &second);
+                assert!(
+                    matches!(result, Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == a_tx_hash),
+                    "claimed={claimed} holds={}: expected DuplicateSequence(A), got {result:?}",
+                    entries.len()
+                );
+                assert_eq!(l.bytes(), before, "refusal must not mutate persisted state");
+
+                if !claimed {
+                    // Unclaimed Open invalidation releases the pair cleanly.
+                    assert!(
+                        reopened
+                            .invalidate_authorization(&l.profile, minted.id, "abandoned")
+                            .unwrap()
+                    );
+                    let admitted = reopened.mint_authorization(&l.profile, &second).unwrap();
+                    assert!(
+                        reopened
+                            .read_for_inspection(&l.profile)
+                            .unwrap()
+                            .unwrap()
+                            .authorizations
+                            .iter()
+                            .any(|a| a.id == admitted.id && a.pair_owned)
+                    );
+                } else {
+                    // Claimed owner survives authorization expiry sweep and keeps
+                    // reservation id & authorization_id on every converted hold.
+                    l.clock.set(minted.expires_at_ms);
+                    let reopened_after_expiry =
+                        PersistedWindowStore::at_path(l.store.path().to_path_buf());
+                    let after_expiry =
+                        reopened_after_expiry.mint_authorization(&l.profile, &second);
+                    assert!(
+                        matches!(after_expiry, Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == a_tx_hash),
+                        "expired Claimed owner must still exclude B: {after_expiry:?}"
+                    );
+                    // Trigger a durable write on a distinct sequence so the expiry sweep commits to disk.
+                    let distinct_req = l.request(tx(99), vec![]);
+                    reopened_after_expiry
+                        .mint_authorization(&l.profile, &distinct_req)
+                        .unwrap();
+                    let after_sweep = reopened_after_expiry.mint_authorization(&l.profile, &second);
+                    assert!(
+                        matches!(after_sweep, Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == a_tx_hash),
+                        "swept Expired+Claimed owner must still exclude B: {after_sweep:?}"
+                    );
+                    let wire = reopened_after_expiry
+                        .read_for_inspection(&l.profile)
+                        .unwrap()
+                        .unwrap();
+                    let auth = wire
+                        .authorizations
+                        .iter()
+                        .find(|a| a.id == minted.id)
+                        .unwrap();
+                    assert_eq!(auth.state, AuthorizationState::Expired);
+                    assert!(auth.claimed_ms.is_some());
+                    assert!(matches!(
+                        auth.binding,
+                        DomainBinding::Transaction {
+                            max_time: Some(bound),
+                            ..
+                        } if bound == T0 / 1000 + 120
+                    ));
+                    if !entries.is_empty() {
+                        let expected_id = minted.reservation.as_ref().unwrap().id().to_hex();
+                        let rows: Vec<_> = wire
+                            .entries
+                            .iter()
+                            .flat_map(|b| &b.records)
+                            .filter(|r| r.authorization_id == Some(minted.id))
+                            .collect();
+                        assert_eq!(
+                            rows.len(),
+                            entries.len(),
+                            "every swept hold (total and non-total) must retain authorization_id"
+                        );
+                        assert!(
+                            rows.iter().all(|r| r.id == expected_id),
+                            "every swept hold must retain reservation id: {rows:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // Unclaimed Open expiry (without claim) releases the pair control.
+        let l = Ledger::new();
+        let req_a = l.request(binding_a.clone(), vec![hold(50)]);
+        let minted_a = l.mint(&req_a).unwrap();
+        l.clock.set(minted_a.expires_at_ms);
+        let reopened = PersistedWindowStore::at_path(l.store.path().to_path_buf());
+        let req_b = l.request(binding_b.clone(), vec![hold(50)]);
+        assert!(
+            reopened.mint_authorization(&l.profile, &req_b).is_ok(),
+            "unclaimed expired Open owner must release the pair"
+        );
+        // Winner handoff: claimed owner consumes its own authorization without self-refusal.
+        let l = Ledger::new();
+        let req_a = l.request(binding_a, vec![hold(50)]);
+        let minted_a = l.mint(&req_a).unwrap();
+        l.claim(&req_a, &minted_a).unwrap();
+        let mut consumption_a = consumption_of(&req_a.binding);
+        if let ConsumptionBinding::Transaction(ref mut sub) = consumption_a {
+            sub.max_time = T0 / 1000 + 120;
+        }
+        l.consume(&req_a, &minted_a, &consumption_a).unwrap();
+        assert_eq!(l.record(minted_a.id).state, AuthorizationState::Used);
+        // After consumption without receipt, B still refuses with A's tx_hash.
+        let reopened = PersistedWindowStore::at_path(l.store.path().to_path_buf());
+        let req_b = l.request(binding_b, vec![hold(50)]);
+        assert!(matches!(
+            reopened.mint_authorization(&l.profile, &req_b),
+            Err(WindowStoreError::DuplicateSequence { tx_hash }) if tx_hash == a_tx_hash
+        ));
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn mainnet_pair_admission_is_atomic_before_signing() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for entries in [vec![], vec![hold(50)]] {
+            let l = Ledger::new();
+            let mut binding_a = tx(1);
+            let mut binding_b = tx(2);
+            let a_hash = match &mut binding_a {
+                DomainBinding::Transaction {
+                    tx_hash, max_time, ..
+                } => {
+                    *max_time = Some(T0 / 1000 + 120);
+                    *tx_hash
+                }
+                _ => unreachable!(),
+            };
+            let b_hash = match &mut binding_b {
+                DomainBinding::Transaction {
+                    tx_hash,
+                    sequence,
+                    max_time,
+                    ..
+                } => {
+                    *sequence = 101;
+                    *max_time = Some(T0 / 1000 + 240);
+                    *tx_hash
+                }
+                _ => unreachable!(),
+            };
+            let req_a = l.request(binding_a, entries.clone());
+            let req_b = l.request(binding_b, entries.clone());
+            let path = l.store.path().to_path_buf();
+            let profile = l.profile.clone();
+            let barrier = std::sync::Barrier::new(2);
+            let (res_a, res_b) = std::thread::scope(|s| {
+                let h1 = s.spawn(|| {
+                    let handle = PersistedWindowStore::at_path(path.clone());
+                    barrier.wait();
+                    handle.mint_authorization(&profile, &req_a)
+                });
+                let h2 = s.spawn(|| {
+                    let handle = PersistedWindowStore::at_path(path.clone());
+                    barrier.wait();
+                    handle.mint_authorization(&profile, &req_b)
+                });
+                (h1.join().unwrap(), h2.join().unwrap())
+            });
+            assert_eq!(
+                usize::from(res_a.is_ok()) + usize::from(res_b.is_ok()),
+                1,
+                "exactly one handle may win atomic pair admission: a={res_a:?} b={res_b:?}"
+            );
+            let (winner_hash, loser_req, loser_res) = if res_a.is_ok() {
+                (a_hash, &req_b, res_b)
+            } else {
+                (b_hash, &req_a, res_a)
+            };
+            let check = match loser_res {
+                Err(WindowStoreError::DuplicateSequence { tx_hash }) => tx_hash,
+                Err(WindowStoreError::WriterLocked) => {
+                    let retry = PersistedWindowStore::at_path(path.clone())
+                        .mint_authorization(&profile, loser_req);
+                    match retry {
+                        Err(WindowStoreError::DuplicateSequence { tx_hash }) => tx_hash,
+                        other => panic!(
+                            "retry after lock contention must refuse DuplicateSequence: {other:?}"
+                        ),
+                    }
+                }
+                other => panic!("unexpected loser result: {other:?}"),
+            };
+            assert_eq!(check, winner_hash);
+            let reopened = PersistedWindowStore::at_path(path)
+                .read_for_inspection(&profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(reopened.authorizations.len(), 1);
+            assert!(matches!(
+                reopened.authorizations[0].binding,
+                DomainBinding::Transaction { tx_hash, .. } if tx_hash == winner_hash
+            ));
+        }
+    }
+
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
     fn an_invalidation_after_the_claim_keeps_the_holds() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -3749,25 +4391,50 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
-        let request = l.request(tx(1), vec![hold(70)]);
+        let mut binding = tx(1);
+        if let DomainBinding::Transaction { max_time, .. } = &mut binding {
+            *max_time = Some(T0 / 1000 + 120);
+        }
+        let request = l.request(binding, vec![hold(70)]);
         let minted = l.mint(&request).unwrap();
         assert_eq!(
             l.wire().version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         l.claim(&request, &minted).unwrap();
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         let reopened = PersistedWindowStore::at_path(l.store.path().to_path_buf());
         let read = reopened.read_for_inspection(&l.profile).unwrap().unwrap();
         assert_eq!(read.authorizations, wire.authorizations);
         assert_eq!(read.holds, wire.holds);
-        let mut wrong_version = wire;
+        assert!(read.authorizations[0].pair_owned);
+        assert!(matches!(
+            read.authorizations[0].binding,
+            DomainBinding::Transaction {
+                max_time: Some(bound),
+                ..
+            } if bound == T0 / 1000 + 120
+        ));
+        let mut wrong_version = wire.clone();
         wrong_version.version = super::super::store::WIRE_VERSION_CHAIN;
         assert!(validate(&wrong_version).is_err());
+        let mut pre_v22 = wire;
+        pre_v22.version = super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE;
+        assert!(has_pair_material(&pre_v22));
+        // Unchanged legacy-shape control without v22 pair material keeps prior version floor.
+        let legacy = Ledger::new();
+        let mut ordinary = legacy.request(tx(2), vec![hold(70)]);
+        ordinary.pair_policy = stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary;
+        let legacy_minted = legacy.mint(&ordinary).unwrap();
+        assert!(!legacy.record(legacy_minted.id).pair_owned);
+        assert_eq!(
+            legacy.wire().version,
+            super::super::store::WIRE_VERSION_NATIVE_COVERAGE
+        );
     }
 
     #[test]
@@ -5195,6 +5862,7 @@ pub(crate) mod tests {
             tx_hash: [n ^ 0x80; 32],
             source: SOURCE.to_owned(),
             sequence: 100 + i64::from(n),
+            max_time: None,
         }
     }
 
@@ -5690,9 +6358,10 @@ pub(crate) mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         let record = l.record(minted.id);
+        assert!(record.pair_owned);
         assert_eq!(record.state, AuthorizationState::Open);
         assert_eq!(record.domain, AuthorizationDomain::Transaction);
         assert_eq!(record.content_digest, tx(1).content_digest());
@@ -5866,10 +6535,35 @@ pub(crate) mod tests {
 
         l.consume(&first, &minted, &consumption_of(&first.binding))
             .unwrap();
-        let reminted = l.mint(&again).unwrap();
+        assert!(matches!(
+            l.mint(&again),
+            Err(WindowStoreError::DuplicateSequence { tx_hash: blocking }) if blocking == tx_hash
+        ));
+
+        // Unclaimed transaction expiry and non-transaction settlement both lift DuplicateOpen.
+        let expiring = l.request(tx(2), vec![]);
+        let open_tx = l.mint(&expiring).unwrap();
+        assert_eq!(
+            refusal(l.mint(&l.request(tx(2), vec![]))),
+            MainnetPrecondition::DuplicateOpen
+        );
+        l.clock.set(open_tx.expires_at_ms);
+        l.mint(&l.request(tx(2), vec![])).unwrap();
+        assert_eq!(l.record(open_tx.id).state, AuthorizationState::Expired);
+
+        let msg = l.request(message(1), vec![]);
+        let minted_msg = l.mint(&msg).unwrap();
+        let again_msg = l.request(message(1), vec![]);
+        assert_eq!(
+            refusal(l.mint(&again_msg)),
+            MainnetPrecondition::DuplicateOpen
+        );
+        l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
+            .unwrap();
+        let reminted = l.mint(&again_msg).unwrap();
 
         l.clock.set(reminted.expires_at_ms);
-        let after_expiry = l.request(tx(1), vec![]);
+        let after_expiry = l.request(message(1), vec![]);
         l.mint(&after_expiry).unwrap();
         assert_eq!(l.record(reminted.id).state, AuthorizationState::Expired);
     }
@@ -5933,8 +6627,8 @@ pub(crate) mod tests {
             expires_at_ms: T0 + APPROVAL_MS,
         };
         // A policy mint gives the store its file, so the record lookup runs
-        // on an authenticated image that holds no approval.
-        l.mint(&l.request(tx(2), vec![])).unwrap();
+        // on an authenticated image that holds no approval or pair ownership.
+        l.mint(&l.request(message(2), vec![])).unwrap();
         let before = fs::read(l.store.path()).unwrap();
         let generation = l.wire().generation;
         for _ in 0..2 {
@@ -7191,7 +7885,17 @@ pub(crate) mod tests {
         l.consume(&first, &used, &binding).unwrap();
         assert!(l.store.pending_reservations(&l.profile).unwrap().is_empty());
         // A fresh request carries a fresh policy authority (its own rule index).
-        let second = l.request(tx(1), vec![]);
+        // On mainnet, a consumed transaction retains pair ownership until checked release;
+        // test duplicate consumption with a distinct open transaction while asserting the pair block.
+        let second = if chain.is_mainnet() {
+            assert!(matches!(
+                l.mint(&l.request(tx(1), vec![])),
+                Err(WindowStoreError::DuplicateSequence { .. })
+            ));
+            l.request(tx(2), vec![])
+        } else {
+            l.request(tx(1), vec![])
+        };
         assert_ne!(second.authority, first.authority);
         let open = l.mint(&second).unwrap();
         let before = l.bytes();
@@ -7221,7 +7925,7 @@ pub(crate) mod tests {
                 assert_eq!(l.record(open.id).state, AuthorizationState::Open);
             }
         }
-        let fresh = l.request(tx(2), vec![]);
+        let fresh = l.request(tx(3), vec![]);
         let minted = l.mint(&fresh).unwrap();
         let fresh_binding = l.consumption(&fresh.binding);
         l.consume(&fresh, &minted, &fresh_binding).unwrap();
@@ -7823,6 +8527,7 @@ pub(crate) mod tests {
     fn sample(state: AuthorizationState, n: u8, settled_ms: Option<u64>) -> WireAuthorization {
         let binding = tx(n);
         WireAuthorization {
+            pair_owned: false,
             intent_digest: None,
             predecessor: None,
             id: AuthorizationId::from_bytes([n.wrapping_add(0x60); 32]),
@@ -9454,14 +10159,30 @@ pub(crate) mod tests {
         );
         l.consume(&first, &minted, &consumption_of(&first.binding))
             .unwrap();
-        let reminted = l.mint(&again).unwrap();
+        assert!(matches!(
+            l.mint(&again),
+            Err(WindowStoreError::DuplicateSequence { .. })
+        ));
+        let msg = under_policy(l.request(message(1), vec![]), T0 + APPROVAL_MS);
+        let minted_msg = l.mint(&msg).unwrap();
+        let again_msg = under_policy(l.request(message(1), vec![]), T0 + APPROVAL_MS);
         assert_eq!(
-            refusal(l.mint(&under_policy(l.request(tx(1), vec![]), T0 + APPROVAL_MS))),
+            refusal(l.mint(&again_msg)),
+            MainnetPrecondition::DuplicateOpen
+        );
+        l.consume(&msg, &minted_msg, &consumption_of(&msg.binding))
+            .unwrap();
+        let reminted = l.mint(&again_msg).unwrap();
+        assert_eq!(
+            refusal(l.mint(&under_policy(
+                l.request(message(1), vec![]),
+                T0 + APPROVAL_MS
+            ))),
             MainnetPrecondition::DuplicateOpen
         );
         l.clock.set(reminted.expires_at_ms);
         l.mint(&under_policy(
-            l.request(tx(1), vec![]),
+            l.request(message(1), vec![]),
             T0 + 2 * APPROVAL_MS,
         ))
         .unwrap();
@@ -9621,7 +10342,7 @@ pub(crate) mod tests {
         let version = l.wire().version;
         assert_eq!(
             version,
-            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE,
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP,
             "{version}"
         );
         let policy = under_policy(l.request(tx(2), vec![hold(5)]), T0 + APPROVAL_MS);
@@ -9629,7 +10350,7 @@ pub(crate) mod tests {
         let wire = l.wire();
         assert_eq!(
             wire.version,
-            super::super::store::WIRE_VERSION_APPROVAL_PROVENANCE
+            super::super::store::WIRE_VERSION_PAIR_OWNERSHIP
         );
         let record = l.record(minted.id);
         assert_eq!(record.approval_nonce, None);
@@ -9656,6 +10377,12 @@ pub(crate) mod tests {
         let mut lowered = wire;
         lowered.version = WIRE_VERSION_POLICY_AUTHORITY;
         super::super::store::strip_native_coverage_for_test(&mut lowered);
+        for auth in &mut lowered.authorizations {
+            auth.pair_owned = false;
+            if let DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                *max_time = None;
+            }
+        }
         lowered.operations = None;
         lowered.approvals = None;
         l.store.seal_unchecked_for_test(&l.profile, &lowered);
@@ -10095,6 +10822,7 @@ pub(crate) mod tests {
         mint_into(
             &mut wire,
             fx.fixture.profile(),
+            Some(&fx.store),
             &request,
             now,
             now + 1,
@@ -10117,6 +10845,7 @@ pub(crate) mod tests {
         mint_into(
             &mut wire,
             fx.fixture.profile(),
+            Some(&fx.store),
             &successor,
             now + 1,
             now + 100,
@@ -10145,7 +10874,8 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let l = Ledger::new();
-        let request = l.request(tx(1), vec![hold(25)]);
+        let mut request = l.request(tx(1), vec![hold(25)]);
+        request.pair_policy = stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary;
         assert_eq!(request.native_reservation, None);
         let minted = l.mint(&request).unwrap();
         let record = l.record(minted.id);
@@ -10178,6 +10908,7 @@ pub(crate) mod tests {
         mint_into(
             &mut wire,
             fx.fixture.profile(),
+            Some(&fx.store),
             &request,
             now,
             now + 1,
@@ -10196,6 +10927,7 @@ pub(crate) mod tests {
         mint_into(
             &mut wire,
             fx.fixture.profile(),
+            Some(&fx.store),
             &request,
             now + 1,
             now + 100,
@@ -10297,6 +11029,7 @@ pub(crate) mod tests {
         mint_into(
             &mut wire,
             fx.fixture.profile(),
+            Some(&fx.store),
             &request,
             now,
             now + 1,
@@ -10330,6 +11063,7 @@ pub(crate) mod tests {
             let result = mint_into(
                 &mut next,
                 fx.fixture.profile(),
+                Some(&fx.store),
                 &other,
                 at,
                 at + 100,
@@ -10422,10 +11156,11 @@ pub(crate) mod tests {
             refusal(mint_into(
                 &mut isolated,
                 fx.fixture.profile(),
+                Some(&fx.store),
                 &other,
                 now + 1,
                 now + 100,
-                MintOptions::default()
+                MintOptions::default(),
             )),
             MainnetPrecondition::ApprovalNonceReused,
             "another operation still refuses"
@@ -10448,10 +11183,11 @@ pub(crate) mod tests {
             refusal(mint_into(
                 &mut wire,
                 fx.fixture.profile(),
+                Some(&fx.store),
                 &request,
                 now + 1,
                 now + 100,
-                options
+                options,
             )),
             MainnetPrecondition::ApprovalRevoked,
             "a revoked record still refuses"
@@ -10491,10 +11227,11 @@ pub(crate) mod tests {
                 refusal(mint_into(
                     &mut wire,
                     fx.fixture.profile(),
+                    Some(&fx.store),
                     &request,
                     now + 1,
                     now + 100,
-                    options
+                    options,
                 )),
                 MainnetPrecondition::ApprovalRevoked
             );
@@ -10545,10 +11282,11 @@ pub(crate) mod tests {
                         refusal(mint_into(
                             &mut wire,
                             fx.fixture.profile(),
+                            Some(&fx.store),
                             &request,
                             at,
                             at + 100,
-                            MintOptions::default()
+                            MintOptions::default(),
                         )),
                         MainnetPrecondition::ApprovalExpired
                     );
@@ -11708,6 +12446,20 @@ pub(crate) mod tests {
             change(&mut wire);
             if wire.version < store::WIRE_VERSION_NATIVE_COVERAGE {
                 store::strip_native_coverage_for_test(&mut wire);
+            }
+            if wire.version < store::WIRE_VERSION_PAIR_OWNERSHIP {
+                wire.pair_releases.clear();
+                wire.detached_recovery.clear();
+                for auth in &mut wire.authorizations {
+                    auth.pair_owned = false;
+                    if let DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+                        *max_time = None;
+                    }
+                }
+                for record in wire.entries.iter_mut().flat_map(|b| &mut b.records) {
+                    record.unsigned_envelope_sha256 = None;
+                    record.signed_envelope_sha256 = None;
+                }
             }
             l.store.seal_unchecked_for_test(&l.profile, &wire);
         }

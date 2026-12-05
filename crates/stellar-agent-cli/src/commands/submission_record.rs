@@ -2,8 +2,10 @@
 //! reporting what the submit layer refused.
 //!
 //! Every value verb that broadcasts records its submission before the
-//! transaction is sent, and records a reported success on it. The
-//! construction is identical across the verbs, so it lives here once. So do
+//! transaction is sent; on standard testnet it records a reported success on
+//! the receipt, while on mainnet the receipt stays `Pending` until checked
+//! recovery projects the outcome. The construction is identical across the
+//! verbs, so it lives here once. So do
 //! the reconciliation pass each verb runs before its policy gate and the
 //! mapping of the three unresolved-submission refusals. That mapping turns
 //! each refusal into a response an operator or an agent can act on.

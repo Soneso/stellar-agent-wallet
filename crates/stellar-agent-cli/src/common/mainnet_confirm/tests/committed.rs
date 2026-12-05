@@ -29,6 +29,7 @@ pub(crate) fn hold_receipt(name: &str, nonce: &str) {
     ReceiptStore::open(name)
         .unwrap()
         .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             &"ab".repeat(32),
             &"cd".repeat(32),
             "GSOURCE",

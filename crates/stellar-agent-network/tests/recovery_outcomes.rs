@@ -27,7 +27,7 @@ use stellar_agent_network::policy_state::ledger::MintAuthority;
 use stellar_agent_network::policy_state::*;
 use stellar_agent_test_support::signed_envelope::{account_id_for_seed, get_network_result};
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock, rpc_request_count};
-use stellar_xdr::WriteXdr;
+use stellar_xdr::{ReadXdr, WriteXdr};
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Mock, MockServer};
 
@@ -36,12 +36,19 @@ const DUE: u64 = NOW + 3_606_000;
 
 /// A classic envelope with fee cap `fee`, as base64 XDR.
 fn envelope_text(fee: u32) -> String {
+    envelope_for(1, fee)
+}
+
+fn envelope_for(n: u8, fee: u32) -> String {
     stellar_xdr::TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
         tx: stellar_xdr::Transaction {
             source_account: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([1; 32])),
             fee,
-            seq_num: stellar_xdr::SequenceNumber(7),
-            cond: stellar_xdr::Preconditions::None,
+            seq_num: stellar_xdr::SequenceNumber(7 + i64::from(n)),
+            cond: stellar_xdr::Preconditions::Time(stellar_xdr::TimeBounds {
+                min_time: stellar_xdr::TimePoint(0),
+                max_time: stellar_xdr::TimePoint(NOW / 1_000 + 3_600),
+            }),
             memo: stellar_xdr::Memo::None,
             operations: stellar_xdr::VecM::default(),
             ext: stellar_xdr::TransactionExt::V0,
@@ -68,7 +75,16 @@ fn result_text(success: bool, fee: i64) -> String {
 
 /// The transaction hash of operation `n`'s exposed attempt.
 fn tx_hash(n: u8) -> [u8; 32] {
-    [n; 32]
+    let envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+        envelope_for(n, 100),
+        stellar_xdr::Limits::none(),
+    )
+    .unwrap();
+    stellar_agent_core::hex::decode_hex32(
+        &stellar_agent_network::submit::compute_local_tx_hash_hex(&envelope, MAINNET_PASSPHRASE)
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 struct Fixture {
@@ -135,16 +151,18 @@ impl Fixture {
                 panic!("new operation required")
             };
             let mint = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: Some(handle.intent().intent_digest()),
                 predecessor: None,
                 approval_operation: None,
                 chain: Caip2::Mainnet,
                 consumer: MainnetConsumer::CliPay,
                 binding: DomainBinding::Transaction {
-                    unsigned_envelope_sha256: [n; 32],
+                    unsigned_envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                     tx_hash: tx_hash(n),
                     source: source.clone(),
-                    sequence: 7,
+                    sequence: 7 + i64::from(n),
+                    max_time: Some(NOW / 1_000 + 3_600),
                 },
                 policy_sequence: 7,
                 policy_digest: [7; 32],
@@ -196,8 +214,8 @@ impl Fixture {
                     &handle,
                     &AttemptRequest {
                         envelope: Some(AttemptEnvelope {
-                            xdr: "AAAA".to_owned(),
-                            unsigned_envelope_sha256: [n; 32],
+                            xdr: envelope_for(n, 100),
+                            unsigned_envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                         }),
                         authorization: AttemptAuthorization::Mint(Box::new(mint.clone())),
                         send_by_ms: NOW + 100_000,
@@ -212,11 +230,13 @@ impl Fixture {
                     handle.id(),
                     1,
                     &ExposureIdentity::Classic {
-                        envelope_sha256: Sha256::digest(envelope_text(100)).into(),
+                        envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                         tx_hash: tx_hash(n),
-                        sequence: 7,
+                        sequence: 7 + i64::from(n),
                         max_time: NOW / 1_000 + 3_600,
-                        receipt: format!("{n:02x}").repeat(32),
+                        receipt: stellar_agent_core::hex::encode(&Sha256::digest(envelope_for(
+                            n, 100,
+                        ))),
                     },
                     Some(1),
                 )
@@ -306,7 +326,13 @@ struct Inclusion {
 impl wiremock::Respond for Inclusion {
     fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let mut answer = included("SUCCESS", envelope_text(100), result_text(true, 70));
+        let n = (1..=u8::MAX)
+            .find(|n| {
+                stellar_agent_core::hex::encode(&tx_hash(*n))
+                    == body["params"]["hash"].as_str().unwrap()
+            })
+            .unwrap();
+        let mut answer = included("SUCCESS", envelope_for(n, 100), result_text(true, 70));
         answer["txHash"] = body["params"]["hash"].clone();
         wiremock::ResponseTemplate::new(200)
             .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":answer}))
@@ -715,4 +741,110 @@ async fn recovery_mainnet_legacy_stage_settles_nothing_and_testnet_is_unchanged(
     assert_eq!(report.confirmed, 1, "{report:?}");
     assert_eq!(report.rpc_calls, 1, "{report:?}");
     assert_eq!(rpc_request_count(&primary, "getTransaction").await, 1);
+}
+
+/// Minting a second independent operation at the same unresolved `(source, sequence)`
+/// pair refuses before signing with `DuplicateSequence` naming the blocking transaction.
+#[tokio::test]
+#[serial(mainnet_clock)]
+#[serial]
+async fn recovery_same_pair_mint_refuses_while_first_attempt_is_unresolved() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let fx = Fixture::new(1);
+    let source = account_id_for_seed([1; 32]);
+    let mut audit = fx.writer.lock().unwrap();
+    let opened = OperationRecorder::new(&fx.window, &fx.profile, &mut *audit, "request-2")
+        .open(&OpenRequest {
+            business_id: Some(BusinessId::parse("outcome-same-pair").unwrap()),
+            tool: OperationTool::CliPay,
+            kind: OperationKind::Pay,
+            intent: IntentSlot::Canonical {
+                intent_digest: [99; 32],
+                intent: json!({"op":"pay","n":99}),
+            },
+            envelope_xdr: Some("AAAA".to_owned()),
+            prepared_decision: None,
+            rule_ttl_ms: None,
+        })
+        .unwrap();
+    let OpenOutcome::New(handle) = opened else {
+        panic!("new operation required")
+    };
+    let second_envelope = envelope_for(1, 101);
+    let second_tx = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+        &second_envelope,
+        stellar_xdr::Limits::none(),
+    )
+    .unwrap();
+    let second_tx_hash = stellar_agent_core::hex::decode_hex32(
+        &stellar_agent_network::submit::compute_local_tx_hash_hex(&second_tx, MAINNET_PASSPHRASE)
+            .unwrap(),
+    )
+    .unwrap();
+    let mint = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+        intent_digest: Some(handle.intent().intent_digest()),
+        predecessor: None,
+        approval_operation: None,
+        chain: Caip2::Mainnet,
+        consumer: MainnetConsumer::CliPay,
+        binding: DomainBinding::Transaction {
+            unsigned_envelope_sha256: Sha256::digest(&second_envelope).into(),
+            tx_hash: second_tx_hash,
+            source,
+            sequence: 8,
+            max_time: Some(NOW / 1_000 + 3_600),
+        },
+        policy_sequence: 7,
+        policy_digest: [7; 32],
+        authority: MintAuthority::Policy(PolicyAuthorityBinding {
+            policy_digest: [7; 32],
+            policy_sequence: 7,
+            rule_index: 0,
+            evaluated_at_ms: DUE,
+            governing_until_ms: DUE + 600_000,
+            scope: AuthorityScope::Classic,
+        }),
+        chain_deadline_ms: None,
+        restriction_end_ms: None,
+        authorization_ttl_ms: 120_000,
+        bindings: BindingFacts {
+            endpoint: None,
+            signer: [2; 32],
+            policy: [3; 32],
+            enablement: [4; 32],
+            witness: None,
+            reservation: None,
+            authority: [7; 32],
+            audit: [8; 32],
+            restriction: None,
+        },
+        holds: Vec::new(),
+        parent: None,
+        operation: Some(stellar_agent_network::policy_state::OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        }),
+        floor: None,
+        native_reservation: None,
+    };
+    let err = OperationRecorder::new(&fx.window, &fx.profile, &mut *audit, "request-2")
+        .begin_attempt(
+            &handle,
+            &AttemptRequest {
+                envelope: Some(AttemptEnvelope {
+                    xdr: second_envelope.clone(),
+                    unsigned_envelope_sha256: Sha256::digest(&second_envelope).into(),
+                }),
+                authorization: AttemptAuthorization::Mint(Box::new(mint)),
+                send_by_ms: DUE + 100_000,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, WindowStoreError::DuplicateSequence { tx_hash: blocking } if blocking == tx_hash(1)),
+        "expected DuplicateSequence naming attempt 1, got: {err:?}"
+    );
 }

@@ -417,13 +417,41 @@ mod authorized {
             std::fs::remove_file(receipts).unwrap();
         }
         fx.set_now(NOW + AFTER_LEDGER_RETENTION_MS);
-        let (fresh, grant) = fx.grant(&envelope, &client, None, "approval-resend");
+        let bytes_before = audit_bytes(fx.audit_log_path());
+        let mint_err = fx
+            .try_grant(&envelope, &client, None, "approval-resend")
+            .expect_err("a second grant at the same unresolved pair refuses at mint");
+        let expected_tx =
+            stellar_agent_core::hex::decode_hex32(envelope.unsigned.tx_hash_hex()).unwrap();
+        assert!(
+            matches!(
+                mint_err,
+                stellar_agent_network::policy_state::WindowStoreError::DuplicateSequence { tx_hash }
+                    if tx_hash == expected_tx
+            ),
+            "expected DuplicateSequence naming the original transaction, got: {mint_err:?}"
+        );
+        let wallet_err = stellar_agent_network::operation_entry::operation_refusal(mint_err);
+        assert_eq!(wallet_err.code(), ALREADY_SUBMITTED);
+        assert_eq!(sends(&server).await, 1, "mint refusal sends nothing");
+        assert_eq!(
+            audit_bytes(fx.audit_log_path()),
+            bytes_before,
+            "mint refusal appends no audit row"
+        );
         assert!(
             fx.is_recorded(original),
             "the ledger keeps the used original authorization without a release row"
         );
-        let bytes_before = audit_bytes(fx.audit_log_path());
+        assert!(matches!(
+            settlement(&fx.writer(), &hash),
+            ValueActionSettlement::Owed(_)
+        ));
 
+        // Independently verify the archive-bound recorder precheck against an
+        // authenticated legacy v21 snapshot carrying an already-minted Open grant.
+        let (fresh, grant) = fx.seed_legacy_v21_grant(&envelope, &client, None);
+        let bytes_before = audit_bytes(fx.audit_log_path());
         let recorder = fx.recorder(None, fx.writer());
         let result = submit(&client, &envelope, &recorder, grant).await;
 

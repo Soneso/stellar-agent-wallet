@@ -153,7 +153,47 @@ pub(crate) fn repair_committed_receipts(
         })?;
     let mut repaired = Vec::new();
     let mut refused = Vec::new();
+    let detached = OperationStatus::new(window, profile)
+        .detached_projections(tx_hash)
+        .map_err(|error| RepairRefused {
+            repaired: Vec::new(),
+            refused: vec![(None, window_refusal(&error))],
+            displayed: Vec::new(),
+        })?;
+    let mut displayed = Vec::new();
+    for decision in detached {
+        if displayed.len() < REPAIR_DECISION_DETAIL_LIMIT {
+            displayed.push(decision.commit);
+        }
+        let result = (|| {
+            receipts
+                .replace_checked(&decision.projection)
+                .map_err(|error| receipt_refusal(&error))?;
+            #[cfg(test)]
+            tests::after_replacement()?;
+            let mut guard = writer.lock().map_err(|_| {
+                record_unavailable(
+                    "the audit writer mutex is poisoned; acknowledgement is unavailable",
+                )
+            })?;
+            OperationRecorder::new(
+                window,
+                profile,
+                &mut *guard,
+                uuid::Uuid::new_v4().to_string(),
+            )
+            .acknowledge_detached_projection(decision.subject, decision.commit)
+            .map_err(|error| window_refusal(&error))
+        })();
+        match result {
+            Ok(()) => repaired.push(decision.commit),
+            Err(error) => refused.push((Some(decision.commit), error)),
+        }
+    }
     for decision in &decisions {
+        if displayed.len() < REPAIR_DECISION_DETAIL_LIMIT {
+            displayed.push(decision.commit_id);
+        }
         match repair_proof(
             window,
             profile,
@@ -172,11 +212,7 @@ pub(crate) fn repair_committed_receipts(
         Err(RepairRefused {
             repaired,
             refused,
-            displayed: decisions
-                .iter()
-                .take(REPAIR_DECISION_DETAIL_LIMIT)
-                .map(|decision| decision.commit_id)
-                .collect(),
+            displayed,
         })
     }
 }
@@ -572,7 +608,15 @@ pub(crate) mod tests {
         /// Writes a sent pending receipt for attempt `n` at `sequence`.
         fn legacy_receipt(&self, n: u8, sequence: i64) {
             self.receipts
-                .begin_submission(&envelope_id(n), &tx_hex(n), SOURCE, sequence, 0, 1)
+                .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    &envelope_id(n),
+                    &tx_hex(n),
+                    SOURCE,
+                    sequence,
+                    0,
+                    1,
+                )
                 .unwrap();
             self.receipts.mark_submitted(&envelope_id(n)).unwrap();
         }
@@ -1569,6 +1613,7 @@ pub(crate) mod tests {
         assert!(matches!(
             rig.receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"0c".repeat(32),
                     &"0d".repeat(32),
                     SOURCE,
@@ -1623,6 +1668,7 @@ pub(crate) mod tests {
                     operation,
                     |lineage| {
                         rig.receipts.begin_submission_to(
+                            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                             &envelope_id(n),
                             &tx_hex(n),
                             SOURCE,
@@ -1958,6 +2004,7 @@ pub(crate) mod tests {
     fn receipt_to(rig: &Rig, n: u8, destination: Option<&str>) {
         rig.receipts
             .begin_submission_to(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 &envelope_id(n),
                 &tx_hex(n),
                 SOURCE,
@@ -2345,6 +2392,7 @@ pub(crate) mod tests {
             assert_eq!(
                 decision.projection_identity,
                 Some(ReceiptProjectionIdentity {
+                    unsigned_envelope_sha256: Some([1; 32]),
                     destinations: Default::default(),
                     source: SOURCE.to_owned(),
                     sequence: 101,
@@ -2879,6 +2927,7 @@ pub(crate) mod tests {
         assert!(matches!(
             rig.receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"0c".repeat(32),
                     &"0d".repeat(32),
                     SOURCE,
@@ -3028,6 +3077,9 @@ pub(crate) mod tests {
             "the exposure adds only the source and the submission ledger"
         );
         let exact = ReceiptProjectionIdentity {
+            unsigned_envelope_sha256: Some(crate::mainnet::digest::approval_subject_classic(
+                unsigned.envelope_xdr(),
+            )),
             destinations: Default::default(),
             source: fixtures::account(SIGNER_SEED),
             sequence: SEQUENCE,

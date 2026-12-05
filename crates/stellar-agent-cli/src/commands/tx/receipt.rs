@@ -1253,6 +1253,8 @@ fn apply_operation_clear(
 }
 
 /// Finishes cancelling a `SentOutcomeUnknown` operation whose receipt clear row and mark already committed.
+/// Cancellation permanently ends the business operation. Its authenticated unknown exposure
+/// remains eligible for checked status recovery, and clear alone never releases its pair.
 fn finish_recorded_operation_clear(
     args: &ClearArgs,
     profile_name: &str,
@@ -4275,6 +4277,10 @@ mod tests {
         use crate::test_rpc::{ClassicRpc, last_rendered};
 
         /// Seeds a mainnet exposed operation in `SentOutcomeUnknown` for unit tests of clear helpers.
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "test helper seeding operation fixture fields"
+        )]
         fn seed_unit_operation(
             window: &PersistedWindowStore,
             profile: &Profile,
@@ -4282,6 +4288,7 @@ mod tests {
             business_id: &str,
             tx_hash: [u8; 32],
             envelope_hash: [u8; 32],
+            sequence: i64,
             max_time: u64,
         ) -> OperationId {
             use stellar_agent_core::mainnet::decision::AuthorityScope;
@@ -4335,6 +4342,7 @@ mod tests {
                 .expect("fresh business_id must open a new operation")
             };
             let mint = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: Some(tx_hash),
                 predecessor: None,
                 approval_operation: None,
@@ -4344,7 +4352,8 @@ mod tests {
                     unsigned_envelope_sha256: envelope_hash,
                     tx_hash,
                     source: source.to_owned(),
-                    sequence: 7,
+                    sequence,
+                    max_time: (max_time > 0).then_some(max_time),
                 },
                 policy_sequence: 1,
                 policy_digest: [7; 32],
@@ -4413,7 +4422,7 @@ mod tests {
                     envelope_hash,
                     tx_hash,
                     source: source.to_owned(),
-                    sequence: 7,
+                    sequence,
                     max_time,
                     pending_since_ms: now_ms,
                     submission_ledger: 1_000,
@@ -4424,7 +4433,7 @@ mod tests {
             let exposure = ExposureIdentity::Classic {
                 envelope_sha256: envelope_hash,
                 tx_hash,
-                sequence: 7,
+                sequence,
                 max_time,
                 receipt: stellar_agent_core::hex::encode(&envelope_hash),
             };
@@ -4502,6 +4511,7 @@ mod tests {
                 "op-timed",
                 [0x11; 32],
                 [0x21; 32],
+                7,
                 1_700_000_000,
             );
             let untimed_id = seed_unit_operation(
@@ -4511,6 +4521,7 @@ mod tests {
                 "op-untimed",
                 [0x12; 32],
                 [0x22; 32],
+                8,
                 0,
             );
 
@@ -4605,6 +4616,7 @@ mod tests {
                 "op-helper",
                 [0x41; 32],
                 [0x31; 32],
+                7,
                 0,
             );
             let ctx = OperationClearContext {
@@ -4856,6 +4868,7 @@ mod tests {
                 "op-append-fail",
                 [0x51; 32],
                 [0x61; 32],
+                7,
                 0,
             );
             std::fs::write(&append_fail_profile.audit_log_path, b"").expect("truncate audit log");
@@ -6238,6 +6251,7 @@ mod tests {
                 .expect("fresh business_id must open a new operation")
             };
             let mint = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: Some(tx_bytes),
                 predecessor: None,
                 approval_operation: None,
@@ -6248,6 +6262,7 @@ mod tests {
                     tx_hash: tx_bytes,
                     source: source.clone(),
                     sequence: 7,
+                    max_time: None,
                 },
                 policy_sequence: pin.sequence(),
                 policy_digest: pin.digest(),
@@ -7548,6 +7563,588 @@ mod tests {
             );
             assert!(cancelled_transition_rows(&fixture).is_empty());
             assert!(fixture.audit_rows("profile_halted").is_empty());
+        }
+
+        /// Public CLI `tx receipt clear --acknowledge` followed by CLI `tx status`
+        /// and MCP `stellar_transaction_status`: clearing cancels the business
+        /// operation permanently without unlocking the `(source, sequence)` pair,
+        /// leaves the unknown exposure recoverable at due time (for both timed
+        /// and untimed clears), commits the checked decision without changing
+        /// `Cancelled` state or history or emitting duplicate clear rows, keeps
+        /// the cancelled business ID non-resumable, and unlocks a fresh
+        /// independent payment only after checked release.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cleared_unknown_receipt_remains_recoverable() {
+            use crate::commands::pay::tests::mainnet_full as pay;
+            use crate::common::mainnet_write_fixture::{
+                DESTINATION, ISSUER, ORACLE_HOST, PRIMARY_HOST, pay_rule,
+            };
+            use crate::common::signer_ceremony::signer_resolutions_on_this_thread;
+            use sha2::{Digest as _, Sha256};
+            use std::sync::{Arc, Mutex};
+            use stellar_agent_core::mainnet::decision::AuthorityScope;
+            use stellar_agent_core::policy::v1::criteria::state_store::{
+                StateKey, WindowEntry, WindowLimit,
+            };
+            use stellar_agent_core::profile::caip2::Caip2;
+            use stellar_agent_core::profile::receipt::{
+                PairExclusionPolicy, ReceiptStatus, ReceiptStore,
+            };
+            use stellar_agent_network::mainnet::MainnetConsumer;
+            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_network::policy_state::{
+                AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ChainScope,
+                ConsumptionBinding, DomainBinding, ExposureIdentity, IntentSlot, MintAuthority,
+                MintRequest, OpenOutcome, OpenRequest, OperationKind, OperationLink,
+                OperationRecorder, OperationStatus, OperationTool, PersistedWindowStore,
+                PolicyAuthorityBinding, SubmissionBinding, SubmissionHold, TransitionEvidence,
+            };
+            use stellar_xdr::{
+                DecoratedSignature, Limits, Memo, MuxedAccount, Operation, OperationBody,
+                PaymentOp, Preconditions, SequenceNumber, Signature, SignatureHint, TimeBounds,
+                TimePoint, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+                Uint256, WriteXdr as _,
+            };
+
+            let agent =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let status_rule = "[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n".to_owned();
+            let tx_result_ok = || {
+                stellar_xdr::TransactionResult {
+                    fee_charged: 100,
+                    result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+                    ext: stellar_xdr::TransactionResultExt::V0,
+                }
+                .to_xdr_base64(Limits::none())
+                .expect("result xdr")
+            };
+            let build_signed = |seq: i64, max_time: u64| {
+                let src_pk = stellar_strkey::ed25519::PublicKey::from_string(&agent)
+                    .expect("src pk")
+                    .0;
+                let dst_pk = stellar_strkey::ed25519::PublicKey::from_string(DESTINATION)
+                    .expect("dst pk")
+                    .0;
+                let cond = if max_time > 0 {
+                    Preconditions::Time(TimeBounds {
+                        min_time: TimePoint(0),
+                        max_time: TimePoint(max_time),
+                    })
+                } else {
+                    Preconditions::None
+                };
+                let tx = Transaction {
+                    source_account: MuxedAccount::Ed25519(Uint256(src_pk)),
+                    fee: 100,
+                    seq_num: SequenceNumber(seq),
+                    cond,
+                    memo: Memo::None,
+                    operations: vec![Operation {
+                        source_account: None,
+                        body: OperationBody::Payment(PaymentOp {
+                            destination: MuxedAccount::Ed25519(Uint256(dst_pk)),
+                            asset: stellar_xdr::Asset::Native,
+                            amount: 10_000_000,
+                        }),
+                    }]
+                    .try_into()
+                    .expect("ops"),
+                    ext: TransactionExt::V0,
+                };
+                let unsigned_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+                    tx: tx.clone(),
+                    signatures: Default::default(),
+                });
+                let unsigned_xdr = unsigned_env
+                    .to_xdr_base64(Limits::none())
+                    .expect("unsigned xdr");
+                let unsigned_sha =
+                    stellar_agent_network::operation_entry::unsigned_envelope_sha256(&unsigned_xdr);
+                let tx_hash_hex = stellar_agent_network::submit::compute_local_tx_hash_hex(
+                    &unsigned_env,
+                    stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                )
+                .expect("tx hash");
+                let tx_hash =
+                    stellar_agent_core::hex::decode_hex32(&tx_hash_hex).expect("tx hash bytes");
+                let signed_xdr = TransactionEnvelope::Tx(TransactionV1Envelope {
+                    tx,
+                    signatures: vec![DecoratedSignature {
+                        hint: SignatureHint([1, 2, 3, 4]),
+                        signature: Signature(vec![9_u8; 64].try_into().expect("sig")),
+                    }]
+                    .try_into()
+                    .expect("sigs"),
+                })
+                .to_xdr_base64(Limits::none())
+                .expect("signed xdr");
+                let signed_sha: [u8; 32] = Sha256::digest(signed_xdr.as_bytes()).into();
+                (
+                    unsigned_xdr,
+                    unsigned_sha,
+                    signed_xdr,
+                    signed_sha,
+                    tx_hash,
+                    tx_hash_hex,
+                )
+            };
+
+            for (use_mcp, untimed) in [(false, false), (true, false), (false, true)] {
+                let label = match (use_mcp, untimed) {
+                    (false, false) => "clear-rec-cli-timed",
+                    (true, false) => "clear-rec-mcp-timed",
+                    (false, true) => "clear-rec-cli-untimed",
+                    (true, true) => unreachable!(),
+                };
+                let answers: Arc<Mutex<[Option<Value>; 2]>> = Arc::default();
+                let make_rpc = |role: usize| {
+                    let ans = Arc::clone(&answers);
+                    ClassicRpc::mainnet(&[&agent, DESTINATION, ISSUER]).with_script(
+                        move |method, _, _| {
+                            if method == "getTransaction" {
+                                ans.lock().expect("answers")[role].clone()
+                            } else {
+                                None
+                            }
+                        },
+                    )
+                };
+                let primary = make_rpc(0);
+                let oracle = make_rpc(1);
+                let not_found = json!({
+                    "status": "NOT_FOUND",
+                    "latestLedger": 2000,
+                    "oldestLedger": 1
+                });
+                *answers.lock().expect("answers") = [Some(not_found.clone()), Some(not_found)];
+                let fixture = Spec::new(label)
+                    .primary(primary)
+                    .oracle(oracle)
+                    .rules(vec![pay_rule("allow", ""), status_rule.clone()])
+                    .build()
+                    .await;
+
+                // 1. Seed a real signed classic SentOutcomeUnknown operation at (agent, S+1)
+                //    whose timed bound has elapsed (now - 15s) or is untimed (0).
+                let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now");
+                let seq = crate::test_rpc::ACCOUNT_SEQUENCE + 1;
+                let a_max_time = if untimed { 0 } else { now_ms / 1_000 - 15 };
+                let (unsigned_xdr, unsigned_sha, a_env, signed_sha, tx_bytes, a_tx_hash) =
+                    build_signed(seq, a_max_time);
+                let a_env_hash = stellar_agent_core::hex::encode(&signed_sha);
+                let a_bid = BusinessId::parse(&format!("bid-{label}")).expect("bid");
+                let profile = fixture.profile();
+                let window = PersistedWindowStore::for_profile(fixture.name);
+                let pin_path = window.path().to_path_buf();
+                let pin_lock =
+                    stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                        &pin_path,
+                        &profile.policy_window_state_key_id,
+                    )
+                    .expect("lock");
+                let pin = match stellar_agent_core::policy::pin::read(
+                    &pin_lock,
+                    &stellar_agent_core::policy::pin::PinScope::for_profile(&pin_path, &profile),
+                )
+                .expect("pin")
+                {
+                    stellar_agent_core::policy::pin::PinState::Present(pin) => Some(pin),
+                    _ => None,
+                }
+                .expect("expected pinned policy");
+                drop(pin_lock);
+                let writer = crate::commands::value_audit::require_value_audit_writer(
+                    &profile,
+                    fixture.name,
+                )
+                .expect("writer");
+                let handle = {
+                    let mut guard = writer.lock().expect("writer lock");
+                    let mut recorder =
+                        OperationRecorder::new(&window, &profile, &mut *guard, "req-clear-open");
+                    match recorder
+                        .open(&OpenRequest {
+                            business_id: Some(a_bid.clone()),
+                            tool: OperationTool::CliPay,
+                            kind: OperationKind::Pay,
+                            envelope_xdr: Some(unsigned_xdr.clone()),
+                            intent: IntentSlot::Canonical {
+                                intent_digest: tx_bytes,
+                                intent: json!({ "op": "pay" }),
+                            },
+                            prepared_decision: Some(json!({ "decision": "allow" })),
+                            rule_ttl_ms: None,
+                        })
+                        .expect("open")
+                    {
+                        OpenOutcome::New(handle) => Some(handle),
+                        _ => None,
+                    }
+                    .expect("expected New handle")
+                };
+                let mint = MintRequest {
+                    pair_policy: PairExclusionPolicy::Checked,
+                    intent_digest: Some(tx_bytes),
+                    predecessor: None,
+                    approval_operation: None,
+                    chain: Caip2::Mainnet,
+                    consumer: MainnetConsumer::CliPay,
+                    binding: DomainBinding::Transaction {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        tx_hash: tx_bytes,
+                        source: agent.clone(),
+                        sequence: seq,
+                        max_time: (a_max_time > 0).then_some(a_max_time),
+                    },
+                    policy_sequence: pin.sequence(),
+                    policy_digest: pin.digest(),
+                    authority: MintAuthority::Policy(PolicyAuthorityBinding {
+                        policy_digest: pin.digest(),
+                        policy_sequence: pin.sequence(),
+                        rule_index: 0,
+                        evaluated_at_ms: now_ms,
+                        governing_until_ms: now_ms + 300_000,
+                        scope: AuthorityScope::Classic,
+                    }),
+                    chain_deadline_ms: None,
+                    restriction_end_ms: None,
+                    authorization_ttl_ms: 60_000,
+                    bindings: BindingFacts {
+                        endpoint: None,
+                        signer: [2; 32],
+                        policy: [3; 32],
+                        enablement: [4; 32],
+                        witness: None,
+                        reservation: None,
+                        authority: [7; 32],
+                        audit: [8; 32],
+                        restriction: None,
+                    },
+                    holds: vec![],
+                    parent: None,
+                    operation: Some(OperationLink {
+                        operation_id: handle.id(),
+                        attempt_index: 1,
+                    }),
+                    floor: None,
+                    native_reservation: None,
+                };
+                let (op_id, attempt_index, minted) = {
+                    let mut guard = writer.lock().expect("writer lock");
+                    let mut recorder =
+                        OperationRecorder::new(&window, &profile, &mut *guard, "req-clear-begin");
+                    let started = recorder
+                        .begin_attempt(
+                            &handle,
+                            &AttemptRequest {
+                                envelope: Some(AttemptEnvelope {
+                                    xdr: unsigned_xdr,
+                                    unsigned_envelope_sha256: unsigned_sha,
+                                }),
+                                authorization: AttemptAuthorization::Mint(Box::new(mint.clone())),
+                                send_by_ms: if untimed { now_ms - 10_000 } else { u64::MAX },
+                            },
+                        )
+                        .expect("begin");
+                    (
+                        handle.id(),
+                        started.attempt_index,
+                        started.minted.expect("minted"),
+                    )
+                };
+                stellar_agent_network::mainnet::test_support::consume_minted(
+                    &window,
+                    &profile,
+                    &mint,
+                    &minted,
+                    &ConsumptionBinding::Transaction(SubmissionBinding {
+                        destinations: Default::default(),
+                        chain_scope: Some(ChainScope::for_chain(Caip2::Mainnet)),
+                        fee_bump: None,
+                        envelope_hash: signed_sha,
+                        tx_hash: tx_bytes,
+                        source: agent.clone(),
+                        sequence: seq,
+                        max_time: a_max_time,
+                        pending_since_ms: now_ms,
+                        submission_ledger: 1_000,
+                        submission_anchor: None,
+                    }),
+                )
+                .expect("consume");
+                {
+                    let mut guard = writer.lock().expect("writer lock");
+                    let mut recorder =
+                        OperationRecorder::new(&window, &profile, &mut *guard, "req-clear-expose");
+                    recorder
+                        .expose(
+                            op_id,
+                            attempt_index,
+                            &ExposureIdentity::Classic {
+                                envelope_sha256: signed_sha,
+                                tx_hash: tx_bytes,
+                                sequence: seq,
+                                max_time: a_max_time,
+                                receipt: a_env_hash.clone(),
+                            },
+                            Some(1_000),
+                        )
+                        .expect("expose");
+                    recorder
+                        .transition(
+                            op_id,
+                            Some(attempt_index),
+                            OperationState::SentOutcomeUnknown,
+                            &TransitionEvidence::default(),
+                        )
+                        .expect("sent outcome unknown");
+                }
+                let receipts = ReceiptStore::open(fixture.name).expect("receipts");
+                receipts
+                    .begin_submission(
+                        PairExclusionPolicy::Checked,
+                        &a_env_hash,
+                        &a_tx_hash,
+                        &agent,
+                        seq,
+                        a_max_time,
+                        1_000,
+                    )
+                    .expect("begin receipt");
+                receipts.mark_submitted(&a_env_hash).expect("submitted");
+                let hold = SubmissionHold {
+                    destinations: Default::default(),
+                    chain_scope: ChainScope::for_chain(Caip2::Mainnet),
+                    id: a_env_hash.clone(),
+                    tx_hash: a_tx_hash.clone(),
+                    source: agent.clone(),
+                    sequence: seq,
+                    max_time: a_max_time,
+                    pending_since_ms: now_ms - 400_000,
+                    submission_ledger: 1_000,
+                    submission_anchor: None,
+                    operator_required: false,
+                };
+                window
+                    .record_pending(
+                        &profile,
+                        &[WindowEntry::new(
+                            StateKey::new(fixture.name, 1, "native", 86_400),
+                            now_ms,
+                            10_000_000,
+                            WindowLimit::Amount {
+                                asset: "native".to_owned(),
+                                window: "1d".to_owned(),
+                                max_stroops: 10_000_000_000,
+                            },
+                        )],
+                        &hold,
+                    )
+                    .expect("record hold");
+
+                // 2. Operator clears A via public CLI `tx receipt clear`.
+                crate::common::render::take_rendered_for_test();
+                let clear_rc = run_clear(&ClearArgs {
+                    envelope_hash: a_env_hash.clone(),
+                    profile: Some(fixture.name.to_owned()),
+                    acknowledge: true,
+                    acknowledge_unbounded: untimed,
+                    output: OutputFormat::Json,
+                })
+                .await;
+                let clear_env = last_rendered();
+                assert_eq!(clear_rc, 0, "{label}: {clear_env}");
+                assert_eq!(
+                    operation_state(&fixture, &a_bid),
+                    OperationState::Cancelled,
+                    "{label}"
+                );
+                let view_after_clear = OperationStatus::new(&window, &profile)
+                    .view(&a_bid)
+                    .expect("view")
+                    .expect("record");
+                assert!(!view_after_clear.state.resumes(), "{label}");
+                assert_eq!(
+                    stellar_agent_network::operation_entry::replay_next(&view_after_clear),
+                    "none",
+                    "{label}"
+                );
+                let history_before =
+                    fixture.window_body()["operations"]["records"][0]["history"].clone();
+                let clear_rows_before = fixture.audit_rows("submission_receipt_cleared").len();
+
+                // 3. Clear alone MUST NOT unlock the pair: fresh B at S+1 refuses pre-sign!
+                let signers_before = signer_resolutions_on_this_thread();
+                let mut b_refused_args = pay::mainnet_args(&fixture);
+                b_refused_args.memo_text = Some("clear-b-blocked".to_owned());
+                let b_refused = pay::run(&fixture, &b_refused_args).await;
+                assert_eq!(b_refused.code, 1, "{label}: {}", b_refused.envelope);
+                assert_eq!(
+                    b_refused.envelope["error"]["code"], "submission.tx_already_submitted",
+                    "{label}: {}",
+                    b_refused.envelope
+                );
+                assert_eq!(
+                    b_refused.envelope["error"]["details"]["tx_hash"], a_tx_hash,
+                    "{label}: {}",
+                    b_refused.envelope
+                );
+                assert_eq!(
+                    signer_resolutions_on_this_thread(),
+                    signers_before,
+                    "{label}"
+                );
+                assert!(fixture.sent_envelopes().await.is_empty(), "{label}");
+
+                // For untimed clears, missing inclusion MUST remain held (UNKNOWN).
+                if untimed {
+                    crate::common::render::take_rendered_for_test();
+                    let still_rc = crate::commands::tx::status::run(
+                        &crate::commands::tx::status::StatusArgs {
+                            tx_hash: Some(a_tx_hash.clone()),
+                            business_id: None,
+                            profile: Some(fixture.name.to_owned()),
+                            output: OutputFormat::Json,
+                            retry_recovery: true,
+                        },
+                    )
+                    .await;
+                    let still_env = last_rendered();
+                    assert_eq!(still_rc, 0, "{label}: {still_env}");
+                    assert_eq!(
+                        still_env["data"]["chain_status"], "UNKNOWN",
+                        "{label}: untimed missing inclusion stays held: {still_env}"
+                    );
+                }
+
+                // 4. Real agreeing inclusion through CLI or MCP status recovers the cleared
+                //    exposure while keeping the operation Cancelled & history unchanged.
+                let created_at = if a_max_time > 5 {
+                    a_max_time - 5
+                } else {
+                    now_ms / 1_000 - 20
+                };
+                let agreed = json!({
+                    "status": "SUCCESS",
+                    "txHash": a_tx_hash,
+                    "ledger": 1005,
+                    "createdAt": created_at.to_string(),
+                    "envelopeXdr": a_env,
+                    "resultXdr": tx_result_ok(),
+                    "latestLedger": 2000,
+                    "oldestLedger": 1,
+                });
+                *answers.lock().expect("answers") = [Some(agreed.clone()), Some(agreed)];
+                let status_data = if !use_mcp {
+                    crate::common::render::take_rendered_for_test();
+                    let rc = crate::commands::tx::status::run(
+                        &crate::commands::tx::status::StatusArgs {
+                            tx_hash: Some(a_tx_hash.clone()),
+                            business_id: None,
+                            profile: Some(fixture.name.to_owned()),
+                            output: OutputFormat::Json,
+                            retry_recovery: true,
+                        },
+                    )
+                    .await;
+                    let env = last_rendered();
+                    assert_eq!(rc, 0, "{label}: {env}");
+                    env["data"].clone()
+                } else {
+                    let server =
+                        stellar_agent_mcp::server::WalletServer::new_with_selection_and_routes_for_test(
+                            fixture.profile(),
+                            stellar_agent_core::profile::name::ProfileNameSource::Flag,
+                            &stellar_agent_core::profile::schema::default_profile_dir()
+                                .expect("profile dir"),
+                            &[
+                                (PRIMARY_HOST, &fixture.primary.uri()),
+                                (ORACLE_HOST, &fixture.oracle.uri()),
+                            ],
+                        )
+                        .expect("mcp server");
+                    let result = server
+                        .call_stellar_transaction_status(
+                            stellar_agent_mcp::server::StellarTransactionStatusArgs {
+                                chain_id: "stellar:mainnet".to_owned(),
+                                tx_hash: Some(a_tx_hash.clone()),
+                                business_id: None,
+                                retry_recovery: true,
+                            },
+                        )
+                        .await
+                        .expect("tool result");
+                    assert_ne!(result.is_error, Some(true), "{label}: {result:?}");
+                    let text = result.content[0].as_text().expect("text").text.as_str();
+                    let env: Value = serde_json::from_str(text).expect("json");
+                    assert_eq!(env["ok"], true, "{label}: {env}");
+                    env["data"].clone()
+                };
+                assert_eq!(
+                    status_data["chain_status"], "SUCCESS",
+                    "{label}: {status_data}"
+                );
+                assert_eq!(status_data["ledger"], 1005, "{label}: {status_data}");
+                assert_eq!(
+                    status_data["recovery"]["attempts"][0]["status"], "Success",
+                    "{label}: {status_data}"
+                );
+                assert_eq!(
+                    status_data["recovery"]["attempts"][0]["ledger"], 1005,
+                    "{label}: {status_data}"
+                );
+                let projected = ReceiptStore::open(fixture.name)
+                    .expect("receipts")
+                    .get(&a_env_hash)
+                    .expect("get")
+                    .expect("receipt");
+                // Checked projection preserves ClearedByOperator display status while recording
+                // the checked settlement decision identifier.
+                assert_eq!(
+                    projected.status,
+                    ReceiptStatus::ClearedByOperator,
+                    "{label}"
+                );
+                assert_eq!(projected.ledger, None, "{label}");
+                assert!(projected.settlement_decision_id.is_some(), "{label}");
+
+                // Operation stays Cancelled with unchanged history, commit in commit_ids, no duplicate clear row.
+                let rec_after = fixture.window_body()["operations"]["records"][0].clone();
+                assert_eq!(rec_after["state"], "cancelled", "{label}: {rec_after}");
+                assert_eq!(rec_after["history"], history_before, "{label}: {rec_after}");
+                assert!(
+                    !rec_after["commit_ids"]
+                        .as_array()
+                        .expect("commit_ids")
+                        .is_empty(),
+                    "{label}: checked recovery commit must appear in commit_ids: {rec_after}"
+                );
+                assert_eq!(
+                    fixture.audit_rows("submission_receipt_cleared").len(),
+                    clear_rows_before,
+                    "{label}: no duplicate clear audit row"
+                );
+                // Re-running A's cancelled business_id sends nothing (still non-resumable).
+                let mut retry_a_args = pay::mainnet_args(&fixture);
+                retry_a_args.business_id = Some(a_bid.as_str().to_owned());
+                let retry_a = pay::run(&fixture, &retry_a_args).await;
+                assert_eq!(retry_a.code, 1, "{label}: {}", retry_a.envelope);
+                assert!(
+                    fixture.sent_envelopes().await.is_empty(),
+                    "{label}: cancelled business_id must not send: {}",
+                    retry_a.envelope
+                );
+
+                // 5. After checked release, a fresh independent operation B at S+1 succeeds!
+                *answers.lock().expect("answers") = [None, None];
+                let mut b_ok_args = pay::mainnet_args(&fixture);
+                b_ok_args.memo_text = Some("clear-b-admitted".to_owned());
+                let b_ok = pay::run(&fixture, &b_ok_args).await;
+                assert_eq!(b_ok.code, 0, "{label}: {}", b_ok.envelope);
+                assert_eq!(fixture.sent_envelopes().await.len(), 1, "{label}");
+            }
         }
     }
 }

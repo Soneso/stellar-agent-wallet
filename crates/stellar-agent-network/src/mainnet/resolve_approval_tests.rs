@@ -686,6 +686,7 @@ fn authorization_typed_header_mainnet_compatibility_contract() {
         restriction: None,
     };
     let request = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         intent_digest: None,
         predecessor: None,
         approval_operation: None,
@@ -695,7 +696,8 @@ fn authorization_typed_header_mainnet_compatibility_contract() {
             tx_hash: [2; 32],
             source: f.source.source().to_owned(),
             sequence: 2,
-        },
+                max_time: None,
+},
         consumer: MainnetConsumer::CliPay,
         policy_sequence: f.policy.sequence(),
         policy_digest: f.policy.digest(),
@@ -857,6 +859,7 @@ fn intent_restart_seam() {
         checks::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now).is_ok()
     );
     let mint = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         intent_digest: Some(facts.record().intent_digest),
         predecessor: None,
         approval_operation: None,
@@ -866,7 +869,8 @@ fn intent_restart_seam() {
             tx_hash: [2; 32],
             source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
             sequence: 1,
-        },
+                max_time: None,
+},
         consumer: MainnetConsumer::CliPay,
         policy_sequence: fx.policy.sequence(),
         policy_digest: fx.policy.digest(),

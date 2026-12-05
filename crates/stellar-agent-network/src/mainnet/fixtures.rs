@@ -111,6 +111,7 @@ pub(crate) fn tx_binding(unsigned_xdr: &str, tx_hash_hex: &str) -> DomainBinding
         tx_hash: stellar_agent_core::hex::decode_hex32(tx_hash_hex).unwrap(),
         source: account(SIGNER_SEED),
         sequence: SEQUENCE,
+        max_time: None,
     }
 }
 
@@ -175,6 +176,7 @@ pub(crate) fn mint_header(
         .mint_authorization(
             &target.profile,
             &MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -622,7 +624,96 @@ impl LedgerFixture {
         endpoint: Option<(String, u64)>,
         _label: &str,
     ) -> MainnetTxSignAuthorization {
-        self.mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+        self.try_mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+            .unwrap()
+    }
+
+    /// [`Self::mint`] returning the underlying store error rather than panicking.
+    pub(crate) fn try_mint(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        endpoint: Option<(String, u64)>,
+        _label: &str,
+    ) -> Result<MainnetTxSignAuthorization, crate::policy_state::WindowStoreError> {
+        self.try_mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+    }
+
+    /// Seeds an authenticated legacy v21 snapshot with an additional Open
+    /// authorization legitimately representable before v22 pair ownership.
+    pub(crate) fn seed_legacy_v21_grant(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        endpoint: Option<(String, u64)>,
+        operation: Option<OperationLink>,
+    ) -> MainnetTxSignAuthorization {
+        let mut header = header(
+            self.claim_target(),
+            &self.name,
+            endpoint,
+            &self.writer,
+            tip_facts(&self.writer),
+            self.now,
+        );
+        let authority = fixture_policy_authority(self.now);
+        header.authority = AuthorityBinding::Policy(authority.clone());
+        let mut legacy_binding = binding;
+        if let DomainBinding::Transaction { max_time, .. } = &mut legacy_binding {
+            *max_time = None;
+        }
+        let minted = self
+            .window
+            .seed_legacy_v21_open_authorization(
+                &self.profile,
+                &MintRequest {
+                    pair_policy:
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    intent_digest: None,
+                    predecessor: None,
+                    approval_operation: None,
+                    chain: Caip2::Mainnet,
+                    binding: legacy_binding.clone(),
+                    consumer: header.consumer,
+                    policy_sequence: POLICY_SEQUENCE,
+                    policy_digest: POLICY_DIGEST,
+                    authority: crate::policy_state::MintAuthority::Policy(authority),
+                    chain_deadline_ms: None,
+                    restriction_end_ms: None,
+                    authorization_ttl_ms: TTL_MS,
+                    bindings: BindingFacts {
+                        endpoint: Some([1; 32]),
+                        signer: [2; 32],
+                        policy: [3; 32],
+                        enablement: [4; 32],
+                        witness: None,
+                        reservation: None,
+                        authority: [5; 32],
+                        audit: [6; 32],
+                        restriction: None,
+                    },
+                    holds: holds.to_vec(),
+                    parent: None,
+                    operation,
+                    floor: None,
+                    native_reservation: None,
+                },
+            )
+            .unwrap();
+        header.id = minted.id;
+        header.operation = operation;
+        header.reservation = minted.reservation;
+        header.issued_at_ms = minted.issued_at_ms;
+        header.expires_at_ms = minted.expires_at_ms;
+        header.bindings_digest = minted.bindings_digest;
+        MainnetTxSignAuthorization::for_crate_tests(
+            header,
+            TxSignInner {
+                binding: legacy_binding,
+                entries: holds.to_vec(),
+                _restriction: None,
+            },
+        )
     }
 
     /// [`Self::mint`] with an audit proof over `facts`.
@@ -634,7 +725,8 @@ impl LedgerFixture {
         _label: &str,
         facts: VerifiedTipFacts,
     ) -> MainnetTxSignAuthorization {
-        self.mint_for(binding, holds, endpoint, facts, None)
+        self.try_mint_for(binding, holds, endpoint, facts, None)
+            .unwrap()
     }
 
     #[cfg(test)]
@@ -644,13 +736,14 @@ impl LedgerFixture {
         holds: &[WindowEntry],
         operation: OperationLink,
     ) -> MainnetTxSignAuthorization {
-        self.mint_for(
+        self.try_mint_for(
             binding,
             holds,
             None,
             tip_facts(&self.writer),
             Some(operation),
         )
+        .unwrap()
     }
 
     /// An operation record binding the fixture's unsigned envelope under
@@ -711,13 +804,15 @@ impl LedgerFixture {
             };
             handle
         };
-        let authorization = self.mint_for(
-            binding,
-            holds,
-            None,
-            tip_facts(&self.writer),
-            Some(operation_entry::next_attempt_link(&handle)),
-        );
+        let authorization = self
+            .try_mint_for(
+                binding,
+                holds,
+                None,
+                tip_facts(&self.writer),
+                Some(operation_entry::next_attempt_link(&handle)),
+            )
+            .unwrap();
         (handle, authorization)
     }
 
@@ -752,14 +847,14 @@ impl LedgerFixture {
 
     /// [`Self::mint_with_facts`] linked to the operation attempt `operation`
     /// names, when one is given.
-    fn mint_for(
+    fn try_mint_for(
         &self,
         binding: DomainBinding,
         holds: &[WindowEntry],
         endpoint: Option<(String, u64)>,
         facts: VerifiedTipFacts,
         operation: Option<OperationLink>,
-    ) -> MainnetTxSignAuthorization {
+    ) -> Result<MainnetTxSignAuthorization, crate::policy_state::WindowStoreError> {
         let mut header = header(
             self.claim_target(),
             &self.name,
@@ -770,56 +865,54 @@ impl LedgerFixture {
         );
         let authority = fixture_policy_authority(self.now);
         header.authority = AuthorityBinding::Policy(authority.clone());
-        let minted = self
-            .window
-            .mint_authorization(
-                &self.profile,
-                &MintRequest {
-                    intent_digest: None,
-                    predecessor: None,
-                    approval_operation: None,
-                    chain: Caip2::Mainnet,
-                    binding: binding.clone(),
-                    consumer: header.consumer,
-                    policy_sequence: POLICY_SEQUENCE,
-                    policy_digest: POLICY_DIGEST,
-                    authority: crate::policy_state::MintAuthority::Policy(authority),
-                    chain_deadline_ms: None,
-                    restriction_end_ms: None,
-                    authorization_ttl_ms: TTL_MS,
-                    bindings: BindingFacts {
-                        endpoint: Some([1; 32]),
-                        signer: [2; 32],
-                        policy: [3; 32],
-                        enablement: [4; 32],
-                        witness: None,
-                        reservation: None,
-                        authority: [5; 32],
-                        audit: [6; 32],
-                        restriction: None,
-                    },
-                    holds: holds.to_vec(),
-                    parent: None,
-                    operation,
-                    floor: None,
-                    native_reservation: None,
+        let minted = self.window.mint_authorization(
+            &self.profile,
+            &MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: None,
+                chain: Caip2::Mainnet,
+                binding: binding.clone(),
+                consumer: header.consumer,
+                policy_sequence: POLICY_SEQUENCE,
+                policy_digest: POLICY_DIGEST,
+                authority: crate::policy_state::MintAuthority::Policy(authority),
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: TTL_MS,
+                bindings: BindingFacts {
+                    endpoint: Some([1; 32]),
+                    signer: [2; 32],
+                    policy: [3; 32],
+                    enablement: [4; 32],
+                    witness: None,
+                    reservation: None,
+                    authority: [5; 32],
+                    audit: [6; 32],
+                    restriction: None,
                 },
-            )
-            .unwrap();
+                holds: holds.to_vec(),
+                parent: None,
+                operation,
+                floor: None,
+                native_reservation: None,
+            },
+        )?;
         header.id = minted.id;
         header.operation = operation;
         header.reservation = minted.reservation;
         header.issued_at_ms = minted.issued_at_ms;
         header.expires_at_ms = minted.expires_at_ms;
         header.bindings_digest = minted.bindings_digest;
-        MainnetTxSignAuthorization::for_crate_tests(
+        Ok(MainnetTxSignAuthorization::for_crate_tests(
             header,
             TxSignInner {
                 binding,
                 entries: holds.to_vec(),
                 _restriction: None,
             },
-        )
+        ))
     }
 
     /// The wallet recorder of a `stellar_pay_commit` submission sizing

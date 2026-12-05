@@ -3073,3 +3073,160 @@ tests = [
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_send_margin_matrix", builds = "feature-on" },
   { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::operation_replay_tests::classic_public_attempt_send_by_matrix", builds = "feature-on" },
 ]
+
+# Cells: checked mainnet receipt finality and pre-sign unresolved-pair exclusion.
+
+[[claim]]
+id = "status.mainnet_checked_receipt_finality"
+family = "status"
+statement = "a primary-only mainnet SUCCESS report leaves the submission receipt Pending without a final ledger and keeps the operation in SentOutcomeUnknown until paired checked recovery decides the outcome, while preserving transport response shapes, feature-off mainnet refusal, and ordinary testnet behavior"
+applies = ["prepare", "commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline", "mcp.toolset_pay"]
+not_applicable = "Preparation tools neither sign nor submit transactions, so they write no mainnet submission receipt; feature-off mainnet refusal is covered by feature_off_mainnet_receipt_safety_refusal_matrix."
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+not_applicable = "x402 tools sign and release Soroban authorization entries rather than classic submission receipts; feature-off mainnet refusal is covered by feature_off_mainnet_receipt_safety_refusal_matrix."
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "submission_record::tests::authorized::primary_success_observation_retains_pending_receipt", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_primary_success_sequence_counterexample", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_primary_success_sequence_counterexample", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["cli.pay"]
+tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["cli.claim"]
+tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["cli.trustline"]
+tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_checked_receipt_finality"
+rows = ["cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::cli_primary_success_keeps_receipt_unresolved", builds = "feature-on" },
+]
+
+[[claim]]
+id = "status.mainnet_presign_pair_exclusion"
+family = "status"
+statement = "every unresolved classic mainnet source and sequence pair atomically excludes a second operation before signing with submission.tx_already_submitted naming only the blocking owner hash, survives restarts, compaction, resets, and operator clear, and admits reuse only after authenticated checked release evidence"
+applies = ["prepare", "commit", "single", "verb"]
+builds = "both"
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["mcp.pay", "mcp.create_account", "mcp.claim", "mcp.trustline", "mcp.toolset_pay"]
+not_applicable = "Preparation tools neither mint signing authorizations nor claim a classic source and sequence pair; feature-off mainnet refusal is covered by feature_off_mainnet_receipt_safety_refusal_matrix."
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["mcp.x402_create_payment", "mcp.x402_authenticated_payment"]
+not_applicable = "x402 tools do not sign classic sequence-numbered transactions; feature-off mainnet refusal is covered by feature_off_mainnet_receipt_safety_refusal_matrix."
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["mcp.pay_commit", "mcp.create_account_commit", "mcp.claim_commit", "mcp.trustline_commit"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_checks_every_claimant_and_release", builds = "both" },
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_preserves_replay_and_distinct_pairs", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::ledger::tests::mainnet_pair_admission_is_atomic_before_signing", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::operations::tests::mainnet_pair_release_survives_compaction", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::operations::tests::cleared_unknown_receipt_remains_recoverable", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mainnet_pair_admission_is_atomic_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::canonical_commit_tests::mcp_primary_success_sequence_counterexample", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["mcp.toolset_pay_commit"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::ledger::tests::mainnet_pair_admission_is_atomic_before_signing", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::common::restricted_nonce_tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_vs_direct_pair_admission_is_atomic_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-mcp", target = "lib", name = "tools::toolsets_mainnet_tests::toolset_primary_success_sequence_counterexample", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["cli.pay"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-network", target = "lib", name = "policy_state::operations::tests::mainnet_pair_release_survives_compaction", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::pay::tests::mainnet_full::cli_primary_success_sequence_counterexample", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::receipt::tests::mainnet_clear::cleared_unknown_receipt_remains_recoverable", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::status::tests::settle_path::mainnet_pair_admission_survives_restart_and_handoff", builds = "feature-on" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::tx::status::tests::settle_path::legacy_orphan_receipt_checked_recovery_releases_pair", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["cli.claim"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::claim::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["cli.trustline"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::trustline::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+]
+
+[[cell]]
+claim = "status.mainnet_presign_pair_exclusion"
+rows = ["cli.accounts_create"]
+tests = [
+  { package = "stellar-agent-core", target = "lib", name = "profile::receipt::tests::mainnet_pair_gate_covers_every_unresolved_receipt", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "common::mainnet_write::tests::feature_off_mainnet_receipt_safety_refusal_matrix", builds = "both" },
+  { package = "stellar-agent-cli", target = "bin:stellar-agent", name = "commands::accounts::create::tests::mainnet_full::cli_unresolved_pair_refuses_before_signing", builds = "feature-on" },
+]

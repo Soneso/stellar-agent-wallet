@@ -62,8 +62,10 @@
 //! that load's code before any client is built. A profile without an
 //! enablement record, because its verified policy has no `[mainnet]` table
 //! or its installation holds no enablement nonce, runs no reconciliation,
-//! recovery or release, and `--retry-recovery` has no effect. Its answer
-//! comes from the stored state and the primary endpoint's lookup.
+//! recovery or release, and `--retry-recovery` has no effect. Every
+//! wallet-owned mainnet transaction without a checked decision reports
+//! `UNKNOWN` with no primary fallback; only a genuinely unrecorded hash uses
+//! the primary endpoint's lookup.
 //!
 //! # Recovery results
 //!
@@ -218,7 +220,7 @@ struct StatusData {
     #[serde(skip_serializing_if = "Option::is_none")]
     business_id: Option<BusinessId>,
     /// What the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`); for a
-    /// managed mainnet attempt, the cached recovery result or `UNKNOWN`.
+    /// wallet-owned mainnet subject, the checked recovery result or `UNKNOWN`.
     #[serde(skip_serializing_if = "Option::is_none")]
     chain_status: Option<String>,
     /// The ledger the endpoint reports the transaction in.
@@ -1020,6 +1022,43 @@ mod tests {
             "refusals read no network"
         );
 
+        // Adjacent wallet-owned non-operation receipt must report UNKNOWN
+        // without a primary lookup, while the genuinely unrecorded hash next
+        // to it keeps its primary lookup.
+        let orphan_tx = "ef".repeat(32);
+        let orphan_env = "fe".repeat(32);
+        let receipts =
+            stellar_agent_core::profile::receipt::ReceiptStore::open(fixture.name).expect("store");
+        receipts
+            .begin_submission(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                &orphan_env,
+                &orphan_tx,
+                &agent,
+                102,
+                0,
+                1_000,
+            )
+            .expect("seed orphan receipt");
+        receipts.mark_submitted(&orphan_env).expect("mark orphan");
+        let ((code, cli), (failed, mcp)) = both_surfaces(&fixture, Some(&orphan_tx), None).await;
+        assert_eq!((code, failed), (0, false), "{cli} {mcp}");
+        for view in [&cli["data"], &mcp["data"]] {
+            assert_eq!(view["tx_hash"], orphan_tx.as_str(), "{view}");
+            assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
+            assert!(view["ledger"].is_null(), "{view}");
+            assert_eq!(
+                view.get("operation"),
+                Some(&serde_json::Value::Null),
+                "{view}"
+            );
+        }
+        assert_eq!(
+            fixture.primary_methods().await.len(),
+            methods,
+            "wallet-owned orphan receipt sends no primary lookup"
+        );
+
         let ((code, cli), (failed, mcp)) = both_surfaces(&fixture, Some(&other), None).await;
         assert_eq!((code, failed), (0, false), "{cli} {mcp}");
         for view in [&cli["data"], &mcp["data"]] {
@@ -1028,6 +1067,7 @@ mod tests {
                 Some(&serde_json::Value::Null),
                 "{view}"
             );
+            assert_eq!(view["chain_status"], "SUCCESS", "{view}");
         }
         let sent = fixture.primary_methods().await[methods..].to_vec();
         assert_eq!(
@@ -1246,8 +1286,8 @@ mod tests {
     /// A mainnet profile whose signed policy has no `[mainnet]` table holds
     /// no enablement record: `tx status` and the status tool run no
     /// settlement step. The expired hold stays pending, the oracle is not
-    /// asked, no outcome row is written, and both answers still come back
-    /// from the stored state and the primary's lookup.
+    /// asked, no outcome row is written, and both interfaces report UNKNOWN
+    /// without a primary transaction lookup.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
@@ -1266,7 +1306,8 @@ mod tests {
             assert_eq!(view["tx_hash"], SEEDED_TX, "{view}");
             assert_eq!(view["record"]["status"], "pending", "{view}");
             assert_eq!(view["record"]["reservation_open"], true, "{view}");
-            assert!(view["chain_status"].is_string(), "{view}");
+            assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
+            assert!(view["ledger"].is_null(), "{view}");
         }
         assert!(holds_seeded(&fixture), "the hold stays pending");
         assert_eq!(
@@ -1277,8 +1318,8 @@ mod tests {
         assert_eq!(fixture.audit_row_count(), audit, "no outcome row");
         let asked = fixture.primary_methods().await;
         assert!(
-            asked.iter().any(|method| method == "getTransaction"),
-            "the answer comes from the primary's lookup: {asked:?}"
+            !asked.iter().any(|method| method == "getTransaction"),
+            "wallet-owned status performs no primary lookup: {asked:?}"
         );
     }
 
@@ -1332,7 +1373,7 @@ mod tests {
     /// On an installation that holds no enablement nonce, a signed policy
     /// that no longer verifies, and separately a missing owner key, leave the
     /// profile without an enablement record: `tx status` answers from the
-    /// stored state and the primary's lookup and settles nothing.
+    /// stored state as UNKNOWN, without a primary lookup, and settles nothing.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
@@ -1342,6 +1383,7 @@ mod tests {
             ("status-no-nonce-no-owner", true),
         ] {
             let fixture = settlement_fixture(name, false).await;
+            let server = status_server(&fixture);
             break_policy_load(&fixture, owner_removed);
             let oracle = fixture.oracle_methods().await.len();
             let audit = fixture.audit_row_count();
@@ -1349,14 +1391,20 @@ mod tests {
             let (code, cli) = cli_status(&fixture).await;
 
             assert_eq!(code, 0, "{name}: {cli}");
+            let (failed, mcp) = mcp_status(&server, SEEDED_TX).await;
+            assert!(!failed, "{mcp}");
+            for view in [&cli["data"], &mcp["data"]] {
+                assert_eq!(view["chain_status"], "UNKNOWN", "{view}");
+                assert!(view["ledger"].is_null(), "{view}");
+            }
             assert_eq!(cli["data"]["record"]["status"], "pending", "{name}: {cli}");
             assert!(holds_seeded(&fixture), "{name}: the hold stays pending");
             assert_eq!(fixture.oracle_methods().await.len(), oracle, "{name}");
             assert_eq!(fixture.audit_row_count(), audit, "{name}: no outcome row");
             let asked = fixture.primary_methods().await;
             assert!(
-                asked.iter().any(|method| method == "getTransaction"),
-                "{name}: the answer comes from the primary's lookup: {asked:?}"
+                !asked.iter().any(|method| method == "getTransaction"),
+                "{name}: wallet-owned status performs no primary lookup: {asked:?}"
             );
         }
     }
@@ -1974,6 +2022,463 @@ mod tests {
             assert!(!failed, "{mcp}");
             assert_eq!(paid.oracle_reads().await, reads + 1, "one oracle read");
             paid.assert_open(&mcp["data"], "mcp", "Disagreement");
+        }
+
+        /// Builds a real mainnet signed classic payment envelope and its digests
+        /// for `source` at `sequence` with `max_time`.
+        fn signed_classic_for(
+            seed: [u8; 32],
+            sequence: i64,
+            max_time: u64,
+        ) -> (String, String, [u8; 32], [u8; 32], [u8; 32], String) {
+            use stellar_xdr::{
+                DecoratedSignature, Limits, Memo, MuxedAccount, Operation, OperationBody,
+                PaymentOp, Preconditions, SequenceNumber, Signature, SignatureHint, TimeBounds,
+                TimePoint, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+                Uint256, WriteXdr as _,
+            };
+            let source_pk = Uint256(
+                ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes(),
+            );
+            let source = stellar_strkey::ed25519::PublicKey(source_pk.0)
+                .to_string()
+                .to_string();
+            let dest_pk = Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(DESTINATION)
+                    .expect("dest")
+                    .0,
+            );
+            let tx = Transaction {
+                source_account: MuxedAccount::Ed25519(source_pk),
+                fee: 100,
+                seq_num: SequenceNumber(sequence),
+                cond: Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(0),
+                    max_time: TimePoint(max_time),
+                }),
+                memo: Memo::None,
+                operations: vec![Operation {
+                    source_account: None,
+                    body: OperationBody::Payment(PaymentOp {
+                        destination: MuxedAccount::Ed25519(dest_pk),
+                        asset: stellar_xdr::Asset::Native,
+                        amount: 10_000_000,
+                    }),
+                }]
+                .try_into()
+                .expect("ops"),
+                ext: TransactionExt::V0,
+            };
+            let unsigned_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: tx.clone(),
+                signatures: Default::default(),
+            });
+            let unsigned_xdr = unsigned_env
+                .to_xdr_base64(Limits::none())
+                .expect("unsigned xdr");
+            let unsigned_sha =
+                stellar_agent_network::operation_entry::unsigned_envelope_sha256(&unsigned_xdr);
+            let tx_hash_hex = stellar_agent_network::submit::compute_local_tx_hash_hex(
+                &unsigned_env,
+                stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+            )
+            .expect("tx hash");
+            let tx_hash = stellar_agent_core::hex::decode_hex32(&tx_hash_hex).expect("hex");
+            let signed_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx,
+                signatures: vec![DecoratedSignature {
+                    hint: SignatureHint([1, 2, 3, 4]),
+                    signature: Signature(vec![9_u8; 64].try_into().expect("sig")),
+                }]
+                .try_into()
+                .expect("sigs"),
+            });
+            let signed_xdr = signed_env
+                .to_xdr_base64(Limits::none())
+                .expect("signed xdr");
+            let signed_sha: [u8; 32] = Sha256::digest(signed_xdr.as_bytes()).into();
+            (
+                source,
+                unsigned_xdr,
+                unsigned_sha,
+                signed_sha,
+                tx_hash,
+                signed_xdr,
+            )
+        }
+
+        /// Public CLI `tx status` and MCP `stellar_transaction_status` recover a
+        /// post-sign/pre-receipt claimed authorization owner (`operation: None`)
+        /// via verified unsigned identity, project its receipt without inventing
+        /// an operation record, and unlock its `(source, sequence)` pair.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mainnet_pair_admission_survives_restart_and_handoff() {
+            use stellar_agent_core::mainnet::decision::AuthorityScope;
+            use stellar_agent_core::profile::caip2::Caip2;
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            use stellar_agent_network::mainnet::MainnetConsumer;
+            use stellar_agent_network::mainnet::digest::BindingFacts;
+            use stellar_agent_network::policy_state::{
+                DomainBinding, MintAuthority, MintRequest, PolicyAuthorityBinding,
+            };
+
+            for use_mcp in [false, true] {
+                let label = if use_mcp {
+                    "claimed-status-mcp"
+                } else {
+                    "claimed-status-cli"
+                };
+                let answers = Answers::default();
+                let fixture = Spec::new(label)
+                    .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
+                    .primary(scripted(&answers, 0))
+                    .oracle(scripted(&answers, 1))
+                    .build()
+                    .await;
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
+                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let max_time = base_ms / 1_000 + 60;
+                let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, signed_xdr) =
+                    signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
+                let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+                let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+
+                // Seed a post-sign/pre-receipt Claimed authorization (operation: None, NO receipt!).
+                let profile = fixture.profile();
+                let window = super::super::PersistedWindowStore::for_profile(fixture.name);
+                let pin_path = window.path().to_path_buf();
+                let pin_lock =
+                    stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                        &pin_path,
+                        &profile.policy_window_state_key_id,
+                    )
+                    .expect("lock");
+                let stellar_agent_core::policy::pin::PinState::Present(pin) =
+                    stellar_agent_core::policy::pin::read(
+                        &pin_lock,
+                        &stellar_agent_core::policy::pin::PinScope::for_profile(
+                            &pin_path, &profile,
+                        ),
+                    )
+                    .expect("pin")
+                else {
+                    panic!("expected pinned policy");
+                };
+                drop(pin_lock);
+                let authority = MintAuthority::Policy(PolicyAuthorityBinding {
+                    policy_digest: pin.digest(),
+                    policy_sequence: pin.sequence(),
+                    rule_index: 0,
+                    evaluated_at_ms: base_ms,
+                    governing_until_ms: base_ms + 300_000,
+                    scope: AuthorityScope::Classic,
+                });
+                let req = MintRequest {
+                    pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                    intent_digest: None,
+                    predecessor: None,
+                    approval_operation: None,
+                    chain: Caip2::Mainnet,
+                    consumer: MainnetConsumer::CliPay,
+                    binding: DomainBinding::Transaction {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        tx_hash,
+                        source: source.clone(),
+                        sequence: crate::test_rpc::ACCOUNT_SEQUENCE + 1,
+                        max_time: Some(max_time),
+                    },
+                    policy_sequence: pin.sequence(),
+                    policy_digest: pin.digest(),
+                    authority: authority.clone(),
+                    chain_deadline_ms: None,
+                    restriction_end_ms: None,
+                    authorization_ttl_ms: 60_000,
+                    bindings: BindingFacts {
+                        endpoint: None,
+                        signer: [2; 32],
+                        policy: [3; 32],
+                        enablement: [4; 32],
+                        witness: None,
+                        reservation: None,
+                        authority: [7; 32],
+                        audit: [8; 32],
+                        restriction: None,
+                    },
+                    holds: vec![],
+                    parent: None,
+                    operation: None,
+                    floor: None,
+                    native_reservation: None,
+                };
+                let minted = window.mint_authorization(&profile, &req).expect("mint");
+                stellar_agent_network::mainnet::test_support::claim_minted(
+                    &window, &profile, &req, &minted,
+                )
+                .expect("claim");
+                assert!(
+                    ReceiptStore::open(fixture.name)
+                        .expect("rs")
+                        .all()
+                        .expect("all")
+                        .is_empty()
+                );
+
+                // Before recovery, distinct B at S+1 refuses with A's tx_hash and owner-only details.
+                let mut b_args = pay::mainnet_args(&fixture);
+                b_args.memo_text = Some("blocked-by-claimed".to_owned());
+                let refused = pay::run(&fixture, &b_args).await;
+                assert_eq!(refused.code, 1, "{label}: {}", refused.envelope);
+                assert_eq!(
+                    refused.envelope["error"]["code"], "submission.tx_already_submitted",
+                    "{label}: {}",
+                    refused.envelope
+                );
+                assert_eq!(
+                    refused.envelope["error"]["details"]["tx_hash"], tx_hex,
+                    "{label}: {}",
+                    refused.envelope
+                );
+                assert!(
+                    refused.envelope["error"]["details"]
+                        .get("envelope_hash")
+                        .is_none()
+                );
+                assert!(
+                    refused.envelope["error"]["details"]
+                        .get("earliest_retry_ms")
+                        .is_none()
+                );
+
+                // At due time with agreeing inclusion, CLI or MCP status recovers the claimed owner!
+                clock.set((max_time + 6) * 1_000);
+                let agreed = json!({
+                    "status": "SUCCESS",
+                    "txHash": tx_hex,
+                    "ledger": INCLUDED_LEDGER,
+                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
+                    "envelopeXdr": signed_xdr,
+                    "resultXdr": success_result(),
+                    "latestLedger": PRIMARY_LATEST,
+                    "oldestLedger": 1,
+                });
+                *answers.lock().expect("answers") = [Some(agreed.clone()), Some(agreed)];
+                let view = if !use_mcp {
+                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    assert_eq!(rc, 0, "{label}: {env}");
+                    env["data"].clone()
+                } else {
+                    let server = super::status_server(&fixture);
+                    let (failed, env) = super::mcp_status(&server, &tx_hex).await;
+                    assert!(!failed, "{label}: {env}");
+                    env["data"].clone()
+                };
+                assert_eq!(view["chain_status"], "SUCCESS", "{label}: {view}");
+                assert_eq!(view["ledger"], INCLUDED_LEDGER, "{label}: {view}");
+                // Projected receipt exists and no operation record was fabricated.
+                let projected = ReceiptStore::open(fixture.name)
+                    .expect("rs")
+                    .get(&signed_hex)
+                    .expect("get")
+                    .expect("projected receipt");
+                assert_eq!(projected.status, ReceiptStatus::Success, "{label}");
+                assert_eq!(projected.ledger, Some(INCLUDED_LEDGER), "{label}");
+                // Fresh independent B now succeeds!
+                clock.set(base_ms);
+                *answers.lock().expect("answers") = [None, None];
+                let mut b_ok_args = pay::mainnet_args(&fixture);
+                b_ok_args.memo_text = Some("after-claimed-recovery".to_owned());
+                let ok = pay::run(&fixture, &b_ok_args).await;
+                assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);
+            }
+        }
+
+        /// Public CLI `tx status` and MCP `stellar_transaction_status` return
+        /// UNKNOWN (never primary SUCCESS) for a wallet-owned legacy orphan
+        /// receipt without authenticated recovery material, and release a
+        /// `WireRecord`-verified legacy orphan receipt on paired inclusion
+        /// without creating a business-operation record.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn legacy_orphan_receipt_checked_recovery_releases_pair() {
+            use stellar_agent_core::policy::v1::criteria::state_store::{
+                StateKey, WindowEntry, WindowLimit,
+            };
+            use stellar_agent_core::profile::caip2::Caip2;
+            use stellar_agent_core::profile::receipt::{
+                PairExclusionPolicy, ReceiptStatus, ReceiptStore,
+            };
+            use stellar_agent_network::policy_state::{ChainScope, SubmissionHold};
+
+            for use_mcp in [false, true] {
+                let label = if use_mcp {
+                    "orphan-status-mcp"
+                } else {
+                    "orphan-status-cli"
+                };
+                let answers = Answers::default();
+                let fixture = Spec::new(label)
+                    .rules(vec![pay_rule("allow", ""), super::STATUS_RULE.to_owned()])
+                    .primary(scripted(&answers, 0))
+                    .oracle(scripted(&answers, 1))
+                    .build()
+                    .await;
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().expect("now")
+                    + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let max_time = base_ms / 1_000 + 60;
+                let (source, _, _, signed_sha, tx_hash, signed_xdr) =
+                    signed_classic_for(AGENT_SEED, crate::test_rpc::ACCOUNT_SEQUENCE + 1, max_time);
+                let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+                let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
+
+                // 1. Seed a legacy orphan receipt WITHOUT WireRecord; primary answers SUCCESS,
+                //    oracle answers NOT_FOUND -> BOTH CLI & MCP must report UNKNOWN, ledger null!
+                let receipts = ReceiptStore::open(fixture.name).expect("rs");
+                receipts
+                    .begin_submission(
+                        PairExclusionPolicy::Ordinary,
+                        &signed_hex,
+                        &tx_hex,
+                        &source,
+                        crate::test_rpc::ACCOUNT_SEQUENCE + 1,
+                        max_time,
+                        1_000,
+                    )
+                    .expect("seed orphan");
+                receipts.mark_submitted(&signed_hex).expect("submitted");
+                let primary_success = json!({
+                    "status": "SUCCESS",
+                    "txHash": tx_hex,
+                    "ledger": INCLUDED_LEDGER,
+                    "createdAt": (max_time - INCLUSION_LEAD_SECS).to_string(),
+                    "envelopeXdr": signed_xdr,
+                    "resultXdr": success_result(),
+                    "latestLedger": PRIMARY_LATEST,
+                    "oldestLedger": 1,
+                });
+                let oracle_nf = json!({
+                    "status": "NOT_FOUND",
+                    "txHash": tx_hex,
+                    "latestLedger": ORACLE_LATEST,
+                    "oldestLedger": 1,
+                });
+                *answers.lock().expect("answers") =
+                    [Some(primary_success.clone()), Some(oracle_nf)];
+                let orphan_view = if !use_mcp {
+                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    assert_eq!(rc, 0, "{label}: {env}");
+                    env["data"].clone()
+                } else {
+                    let server = super::status_server(&fixture);
+                    let (failed, env) = super::mcp_status(&server, &tx_hex).await;
+                    assert!(!failed, "{label}: {env}");
+                    env["data"].clone()
+                };
+                assert_eq!(
+                    orphan_view["chain_status"], "UNKNOWN",
+                    "{label}: {orphan_view}"
+                );
+                assert!(orphan_view["ledger"].is_null(), "{label}: {orphan_view}");
+                assert_eq!(
+                    receipts.get(&signed_hex).expect("get").expect("r").status,
+                    ReceiptStatus::Pending,
+                    "{label}: primary-only SUCCESS must never finalize orphan receipt"
+                );
+
+                // 2. Now attach the authenticated WireRecord (LegacySigned provenance),
+                //    advance to due time, and supply agreeing inclusion on both endpoints.
+                let profile = fixture.profile();
+                let window = super::super::PersistedWindowStore::for_profile(fixture.name);
+                let entry = WindowEntry::new(
+                    StateKey::new(fixture.name, 1, "native", 86_400),
+                    base_ms,
+                    10_000_000,
+                    WindowLimit::Amount {
+                        asset: "native".to_owned(),
+                        window: "1d".to_owned(),
+                        max_stroops: 10_000_000_000,
+                    },
+                );
+                let hold = SubmissionHold {
+                    destinations: Default::default(),
+                    chain_scope: ChainScope::for_chain(Caip2::Mainnet),
+                    id: signed_hex.clone(),
+                    tx_hash: tx_hex.clone(),
+                    source: source.clone(),
+                    sequence: crate::test_rpc::ACCOUNT_SEQUENCE + 1,
+                    max_time,
+                    pending_since_ms: base_ms,
+                    submission_ledger: 1_000,
+                    submission_anchor: None,
+                    operator_required: false,
+                };
+                window
+                    .record_pending(&profile, &[entry], &hold)
+                    .expect("wire record");
+
+                // Same-pair B still refuses before checked recovery.
+                let mut b_refused_args = pay::mainnet_args(&fixture);
+                b_refused_args.memo_text = Some("orphan-blocked".to_owned());
+                let b_refused = pay::run(&fixture, &b_refused_args).await;
+                assert_eq!(b_refused.code, 1, "{label}: {}", b_refused.envelope);
+                assert_eq!(
+                    b_refused.envelope["error"]["code"], "submission.tx_already_submitted",
+                    "{label}: {}",
+                    b_refused.envelope
+                );
+
+                // At due time with agreeing inclusion, verified LegacySigned recovery unlocks pair!
+                clock.set((max_time + 6) * 1_000);
+                *answers.lock().expect("answers") =
+                    [Some(primary_success.clone()), Some(primary_success)];
+                let settled_view = if !use_mcp {
+                    let (rc, env) = super::cli_status_of(&fixture, &tx_hex).await;
+                    assert_eq!(rc, 0, "{label}: {env}");
+                    env["data"].clone()
+                } else {
+                    let server = super::status_server(&fixture);
+                    let (failed, env) = super::mcp_status(&server, &tx_hex).await;
+                    assert!(!failed, "{label}: {env}");
+                    env["data"].clone()
+                };
+                assert_eq!(
+                    settled_view["chain_status"], "SUCCESS",
+                    "{label}: {settled_view}"
+                );
+                assert_eq!(
+                    settled_view["ledger"], INCLUDED_LEDGER,
+                    "{label}: {settled_view}"
+                );
+                assert!(
+                    settled_view["operation"].is_null(),
+                    "{label}: orphan recovery must not create a business-operation record: {settled_view}"
+                );
+                let ops_for_orphan = fixture.window_body()["operations"]["records"]
+                    .as_array()
+                    .map(|recs| {
+                        recs.iter()
+                            .filter(|r| r.to_string().contains(&tx_hex))
+                            .count()
+                    })
+                    .unwrap_or(0);
+                assert_eq!(
+                    ops_for_orphan, 0,
+                    "{label}: orphan recovery must not create a business-operation record"
+                );
+                // Fresh independent B at S+1 now succeeds cleanly!
+                clock.set(base_ms);
+                *answers.lock().expect("answers") = [None, None];
+                let mut b_ok_args = pay::mainnet_args(&fixture);
+                b_ok_args.memo_text = Some("orphan-released".to_owned());
+                let ok = pay::run(&fixture, &b_ok_args).await;
+                assert_eq!(ok.code, 0, "{label}: {}", ok.envelope);
+            }
         }
     }
 }

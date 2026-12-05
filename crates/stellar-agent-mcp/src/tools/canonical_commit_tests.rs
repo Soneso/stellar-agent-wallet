@@ -97,6 +97,864 @@ fn nonce_free(run: &ClassicRun) -> Value {
     args
 }
 
+fn assert_owner_only_pair_refusal(result: &Value, owner_tx_hash: &str, forbidden: &[&str]) {
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(
+        result["error"]["code"], "submission.tx_already_submitted",
+        "{result}"
+    );
+    assert_eq!(
+        result["error"]["details"]["tx_hash"], owner_tx_hash,
+        "{result}"
+    );
+    assert!(
+        result["error"]["details"].get("envelope_hash").is_none(),
+        "pair refusal must omit losing envelope_hash: {result}"
+    );
+    assert!(
+        result["error"]["details"]
+            .get("earliest_retry_ms")
+            .is_none()
+            && result["error"]["details"]["recovery"]
+                .get("earliest_retry_ms")
+                .is_none(),
+        "pair refusal must not derive earliest_retry_ms from losing candidate: {result}"
+    );
+    assert_eq!(
+        result["error"]["details"]["recovery"]["retry_time_unavailable"], "MissingBound",
+        "pair refusal must report MissingBound: {result}"
+    );
+    assert_eq!(
+        result["error"]["details"]["recovery"]["next_action"], "TargetedStatus",
+        "pair refusal must keep recovery action: {result}"
+    );
+    let serialized = result.to_string();
+    assert!(
+        serialized.contains("stellar_transaction_status")
+            || serialized.contains("tx status")
+            || serialized.contains("reconcile"),
+        "pair refusal must keep recovery guidance: {result}"
+    );
+    for needle in forbidden {
+        assert!(
+            !serialized.contains(needle),
+            "pair refusal leaked losing value {needle}: {result}"
+        );
+    }
+}
+
+fn tx_result_ok_xdr() -> String {
+    use stellar_xdr::WriteXdr as _;
+    stellar_xdr::TransactionResult {
+        fee_charged: 100,
+        result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+        ext: stellar_xdr::TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .unwrap()
+}
+
+fn with_status_rule(mut raw: String) -> String {
+    raw.push_str(
+        "\n[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n",
+    );
+    raw
+}
+
+fn set_source_sequence_entries(run: &ClassicRun, seq: i64) {
+    use stellar_agent_test_support::xdr_fixtures::{
+        account_entry_xdr_with_seq, account_ledger_key_xdr,
+    };
+    let source = run.f.envelope.source();
+    let key = account_ledger_key_xdr(source);
+    let mut entries = fixture_entries(&run.f);
+    for entry in &mut entries {
+        if entry["key"].as_str() == Some(key.as_str()) {
+            entry["xdr"] = account_entry_xdr_with_seq(source, 10_000_000_000, 0, seq).into();
+        }
+    }
+    *run.control.entries.lock().unwrap() = Some(entries.clone());
+    *run.oracle_control.entries.lock().unwrap() = Some(entries);
+}
+
+fn make_timed_barrier(
+    parties: usize,
+    timeout: std::time::Duration,
+) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+    use std::sync::{Arc, Condvar, Mutex};
+    let state = Arc::new((Mutex::new(0usize), Condvar::new()));
+    Arc::new(move || {
+        let (lock, cvar) = &*state;
+        let mut arrived = lock.lock().unwrap();
+        *arrived += 1;
+        if *arrived >= parties {
+            cvar.notify_all();
+        } else {
+            let _ = cvar.wait_timeout_while(arrived, timeout, |n| *n < parties);
+        }
+    })
+}
+
+/// A primary endpoint SUCCESS observation leaves every classic MCP mainnet
+/// receipt unresolved (`Pending`, `ledger: None`), keeps the operation in
+/// `SentOutcomeUnknown` with no checked decision, handles absent-ledger primary
+/// responses, returns `UNKNOWN` from pre-due status, and advertises primary
+/// observation semantics in tool descriptions.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_primary_success_keeps_receipt_unresolved() {
+    use std::sync::atomic::Ordering;
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+
+    // Verify tool descriptions align with primary-observation vs checked-finality semantics.
+    let desc_run = ClassicRun::enforced_allowed(Tool::Pay).await;
+    let tools = desc_run.f.server.tool_router.list_all();
+    for commit_name in [
+        "stellar_pay_commit",
+        "stellar_create_account_commit",
+        "stellar_claim_commit",
+        "stellar_trustline_commit",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == commit_name)
+            .unwrap_or_else(|| panic!("missing tool {commit_name}"));
+        let desc = tool.description.as_deref().unwrap_or("");
+        assert!(
+            desc.contains("stellar_transaction_status") || desc.contains("checked"),
+            "{commit_name} description must qualify primary observation vs checked recovery: {desc}"
+        );
+    }
+    let status_tool = tools
+        .iter()
+        .find(|t| t.name == "stellar_transaction_status")
+        .expect("stellar_transaction_status tool");
+    let status_desc = status_tool.description.as_deref().unwrap_or("");
+    assert!(
+        status_desc.contains("UNKNOWN") && status_desc.contains("checked"),
+        "stellar_transaction_status description must state UNKNOWN without checked decision: {status_desc}"
+    );
+    drop(desc_run);
+
+    for tool in Tool::ALL {
+        for envelope in [false, true] {
+            for approval in [false, true] {
+                let run = match (approval, envelope) {
+                    (true, false) => ClassicRun::enforced_approved(tool).await,
+                    (true, true) => ClassicRun::enforced_approved_envelope(tool).await,
+                    (false, false) => ClassicRun::enforced_allowed(tool).await,
+                    (false, true) => ClassicRun::enforced_allowed(tool).await.envelope_route(),
+                };
+                run.oracle_control
+                    .transaction_unknown
+                    .store(true, Ordering::SeqCst);
+                let result = if envelope {
+                    run.commit().await
+                } else {
+                    run.commit_with(nonce_free(&run)).await
+                };
+                assert_eq!(
+                    result["ok"], true,
+                    "{tool:?}/{envelope}/{approval}: {result}"
+                );
+                let tx_hash = result["data"]["tx_hash"].as_str().unwrap().to_owned();
+                assert!(
+                    result["data"]["ledger"].as_u64().is_some_and(|l| l > 0),
+                    "{tool:?}/{envelope}/{approval}: primary observation ledger returned: {result}"
+                );
+                assert_eq!(run.seed_reads(), 1);
+                assert_eq!(run.control.count("sendTransaction"), 1);
+
+                // Reopen receipt store and verify full unresolved record shape.
+                let profile_name = run.f.server.profile_name_for_approval();
+                let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+                assert_eq!(receipts.len(), 1);
+                assert_eq!(
+                    receipts[0].status,
+                    ReceiptStatus::Pending,
+                    "primary success is not a checked outcome"
+                );
+                assert_eq!(receipts[0].ledger, None);
+                assert!(receipts[0].submitted);
+                assert_eq!(receipts[0].tx_hash, tx_hash);
+                assert_eq!(receipts[0].source, run.f.envelope.source());
+                assert_eq!(receipts[0].sequence, 2);
+                assert!(receipts[0].settlement_decision_id.is_none());
+                assert!(receipts[0].unsigned_envelope_sha256.is_some());
+                assert!(receipts[0].signed_envelope_sha256.is_some());
+                if approval {
+                    assert_eq!(
+                        receipts[0].approval_nonce.as_deref(),
+                        Some(run.entry.approval_nonce.as_str())
+                    );
+                    let approval_record = ApprovalStatus::new(
+                        &run.f.server.window_store,
+                        run.f.server.security_profile(),
+                    )
+                    .find_by_nonce(&run.entry.approval_nonce)
+                    .unwrap()
+                    .expect("approval record retained");
+                    assert_eq!(
+                        approval_record.record.state,
+                        ApprovalState::Consumed,
+                        "{tool:?}/{envelope}/{approval}: approval consumed in window store"
+                    );
+                }
+
+                // Reopen window store: operation stays SentOutcomeUnknown with 1 attempt and zero checked decisions.
+                let op = view(&run);
+                assert_eq!(op.state, OperationState::SentOutcomeUnknown);
+                assert_eq!(op.attempts, 1);
+                let status = OperationStatus::new(
+                    &run.f.server.window_store,
+                    run.f.server.security_profile(),
+                );
+                assert!(
+                    status.committed_decisions(None).unwrap().is_empty(),
+                    "{tool:?}/{envelope}/{approval}: no checked decision on primary SUCCESS"
+                );
+                let holds = run
+                    .f
+                    .server
+                    .window_store
+                    .pending_reservations(run.f.server.security_profile())
+                    .unwrap();
+                assert!(
+                    holds.iter().any(|h| h.tx_hash == tx_hash),
+                    "{tool:?}/{envelope}/{approval}: spending/rate hold retained"
+                );
+            }
+        }
+    }
+
+    // Absent-ledger primary SUCCESS cell + pre-due status check -> ledger 0 in response,
+    // Pending/ledger: None in receipt, UNKNOWN/ledger: null from status.
+    {
+        let run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
+        run.control
+            .transaction_absent_ledger
+            .store(true, Ordering::SeqCst);
+        run.oracle_control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+        let result = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(result["ok"], true, "absent ledger cell: {result}");
+        assert_eq!(
+            result["data"]["ledger"], 0,
+            "absent ledger yields 0: {result}"
+        );
+        let tx_hash = result["data"]["tx_hash"].as_str().unwrap().to_owned();
+        let receipts = ReceiptStore::open(&run.f.server.profile_name_for_approval())
+            .unwrap()
+            .all()
+            .unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+        assert_eq!(receipts[0].ledger, None);
+        assert_eq!(view(&run).state, OperationState::SentOutcomeUnknown);
+
+        let status = wire(
+            &run.f
+                .server
+                .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                    chain_id: "stellar:mainnet".to_owned(),
+                    tx_hash: Some(tx_hash),
+                    business_id: None,
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap(),
+        );
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["data"]["chain_status"], "UNKNOWN", "{status}");
+        assert!(status["data"]["ledger"].is_null(), "{status}");
+    }
+}
+
+/// Across all four classic MCP tools on both envelope and canonical commit
+/// routes, preparing a distinct operation B before A submits (with a distinct
+/// `max_time`) and committing B while A's pair remains unresolved refuses
+/// before signing with owner-only details naming A's hash.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_unresolved_pair_refuses_before_signing() {
+    use std::sync::atomic::Ordering;
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+
+    for tool in Tool::ALL {
+        for envelope in [false, true] {
+            let mut run = ClassicRun::enforced_allowed(tool).await;
+            if envelope {
+                run = run.envelope_route();
+            }
+            let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+
+            // Prepare B BEFORE A submits, advancing clock by 5s so B gets a distinct max_time.
+            clock.set(base_ms + 5_000);
+            run.control
+                .clock_secs
+                .store((base_ms + 5_000) / 1_000, Ordering::SeqCst);
+            run.oracle_control
+                .clock_secs
+                .store((base_ms + 5_000) / 1_000, Ordering::SeqCst);
+            let mut second_prep = tool.prepare_args(&run.f);
+            let b_bid = super::common::tests::fresh_business_id();
+            second_prep["business_id"] = json!(b_bid);
+            second_prep["fee"] = json!("101");
+            let prepared_b = wire(&tool.prepare(&run.f.server, &second_prep).await);
+            assert_eq!(prepared_b["ok"], true, "{tool:?}/{envelope}: {prepared_b}");
+            let b_env_xdr = prepared_b["data"]["envelope_xdr"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let b_unsigned_hex = stellar_agent_core::hex::encode(
+                &stellar_agent_network::operation_entry::unsigned_envelope_sha256(&b_env_xdr),
+            );
+            let mut second_commit = second_prep.clone();
+            if envelope {
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    second_commit[field] = prepared_b["data"][field].clone();
+                }
+            }
+
+            // Submit A (primary SUCCESS, oracle NOT_FOUND).
+            run.oracle_control
+                .transaction_unknown
+                .store(true, Ordering::SeqCst);
+            let first = if envelope {
+                run.commit().await
+            } else {
+                run.commit_with(nonce_free(&run)).await
+            };
+            assert_eq!(first["ok"], true, "{tool:?}/{envelope}: {first}");
+            let a_tx_hash = first["data"]["tx_hash"].as_str().unwrap().to_owned();
+            assert_eq!(run.seed_reads(), 1);
+            assert_eq!(run.control.count("sendTransaction"), 1);
+
+            let profile_name = run.f.server.profile_name_for_approval();
+            let receipts_before = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+            assert_eq!(receipts_before.len(), 1);
+            assert_eq!(receipts_before[0].status, ReceiptStatus::Pending);
+            let auths_before = authorizations(&run.f);
+
+            // Restart server to reset in-memory floor and hit the durable pre-sign pair gate directly.
+            run.restart().unwrap();
+            run.control.clear();
+            let refused = wire(&tool.commit(&run.f.server, second_commit).await.unwrap());
+            assert_owner_only_pair_refusal(&refused, &a_tx_hash, &[&b_bid, &b_unsigned_hex]);
+            assert_eq!(
+                run.seed_reads(),
+                1,
+                "{tool:?}/{envelope}: losing commit must not read signer"
+            );
+            assert_eq!(
+                run.control.count("sendTransaction"),
+                0,
+                "{tool:?}/{envelope}: zero B sends"
+            );
+
+            // Reopen stores: A intact, B has 0 attempts and no new authorization.
+            let receipts_after = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+            assert_eq!(receipts_after, receipts_before);
+            assert_eq!(authorizations(&run.f), auths_before);
+            let b_view =
+                OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
+                    .view(&BusinessId::parse(&b_bid).unwrap())
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                b_view.attempts, 0,
+                "{tool:?}/{envelope}: B opened no attempt"
+            );
+            drop(clock);
+        }
+    }
+}
+
+/// Synchronized concurrent public MCP commits targeting the same `(source,
+/// sequence)` admit exactly one signer and one send across canonical-vs-canonical,
+/// envelope-vs-canonical, and mixed-verb pairs, with owner-only refusal details.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_pair_admission_is_atomic_before_signing() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stellar_agent_core::profile::receipt::ReceiptStore;
+
+    for cell in [
+        "canonical_vs_canonical",
+        "envelope_vs_canonical",
+        "mixed_verb",
+    ] {
+        let run = match cell {
+            "envelope_vs_canonical" => ClassicRun::enforced_allowed(Tool::Pay)
+                .await
+                .envelope_route(),
+            _ => ClassicRun::enforced_allowed(Tool::Pay).await,
+        };
+        let second_tool = if cell == "mixed_verb" {
+            Tool::Claim
+        } else {
+            Tool::Pay
+        };
+        let mut second_args = second_tool.prepare_args(&run.f);
+        let b_bid = super::common::tests::fresh_business_id();
+        second_args["business_id"] = json!(b_bid);
+        second_args["fee"] = json!("101");
+        let prepared_b = wire(&second_tool.prepare(&run.f.server, &second_args).await);
+        assert_eq!(prepared_b["ok"], true, "{cell}: {prepared_b}");
+
+        run.control.clear();
+        run.oracle_control.clear();
+        run.oracle_control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+
+        // Synchronize both concurrent commits on their entry `getHealth` check so
+        // both race directly into pre-sign pair admission at the same instant.
+        let health_arrivals = std::sync::Arc::new(AtomicUsize::new(0));
+        let barrier = make_timed_barrier(2, std::time::Duration::from_secs(2));
+        let arrivals = std::sync::Arc::clone(&health_arrivals);
+        run.control.on_request(move |method| {
+            if method == "getHealth" {
+                let n = arrivals.fetch_add(1, Ordering::SeqCst) + 1;
+                if n <= 2 {
+                    barrier();
+                }
+            }
+        });
+
+        let first_args = if cell == "envelope_vs_canonical" {
+            run.args.clone()
+        } else {
+            nonce_free(&run)
+        };
+        let (first, second) = tokio::join!(
+            Tool::Pay.commit(&run.f.server, first_args),
+            second_tool.commit(&run.f.server, second_args),
+        );
+        let results = [wire(&first.unwrap()), wire(&second.unwrap())];
+        assert_eq!(
+            run.seed_reads(),
+            1,
+            "{cell}: one pair admits one signer: {results:?}"
+        );
+        assert_eq!(
+            run.control.count("sendTransaction"),
+            1,
+            "{cell}: one pair sends once: {results:?}"
+        );
+        let winners: Vec<_> = results.iter().filter(|r| r["ok"] == true).collect();
+        let losers: Vec<_> = results.iter().filter(|r| r["ok"] == false).collect();
+        assert_eq!(winners.len(), 1, "{cell}: {results:?}");
+        assert_eq!(losers.len(), 1, "{cell}: {results:?}");
+        let winner_hash = winners[0]["data"]["tx_hash"].as_str().unwrap();
+        assert_owner_only_pair_refusal(losers[0], winner_hash, &[]);
+
+        let profile_name = run.f.server.profile_name_for_approval();
+        let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+        assert_eq!(receipts.len(), 1, "{cell}: only winner receipt persisted");
+        assert_eq!(receipts[0].tx_hash, winner_hash, "{cell}");
+        assert_eq!(
+            authorizations(&run.f).len(),
+            1,
+            "{cell}: only winner authorization persisted"
+        );
+    }
+}
+
+/// Complete public MCP A-to-B counterexample: primary SUCCESS leaves A
+/// unresolved; live server B exhausts bounded catch-up and refuses pre-sign;
+/// restarted server B2 refuses pre-sign; agreeing inclusion via
+/// `stellar_transaction_status` at due time projects A and admits B3; and in a
+/// separate fixture paired post-expiry sequence-only evidence unlocks the pair
+/// while keeping outcome `UNKNOWN` and spending holds unchanged.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_primary_success_sequence_counterexample() {
+    use std::sync::atomic::Ordering;
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+
+    // Part 1: full A -> live B -> restart B2 -> agreeing inclusion via status -> B3 succeeds.
+    {
+        let mut run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
+        run.oracle_control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+
+        // Step 2: submit A at S+1=2; primary reports SUCCESS, oracle reports NOT_FOUND.
+        let first = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(first["ok"], true, "{first}");
+        let a_tx_hash = first["data"]["tx_hash"].as_str().unwrap().to_owned();
+        let a_envelope = run.control.sent()[0].clone();
+        assert_eq!(run.seed_reads(), 1);
+        assert_eq!(run.control.count("sendTransaction"), 1);
+
+        // Step 3: before maxTime, receipt Pending, op SentOutcomeUnknown, charges held, no checked decision.
+        let profile_name = run.f.server.profile_name_for_approval();
+        let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+        assert_eq!(receipts[0].ledger, None);
+        let a_max_time = receipts[0].max_time;
+        assert_eq!(view(&run).state, OperationState::SentOutcomeUnknown);
+        assert!(
+            run.f
+                .server
+                .window_store
+                .pending_reservations(run.f.server.security_profile())
+                .unwrap()
+                .iter()
+                .any(|h| h.tx_hash == a_tx_hash)
+        );
+        let auths_after_a = authorizations(&run.f);
+
+        // Step 4: live server (NO restart!) B with distinct business_id and fee
+        // exercises bounded sequence-floor catch-up exhaustion and refuses pre-sign!
+        let mut b_args = Tool::Pay.prepare_args(&run.f);
+        let b_bid = super::common::tests::fresh_business_id();
+        b_args["business_id"] = json!(b_bid);
+        b_args["fee"] = json!("101");
+        let b_prep = wire(&Tool::Pay.prepare(&run.f.server, &b_args).await);
+        assert_eq!(b_prep["ok"], true, "{b_prep}");
+        let b_refused = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
+        assert_owner_only_pair_refusal(&b_refused, &a_tx_hash, &[&b_bid]);
+        assert_eq!(run.seed_reads(), 1, "live B refused before signing");
+        assert_eq!(run.control.sent().len(), 1, "live B sent nothing");
+        assert_eq!(authorizations(&run.f), auths_after_a);
+
+        // Step 5: restart MCP server -> fresh B2 still refuses pre-sign.
+        run.restart().unwrap();
+        let mut b2_args = Tool::Pay.prepare_args(&run.f);
+        let b2_bid = super::common::tests::fresh_business_id();
+        b2_args["business_id"] = json!(b2_bid);
+        b2_args["fee"] = json!("102");
+        let b2_prep = wire(&Tool::Pay.prepare(&run.f.server, &b2_args).await);
+        assert_eq!(b2_prep["ok"], true, "{b2_prep}");
+        let b2_refused = wire(&Tool::Pay.commit(&run.f.server, b2_args).await.unwrap());
+        assert_owner_only_pair_refusal(&b2_refused, &a_tx_hash, &[&b2_bid]);
+        assert_eq!(run.seed_reads(), 1, "restarted B2 refused before signing");
+        assert_eq!(run.control.sent().len(), 1, "restarted B2 sent nothing");
+
+        // Step 6a: real agreeing inclusion through stellar_transaction_status at due time.
+        let due_secs = a_max_time + 6;
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
+        run.control.clock_secs.store(due_secs, Ordering::SeqCst);
+        run.oracle_control
+            .clock_secs
+            .store(due_secs, Ordering::SeqCst);
+        let agreed = json!({
+            "status": "SUCCESS",
+            "txHash": a_tx_hash,
+            "ledger": 1005,
+            "createdAt": (a_max_time - 5).to_string(),
+            "envelopeXdr": a_envelope,
+            "resultXdr": tx_result_ok_xdr(),
+            "latestLedger": 2000,
+            "oldestLedger": 1,
+        });
+        *run.control.transaction_override.lock().unwrap() = Some(agreed.clone());
+        *run.oracle_control.transaction_override.lock().unwrap() = Some(agreed);
+        let status = wire(
+            &run.f
+                .server
+                .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                    chain_id: "stellar:mainnet".to_owned(),
+                    tx_hash: Some(a_tx_hash.clone()),
+                    business_id: None,
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap(),
+        );
+        drop(clock);
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["data"]["chain_status"], "SUCCESS", "{status}");
+        assert_eq!(status["data"]["ledger"], 1005, "{status}");
+        let projected = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+        assert_eq!(projected[0].status, ReceiptStatus::Success);
+        assert_eq!(projected[0].ledger, Some(1005));
+        assert!(projected[0].settlement_decision_id.is_some());
+        assert_eq!(view(&run).state, OperationState::Succeeded);
+
+        // Fresh independent B3 now succeeds cleanly!
+        *run.control.transaction_override.lock().unwrap() = None;
+        *run.oracle_control.transaction_override.lock().unwrap() = None;
+        run.control.clock_secs.store(0, Ordering::SeqCst);
+        run.oracle_control.clock_secs.store(0, Ordering::SeqCst);
+        let mut b3_args = Tool::Pay.prepare_args(&run.f);
+        b3_args["business_id"] = json!(super::common::tests::fresh_business_id());
+        b3_args["fee"] = json!("103");
+        let b3_prep = wire(&Tool::Pay.prepare(&run.f.server, &b3_args).await);
+        assert_eq!(b3_prep["ok"], true, "{b3_prep}");
+        let b3_ok = wire(&Tool::Pay.commit(&run.f.server, b3_args).await.unwrap());
+        assert_eq!(b3_ok["ok"], true, "{b3_ok}");
+        assert_eq!(run.seed_reads(), 2);
+        assert_eq!(run.control.sent().len(), 2);
+    }
+
+    // Part 2 (Step 6b): separate fixture where paired post-expiry sequence-only
+    // evidence frees the pair while outcome stays UNKNOWN and holds remain!
+    {
+        let run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
+        run.oracle_control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+
+        let first = run.commit_with(nonce_free(&run)).await;
+        assert_eq!(first["ok"], true, "{first}");
+        let a_tx_hash = first["data"]["tx_hash"].as_str().unwrap().to_owned();
+        let profile_name = run.f.server.profile_name_for_approval();
+        let a_max_time = ReceiptStore::open(&profile_name).unwrap().all().unwrap()[0].max_time;
+
+        // Trigger paired post-expiry sequence-only release: account sequence already 2
+        // so NotIncluded via account sequence is NOT proved, only sequence-only release!
+        let post_secs = a_max_time + 20;
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(post_secs * 1_000);
+        run.control.clock_secs.store(post_secs, Ordering::SeqCst);
+        run.oracle_control
+            .clock_secs
+            .store(post_secs, Ordering::SeqCst);
+        run.control
+            .transaction_unknown
+            .store(true, Ordering::SeqCst);
+        run.control.ledger_history.store(true, Ordering::SeqCst);
+        run.oracle_control
+            .ledger_history
+            .store(true, Ordering::SeqCst);
+        set_source_sequence_entries(&run, 2);
+
+        let status = wire(
+            &run.f
+                .server
+                .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                    chain_id: "stellar:mainnet".to_owned(),
+                    tx_hash: Some(a_tx_hash.clone()),
+                    business_id: None,
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap(),
+        );
+        drop(clock);
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["data"]["chain_status"], "UNKNOWN", "{status}");
+        assert_eq!(view(&run).state, OperationState::SentOutcomeUnknown);
+        assert!(
+            run.f
+                .server
+                .window_store
+                .pending_reservations(run.f.server.security_profile())
+                .unwrap()
+                .iter()
+                .any(|h| h.tx_hash == a_tx_hash),
+            "sequence-only release must keep spending holds unchanged"
+        );
+
+        // Restore source sequence S=1 and normal primary responses -> fresh B at S+1=2 succeeds!
+        run.control.clock_secs.store(0, Ordering::SeqCst);
+        run.oracle_control.clock_secs.store(0, Ordering::SeqCst);
+        run.control
+            .transaction_unknown
+            .store(false, Ordering::SeqCst);
+        run.control.ledger_history.store(false, Ordering::SeqCst);
+        run.oracle_control
+            .ledger_history
+            .store(false, Ordering::SeqCst);
+        set_source_sequence_entries(&run, 1);
+
+        let mut b_args = Tool::Pay.prepare_args(&run.f);
+        b_args["business_id"] = json!(super::common::tests::fresh_business_id());
+        b_args["fee"] = json!("104");
+        let b_prep = wire(&Tool::Pay.prepare(&run.f.server, &b_args).await);
+        assert_eq!(b_prep["ok"], true, "{b_prep}");
+        let b_ok = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
+        assert_eq!(b_ok["ok"], true, "{b_ok}");
+        assert_eq!(run.seed_reads(), 2);
+        assert_eq!(run.control.sent().len(), 2);
+    }
+}
+
+/// Public restart test for crash recovery of an exposed `Sending` attempt:
+/// interrupts a public MCP commit immediately when `sendTransaction` arrives
+/// (after receipt and exposure are durably persisted, before the outcome
+/// callback can run), restarts the server, and asserts recovery to
+/// `SentOutcomeUnknown`, retained pair exclusion and budget holds, zero second
+/// signer calls, and clean settlement at due time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_exposed_sending_crash_recovers_after_restart_without_second_signer() {
+    use std::sync::atomic::Ordering;
+    use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+    use stellar_xdr::WriteXdr as _;
+
+    let mut run = ClassicRun::enforced_allowed_with(Tool::Pay, with_status_rule).await;
+    run.oracle_control
+        .transaction_unknown
+        .store(true, Ordering::SeqCst);
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let arrived_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+    let release_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(release_rx)));
+    let arrived_hook = std::sync::Arc::clone(&arrived_slot);
+    let release_hook = std::sync::Arc::clone(&release_slot);
+    run.control.on_request(move |method| {
+        if method == "sendTransaction" {
+            if let Some(tx) = arrived_hook.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_hook.lock().unwrap().take() {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+            }
+        }
+    });
+
+    let commit_args = nonce_free(&run);
+    tokio::select! {
+        biased;
+        _ = arrived_rx => {
+            // Dropped the in-flight commit right after receipt + exposure were
+            // persisted and before the outcome callback could execute.
+        }
+        _ = Tool::Pay.commit(&run.f.server, commit_args.clone()) => {
+            panic!("commit should have crashed before the outcome callback");
+        }
+    }
+    let _ = release_tx.send(());
+    run.control.clear();
+
+    let profile_name = run.f.server.profile_name_for_approval();
+    let receipts = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+    assert_eq!(receipts.len(), 1, "receipt persisted before send");
+    assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+    let a_tx_hash = receipts[0].tx_hash.clone();
+    let a_max_time = receipts[0].max_time;
+    assert_eq!(
+        view(&run).state,
+        OperationState::Sending,
+        "crashed exposed attempt starts in Sending before recovery"
+    );
+    assert_eq!(run.seed_reads(), 1);
+    let a_envelope = run.control.sent()[0].clone();
+
+    // Restart server and run targeted status recovery before due time.
+    run.restart().unwrap();
+    let status = wire(
+        &run.f
+            .server
+            .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                chain_id: "stellar:mainnet".to_owned(),
+                tx_hash: Some(a_tx_hash.clone()),
+                business_id: None,
+                retry_recovery: false,
+            })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(status["ok"], true, "{status}");
+    assert_eq!(status["data"]["chain_status"], "UNKNOWN", "{status}");
+    assert!(status["data"]["ledger"].is_null(), "{status}");
+    assert_eq!(
+        view(&run).state,
+        OperationState::SentOutcomeUnknown,
+        "crash recovery must move exposed Sending to SentOutcomeUnknown"
+    );
+    assert!(
+        run.f
+            .server
+            .window_store
+            .pending_reservations(run.f.server.security_profile())
+            .unwrap()
+            .iter()
+            .any(|h| h.tx_hash == a_tx_hash),
+        "budget holds must remain until finality is proved"
+    );
+
+    // Retrying A's business_id replays without running a second signer, and a
+    // distinct payment B at the same (source, sequence) refuses pre-sign.
+    let replay_a = wire(&Tool::Pay.commit(&run.f.server, commit_args).await.unwrap());
+    assert_eq!(replay_a["ok"], true, "{replay_a}");
+    assert_eq!(replay_a["data"]["status"], "replayed", "{replay_a}");
+    assert_eq!(
+        replay_a["data"]["operation"]["state"], "sent_outcome_unknown",
+        "{replay_a}"
+    );
+    assert_eq!(run.seed_reads(), 1, "replay must not run a second signer");
+
+    let mut b_args = Tool::Pay.prepare_args(&run.f);
+    let b_bid = super::common::tests::fresh_business_id();
+    b_args["business_id"] = json!(b_bid);
+    b_args["fee"] = json!("101");
+    let b_prep = wire(&Tool::Pay.prepare(&run.f.server, &b_args).await);
+    assert_eq!(b_prep["ok"], true, "{b_prep}");
+    let b_refused = wire(&Tool::Pay.commit(&run.f.server, b_args).await.unwrap());
+    assert_owner_only_pair_refusal(&b_refused, &a_tx_hash, &[&b_bid]);
+    assert_eq!(
+        run.seed_reads(),
+        1,
+        "retained exclusion must prevent a second signer from running"
+    );
+    assert_eq!(run.control.sent().len(), 1);
+
+    // At due time, agreeing primary + oracle inclusion settles A and admits fresh B.
+    let due_secs = a_max_time + 6;
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(due_secs * 1_000);
+    run.control.clock_secs.store(due_secs, Ordering::SeqCst);
+    run.oracle_control
+        .clock_secs
+        .store(due_secs, Ordering::SeqCst);
+    let result_xdr = stellar_xdr::TransactionResult {
+        fee_charged: 100,
+        result: stellar_xdr::TransactionResultResult::TxSuccess(Default::default()),
+        ext: stellar_xdr::TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .unwrap();
+    let agreed = json!({
+        "status": "SUCCESS",
+        "txHash": a_tx_hash,
+        "ledger": 1005,
+        "createdAt": (a_max_time - 5).to_string(),
+        "envelopeXdr": a_envelope,
+        "resultXdr": result_xdr,
+        "latestLedger": 2000,
+        "oldestLedger": 1,
+    });
+    *run.control.transaction_override.lock().unwrap() = Some(agreed.clone());
+    *run.oracle_control.transaction_override.lock().unwrap() = Some(agreed);
+    let settled = wire(
+        &run.f
+            .server
+            .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                chain_id: "stellar:mainnet".to_owned(),
+                tx_hash: Some(a_tx_hash),
+                business_id: None,
+                retry_recovery: false,
+            })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(settled["ok"], true, "{settled}");
+    assert_eq!(settled["data"]["chain_status"], "SUCCESS", "{settled}");
+    assert_eq!(settled["data"]["ledger"], 1005, "{settled}");
+    assert_eq!(view(&run).state, OperationState::Succeeded);
+    let projected = ReceiptStore::open(&profile_name).unwrap().all().unwrap();
+    assert_eq!(projected[0].status, ReceiptStatus::Success);
+    assert_eq!(projected[0].ledger, Some(1005));
+    drop(clock);
+}
+
 fn claim_amount_entries(run: &ClassicRun, amount: i64) -> Vec<Value> {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
     fixture_entries(&run.f)

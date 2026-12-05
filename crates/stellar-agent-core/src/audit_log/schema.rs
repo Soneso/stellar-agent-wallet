@@ -7535,6 +7535,7 @@ mod tests {
         for (byte, destination) in [(1, Some(m(17))), (2, Some(m(0))), (3, None)] {
             let outcome = store
                 .begin_submission_to(
+                    crate::profile::receipt::PairExclusionPolicy::Ordinary,
                     &hash(byte),
                     &hash(byte + 16),
                     &g,

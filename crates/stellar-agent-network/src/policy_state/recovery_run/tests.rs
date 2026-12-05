@@ -6,7 +6,7 @@ use crate::policy_state::operations::{
     EvidenceInput, OperationStatus, RecoveryAttempt, RecoveryUpdate,
 };
 use crate::policy_state::store::{
-    WIRE_VERSION_OPERATION_PROVENANCE, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
+    WIRE_VERSION_PAIR_OWNERSHIP, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
     select_wire_version, strip_native_coverage_for_test,
 };
 use serde_json::{Value, json};
@@ -236,7 +236,7 @@ fn run_wire_and_exposure() {
     .id();
     let attempt = fx.record(id).attempts[0].clone();
     let before = std::fs::read(fx.store.path()).unwrap();
-    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     let view = OperationStatus::new(&fx.store, &fx.profile)
         .recovery_run_view(id, 1, 0)
         .unwrap()
@@ -248,6 +248,14 @@ fn run_wire_and_exposure() {
     let unmarked = |fx: &Fx| {
         let mut wire = fx.wire();
         strip_native_coverage_for_test(&mut wire);
+        for auth in &mut wire.authorizations {
+            auth.pair_owned = false;
+            if let crate::policy_state::DomainBinding::Transaction { max_time, .. } =
+                &mut auth.binding
+            {
+                *max_time = None;
+            }
+        }
         if let Some(section) = wire.operations.as_mut() {
             for record in &mut section.records {
                 record.provenance = None;
@@ -256,7 +264,7 @@ fn run_wire_and_exposure() {
         wire
     };
     fx.rewrite(|wire| install(wire, id, &raw));
-    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,
@@ -266,7 +274,7 @@ fn run_wire_and_exposure() {
     fx.rewrite(|wire| wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run = None);
     assert_eq!(
         fx.wire().version,
-        WIRE_VERSION_OPERATION_PROVENANCE,
+        WIRE_VERSION_PAIR_OWNERSHIP,
         "the committed floor survives removal"
     );
     assert_eq!(
@@ -288,7 +296,7 @@ fn run_wire_and_exposure() {
     let mut future = running(id, &attempt);
     future["version"] = json!(2);
     fx.rewrite(|wire| install(wire, id, &future.to_string()));
-    assert_eq!(fx.wire().version, WIRE_VERSION_OPERATION_PROVENANCE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,
@@ -1442,6 +1450,59 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
         raw
     );
     fx.clock.set(later + 8 * 86400000);
+    fx.store.record_and_persist(&fx.profile, &[]).unwrap();
+    // An operator-cleared classic exposure without a checked decision remains
+    // retained for recovery past terminal retention.
+    assert!(
+        fx.wire()
+            .operations
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .any(|record| record.id == id)
+    );
+    assert_eq!(
+        fx.record(id).attempts[0]
+            .recovery_run
+            .as_ref()
+            .unwrap()
+            .0
+            .get(),
+        raw
+    );
+    // Once checked recovery settles the cleared attempt and projection is
+    // acknowledged, terminal retention compacts the record.
+    fx.recorder()
+        .record_evidence(
+            id,
+            1,
+            &EvidenceInput {
+                sequence_released: Some(crate::policy_state::SequenceReleaseInput {
+                    primary_ledger: 300,
+                    witness_ledger: 300,
+                    min_close_time_ms: later,
+                }),
+                ..EvidenceInput::default()
+            },
+        )
+        .unwrap();
+    let attempt = OperationStatus::new(&fx.store, &fx.profile)
+        .outcome_snapshot(None)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.operation_id == id)
+        .unwrap();
+    let commit = fx
+        .recorder()
+        .commit_decision(&crate::policy_state::operations::tests::decide(
+            &attempt,
+            crate::policy_state::DecidedTransition::NotIncluded(
+                crate::policy_state::operations::tests::not_included_proof(),
+            ),
+        ))
+        .unwrap();
+    fx.recorder().acknowledge_projection(id, 1, commit).unwrap();
     fx.store.record_and_persist(&fx.profile, &[]).unwrap();
     assert!(
         fx.wire()

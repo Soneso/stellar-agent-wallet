@@ -674,7 +674,7 @@ profile again first, so a stored `rpc_url` or `oracle_provider_url` changed
 to another host refuses them with `network.mainnet_write_forbidden` before
 any settlement step. A mainnet server without an enablement record runs no
 reconciliation, recovery or release: the gate skips its pass, and the status
-tool answers from the stored state and the primary's lookup.
+tool uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
 Startup refuses a mainnet policy whose `[mainnet]` table lists no approval
@@ -1194,7 +1194,7 @@ envelope.
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. An unmanaged mainnet record gets only a primary status lookup, with no oracle lookup; its answer does not settle the reservation. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it answers from the stored state and the primary's lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. Every wallet-owned mainnet transaction without a checked decision reports `UNKNOWN`, including orphan receipts and claims without receipts. Only an unrecorded hash uses the primary status lookup. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_balances` accepts canonical G/M addresses, reads the G base, and echoes the full address.
 At most 100 raw asset entries are accepted, including duplicates.
@@ -1237,9 +1237,10 @@ A missing or different memo refuses `policy.deny.memo_binding_mismatch`, which n
 
 For an authenticated classic mainnet attempt, transaction status uses cached
 recovery evidence or `UNKNOWN` and sends no additional transaction lookup.
-An unmanaged record keeps its primary lookup. A managed attempt also returns
+Only a hash the wallet never recorded keeps the primary lookup. A managed attempt also returns
 `recovery` with typed results, retry class, `earliest_retry_ms` and
-`next_action`. The optional `retry_recovery` argument, default `false`,
+`next_action`. A detached wallet-owned mainnet subject without a retained
+operation reports its typed status under `recovery.subject`. The optional `retry_recovery` argument, default `false`,
 starts one new bounded evidence run for a stopped attempt, as
 `stellar-agent tx status --retry-recovery` does. It never resubmits and
 authorizes no successor. Unknown-submission errors carry
@@ -2095,13 +2096,22 @@ wallet cannot settle on its own, and resolving it needs the full transaction
 hash, which the message redacts. A `submission.tx_timeout` submission may
 still apply: the message says to settle it by its transaction hash and not to
 resubmit. `details` carries that hash, `outcome: "unknown"`,
-`reconcile_with: "stellar_transaction_status"`, a `recovery` object
+`reconcile_with: "stellar_transaction_status"`, and a `recovery` object
 (`result: "NeedsEvidence"`, `reason: "RecoveryRequired"`,
 `next_action: "TargetedStatus"`, and `earliest_retry_ms` or
-`retry_time_unavailable`), and the envelope hash naming
-the submission record where the reporting tool holds the signed bytes.
+`retry_time_unavailable`). Where the reporting tool holds signed bytes matching
+`tx_hash`, `details` also carries the envelope hash naming the submission
+record; sequence conflicts omit it.
 DeFi submission errors carry both hashes, and `stellar_transaction_status`
 also reports `record.envelope_hash`. No other code carries
 `details`, and the field is absent from the serialized envelope when it is not
 set. The recovery protocol is in
 [the MCP usage reference](../crates/stellar-agent-mcp/docs/usage.md).
+
+### Mainnet receipt finality and sequence ownership
+
+For `pay`, `claim`, `trustline` and sponsored `accounts create`, including their direct MCP commits and toolset payment commits, a primary SUCCESS is an observation. CLI exit 0 and MCP `ok:true`, transaction hash and ledger retain their transport meaning. The receipt stays Pending without a final ledger and the operation remains outcome unknown until checked paired evidence establishes the outcome. Preparation alone neither signs nor submits.
+
+A new operation at an unresolved source and sequence refuses before signing with `submission.tx_already_submitted`. `error.details.tx_hash` names the blocking transaction, including an owner whose receipt was never written. The refusal supplies no losing envelope hash, retry hint or execution bound. Inspect that blocking hash with `stellar-agent tx status <HASH>` or `stellar_transaction_status`. Another source or sequence remains eligible under existing authorization and budget checks.
+
+Status reports `UNKNOWN` for every wallet-owned mainnet subject without a checked decision, even without enablement or retained attempts. Recovery still requires verified enablement, its existing due time and matching paired evidence. Missing authenticated history retains the hold and requires recovery of that evidence. Operator clear permanently cancels its business operation; checked recovery of its unknown exposure remains available without permitting retry under that business ID. Neither clear nor accounting expiry proves sequence release. A sequence-only release creates no outcome or refund. Standard-testnet behavior and feature-off mainnet refusal are unchanged.
