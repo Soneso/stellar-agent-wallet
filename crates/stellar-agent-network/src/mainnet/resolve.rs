@@ -2932,10 +2932,6 @@ mod enabled {
             static NEXT: Mutex<Option<Writer>> = Mutex::new(None);
 
             /// Runs `writer` once, just before the next mint.
-            #[allow(
-                dead_code,
-                reason = "only the mainnet floor contention tests arm a writer; the intent mint runs it in both builds"
-            )]
             pub(in crate::mainnet) fn arm(writer: impl FnOnce() + Send + 'static) {
                 *NEXT.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(writer));
             }

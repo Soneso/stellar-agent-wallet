@@ -341,7 +341,7 @@ fn resolver_enablement_agreement_binds_every_signed_field() {
     }
 }
 
-struct Rows;
+pub(super) struct Rows;
 impl crate::policy_state::OperationAudit for Rows {
     fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
         Ok(())
