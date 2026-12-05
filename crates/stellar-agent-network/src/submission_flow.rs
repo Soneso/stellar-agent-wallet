@@ -23,8 +23,8 @@ use crate::policy_state::{
 };
 use crate::submission_record::repair_approval_consumption;
 use crate::{
-    IntentBinding, IntentProof, MainnetSubmitGrant, NetworkContext, OperationAttempt,
-    SignedIntentPlan, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    IntentBinding, IntentProof, NetworkContext, OperationAttempt, SignedIntentPlan,
+    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, envelope_hash_hex,
 };
 
@@ -213,7 +213,7 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: crate::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         self.pre_send_entered.store(true, Ordering::SeqCst);
         self.inner.pre_send_authorized(intent, grant).await
@@ -1869,7 +1869,7 @@ mod tests {
             .await;
         assert!(!recorder.pre_send_entered());
         let _ = recorder
-            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+            .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(authorization).into())
             .await;
         assert!(recorder.pre_send_entered());
         assert!(format!("{recorder:?}").contains("pre_send_entered: true"));

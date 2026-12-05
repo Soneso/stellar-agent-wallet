@@ -1420,6 +1420,7 @@ pub enum ValidationError {
     /// Distinct from [`ValidationError::AddressInvalid`]: this covers
     /// construction-time configuration errors (manager init, URL parse, profile
     /// resolution) that are not address-parsing failures.
+    /// It also covers a caller-supplied limit, such as a submit timeout, that cannot be represented.
     ///
     /// # Wire code
     ///

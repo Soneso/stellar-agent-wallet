@@ -769,7 +769,7 @@ Before sending, it asks the endpoint which network it serves and which protocol
 it runs (`getNetwork`), on the same client instance that sends. That answer is
 authoritative. Ordinary submission refuses a mainnet endpoint with
 `network.mainnet_write_forbidden`. Authorized submission verifies the bound
-mainnet context. One reporting a different network than the profile declares
+context on its checked chain. One reporting a different network than the profile declares
 is refused with `network.endpoint_network_mismatch`. One whose
 identity cannot be established is refused with
 `network.endpoint_identity_unavailable`, and one that does not answer within
@@ -784,6 +784,7 @@ In builds without `mainnet-write`, the four classic prepares, their commits, and
 both x402 payment tools refuse mainnet at entry with
 `network.mainnet_write_forbidden`, before any endpoint request. Protected testnet
 writes remain latched with `profile.protected_writes_unavailable`.
+Checked protected-Testnet library submission shares the engine in both builds; this does not activate MCP writes.
 On standard testnet and in builds with `mainnet-write`, each classic prepare,
 each classic commit (both supplied-envelope and stored canonical-intent routes),
 and both x402 payment tools then enforce the shared operational readiness check
