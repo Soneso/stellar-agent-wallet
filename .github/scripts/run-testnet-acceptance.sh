@@ -70,9 +70,9 @@
 # bundle; it requires platform storage and fails when prerequisites are absent.
 #
 # Every suite that signs a smart-account authorization needs
-# STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: a testnet Soroban RPC endpoint on
-# a host other than the primary's, for the ledger witness and the cross-RPC
-# check. Such a suite fails when it is unset or does not parse.
+# secondary.url from the inline TOML in STELLAR_AGENT_ACCEPTANCE_PROVIDERS,
+# on a host other than the primary's, for the ledger witness and cross-RPC
+# check. Such a suite fails when the manifest is unset or invalid.
 #
 # The multicall suites deploy the vendored router themselves. The library
 # suite (smart_account_multicall_testnet_acceptance) also reads an optional

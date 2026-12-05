@@ -44,21 +44,28 @@ The check fails when any of these holds:
   the ``publish`` job of ``publish.yml``, whose install compiles nothing.
 - ``signing-env``: a job other than the two signing jobs references
   ``release-signing`` or an ``APPLE_`` secret, or a signing job does not
-  declare ``environment: release-signing``.
+  declare ``environment: release-signing``. The pinned guard comparison in
+  ``testnet.yml:config`` is the sole exception for the environment name.
   Secret expressions are case-insensitive and accept dot or literal bracket access.
   A non-signing job may read ``secrets[vars.NAME]`` with an eligible environment name.
   The environment is a string or a mapping with a string ``name``, non-empty after stripping whitespace.
   After stripping, only a literal without ``${{``, or exactly ``${{ vars.NAME }}``
-  or ``${{ needs.JOB.outputs.NAME }}`` gives the allowance; every other value is rejected.
+  or ``${{ needs.JOB.outputs.NAME }}`` gives the allowance.
+  Every other value gives no allowance, including other contexts, functions, quoted strings,
+  bracket reads, and mixed templates; a ``secrets[vars.NAME]`` read in such a job counts as an unrestricted secret read.
   Expression identifiers are ASCII; job and output names may contain hyphens.
   Context keywords ignore case; whitespace is allowed inside delimiters and around dots.
   The whole index must be one ASCII dot-form property read, with case-insensitive contexts.
   A repository variable names the secret; only maintainers set it in repository settings.
   Pull requests and dispatch inputs cannot change that variable.
   Other dynamic indexing, wildcards and whole-context reads require a signing job.
-  References to ``release-signing`` are forbidden outside signing jobs regardless of case.
+  Other references to ``release-signing`` are forbidden outside signing jobs regardless of case.
   An expression the parser refuses counts as an unrestricted secret read.
   Prose and quoted expression strings name no secret context.
+- ``acceptance-config``: testnet config lacks its pinned guard or repository
+  reference mappings, has an environment or secrets, or writes outputs before
+  the guard. Execution environments require config; secret indices use only
+  its six references, with checked mappings and comparisons before execution.
 - ``checkout-credentials``: an ``actions/checkout`` step lacks
   ``persist-credentials: false``.
 - ``run-inputs``: a ``run:`` block holds an expression that reads ``inputs.``.
@@ -482,6 +489,26 @@ WASM_FULL_MODE = "rebuild-vendored-wasm.sh --repo-root"
 FOREIGN_ARTIFACT_INPUTS = ("run-id", "github-token", "repository")
 COMPOSITE = pathlib.PurePosixPath(".github/actions/macos-sign-notarize")
 SIGNING_JOBS = {("release.yml", "sign-macos"), ("notarize-smoke.yml", "sign")}
+ACCEPTANCE_ROLES = ("PRIMARY", "SECONDARY", "ORACLE", "OWNER", "SIGNER", "TLS")
+ACCEPTANCE_CONFIG_GUARD = '''[[ "$ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || { echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: invalid name' >&2; exit 1; }
+shopt -s nocasematch
+if [[ "$ACCEPTANCE_ENVIRONMENT" == release-signing ]]; then
+  echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: names the signing environment' >&2; exit 1
+fi
+shopt -u nocasematch
+for role in PRIMARY SECONDARY ORACLE OWNER SIGNER TLS; do
+  reference="TESTNET_ACCEPTANCE_${role}_SECRET_REF"
+  value="${!reference}"
+  shopt -s nocasematch
+  if [[ "$value" == APPLE_* ]]; then
+    echo "$reference: names a signing secret" >&2; exit 1
+  fi
+  shopt -u nocasematch
+  if [[ -n "$value" && ! "$value" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+    echo "$reference: invalid secret name" >&2; exit 1
+  fi
+done
+'''
 TOOLCHAIN_ALLOWED = {("publish.yml", "publish")}
 # The SLSA generator is a reusable workflow: its job has no steps that could
 # validate an output first. It receives the base64 subjects the hashes job
@@ -1664,6 +1691,54 @@ class Checker:
                 self.report(where, "credential-order",
                             f"guard step {step.get('name', 'without a name')!r} turns off errexit")
 
+    def check_acceptance_config(self, jobs):
+        rule = "acceptance-config"
+        config = jobs.get("config", {})
+        mode = next((step for step in config.get("steps", []) if step.get("id") == "mode"), {})
+        run = mode.get("run", "")
+        if "environment" in config or "secrets" in config or self.secret_accesses(config):
+            self.report("testnet.yml:config", rule, "config must have no environment or secrets")
+        guard_count = sum(step.get("run", "").count(ACCEPTANCE_CONFIG_GUARD)
+                          for job in jobs.values() for step in job.get("steps", []))
+        if run.count(ACCEPTANCE_CONFIG_GUARD) != 1 or guard_count != 1:
+            self.report("testnet.yml:config", rule, "mode must contain the sole pinned guard")
+        if ACCEPTANCE_CONFIG_GUARD in run and "GITHUB_OUTPUT" in run.split(ACCEPTANCE_CONFIG_GUARD, 1)[0]:
+            self.report("testnet.yml:config", rule, "output precedes the guard")
+        allowed = {f"TESTNET_ACCEPTANCE_{role}_SECRET_REF" for role in ACCEPTANCE_ROLES}
+        for name in sorted(allowed):
+            if mode.get("env", {}).get(name) != "${{ vars." + name + " }}":
+                self.report("testnet.yml:config", rule, "mode lacks a repository reference mapping")
+
+        def indices(node, path):
+            try:
+                expressions = list(self.expression_values(node, path))
+            except ValueError:
+                return []  # The expression rules report malformed expressions.
+            return [match.upper() for expression in expressions for match in re.findall(
+                r"(?i:(?<![\w.-])SECRETS\s*\[\s*VARS\s*\.\s*([a-z_][a-z0-9_-]*)\s*\])",
+                EXPRESSION_STRING.sub("''", expression), re.ASCII)]
+
+        for job_id, job in jobs.items():
+            where = f"testnet.yml:{job_id}"
+            if job_id != "config" and "environment" in job:
+                needs = job.get("needs", [])
+                if job["environment"] != "${{ needs.config.outputs.environment }}" or "config" not in (needs if isinstance(needs, list) else [needs]):
+                    self.report(where, rule, "environment must come from the required config job")
+            if any(name not in allowed for name in indices(job, ("jobs", job_id))):
+                self.report(where, rule, "secret index is not one of the six guarded references")
+            for step in job.get("steps", []):
+                for name in indices(step, ("jobs", job_id, "steps", "<step>")):
+                    if name not in allowed:
+                        continue
+                    slot = name.removeprefix("TESTNET_ACCEPTANCE_")
+                    validated = "VALIDATED_" + slot
+                    if step.get("env", {}).get(validated) != "${{ needs.config.outputs." + slot.lower() + " }}":
+                        self.report(where, rule, "step lacks a checked reference mapping")
+                    comparison = f'[[ "$STELLAR_AGENT_ACCEPTANCE_{slot}" == "${validated}" ]] || exit 1'
+                    execution = step.get("run", "")
+                    if comparison not in execution.splitlines() or execution.index(comparison) > execution.find("bash .github/scripts/"):
+                        self.report(where, rule, "step lacks a reference comparison before execution")
+
     def check_job(self, workflow, workflow_doc, job_id, job):
         self.jobs_checked += 1
         where = f"{workflow}:{job_id}"
@@ -1685,6 +1760,11 @@ class Checker:
             if environment != "release-signing":
                 self.report(where, "signing-env", "signing job does not declare environment: release-signing")
         else:
+            if (workflow, job_id) == ("testnet.yml", "config"):
+                scan_job = {**job, "steps": [dict(step) for step in steps]}
+                mode = next((step for step in scan_job["steps"] if step.get("id") == "mode"), {})
+                mode["run"] = mode.get("run", "").replace(ACCEPTANCE_CONFIG_GUARD, "", 1)
+                dumped = yaml.safe_dump(scan_job)
             if "release-signing" in dumped.lower():
                 self.report(where, "signing-env", "references release-signing")
             if any(name is None or name.startswith("APPLE_") for name in
@@ -3306,6 +3386,8 @@ class Checker:
             self.check_coverage_attempt(workflow, jobs)
         if workflow == REHEARSAL_WORKFLOW:
             self.check_rehearsal_credentials(workflow, doc, jobs)
+        if workflow == "testnet.yml":
+            self.check_acceptance_config(jobs)
         for job_id, job in jobs.items():
             self.check_job(workflow, doc, job_id, job)
 

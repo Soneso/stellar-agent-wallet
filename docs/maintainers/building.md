@@ -1183,9 +1183,14 @@ revalidates configuration and probes again using one bounded deadline.
 
 CI obtains the maintained environment name from repository configuration
 `TESTNET_ACCEPTANCE_ENVIRONMENT`, validates it in the uncredentialed config job,
-and uses the output to select the credentialed execution environment. Supply
-`TESTNET_ACCEPTANCE_PROVIDERS` there, plus each role's
-`TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF` variable selecting its environment secret.
+and uses the output to select the credentialed execution environment.
+`TESTNET_ACCEPTANCE_PROVIDERS` and the six `TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF`
+variables are repository variables. The roles are PRIMARY, SECONDARY, ORACLE,
+OWNER, SIGNER and TLS. The secrets they name remain acceptance environment secrets.
+The config job refuses the release-signing environment and references beginning
+with `APPLE_`, ignoring ASCII case. It also refuses malformed secret names.
+It hands the checked references to the execution jobs. Each execution job stops
+before its script runs when a reference differs from the checked value.
 The workflow maps these values to the fixed process slots above. Empty CI role
 bindings are unset; nonempty public-role bindings are refused.
 
@@ -1541,13 +1546,16 @@ suite `stellar-agent-cli` / `smart_account_multicall_cli_testnet_acceptance`
 (feature `testnet-acceptance`) provisions a signed V1 policy on the headless
 keyring, registers a freshly deployed router, and submits a bundle through the
 test-built binary.
-Every live suite that signs a smart-account authorization reads
-`STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL`: a testnet Soroban RPC endpoint on a
-host other than the primary's, for the ledger witness and the cross-RPC check.
-A suite fails when the variable is unset or does not parse. CI sets it from the
-repository variable `TESTNET_SECONDARY_RPC_URL`. Different hosts alone do not
-establish separate administration, so choose a separately administered provider
-to exercise independence.
+Every live suite that signs a smart-account authorization takes its second
+Soroban RPC endpoint from `secondary.url` in `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`.
+The endpoint must sit on a host other than the suites' primary for the ledger
+witness and cross-RPC check. The helper reads only `schema` and `secondary.url`.
+A local legacy run accepts a minimal inline TOML manifest with `schema = 1`
+and a `[secondary]` table containing `url`. Provider preflight requires the full manifest.
+A suite fails when the variable is unset or the manifest does not parse or validate.
+CI sets it from repository variable `TESTNET_ACCEPTANCE_PROVIDERS` in both legacy share jobs.
+Different hosts alone do not establish separate administration, so choose a
+separately administered provider to exercise independence.
 The library suite also reads `STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS`,
 which names a deployed router. An override that does not parse fails the suite.
 

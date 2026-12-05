@@ -128,34 +128,67 @@ pub fn file_sha256(path: &std::path::Path) -> String {
     ))
 }
 
-/// Names the second testnet Soroban RPC endpoint of the live suites.
-pub const TESTNET_SECONDARY_RPC_URL_ENV: &str = "STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL";
+const ACCEPTANCE_PROVIDERS_ENV: &str = "STELLAR_AGENT_ACCEPTANCE_PROVIDERS";
+
+fn secondary_url_from_manifest(text: &str) -> Result<String, &'static str> {
+    if text.trim().is_empty() {
+        return Err("manifest is empty");
+    }
+    let manifest = text
+        .parse::<toml::Table>()
+        .map_err(|_| "manifest is not TOML")?;
+    let schema = manifest
+        .get("schema")
+        .and_then(toml::Value::as_integer)
+        .ok_or("schema must be an integer")?;
+    if schema != 1 {
+        return Err("schema must equal 1");
+    }
+    let secondary = manifest
+        .get("secondary")
+        .and_then(toml::Value::as_table)
+        .ok_or("secondary must be a table")?;
+    let url = secondary
+        .get("url")
+        .and_then(toml::Value::as_str)
+        .ok_or("secondary.url must be a string")?;
+    if url.trim().is_empty() {
+        return Err("secondary.url is empty");
+    }
+    if !url.starts_with("https://") && !url.starts_with("http://") {
+        return Err("secondary.url must use http or https");
+    }
+    Ok(url.to_owned())
+}
 
 /// The second testnet RPC endpoint of a live suite that signs a smart-account
-/// authorization, from [`TESTNET_SECONDARY_RPC_URL_ENV`].
+/// authorization, from `secondary.url` in the inline TOML manifest supplied by
+/// `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`.
 ///
-/// A smart-account signature rests on a ledger observation from a host other
-/// than the primary's, and only the operator can name a second provider, so
-/// the suite has no default.
+/// This extraction checks only `schema` and `secondary.url`. The secondary must
+/// sit on a host other than the primary's. Provider preflight validates the full
+/// manifest, authentication, distinct hosts and the independence attestation.
 ///
 /// # Panics
 ///
-/// Panics when the variable is unset, empty, or not an `http` or `https` URL.
+/// Panics with a fixed reason when the variable is unset or not Unicode, the
+/// manifest is empty or invalid, or its secondary URL is empty or lacks an
+/// `http://` or `https://` prefix. Schema version 1 is required.
 #[must_use]
+#[allow(
+    clippy::panic,
+    reason = "invalid operator configuration must fail the calling live test with a fixed reason"
+)]
 pub fn testnet_secondary_rpc_url() -> &'static str {
     static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     URL.get_or_init(|| {
-        let url = std::env::var(TESTNET_SECONDARY_RPC_URL_ENV).unwrap_or_default();
-        assert!(
-            !url.trim().is_empty(),
-            "{TESTNET_SECONDARY_RPC_URL_ENV} must name a testnet Soroban RPC endpoint on a host \
-             other than the primary's"
-        );
-        assert!(
-            url.starts_with("https://") || url.starts_with("http://"),
-            "{TESTNET_SECONDARY_RPC_URL_ENV} must be an http or https URL"
-        );
-        url
+        let manifest = std::env::var(ACCEPTANCE_PROVIDERS_ENV).map_err(|error| match error {
+            std::env::VarError::NotPresent => "variable is unset",
+            std::env::VarError::NotUnicode(_) => "variable is not Unicode",
+        });
+        manifest
+            .and_then(|text| secondary_url_from_manifest(&text))
+            .unwrap_or_else(|reason| panic!("{ACCEPTANCE_PROVIDERS_ENV}: {reason}"))
     })
 }
 
@@ -204,4 +237,158 @@ pub fn second_loopback_host(uri: &str) -> String {
 )]
 fn panic_on_uri(uri: &str) -> ! {
     panic!("second_loopback_host takes a loopback mock URL with a port, got {uri}")
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::print_stdout,
+        reason = "fixtures assert child results through tagged stdout"
+    )]
+
+    use super::ACCEPTANCE_PROVIDERS_ENV;
+
+    const CHILD: &str = "STELLAR_AGENT_SECONDARY_URL_CHILD";
+    const SENTINEL: &str = "manifest-private-sentinel";
+
+    fn secondary_child(test: &str, manifest: Option<&std::ffi::OsStr>) -> std::process::Output {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        crate::cli_child::filter_wallet_environment(&mut command);
+        command
+            .args(["--exact", test, "--nocapture"])
+            .env(CHILD, "1");
+        command.env(
+            ["STELLAR_AGENT_TESTNET_", "SECONDARY_RPC_URL"].concat(),
+            "https://former.example/manifest-private-sentinel",
+        );
+        if let Some(value) = manifest {
+            command.env(ACCEPTANCE_PROVIDERS_ENV, value);
+        }
+        command.output().unwrap()
+    }
+
+    #[test]
+    fn secondary_url_comes_from_provider_manifest() {
+        if std::env::var_os(CHILD).is_some() {
+            println!("SECONDARY_URL={}", super::testnet_secondary_rpc_url());
+            return;
+        }
+        for manifest in [
+            "schema = 1\n[primary]\nurl = 'https://primary.example'\n[secondary]\nurl = 'https://secondary.example'\n[oracle]\nurl = 'https://oracle.example'",
+            "schema = 1\n[secondary]\nurl = 'https://secondary.example'",
+            "schema = 1\n[secondary]\nurl = 'http://secondary.example'",
+        ] {
+            let output = secondary_child(
+                "tests::secondary_url_comes_from_provider_manifest",
+                Some(manifest.as_ref()),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(output.status.success(), "{stderr}");
+            let tagged: Vec<_> = stdout
+                .lines()
+                .filter(|line| line.starts_with("SECONDARY_URL="))
+                .collect();
+            let expected = if manifest.contains("'http://") {
+                "SECONDARY_URL=http://secondary.example"
+            } else {
+                "SECONDARY_URL=https://secondary.example"
+            };
+            assert_eq!(tagged, [expected]);
+            assert!(!stderr.contains("panicked"), "{stderr}");
+        }
+    }
+
+    #[test]
+    fn secondary_manifest_errors_have_no_fallback() {
+        if std::env::var_os(CHILD).is_some() {
+            println!("SECONDARY_URL={}", super::testnet_secondary_rpc_url());
+            return;
+        }
+        let cases = [
+            (None, "variable is unset"),
+            (Some(""), "manifest is empty"),
+            (Some(" \n\t"), "manifest is empty"),
+            (Some("[broken"), "manifest is not TOML"),
+            (
+                Some("[secondary]\nurl = 'https://secondary.example'"),
+                "schema must be an integer",
+            ),
+            (Some("schema = '1'"), "schema must be an integer"),
+            (Some("schema = 2"), "schema must equal 1"),
+            (Some("schema = 1"), "secondary must be a table"),
+            (
+                Some("schema = 1\nsecondary = 'wrong'"),
+                "secondary must be a table",
+            ),
+            (
+                Some("schema = 1\n[secondary]"),
+                "secondary.url must be a string",
+            ),
+            (
+                Some("schema = 1\n[secondary]\nurl = 7"),
+                "secondary.url must be a string",
+            ),
+            (
+                Some("schema = 1\n[secondary]\nurl = ''"),
+                "secondary.url is empty",
+            ),
+            (
+                Some("schema = 1\n[secondary]\nurl = '   '"),
+                "secondary.url is empty",
+            ),
+            (
+                Some("schema = 1\n[secondary]\nurl = 'ftp://manifest-private-sentinel'"),
+                "secondary.url must use http or https",
+            ),
+        ];
+        let cases: Vec<(Option<std::ffi::OsString>, &str)> = cases
+            .into_iter()
+            .map(|(value, reason)| {
+                (
+                    value.map(|text| {
+                        if text.trim().is_empty() {
+                            text.into()
+                        } else {
+                            format!("{text}\n# {SENTINEL}").into()
+                        }
+                    }),
+                    reason,
+                )
+            })
+            .collect();
+        #[cfg(unix)]
+        let cases = {
+            use std::os::unix::ffi::OsStringExt as _;
+            let mut cases = cases;
+            cases.insert(
+                3,
+                (
+                    Some(std::ffi::OsString::from_vec(
+                        b"manifest-private-sentinel\xff".to_vec(),
+                    )),
+                    "variable is not Unicode",
+                ),
+            );
+            cases
+        };
+        for (manifest, reason) in cases {
+            let output = secondary_child(
+                "tests::secondary_manifest_errors_have_no_fallback",
+                manifest.as_deref(),
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "{reason}: expected refusal");
+            assert!(
+                stderr.contains(&format!("{ACCEPTANCE_PROVIDERS_ENV}: {reason}")),
+                "{reason}: {stderr}"
+            );
+            assert!(
+                !stdout.contains(SENTINEL) && !stderr.contains(SENTINEL),
+                "{reason}: leaked manifest"
+            );
+        }
+    }
 }

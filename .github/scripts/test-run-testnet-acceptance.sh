@@ -1032,6 +1032,46 @@ if "workflow" in selected:
     script = config.split("        run: |\n", 1)[1]
     script = "\n".join(line[10:] for line in script.splitlines())
     assert "${{ inputs." not in script and "GITHUB_" + "ENV" not in script
+    roles = ('PRIMARY', 'SECONDARY', 'ORACLE', 'OWNER', 'SIGNER', 'TLS')
+    references = {f'TESTNET_ACCEPTANCE_{role}_SECRET_REF': '' for role in roles}
+    def run_config(environment, refs):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / 'output'
+            output.touch()
+            result = subprocess.run(['bash'], input=script + '\nif shopt -q nocasematch; then exit 7; fi\n', text=True, capture_output=True,
+                                    env={**os.environ, **refs, 'EVENT_NAME': 'workflow_dispatch',
+                                         'MAINNET_WRITE': 'false', 'GITHUB_OUTPUT': str(output),
+                                         'ACCEPTANCE_ENVIRONMENT': environment})
+            return result, output.read_text()
+    refusals = [('TESTNET_ACCEPTANCE_ENVIRONMENT', value, 'names the signing environment')
+                for value in ('release-signing', 'Release-Signing')]
+    refusals.append(('TESTNET_ACCEPTANCE_ENVIRONMENT', 'bad environment', 'invalid name'))
+    refusals += [(name, value, 'names a signing secret') for name in references
+                 for value in ('APPLE_KEY', 'apple_key', 'ApPlE_Key')]
+    refusals += [(name, value, 'invalid secret name') for name in references
+                 for value in ('SAFE\nenvironment=release-signing', 'SAFE\r', 'A B', '1ABC')]
+    for name, value, reason in refusals:
+        environment = value if name == 'TESTNET_ACCEPTANCE_ENVIRONMENT' else 'offline-maintained'
+        refs = {**references, **({name: value} if name in references else {})}
+        result, output = run_config(environment, refs)
+        assert result.returncode == 1, ('acceptance config signing boundary', name, value)
+        assert result.stderr == f'{name}: {reason}\n', ('acceptance config signing boundary', name, result.stderr)
+        assert value not in result.stderr
+        assert output == '', ('acceptance config signing boundary', name, output)
+    for environment, value in [('offline-maintained', ''), ('release-signing-2', ''), ('my-release-signing', ''),
+                               ('offline-maintained', 'PINEAPPLE_KEY'), ('offline-maintained', 'APPLEKEY'),
+                               ('offline-maintained', 'MY_APPLE_KEY')]:
+        result, output = run_config(environment, dict.fromkeys(references, value))
+        assert result.returncode == 0 and result.stderr == '', result.stderr
+        assert dict(line.split('=', 1) for line in output.splitlines()) == {
+            'environment': environment, 'feature_state': 'off',
+            **{role.lower() + '_secret_ref': value for role in roles}}
+    distinct = {name: 'REFERENCE_' + role for name, role in zip(references, roles)}
+    result, output = run_config('offline-maintained', distinct)
+    assert result.returncode == 0 and result.stderr == '', result.stderr
+    assert dict(line.split('=', 1) for line in output.splitlines()) == {
+        'environment': 'offline-maintained', 'feature_state': 'off',
+        **{role.lower() + '_secret_ref': distinct[f'TESTNET_ACCEPTANCE_{role}_SECRET_REF'] for role in roles}}
     monday = int(datetime.datetime(2026, 11, 23, tzinfo=datetime.timezone.utc).timestamp())
     for epoch, event, value, expected in [
         (monday - 1, "schedule", "", "off"), (monday, "schedule", "", "on"),
@@ -1041,10 +1081,11 @@ if "workflow" in selected:
         with tempfile.TemporaryDirectory() as temp:
             output = Path(temp) / "output"
             result = subprocess.run(["bash"], input=f"date() {{ echo {epoch}; }}\n" + script,
-                                    env={**os.environ, "EVENT_NAME": event, "MAINNET_WRITE": value,
+                                    env={**os.environ, **references, "EVENT_NAME": event, "MAINNET_WRITE": value,
                                          "GITHUB_OUTPUT": str(output), "ACCEPTANCE_ENVIRONMENT": "offline-maintained"}, text=True, capture_output=True)
             assert result.returncode == 0, result.stderr
-            assert output.read_text() == f"environment=offline-maintained\nfeature_state={expected}\n", (epoch, output.read_text())
+            assert output.read_text() == ("".join(f"{role.lower()}_secret_ref=\n" for role in roles)
+                                          + f"environment=offline-maintained\nfeature_state={expected}\n"), (epoch, output.read_text())
     guard = "github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')"
     assert f"    if: {guard}\n" in config
     assert re.findall(r"^  ([a-z0-9-]+):$", text.split('\njobs:\n', 1)[1], re.M) == [
@@ -1052,6 +1093,13 @@ if "workflow" in selected:
         "platform-build", "platform-execution", "browser-build", "browser-execution", "acceptance-complete"]
     jobs = re.findall(r"^  (acceptance-[12]):\n(.*?)(?=^  [a-z].*:\n|\Z)", text, re.M | re.S)
     assert [name for name, _ in jobs] == ["acceptance-1", "acceptance-2"]
+    manifest_line = "          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}"
+    assert all(manifest_line in body for _, body in jobs), "secondary manifest in both shares"
+    old_names = ["TESTNET_" + "SECONDARY_RPC_URL", "STELLAR_AGENT_TESTNET_" + "SECONDARY_RPC_URL"]
+    for path in (".github/workflows/testnet.yml", ".github/scripts/run-testnet-acceptance.sh",
+                 "docs/maintainers/building.md", "crates/stellar-agent-test-support/src/lib.rs",
+                 "crates/stellar-agent-smart-account/tests/smart_account_multicall_testnet_acceptance.rs"):
+        assert not any(name in (root / path).read_text() for name in old_names), path
     second = "${{ !cancelled() && needs.config.result == 'success' && (" + guard + ") && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}"
     for index, (_, body) in enumerate(jobs, 1):
         assert f"          SHARE: {index}/2\n" in body
@@ -1065,7 +1113,7 @@ if "workflow" in selected:
             'run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"',
             "          prefix-key: testnet\n          shared-key: testnet-${{ needs.config.outputs.feature_state }}",
             "            target/tmp/testnet-attempts/\n",
-            "          STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: ${{ vars.TESTNET_SECONDARY_RPC_URL }}",
+            manifest_line,
         ]:
             assert value in body, (index, value)
         command = (f'run: python3 .github/scripts/check-payment-evidence.py target/tmp/payment-evidence --execution live-testnet --share {index}/2 --filter "$PAYMENT_FILTER" --expected-revision "$EXPECTED_REVISION" --expected-feature-state "$EXPECTED_FEATURE_STATE"')
@@ -1099,6 +1147,28 @@ if "workflow" in selected:
         import yaml
         document = yaml.safe_load(text)
         jobs = document['jobs']
+        for role in roles:
+            name = role.lower() + '_secret_ref'
+            assert jobs['config']['outputs'][name] == '${{ steps.mode.outputs.' + name + ' }}'
+        for job in jobs.values():
+            for step in job.get('steps', []):
+                used = re.findall(r'secrets\[vars.TESTNET_ACCEPTANCE_([A-Z]+)_SECRET_REF\]', str(step.get('env', {})))
+                for role in used:
+                    validated = f'VALIDATED_{role}_SECRET_REF'
+                    assert step['env'].get(validated) == '${{ needs.config.outputs.' + role.lower() + '_secret_ref }}', validated
+                    comparison = f'[[ "$STELLAR_AGENT_ACCEPTANCE_{role}_SECRET_REF" == "${validated}" ]] || exit 1'
+                    assert comparison in step['run'], comparison
+                    assert step['run'].index(comparison) < step['run'].index('bash .github/scripts/')
+                    comparisons = '\n'.join(line for line in step['run'].splitlines() if 'VALIDATED_' in line)
+                    empty = {prefix + item + '_SECRET_REF': '' for item in used
+                             for prefix in ('STELLAR_AGENT_ACCEPTANCE_', 'VALIDATED_')}
+                    for actual, checked, expected in [('ACTUAL', 'CHECKED', 1), ('SAME', 'SAME', 0), ('', '', 0)]:
+                        result = subprocess.run(['bash'], input=comparisons + '\necho comparisons-passed\n',
+                                                env={**os.environ, **empty, validated: checked,
+                                                     f'STELLAR_AGENT_ACCEPTANCE_{role}_SECRET_REF': actual},
+                                                text=True, capture_output=True)
+                        assert result.returncode == expected, (role, actual, checked)
+                        assert result.stdout == ('' if expected else 'comparisons-passed\n')
         assert {'provider-build', 'provider-execution', 'acceptance-complete'} <= jobs.keys(), 'provider handoff jobs are mandatory'
         target = 'provider_preflight_testnet_acceptance'
         live = (root / f'crates/stellar-agent-cli/tests/{target}.rs').read_text()
