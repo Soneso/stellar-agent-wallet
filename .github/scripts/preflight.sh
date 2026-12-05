@@ -177,7 +177,7 @@ self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh	shellcheck	install-surface.yml	install-surface	Shellcheck the preflight
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
-deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
+deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
 deploy-harness	bash scripts/deploy/test-deploy.sh	perl	ci.yml	deploy-scripts	Run the deployment harness
 skill-source	bash .github/scripts/package-skill.sh --check-source	-	-	-	-
 package-skill	.github/scripts/package-skill.sh --check	zip,unzip,zipinfo,shasum	ci.yml	release-contracts	Check the skill archive

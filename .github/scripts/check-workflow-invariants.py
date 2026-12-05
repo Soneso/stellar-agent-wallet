@@ -185,6 +185,10 @@ The check fails when any of these holds:
   inputs or full-history checkout, or docs-tests saves its partial cache.
 - ``deploy-macos``: deploy-scripts lacks its changes dependency, matrix runner,
   or exact OS selection that retains macOS unless deploy_macos is false.
+- ``deploy-gate``: the deployment shellcheck of deploy-scripts misses a file
+  of scripts/deploy/ other than the declared non-shell files, or names a
+  path that is no such file; or the job lacks the harness on every matrix
+  leg, or the Linux ACL tools install before it.
 - ``push-concurrency``: CI, coverage, or install-surface shares groups between push runs.
 - ``wasm-branches``: vendored Wasm pull request or push branches omit main or next.
 - ``rehearsal-credentials``: ``release-rehearsal.yml`` holds a credential. A
@@ -911,6 +915,13 @@ PUBLISH_EVIDENCE_TEMPLATE = (
 RELEASE_PROVENANCE_PERMISSIONS = {"actions": "read", "id-token": "write", "contents": "write"}
 RELEASE_PROVENANCE_USES = "slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0"
 SKILL_ARCHIVE_CONDITION = "github.base_ref != 'next' && github.ref != 'refs/heads/next'"
+# The steps of ci.yml's deploy-scripts job, and the files of scripts/deploy/
+# that are no shell script: every other file there is an operand of the
+# deployment shellcheck.
+DEPLOY_SHELLCHECK_STEP = "Shellcheck the deployment scripts"
+DEPLOY_ACL_STEP = "Install the Linux ACL tools"
+DEPLOY_HARNESS_STEP = "Run the deployment harness"
+DEPLOY_NON_SHELL = ("sudoers",)
 # The feature jobs of ci.yml and the commands that define each of them. The
 # off jobs pass --no-default-features, which keeps mainnet-write off; the
 # binary packages enable it by default.
@@ -1293,6 +1304,10 @@ INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)'
                             'if': "matrix.target == 'x86_64-unknown-linux-gnu'",
                             'timeout-minutes': 5,
                             'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('ci.yml', 'deploy-scripts'): {'name': 'Install the Linux ACL tools',
+                                'if': "runner.os == 'Linux'",
+                                'timeout-minutes': 5,
+                                'run': 'bash .github/scripts/install-packages.sh acl'},
  ('release-rehearsal.yml', 'build'): {'name': 'Install libudev (Linux hidapi)',
                                       'if': "matrix.target == 'x86_64-unknown-linux-gnu'",
                                       'timeout-minutes': 5,
@@ -3409,6 +3424,35 @@ class Checker:
         if strategy.get("matrix") != {"os": expected}:
             self.report(workflow, rule, "deploy-scripts must use the exact deploy_macos OS selection")
 
+    def check_deploy_gate(self):
+        workflow, rule = "ci.yml", "deploy-gate"
+        steps = [step for step in (self.job(workflow, "deploy-scripts") or {}).get("steps") or []
+                 if isinstance(step, dict)]
+        names = [step.get("name") for step in steps]
+        directory = self.root / "scripts" / "deploy"
+        files = {f"scripts/deploy/{path.name}" for path in directory.iterdir() if path.is_file()} \
+            if directory.is_dir() else set()
+        shell = files - {f"scripts/deploy/{name}" for name in DEPLOY_NON_SHELL}
+        if DEPLOY_SHELLCHECK_STEP not in names:
+            self.report(workflow, rule, f"deploy-scripts has no step '{DEPLOY_SHELLCHECK_STEP}'")
+        else:
+            words = self.run_text(steps[names.index(DEPLOY_SHELLCHECK_STEP)]).split()
+            operands = set(words[3:])
+            if words[:3] != ["shellcheck", "-s", "bash"]:
+                self.report(workflow, rule, "the deployment shellcheck must run shellcheck -s bash")
+            for path in sorted(shell - operands):
+                self.report(workflow, rule, f"the deployment shellcheck misses {path}")
+            for path in sorted(operands - shell):
+                self.report(workflow, rule, f"the deployment shellcheck names {path}, which is no deployment shell script")
+        harness = steps[names.index(DEPLOY_HARNESS_STEP)] if DEPLOY_HARNESS_STEP in names else None
+        if harness is None or self.run_text(harness).strip() != "bash scripts/deploy/test-deploy.sh" \
+                or self.may_skip(harness):
+            self.report(workflow, rule, "deploy-scripts must run the deployment harness on every matrix leg")
+        # apt-bounds pins the install step itself; this rule pins its place.
+        if DEPLOY_ACL_STEP not in names or harness is None \
+                or names.index(DEPLOY_ACL_STEP) > names.index(DEPLOY_HARNESS_STEP):
+            self.report(workflow, rule, "deploy-scripts must install the Linux ACL tools before the harness")
+
     @classmethod
     def selftest_commands(cls, step):
         return [line for line in cls.normalized(cls.run_text(step))
@@ -3748,6 +3792,7 @@ class Checker:
         self.check_ci_result()
         self.check_docs_classifier()
         self.check_deploy_macos()
+        self.check_deploy_gate()
         self.check_push_concurrency()
         self.check_selftest_selection()
         return self.violations

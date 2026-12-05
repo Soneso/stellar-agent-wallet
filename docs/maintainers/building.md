@@ -1015,10 +1015,14 @@ bash scripts/deploy/test-deploy.sh
 ```
 
 The harness renders the wrapper and sudoers templates into a temporary root
-and runs them against logging stubs. It needs bash, python3, and perl, and no
-root, sudo, or network. Each host checks the wrappers against its own `stat`,
-`ls`, and `pgrep`. The preflight runs shellcheck and the harness when a file
-under `scripts/deploy/` changes.
+and runs them against logging stubs. It needs bash, python3, and perl with its
+`Digest::SHA` module, and no root, sudo, or network. On Linux it also needs
+`getfacl` and `setfacl` from the `acl` package, which the Linux leg installs:
+the Linux wrappers read ACLs with `getfacl`, and the harness builds Linux ACL
+fixtures with `setfacl`.
+Each host checks the wrappers against its own `stat`, `pgrep`, and ACL tool:
+`ls -lde` on macOS, `getfacl` on Linux. The preflight runs shellcheck and the
+harness when a file under `scripts/deploy/` changes.
 
 The `providers` form of `provision` reads a TOML fragment on standard input.
 It accepts `oracle_provider_url` only on one top-level line, in double quotes
@@ -1034,9 +1038,11 @@ escape sequence. Both reasons say how to write the value.
 
 On macOS, `cli-launch keychain-access-lists` runs
 `security dump-keychain -a` on the wallet account's login keychain. It is a
-tier B form, which accepts the profile absent or account-owned, is exempt
-from the mainnet state check, and refuses any further token with exit 64. The command prints item attributes and access
-lists, never secret data.
+tier B form, which accepts an absent profile and requires a present one to
+be account-owned with mode 0600, no symlink, and no ACL entry that grants
+access, is exempt from the mainnet state check, and refuses any further
+token with exit 64. The command prints item attributes and access lists,
+never secret data.
 
 ## Test tiers
 

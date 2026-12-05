@@ -6,20 +6,26 @@
 # for Linux. Logging stubs stand in for every native and system command: the
 # two wallet binaries, env, security, dbus-daemon, gnome-keyring-daemon,
 # setsid, sudo, and the user database tools. The rendering of the host
-# platform meets the real stat, ls, and pgrep; the other rendering gets stat
-# and ls stubs and the real pgrep. Nothing runs as root, calls sudo, or
-# reaches the network, and the real security, dbus-daemon, and
-# gnome-keyring-daemon never run.
+# platform meets the real stat and pgrep, and on Linux the real getfacl;
+# the other rendering gets a stat stub and the real pgrep, and the Linux
+# rendering on a macOS host a getfacl stub. The macOS rendering reads ls
+# through a stub on both hosts: it lists the access control entries a case
+# marks and otherwise runs the real ls of a macOS host. Nothing runs as
+# root, calls sudo, or reaches the network, and the real security,
+# dbus-daemon, and gnome-keyring-daemon never run.
 #
 # Each case asserts exit codes, the refusal line, the stub calls, and the
-# files. A prompt runs on a terminal fixture: a pseudo-terminal with echo
-# off whose input queue holds the typed lines, so the prompted value never
-# rests in a file, and whose output the case reads back. A perl or mv stub
-# can put a directory at a rename destination after the installs check it.
+# files. A prompt runs on a terminal fixture: a pseudo-terminal whose input
+# queue holds the typed lines, or, in its scripted mode, that types each
+# reply only after its prompt appears. So a prompted value never rests in a
+# file, and the case reads back what the wrappers wrote to the terminal. A
+# perl or mv stub can put a directory at a rename destination after the
+# installs check it.
 #
 # Usage: test-deploy.sh [--case <name>]
 # Prints "deploy test: N of N passed" and exits 0, or lists each failed case
-# with its output and exits 1. Needs bash 3.2 or later, python3, and perl.
+# with its output and exits 1. Needs bash 3.2 or later, python3, and perl
+# with its Digest::SHA module, and on a Linux host getfacl and setfacl.
 # The env and wallet binary stubs start in perl, which hands on the
 # environment exactly as it arrived; python adds variables of its own.
 set -euo pipefail
@@ -66,14 +72,34 @@ case "$PERL" in
     exit 1
     ;;
 esac
-case "$WORK$PYTHON$PERL" in
+if ! "$PERL" -MDigest::SHA -e 1 2>/dev/null; then
+  echo "test-deploy.sh needs perl's Digest::SHA module" >&2
+  exit 1
+fi
+HOST_GETFACL=""
+if [ "$HOST_PLATFORM" = linux ]; then
+  HOST_GETFACL=$(command -v getfacl || true)
+  case "$HOST_GETFACL" in
+    /*) ;;
+    *)
+      echo "test-deploy.sh needs getfacl on a Linux host; install the acl package" >&2
+      exit 1
+      ;;
+  esac
+  if ! command -v setfacl >/dev/null; then
+    echo "test-deploy.sh needs setfacl on a Linux host; install the acl package" >&2
+    exit 1
+  fi
+fi
+case "$WORK$PYTHON$PERL$HOST_GETFACL" in
   *"'"* | *\\*)
-    echo "test-deploy.sh needs a test root, python, and perl path without quotes or backslashes" >&2
+    echo "test-deploy.sh needs a test root, python, perl, and getfacl path without quotes or backslashes" >&2
     exit 1
     ;;
 esac
 ACCOUNT=$(id -un)
 ACCOUNT_UID=$(id -u)
+ACCOUNT_GID=$(id -g)
 OPERATOR=deploy-operator
 PROJECT=deploy-test-project
 FOREIGN_UID=4242
@@ -329,17 +355,90 @@ if [ -n "$owner" ]; then
 fi
 printf '%s\n' "$facts"
 STUB
+  fi
+  : >"$STATE/acl"
+  if [ "$P" = macos ]; then
+    # The macOS rendering's ls lists the access control form that the
+    # case marks for a path in the acl state file, one "<form><tab><path>"
+    # line: deny, one deny entry; allow, an allow entry after a deny entry;
+    # inherited, an inherited allow entry; unreadable, a + mark without an
+    # entry line; plain, an entry line without the + mark; garbled, an
+    # entry line outside the grammar; empty, no output; fail, the listing
+    # and exit 1. "."
+    # is the current directory. A marked form keeps only the type and the
+    # nine permission characters of the real listing, the first ten, so a
+    # marker that the host's ls appends for the path (@, +, or .) does not
+    # change the form. An unmarked path meets the real ls
+    # on a macOS host and a listing without entries on a Linux host, whose
+    # ls has no -e. Bootstrap reads it from its own stub directory.
     stub_header "$STUBS/ls" ls
     cat >>"$STUBS/ls" <<'STUB'
 log "$@"
 for path in "$@"; do :; done
-listing=$(/bin/ls -ld "$path") || exit 1
-if grep -qxF -- "$path" "$STATE/acl"; then
-  mode=${listing%% *}
-  printf '%s+ %s\n 0: group:everyone deny delete\n' "$mode" "${listing#* }"
-else
-  printf '%s\n' "$listing"
+[ "$path" != . ] || path=$(pwd -P)
+form=$(awk -F '\t' -v path="$path" '$2 == path { print $1; exit }' "$STATE/acl")
+if [ -z "$form" ] && [ "$HOST_PLATFORM" = macos ]; then
+  exec /bin/ls "$@"
 fi
+listing=$(/bin/ls -ld "$path") || exit 1
+mode=${listing:0:10}
+rest=${listing#* }
+case "$form" in
+  '') printf '%s\n' "$listing" ;;
+  deny) printf '%s+ %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
+  allow) printf '%s+ %s\n 0: group:everyone deny delete\n 1: group:staff allow read\n' "$mode" "$rest" ;;
+  xattr) printf '%s@ %s\n' "$mode" "$rest" ;;
+  deny-xattr) printf '%s@ %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
+  allow-xattr) printf '%s@ %s\n 0: group:everyone allow read\n' "$mode" "$rest" ;;
+  garbled-xattr) printf '%s@ %s\n unreadable entry\n' "$mode" "$rest" ;;
+  fail-xattr) printf '%s@ %s\n 0: group:everyone deny delete\n' "$mode" "$rest"; exit 1 ;;
+  inherited) printf '%s+ %s\n 0: user:other inherited allow read,file_inherit\n' "$mode" "$rest" ;;
+  unreadable) printf '%s+ %s\n' "$mode" "$rest" ;;
+  plain) printf '%s %s\n 0: group:everyone deny delete\n' "$mode" "$rest" ;;
+  garbled) printf '%s+ %s\n 0: group:everyone permits delete\n' "$mode" "$rest" ;;
+  empty) exit 0 ;;
+  fail)
+    printf '%s\n' "$listing"
+    exit 1
+    ;;
+esac
+STUB
+    cp "$STUBS/ls" "$BSTUBS/ls"
+  fi
+  if [ "$P" = linux ] && [ "$HOST_PLATFORM" = macos ]; then
+    # The Linux rendering's getfacl on a macOS host: the base entries of a
+    # file or directory, with the form the acl state file marks: access, a
+    # masked named user; group, a masked named group; mask, a mask alone;
+    # default, default entries; malformed, one line outside the grammar;
+    # empty, no output; fail, exit 1.
+    stub_header "$STUBS/getfacl" getfacl
+    cat >>"$STUBS/getfacl" <<'STUB'
+log "$@"
+for path in "$@"; do :; done
+[ "$path" != . ] || path=$(pwd -P)
+[ -e "$path" ] || exit 1
+form=$(awk -F '\t' -v path="$path" '$2 == path { print $1; exit }' "$STATE/acl")
+case "$form" in
+  fail) exit 1 ;;
+  empty) exit 0 ;;
+esac
+base=rw-
+[ ! -d "$path" ] || base=rwx
+printf 'user::%s\n' "$base"
+case "$form" in
+  access) printf 'user:4242:r-x\t#effective:---\n' ;;
+  malformed) printf 'user:4242:read\n' ;;
+esac
+printf 'group::---\n'
+case "$form" in
+  group) printf 'group:4242:r-x\t#effective:---\nmask::---\n' ;;
+  access | mask) printf 'mask::---\n' ;;
+esac
+printf 'other::---\n'
+if [ "$form" = default ]; then
+  printf 'default:user::rwx\ndefault:group::---\ndefault:other::---\n'
+fi
+printf '\n'
 STUB
   fi
   # perl and mv of the installs run the real tool. With the rename hook of
@@ -410,12 +509,23 @@ STUB
   write_native_stub "$BASE/src/stellar-agent-mcp"
 }
 
+# Prints the getfacl path that the bootstrap copy of platform $P renders:
+# the host's real tool for the Linux rendering on a Linux host, the stub on
+# a macOS host, and the unused fixed value for the macOS rendering.
+rendered_getfacl() {
+  case "$P/$HOST_PLATFORM" in
+    linux/linux) printf '%s' "$HOST_GETFACL" ;;
+    linux/macos) printf '%s' "$STUBS/getfacl" ;;
+    *) printf '%s' /usr/bin/getfacl ;;
+  esac
+}
+
 # Copies the templates and writes the bootstrap copy of platform $P, whose
 # fixed values point into its root.
 write_bootstrap() {
   local file system
   mkdir -p "$BASE/deploy"
-  for file in mcp-launch cli-launch provision sudoers bootstrap.sh; do
+  for file in mcp-launch cli-launch provision sudoers bootstrap.sh acl-check.sh; do
     cp "$DEPLOY/$file" "$BASE/deploy/$file"
   done
   file="$BASE/deploy/bootstrap.sh"
@@ -434,6 +544,7 @@ write_bootstrap() {
   replace_line "$file" "GNOME_KEYRING_DAEMON_TOOL=/usr/bin/gnome-keyring-daemon" \
     "GNOME_KEYRING_DAEMON_TOOL='$STUBS/gnome-keyring-daemon'"
   replace_line "$file" "ENV_TOOL=/usr/bin/env" "ENV_TOOL='$STUBS/env'"
+  replace_line "$file" "GETFACL_TOOL=/usr/bin/getfacl" "GETFACL_TOOL='$(rendered_getfacl)'"
   replace_line "$file" "PATH=/usr/sbin:/usr/bin:/sbin:/bin" "PATH='$BSTUBS:/usr/sbin:/usr/bin:/sbin:/bin'"
   # shellcheck disable=SC2016 # The old line is the literal text of bootstrap.sh.
   replace_line "$file" 'HOST_SYSTEM=$(uname -s)' "HOST_SYSTEM=$system"
@@ -508,10 +619,11 @@ reset_platform() {
   use "$1"
   kill_daemon "$RUN_DIR/keyring.pid"
   kill_daemon "$RUN_DIR/dbus.pid"
-  if [ "$P" = macos ] && [ "$HOST_PLATFORM" = macos ]; then
-    chmod -N "$HOME_DIR" "$DATA_ROOT" 2>/dev/null || true
-    if [ -e "$PROFILE_FILE" ]; then
-      chmod -N "$PROFILE_FILE" 2>/dev/null || true
+  if [ "$P" = "$HOST_PLATFORM" ]; then
+    clear_native_acl "$HOME_DIR"
+    clear_native_acl "$DATA_ROOT"
+    if [ -e "$PROFILE_FILE" ] && [ ! -L "$PROFILE_FILE" ]; then
+      clear_native_acl "$PROFILE_FILE"
     fi
   fi
   rm -rf "$RUN_DIR" "$DATA_ROOT/policies" "$DATA_ROOT/remote" "$DATA_ROOT/profiles" \
@@ -530,6 +642,137 @@ reset_platform() {
   unset STDIN_TEXT
 }
 
+# Removes every access control entry of path $1 on the host.
+clear_native_acl() {
+  case "$HOST_PLATFORM" in
+    macos) chmod -N "$1" 2>/dev/null || true ;;
+    linux) setfacl -b -k "$1" 2>/dev/null || true ;;
+  esac
+}
+
+# Puts access control form $1 on path $2 of platform $P. The host
+# rendering builds the forms its platform has through the real tools: on
+# Linux a masked named user (access) or group (group), a mask alone
+# (mask), and default entries (default), each leaving the stat mode as it
+# was; on macOS one deny entry (deny) and an allow entry after a deny
+# entry (allow). The -xattr forms add an extended attribute alongside
+# the named entry, and xattr adds the attribute alone.
+# Every other form, and every form of the other rendering,
+# is a mark in the acl state file for the ls or getfacl stub.
+set_acl() {
+  local native=yes
+  if [ "$P" = "$HOST_PLATFORM" ]; then
+    case "$P/$1" in
+      linux/access) setfacl -m "u:$ACCOUNT_UID:r-x,m::---" "$2" ;;
+      linux/group) setfacl -m "g:$ACCOUNT_GID:r-x,m::---" "$2" ;;
+      linux/mask) setfacl -m "m::---" "$2" ;;
+      linux/default) setfacl -d -m "u::rwx" "$2" ;;
+      macos/deny) chmod +a "everyone deny delete" "$2" ;;
+      macos/allow) chmod +a "everyone deny delete" "$2" && chmod +a "everyone allow read" "$2" ;;
+      macos/xattr) xattr -w com.stellar.deploy-test value "$2" ;;
+      macos/deny-xattr) chmod +a "everyone deny delete" "$2" && xattr -w com.stellar.deploy-test value "$2" ;;
+      macos/allow-xattr) chmod +a "everyone allow read" "$2" && xattr -w com.stellar.deploy-test value "$2" ;;
+      *) native=no ;;
+    esac || fail "$P the host could not put the $1 access control form on $2"
+    [ "$native" = no ] || return 0
+  fi
+  printf '%s\t%s\n' "$1" "$2" >>"$STATE/acl"
+}
+
+# Removes what set_acl put on path $2 of platform $P.
+clear_acl() {
+  if [ "$P" = "$HOST_PLATFORM" ]; then
+    clear_native_acl "$1"
+    if [ "$P" = macos ]; then
+      xattr -d com.stellar.deploy-test "$1" 2>/dev/null || true
+    fi
+  fi
+  : >"$STATE/acl"
+}
+
+# Replaces the text $2 in file $1 with $3, keeping the file's mode. The
+# first edit of a file saves it; restore_edits puts every saved file back,
+# also at the exit of the case subshell when the case fails first.
+edit_file() {
+  local text saved
+  saved="$WORK/saved-$(printf '%s' "$1" | cksum | cut -d ' ' -f 1)"
+  if [ ! -e "$saved" ]; then
+    cp -p "$1" "$saved"
+    printf '%s\t%s\n' "$saved" "$1" >>"$WORK/saved-files"
+  fi
+  trap restore_edits EXIT
+  text=$(cat "$1")
+  case "$text" in
+    *"$2"*) ;;
+    *) fail "$1 holds no text '$2'" ;;
+  esac
+  # A stub that the validation roots share through links gets a copy of
+  # its own first, so the edit stays in this root.
+  if [ -n "$(find "$1" -prune -links +1)" ]; then
+    cp -p "$1" "$1.own"
+    mv -f "$1.own" "$1"
+  fi
+  printf '%s\n' "${text%%"$2"*}$3${text#*"$2"}" >"$1"
+}
+
+restore_edits() {
+  local saved original
+  trap - EXIT
+  if [ -f "$WORK/saved-files" ]; then
+    while IFS=$'\t' read -r saved original; do
+      # A regular file gets its bytes, mode, and times back in place, so a
+      # macOS host need not check it again as a new executable; anything
+      # else at the path is replaced by the saved file.
+      if [ -f "$original" ] && [ ! -L "$original" ] && cp -p "$saved" "$original" 2>/dev/null; then
+        rm -f "$saved"
+      else
+        mv -f "$saved" "$original"
+      fi
+    done <"$WORK/saved-files"
+    rm -f "$WORK/saved-files"
+  fi
+}
+
+# Points the installed wrappers of platform $P at getfacl path $1 until
+# restore_edits.
+with_getfacl() {
+  local wrapper
+  for wrapper in mcp-launch cli-launch provision; do
+    edit_file "$PREFIX/$wrapper" "GETFACL='$(rendered_getfacl)'" "GETFACL='$1'"
+  done
+}
+
+# Writes the getfacl stand-ins of an inspection that fails, once per test
+# root: fail prints the base entries and exits 1, empty prints nothing,
+# malformed prints a line outside
+# the grammar, and unexecutable lacks the execute bit. commented prints the
+# base entries among comment and empty lines, which pass. A path named missing
+# does not exist. With a path in the file getfacl-target, a stand-in fails
+# for that path only ("." is the current directory) and hands every other
+# path to the getfacl of the Linux rendering.
+write_getfacl_failures() {
+  local name delegate=$HOST_GETFACL
+  [ -n "$delegate" ] || delegate="$WORK/linux/stubs/getfacl"
+  : >"$WORK/getfacl-target"
+  for name in fail empty malformed unexecutable commented; do
+    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
+    {
+      printf '#!/bin/sh\nfor path in "$@"; do :; done\n[ "$path" != . ] || path=$(pwd -P)\n'
+      printf 'target=$(cat %s)\n' "$WORK/getfacl-target"
+      printf 'if [ -n "$target" ] && [ "$path" != "$target" ]; then exec %s "$@"; fi\n' "$delegate"
+      case "$name" in
+        fail) printf 'printf "user::rwx\\ngroup::---\\nother::---\\n"\nexit 1\n' ;;
+        empty) printf 'exit 0\n' ;;
+        malformed) printf 'printf "user::rwx\\nuser:4242:read\\ngroup::---\\nother::---\\n"\n' ;;
+        unexecutable) printf 'printf "user::rwx\\ngroup::---\\nother::---\\n"\n' ;;
+        commented) printf 'printf "# file: x\\nuser::rwx\\n\\n  # note\\ngroup::---\\nother::---\\n\\n"\n' ;;
+      esac
+    } >"$WORK/getfacl-$name"
+    chmod 755 "$WORK/getfacl-$name"
+  done
+  chmod 644 "$WORK/getfacl-unexecutable"
+}
+
 # Sets native answer $1 to $2 for platform $P.
 answer() {
   grep -v "^$1=" "$STATE/native.conf" >"$STATE/native.conf.new" || true
@@ -538,43 +781,218 @@ answer() {
 }
 
 # Writes the terminal fixture, once per test root. It opens a
-# pseudo-terminal with echo and output processing off, links argv[1] to
-# its slave, queues standard input as typed lines, and copies what the
-# wrappers write to the terminal into argv[2] until argv[4] appears.
+# pseudo-terminal with output processing off, links argv[1] to its slave,
+# and copies what is written to the terminal into argv[2] until argv[4]
+# appears. Without argv[5] it switches echo off and queues standard input
+# as typed lines. With argv[5], a JSON file {"echo": bool, "pairs":
+# [[prompt, [line, ...]], ...], "any_order": bool}, it leaves echo as the
+# file says and types the lines of a pair only after its prompt text
+# appears in the output after the previous match: of the first remaining
+# pair, or with any_order of whichever remaining pair appears first. A
+# line "<TOUCH:path>", "<REMOVE:path>", or "<APPEND:path>" creates,
+# removes, or appends a line to a file instead, the stand-in for a root
+# action the validators print. A line "<EOF>" types the end-of-file
+# character, and a line that starts with "<NOEOL>" types the rest without a
+# line feed. Before each typed line, and once when it stops, it appends
+# the echo flag of the terminal, on or off, to argv[6].
 write_tty_fixture() {
   cat >"$WORK/tty-fixture.py" <<'STUB'
 """Terminal fixture of the deployment test."""
+import json
 import os
 import select
 import sys
 import termios
 
 link, output, ready, stop = sys.argv[1:5]
-typed = sys.stdin.buffer.read()
+script = json.load(open(sys.argv[5])) if len(sys.argv) > 5 else None
 master, slave = os.openpty()
 attributes = termios.tcgetattr(slave)
 attributes[1] &= ~termios.OPOST
-attributes[3] &= ~(termios.ECHO | termios.ECHONL)
+if script is None or not script["echo"]:
+    attributes[3] &= ~(termios.ECHO | termios.ECHONL)
+else:
+    attributes[3] |= termios.ECHO
 termios.tcsetattr(slave, termios.TCSANOW, attributes)
 os.symlink(os.ttyname(slave), link)
-os.write(master, typed)
+
+
+def echo_flag():
+    return "on" if termios.tcgetattr(slave)[3] & termios.ECHO else "off"
+
+
+def note(text):
+    with open(sys.argv[6], "a") as log:
+        log.write(text + "\n")
+
+
+def act(line):
+    """Runs a root-action token instead of typing it; returns whether it was one."""
+    for token in ("<TOUCH:", "<REMOVE:", "<APPEND:"):
+        if line.startswith(token) and line.endswith(">"):
+            path = line[len(token):-1]
+            if token == "<TOUCH:":
+                open(path, "a").close()
+            elif token == "<REMOVE:":
+                if os.path.exists(path):
+                    os.remove(path)
+            else:
+                with open(path, "a") as target:
+                    target.write("# upgraded\n")
+            return True
+    return False
+
+
+if script is None:
+    os.write(master, sys.stdin.buffer.read())
+pairs = [] if script is None else [(prompt.encode(), lines) for prompt, lines in script["pairs"]]
+any_order = bool(script and script.get("any_order"))
+seen = b""
 with open(ready, "w"):
     pass
 with open(output, "wb") as sink:
     while True:
-        stopping = os.path.exists(stop)
-        readable, _, _ = select.select([master], [], [], 0.05)
+        # A case that fails before it stops the fixture leaves the stop file
+        # unwritten; the removal of the test root then ends the fixture.
+        stopping = os.path.exists(stop) or not os.path.isdir(os.path.dirname(stop))
+        readable, _, _ = select.select([master], [], [], 0.01)
         if readable:
-            chunk = os.read(master, 4096)
+            try:
+                chunk = os.read(master, 4096)
+            except OSError:
+                chunk = b""
             if chunk:
                 sink.write(chunk)
                 sink.flush()
+                seen += chunk
+                while True:
+                    candidates = pairs[:1] if not any_order else pairs
+                    found = [(seen.index(p[0]), p) for p in candidates if p[0] in seen]
+                    if not found:
+                        break
+                    position, pair = min(found, key=lambda item: item[0])
+                    pairs.remove(pair)
+                    seen = seen[position + len(pair[0]):]
+                    for line in pair[1]:
+                        if act(line):
+                            continue
+                        note(echo_flag())
+                        if line == "<EOF>":
+                            os.write(master, b"\x04")
+                        elif line.startswith("<NOEOL>"):
+                            os.write(master, line[len("<NOEOL>"):].encode())
+                        else:
+                            os.write(master, line.encode() + b"\n")
                 continue
         if stopping:
             break
+if script is not None:
+    note("final " + echo_flag())
 os.close(slave)
 os.close(master)
 STUB
+}
+
+# Points the terminal of platform $P at a scripted terminal fixture: echo
+# on when $1 is on, else off, the pairs of the JSON list $2, and with $3
+# set to any, the pairs in any order. Sets TTY_PID; close_tty sets
+# TTY_ECHO to the logged echo flags.
+script_tty() {
+  rm -f "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop" "$BASE/tty-echo"
+  "$PYTHON" -I -c 'import json, sys
+json.dump({"echo": sys.argv[1] == "on", "pairs": json.loads(sys.argv[2]), "any_order": sys.argv[4] == "any"},
+          open(sys.argv[3], "w"))' "$1" "$2" "$BASE/tty-script.json" "${3-}"
+  : >"$BASE/tty-echo"
+  "$PYTHON" -I "$WORK/tty-fixture.py" "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop" \
+    "$BASE/tty-script.json" "$BASE/tty-echo" </dev/null &
+  TTY_PID=$!
+  await_tty
+}
+
+# Waits for the terminal fixture of platform $P to write its ready file,
+# looking every 10 ms until a five-second monotonic deadline.
+await_tty() {
+  # shellcheck disable=SC2016 # The perl program expands when it runs.
+  "$PERL" -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + 5;
+    while (clock_gettime(CLOCK_MONOTONIC) < $deadline) {
+      exit 0 if -e $ARGV[0];
+      my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
+      last if $remaining <= 0;
+      sleep($remaining < 0.01 ? $remaining : 0.01);
+    }
+    exit 1;
+  ' "$BASE/tty-ready" || fail "the terminal fixture did not start"
+}
+
+# Measures a wait with no extra tolerance beyond the base elapsed bounds.
+# The Perl timer excludes its single interpreter startup. Commands without
+# that timer use their full elapsed time. Every signal writer is joined.
+check_wait_deadline() {
+  "$PYTHON" -I - "$WORK" "$@" <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+
+work, bound, expected, signal, delay, *command = sys.argv[1:]
+timer = Path(work) / "wait-timer"
+timer.mkdir(exist_ok=True)
+(timer / "DeployWaitTimer.pm").write_text('''package DeployWaitTimer;
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+my $started;
+INIT { $started = clock_gettime(CLOCK_MONOTONIC) }
+END {
+    my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $started;
+    open my $out, ">", $ENV{DEPLOY_WAIT_TIME} or die $!;
+    print {$out} $elapsed;
+    close $out;
+}
+1;
+''')
+sample = timer / (Path(signal).name + ".elapsed")
+env = dict(os.environ, PERL5OPT=f"-I{timer} -MDeployWaitTimer", DEPLOY_WAIT_TIME=str(sample))
+def send_signal():
+    time.sleep(float(delay))
+    Path(signal).write_text("ready\n")
+writer = None
+if float(delay) >= 0:
+    writer = threading.Thread(target=send_signal)
+    writer.start()
+started = time.monotonic()
+try:
+    result = subprocess.run(command, env=env, capture_output=True, text=True)
+    elapsed = time.monotonic() - started
+finally:
+    if writer is not None:
+        writer.join()
+if sample.exists():
+    elapsed = float(sample.read_text())
+assert result.returncode == int(expected), (signal, result.returncode, result.stderr)
+assert elapsed <= float(bound), f"{signal}: wait took {elapsed:.6f}s, base bound {bound}s"
+PY
+}
+
+case_terminal_ready_deadline() {
+  local variant delay expected
+  export -f await_tty fail
+  export PERL
+  for variant in absent late prompt; do
+    BASE="$WORK/ready-$variant"
+    mkdir "$BASE"
+    export BASE
+    delay=-1 expected=1
+    [ "$variant" != late ] || delay=5.05
+    [ "$variant" != prompt ] || { delay=0.1; expected=0; }
+    check_wait_deadline 5.131 "$expected" "$BASE/tty-ready" "$delay" bash -c await_tty
+  done
+}
+
+# Prints the lines $@ as a JSON list.
+json_lines() {
+  "$PYTHON" -I -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"
 }
 
 # Points the terminal of platform $P at a new terminal fixture whose input
@@ -582,16 +1000,11 @@ STUB
 # prompt refuse instead of block. The lines reach the fixture through a
 # pipe. Sets TTY_PID.
 feed_tty() {
-  local tries=0
   rm -f "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop"
   printf '%s\n' "$@" '' '' '' |
     "$PYTHON" -I "$WORK/tty-fixture.py" "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop" &
   TTY_PID=$!
-  while [ ! -e "$BASE/tty-ready" ]; do
-    tries=$((tries + 1))
-    [ "$tries" -le 100 ] || fail "the terminal fixture did not start"
-    sleep 0.05
-  done
+  await_tty
 }
 
 # Stops the terminal fixture, sets TTY_OUTPUT to what the wrappers wrote to
@@ -601,7 +1014,11 @@ close_tty() {
   wait "$TTY_PID" || fail "the terminal fixture failed"
   unset TTY_PID
   TTY_OUTPUT=$(cat "$BASE/tty-output")
-  rm -f "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop"
+  TTY_ECHO=""
+  if [ -f "$BASE/tty-echo" ]; then
+    TTY_ECHO=$(tr '\n' ' ' <"$BASE/tty-echo")
+  fi
+  rm -f "$TTY" "$BASE/tty-output" "$BASE/tty-ready" "$BASE/tty-stop" "$BASE/tty-echo" "$BASE/tty-script.json"
   ln -s /dev/null "$TTY"
 }
 
@@ -624,8 +1041,12 @@ run() {
 }
 
 # Prints the logged native calls of platform $P, one per line as
-# "<binary> <arguments>" joined by single spaces.
+# "<binary> <arguments>" joined by single spaces. An empty log, the one of
+# every refusal before the wallet, prints nothing without starting python.
 native_calls() {
+  if [ -f "$STATE/calls.jsonl" ] && [ ! -s "$STATE/calls.jsonl" ]; then
+    return 0
+  fi
   "$PYTHON" -I - "$STATE/calls.jsonl" <<'PY'
 import json
 import sys
@@ -685,8 +1106,9 @@ PREDICATE="stellar-agent profile enable-mainnet --profile mainnet --state"
 
 # The listed forms: wrapper, eligibility (E, Y, N), the input a run needs,
 # and the arguments. Inputs: none; keychain, the unlock password; secret,
-# one prompted value; providers, a fragment on standard input; cert, key,
-# and policy, a file on standard input; signed, a signed-origin policy.
+# one prompted value; providers, a fragment on standard input; cert and
+# policy, a file on standard input; key, a PEM private key pasted on the
+# terminal; signed, a signed-origin policy.
 FORMS="cli-launch E keychain keychain-unlock
 cli-launch Y none keychain-lock
 cli-launch Y none profile show
@@ -735,7 +1157,7 @@ prepare_input() {
     secret) feed_tty "$2" ;;
     providers) STDIN_TEXT=$FRAGMENT ;;
     cert) STDIN_TEXT=$CERT_PEM ;;
-    key) STDIN_TEXT=$KEY_PEM ;;
+    key) feed_tty "-----BEGIN PRIVATE KEY-----" "$2" "-----END PRIVATE KEY-----" ;;
     policy) STDIN_TEXT=$POLICY_TEXT ;;
     signed)
       mkdir -m 700 "$DATA_ROOT/policies"
@@ -987,9 +1409,9 @@ case_wrapper_refuses_foreign_home_owner() {
     refused_by_checks cli-launch profile show
     refused_by_checks provision profile rotate-audit-key
     refused_by_checks mcp-launch
-    # The bootstrap tier accepts an account-owned profile in any mode.
-    run provision profile init --network mainnet --rpc-url https://rpc.example
-    [ "$RC" -eq 0 ] || fail "$P profile init refused a 0644 profile: $ERR"
+    # The bootstrap tier accepts an absent profile, not a present one that
+    # is not private.
+    refused_by_checks provision profile init --network mainnet --rpc-url https://rpc.example
     reset_platform "$platform"
     swap_for_symlink "$HOME_DIR"
     REASON_WANT="the home directory is a symlink"
@@ -1034,28 +1456,21 @@ case_wrapper_refuses_foreign_home_owner() {
       refused_by_checks cli-launch profile show
       mv "$original.installed" "$original"
     fi
-    # Extended ACL entries on macOS: the real ls of a macOS host, the
-    # stubbed ls with an ACL mark on a Linux host.
-    if [ "$P" = macos ]; then
-      for target in "$HOME_DIR" "$DATA_ROOT" "$PROFILE_FILE"; do
-        if [ "$HOST_PLATFORM" = macos ]; then
-          chmod +a "everyone deny delete" "$target"
-        else
-          printf '%s\n' "$target" >"$STATE/acl"
-        fi
-        case "$target" in
-          "$HOME_DIR") REASON_WANT="the home directory carries an access control list" ;;
-          "$DATA_ROOT") REASON_WANT="the data root carries an access control list" ;;
-          *) REASON_WANT="the profile carries an access control list" ;;
-        esac
-        refused_by_checks cli-launch profile show
-        if [ "$HOST_PLATFORM" = macos ]; then
-          chmod -N "$target"
-        else
-          : >"$STATE/acl"
-        fi
-      done
-    fi
+    # An access control entry that grants access, on both platforms: a
+    # masked named user on Linux, an allow entry on macOS.
+    for target in "$HOME_DIR" "$DATA_ROOT" "$PROFILE_FILE"; do
+      case "$P" in
+        macos) set_acl allow "$target" ;;
+        linux) set_acl access "$target" ;;
+      esac
+      case "$target" in
+        "$HOME_DIR") REASON_WANT="the home directory carries an access control list" ;;
+        "$DATA_ROOT") REASON_WANT="the data root carries an access control list" ;;
+        *) REASON_WANT="the profile carries an access control list" ;;
+      esac
+      refused_by_checks cli-launch profile show
+      clear_acl "$target"
+    done
     run cli-launch profile show
     [ "$RC" -eq 0 ] || fail "$P the restored tree refused: $ERR"
   done
@@ -1204,9 +1619,18 @@ case_secret_appears_in_no_argv_env_dump_log_or_file() {
       grep -qxF "$(stdin_line gnome-keyring-daemon "$digest")" "$STATE/system.log" ||
         fail "$P keychain-unlock lost the password"
     fi
-    STDIN_TEXT=$'-----BEGIN PRIVATE KEY-----\n'"$MARKER"$'\n-----END PRIVATE KEY-----\n' run provision remote-key
+    : >"$STATE/calls.jsonl"
+    feed_tty "-----BEGIN PRIVATE KEY-----" "$MARKER" "-----END PRIVATE KEY-----"
+    run provision remote-key
+    close_tty
     [ "$RC" -eq 0 ] || fail "$P remote-key exited $RC: $ERR"
     grep -qF -- "$MARKER" "$DATA_ROOT/remote/key.pem" || fail "$P remote-key did not land"
+    case "$TTY_OUTPUT$OUT$ERR" in
+      *"$MARKER"*) fail "$P remote-key showed the key" ;;
+    esac
+    if grep -qF -- "$MARKER" "$STATE/calls.jsonl"; then
+      fail "$P remote-key handed the key to a native verb"
+    fi
     expect_marker_nowhere
   done
 }
@@ -1224,7 +1648,7 @@ daemon_calls() {
 }
 
 case_keychain_unlock_password_reaches_only_stdin() {
-  local platform digest dbus_pid keyring_pid tries
+  local platform digest dbus_pid keyring_pid tries drift
   digest=$(sha "$MARKER")
   for platform in $PLATFORMS; do
     reset_platform "$platform"
@@ -1268,6 +1692,39 @@ $(daemon_calls)"
       keyring_pid=$(cat "$RUN_DIR/keyring.pid")
       kill -0 "$dbus_pid" || fail "linux the session bus is not running"
       kill -0 "$keyring_pid" || fail "linux the keyring daemon is not running"
+      # Drift of the existing control directory refuses before the prompt
+      # and before the live daemons are reused; so does an access control
+      # entry on the run directory.
+      for drift in mode symlink dangling acl run-acl; do
+        case "$drift" in
+          mode) chmod 750 "$RUN_DIR/keyring" ;;
+          symlink) swap_for_symlink "$RUN_DIR/keyring" ;;
+          dangling) swap_for_dangling_symlink "$RUN_DIR/keyring" ;;
+          acl) set_acl access "$RUN_DIR/keyring" ;;
+          run-acl) set_acl access "$RUN_DIR" ;;
+        esac
+        case "$drift" in
+          mode) REASON_WANT="the keyring control directory does not have mode 0700" ;;
+          symlink | dangling) REASON_WANT="the keyring control directory is a symlink" ;;
+          acl) REASON_WANT="the keyring control directory carries an access control list" ;;
+          run-acl) REASON_WANT="the run directory carries an access control list" ;;
+        esac
+        : >"$STATE/system.log"
+        : >"$STATE/calls.jsonl"
+        feed_tty "$MARKER"
+        run cli-launch keychain-unlock
+        close_tty
+        expect_refusal 65 "$REASON_WANT" "keychain-unlock with live daemons ($drift)"
+        [ -z "$(daemon_calls)" ] || fail "linux a drifted control directory ($drift) reached a daemon: $(daemon_calls)"
+        [ -z "$TTY_OUTPUT" ] || fail "linux a drifted control directory ($drift) prompted: $TTY_OUTPUT"
+        expect_native
+        case "$drift" in
+          mode) chmod 700 "$RUN_DIR/keyring" ;;
+          symlink | dangling) restore_from_symlink "$RUN_DIR/keyring" ;;
+          acl) clear_acl "$RUN_DIR/keyring" ;;
+          run-acl) clear_acl "$RUN_DIR" ;;
+        esac
+      done
       : >"$STATE/system.log"
       feed_tty "$MARKER"
       run cli-launch keychain-unlock
@@ -1592,7 +2049,9 @@ case_remote_pem_writes_land_0600() {
     reset_platform "$platform"
     STDIN_TEXT=$CERT_PEM run provision remote-cert
     [ "$RC" -eq 0 ] || fail "$P remote-cert exited $RC: $ERR"
-    STDIN_TEXT=$KEY_PEM run provision remote-key
+    feed_tty "-----BEGIN PRIVATE KEY-----" MIIEtest "-----END PRIVATE KEY-----"
+    run provision remote-key
+    close_tty
     [ "$RC" -eq 0 ] || fail "$P remote-key exited $RC: $ERR"
     [ "$(cat "$DATA_ROOT/remote/cert.pem"; printf x)" = "${CERT_PEM}x" ] || fail "$P cert.pem differs"
     [ "$(cat "$DATA_ROOT/remote/key.pem"; printf x)" = "${KEY_PEM}x" ] || fail "$P key.pem differs"
@@ -1601,10 +2060,14 @@ case_remote_pem_writes_land_0600() {
     [ "$(host_facts "$DATA_ROOT/remote/key.pem")" = "$ACCOUNT_UID 600" ] || fail "$P key.pem is not 0600"
     STDIN_TEXT=$KEY_PEM run provision remote-cert
     expect_refusal 65 "standard input is not a PEM certificate" "a key as the certificate"
-    STDIN_TEXT=$CERT_PEM run provision remote-key
-    expect_refusal 65 "standard input is not a PEM private key" "a certificate as the key"
-    STDIN_TEXT="" run provision remote-key
-    expect_refusal 65 "standard input is empty" "an empty key"
+    feed_tty "-----BEGIN CERTIFICATE-----" MIIBtest "-----END CERTIFICATE-----"
+    run provision remote-key
+    close_tty
+    expect_refusal 65 "the terminal input is not a PEM private key" "a certificate as the key"
+    feed_tty ""
+    run provision remote-key
+    close_tty
+    expect_refusal 65 "the prompt received no value" "an empty key"
     [ "$(cat "$DATA_ROOT/remote/cert.pem"; printf x)" = "${CERT_PEM}x" ] || fail "$P a refusal changed cert.pem"
     [ "$(cat "$DATA_ROOT/remote/key.pem"; printf x)" = "${KEY_PEM}x" ] || fail "$P a refusal changed key.pem"
     [ "$(names_in "$DATA_ROOT/remote" | tr '\n' ' ')" = "cert.pem key.pem " ] || fail "$P a temporary file remains"
@@ -1621,6 +2084,18 @@ expect_destination_kept() {
     [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ] || fail "$P the symlink at $1 changed"
   fi
   [ -z "$(names_in "$2")" ] || fail "$P the install wrote into $2"
+}
+
+# Runs provision form $1 of platform $P with its input $2: the text on
+# standard input, or for remote-key its lines pasted on the terminal.
+run_destination_form() {
+  if [ "$1" = remote-key ]; then
+    feed_tty "-----BEGIN PRIVATE KEY-----" MIIEtest "-----END PRIVATE KEY-----"
+    run provision remote-key
+    close_tty
+  else
+    STDIN_TEXT=$2 run provision "$1"
+  fi
 }
 
 case_stdin_destinations_refuse_directories() {
@@ -1645,7 +2120,7 @@ case_stdin_destinations_refuse_directories() {
         else
           ln -s "$target" "$destination"
         fi
-        STDIN_TEXT=$input run provision "$form"
+        run_destination_form "$form" "$input"
         expect_refusal 65 "$reason" "$form onto a $variant"
         expect_destination_kept "$destination" "$target" "$variant"
         [ "$(names_in "$parent")" = "$(basename "$destination")" ] ||
@@ -1672,7 +2147,7 @@ case_rename_refuses_a_directory_after_the_check() {
       esac
       parent=$(dirname "$destination")
       : >"$STATE/rename_hook"
-      STDIN_TEXT=$input run provision "$form"
+      run_destination_form "$form" "$input"
       [ -e "$STATE/rename_hook.used" ] || fail "$P $form never reached the rename"
       mv "$STATE/rename_hook.used" "$STATE/rename_hook.done"
       expect_refusal 65 "$name was not replaced, and the installed file is unchanged" "$form onto a late directory"
@@ -1681,6 +2156,23 @@ case_rename_refuses_a_directory_after_the_check() {
       [ "$(names_in "$parent")" = "$(basename "$destination")" ] ||
         fail "$P $form onto a late directory left $(names_in "$parent" | tr '\n' ' ')"
     done
+    # A remote key stage that cannot be written refuses and keeps the
+    # installed key: a mktemp that names a path in a missing directory.
+    reset_platform "$platform"
+    install_old_key
+    printf '#!/bin/sh\necho %s/missing/.incoming.stage\n' "$DATA_ROOT/remote" >"$STUBS/mktemp"
+    chmod 755 "$STUBS/mktemp"
+    run_destination_form remote-key ""
+    rm "$STUBS/mktemp"
+    expect_refusal 65 "the remote key was not staged, and the installed file is unchanged" "an unwritable stage"
+    [ "$(cat "$DATA_ROOT/remote/key.pem")" = "old key" ] || fail "$P an unwritable stage changed key.pem"
+    [ "$(names_in "$DATA_ROOT/remote")" = key.pem ] || fail "$P an unwritable stage left a file"
+    printf '#!/bin/sh\nexit 1\n' >"$STUBS/mktemp"
+    chmod 755 "$STUBS/mktemp"
+    run_destination_form remote-key ""
+    rm "$STUBS/mktemp"
+    expect_refusal 65 "a temporary file cannot be created" "a failed mktemp"
+    [ "$(cat "$DATA_ROOT/remote/key.pem")" = "old key" ] || fail "$P a failed mktemp changed key.pem"
     use "$platform"
     destination="$PREFIX/bin/stellar-agent-mcp"
     reset_account
@@ -2712,20 +3204,822 @@ case_bootstrap_rerun_refuses_admin_account() {
   done
 }
 
-# Writes the logging stand-in of wrapper $2 into directory $1 for the
-# validation scripts. It logs its arguments and the digest of a file on
-# its standard input, answers the MCP stdio check, prints a keychain dump
-# with one wallet item and one other item, and refuses a form with a
-# caller profile. In mode b, read from the mode file, profile show refuses
-# with an unreadable state, the approval forms refuse with an unreadable
-# origin, the --state verb is unknown to the binary, and the keychain dump
-# holds no wallet item. In mode d the dump holds no wallet item and the
-# signer enrollment fails.
+# The forms the private-path cases run: each tier of each wrapper.
+DRIFT_FORMS="cli-launch profile show
+cli-launch keychain-unlock
+cli-launch profile enable-mainnet --state
+provision profile rotate-audit-key
+provision profile init --network mainnet --rpc-url https://rpc.example
+mcp-launch"
+
+# Fails unless form $@ of platform $P refuses 65 with REASON_WANT before
+# any native call and any keychain or daemon call.
+refused_before_wallet() {
+  : >"$STATE/calls.jsonl"
+  : >"$STATE/system.log"
+  refused_by_checks "$@"
+  [ -z "$(system_calls)" ] || fail "$P '$*' made system calls after the refusal: $(system_calls)"
+}
+
+# Runs every form of DRIFT_FORMS on platform $P and expects the refusal
+# REASON_WANT from each.
+drift_refuses_every_form() {
+  local form
+  while IFS= read -r form; do
+    set -f
+    # shellcheck disable=SC2086 # The form words split on spaces by design.
+    refused_before_wallet $form
+    set +f
+  done <<<"$DRIFT_FORMS"
+}
+
+# Prints the access control forms of platform $P that refuse on a
+# directory ($1 directory) or a file ($1 file).
+refusing_acl_forms() {
+  case "$P/$1" in
+    linux/directory) echo "access group mask default" ;;
+    linux/file) echo "access group mask" ;;
+    macos/*) echo "allow inherited allow-xattr" ;;
+  esac
+}
+
+# Moves path $1 aside and puts a dangling symlink in its place;
+# restore_from_symlink puts it back.
+swap_for_dangling_symlink() {
+  mv "$1" "$1.real"
+  ln -s "$1.gone" "$1"
+}
+
+case_private_path_drift_all_wrappers() {
+  local platform entry path name mode kind form drifted
+  for platform in $PLATFORMS; do
+    reset_platform "$platform"
+    for entry in "$HOME_DIR|the home directory|700|directory" "$DATA_ROOT|the data root|700|directory" \
+      "$PROFILE_FILE|the profile|600|file"; do
+      IFS='|' read -r path name mode kind <<<"$entry"
+      drifted=750
+      [ "$kind" = directory ] || drifted=640
+      chmod "$drifted" "$path"
+      REASON_WANT="$name does not have mode 0$mode"
+      drift_refuses_every_form
+      chmod "$mode" "$path"
+      REASON_WANT="$name is a symlink"
+      swap_for_symlink "$path"
+      drift_refuses_every_form
+      restore_from_symlink "$path"
+      # prepare_account enters the home before the tier checks, so a
+      # dangling home refuses there.
+      [ "$path" != "$HOME_DIR" ] || REASON_WANT="the home directory is not accessible"
+      swap_for_dangling_symlink "$path"
+      drift_refuses_every_form
+      restore_from_symlink "$path"
+      if [ "$P" = "$OTHER_PLATFORM" ]; then
+        printf '%s\t%s\n' "$FOREIGN_UID" "$path" >"$STATE/owners"
+        REASON_WANT="$name is not owned by the wallet account"
+        drift_refuses_every_form
+        : >"$STATE/owners"
+      fi
+      REASON_WANT="$name carries an access control list"
+      for form in $(refusing_acl_forms "$kind"); do
+        set_acl "$form" "$path"
+        drift_refuses_every_form
+        clear_acl "$path"
+      done
+      if [ "$P" = macos ]; then
+        # Extended attributes can hide the ACL marker in ls's mode field.
+        for form in deny deny-xattr xattr; do
+          set_acl "$form" "$path"
+          run cli-launch profile show
+          [ "$RC" -eq 0 ] || fail "$P $form on $name refused: $ERR"
+          clear_acl "$path"
+        done
+      fi
+    done
+    run cli-launch profile show
+    [ "$RC" -eq 0 ] || fail "$P the restored tree refused: $ERR"
+  done
+}
+
+case_acl_inspection_error_refuses() {
+  local platform tool form entry path name
+  for platform in $PLATFORMS; do
+    reset_platform "$platform"
+    if [ "$P" = linux ]; then
+      REASON_WANT="the home directory cannot be inspected"
+      for tool in missing unexecutable; do
+        with_getfacl "$WORK/getfacl-$tool"
+        drift_refuses_every_form
+        restore_edits
+      done
+    fi
+    for entry in "$HOME_DIR|the home directory" "$DATA_ROOT|the data root" "$PROFILE_FILE|the profile"; do
+      IFS='|' read -r path name <<<"$entry"
+      REASON_WANT="$name cannot be inspected"
+      if [ "$P" = linux ]; then
+        printf '%s\n' "$path" >"$WORK/getfacl-target"
+        for tool in fail empty malformed; do
+          with_getfacl "$WORK/getfacl-$tool"
+          drift_refuses_every_form
+          restore_edits
+        done
+        : >"$WORK/getfacl-target"
+      else
+        for form in fail empty unreadable plain garbled fail-xattr garbled-xattr; do
+          # On a macOS host the path also carries an extended attribute, as
+          # a file does on a host that tags new files, so its real ls
+          # prints @.
+          [ "$P" != "$HOST_PLATFORM" ] || set_acl xattr "$path"
+          set_acl "$form" "$path"
+          drift_refuses_every_form
+          clear_acl "$path"
+        done
+      fi
+    done
+    # The base entries alone, also among comment and empty lines, or on
+    # macOS deny entries alone, pass; an access entry and a default entry
+    # refuse.
+    run cli-launch profile show
+    [ "$RC" -eq 0 ] || fail "$P the base entries refused: $ERR"
+    if [ "$P" = linux ]; then
+      with_getfacl "$WORK/getfacl-commented"
+      run cli-launch profile show
+      restore_edits
+      [ "$RC" -eq 0 ] || fail "$P the base entries among comments refused: $ERR"
+    fi
+    if [ "$P" = macos ]; then
+      set_acl deny "$PROFILE_FILE"
+      run cli-launch profile show
+      [ "$RC" -eq 0 ] || fail "$P deny entries refused: $ERR"
+      clear_acl "$PROFILE_FILE"
+      set_acl allow "$PROFILE_FILE"
+    else
+      set_acl access "$PROFILE_FILE"
+    fi
+    REASON_WANT="the profile carries an access control list"
+    drift_refuses_every_form
+    clear_acl "$PROFILE_FILE"
+    if [ "$P" = linux ]; then
+      set_acl default "$DATA_ROOT"
+      REASON_WANT="the data root carries an access control list"
+      drift_refuses_every_form
+      clear_acl "$DATA_ROOT"
+    fi
+  done
+}
+
+# The provision forms that write into a remote or policy directory: the
+# form, the directory below the data root, and its name in a refusal.
+HELPER_FORMS="remote-cert|remote|the remote directory
+remote-key|remote|the remote directory
+policy-install|policies|the policy directory"
+
+# Prints the standard input of helper form $1.
+helper_input() {
+  case "$1" in
+    remote-cert) printf '%s' "$CERT_PEM" ;;
+    policy-install) printf '%s' "$POLICY_TEXT" ;;
+  esac
+}
+
+# Fails unless helper form $1 of platform $P refuses 65 with REASON_WANT
+# before the eligibility query, with no prompt and no file in directory
+# $2.
+helper_refused_before_wallet() {
+  : >"$STATE/calls.jsonl"
+  run_destination_form "$1" "$(helper_input "$1")"
+  expect_refusal 65 "$REASON_WANT" "$1"
+  expect_native
+  if [ "$1" = remote-key ] && [ -n "$TTY_OUTPUT" ]; then
+    fail "$P remote-key prompted before the refusal: $TTY_OUTPUT"
+  fi
+  if [ -d "$2" ] && [ -n "$(names_in "$2")" ]; then
+    fail "$P $1 wrote into $2: $(names_in "$2" | tr '\n' ' ')"
+  fi
+}
+
+case_helper_directory_drift_before_wallet() {
+  local platform form dir name path acl
+  for platform in $PLATFORMS; do
+    while IFS='|' read -r form dir name; do
+      reset_platform "$platform"
+      path="$DATA_ROOT/$dir"
+      mkdir -m 750 "$path"
+      REASON_WANT="$name does not have mode 0700"
+      helper_refused_before_wallet "$form" "$path"
+      chmod 700 "$path"
+      REASON_WANT="$name is a symlink"
+      swap_for_symlink "$path"
+      helper_refused_before_wallet "$form" "$path.real"
+      restore_from_symlink "$path"
+      swap_for_dangling_symlink "$path"
+      helper_refused_before_wallet "$form" "$path.real"
+      restore_from_symlink "$path"
+      if [ "$P" = "$OTHER_PLATFORM" ]; then
+        printf '%s\t%s\n' "$FOREIGN_UID" "$path" >"$STATE/owners"
+        REASON_WANT="$name is not owned by the wallet account"
+        helper_refused_before_wallet "$form" "$path"
+        : >"$STATE/owners"
+      fi
+      REASON_WANT="$name carries an access control list"
+      for acl in $(refusing_acl_forms directory); do
+        set_acl "$acl" "$path"
+        helper_refused_before_wallet "$form" "$path"
+        clear_acl "$path"
+      done
+      : >"$STATE/calls.jsonl"
+      run_destination_form "$form" "$(helper_input "$form")"
+      [ "$RC" -eq 0 ] || fail "$P $form into the restored directory exited $RC: $ERR"
+    done <<<"$HELPER_FORMS"
+  done
+}
+
+case_private_directory_recheck_after_creation() {
+  local platform form dir name
+  for platform in $PLATFORMS; do
+    while IFS='|' read -r form dir name; do
+      reset_platform "$platform"
+      # A mkdir that leaves the new directory at mode 0750.
+      # shellcheck disable=SC2016 # The stub body expands when the stub runs.
+      printf '#!/bin/sh\n/bin/mkdir "$@" && /bin/chmod 750 "$3"\n' >"$STUBS/mkdir"
+      chmod 755 "$STUBS/mkdir"
+      : >"$STATE/calls.jsonl"
+      run_destination_form "$form" "$(helper_input "$form")"
+      rm "$STUBS/mkdir"
+      expect_refusal 65 "$name does not have mode 0700" "$form into a new directory"
+      expect_native "$PREDICATE"
+      [ -d "$DATA_ROOT/$dir" ] || fail "$P $form created no directory"
+      [ -z "$(names_in "$DATA_ROOT/$dir")" ] || fail "$P $form wrote into the new directory"
+      if [ "$form" = remote-key ] && [ -n "$TTY_OUTPUT" ]; then
+        fail "$P remote-key prompted before the refusal: $TTY_OUTPUT"
+      fi
+    done <<<"$HELPER_FORMS"
+  done
+}
+
+# Prints the tier B forms of platform $P.
+b_forms() {
+  echo "cli-launch keychain-unlock"
+  echo "cli-launch profile enable-mainnet --state"
+  if [ "$P" = macos ]; then
+    echo "cli-launch keychain-access-lists"
+  fi
+  echo "provision profile init --network mainnet --rpc-url https://rpc.example"
+}
+
+# Runs tier B form $@ of platform $P with the input it needs and fails
+# unless it reaches its action: the --state form exits with the native
+# state, the others with 0.
+b_form_admitted() {
+  : >"$STATE/calls.jsonl"
+  if [ "$*" = "cli-launch keychain-unlock" ] && [ "$P" = linux ]; then
+    feed_tty "keyring-value"
+    run "$@"
+    close_tty
+  elif [ "$*" = "cli-launch keychain-unlock" ]; then
+    STDIN_TEXT=$'keychain-value\nkeychain-value\n' run "$@"
+  else
+    run "$@"
+  fi
+  case "$*" in
+    *--state) [ "$RC" -eq 3 ] ;;
+    *) [ "$RC" -eq 0 ] ;;
+  esac || fail "$P '$*' exited $RC: $ERR"
+}
+
+case_tier_b_existing_profile_private() {
+  local platform form acl
+  for platform in $PLATFORMS; do
+    use "$platform"
+    while IFS= read -r form; do
+      set -f
+      # shellcheck disable=SC2086 # The form words split on spaces by design.
+      set -- $form
+      set +f
+      reset_platform "$platform"
+      rm "$PROFILE_FILE"
+      b_form_admitted "$@"
+      reset_platform "$platform"
+      b_form_admitted "$@"
+      chmod 644 "$PROFILE_FILE"
+      REASON_WANT="the profile does not have mode 0600"
+      refused_before_wallet "$@"
+      chmod 600 "$PROFILE_FILE"
+      if [ "$P" = "$OTHER_PLATFORM" ]; then
+        printf '%s\t%s\n' "$FOREIGN_UID" "$PROFILE_FILE" >"$STATE/owners"
+        REASON_WANT="the profile is not owned by the wallet account"
+        refused_before_wallet "$@"
+        : >"$STATE/owners"
+      fi
+      REASON_WANT="the profile is a symlink"
+      swap_for_symlink "$PROFILE_FILE"
+      refused_before_wallet "$@"
+      restore_from_symlink "$PROFILE_FILE"
+      swap_for_dangling_symlink "$PROFILE_FILE"
+      refused_before_wallet "$@"
+      restore_from_symlink "$PROFILE_FILE"
+      REASON_WANT="the profile carries an access control list"
+      for acl in $(refusing_acl_forms file); do
+        set_acl "$acl" "$PROFILE_FILE"
+        refused_before_wallet "$@"
+        clear_acl "$PROFILE_FILE"
+      done
+      if [ "$P" = macos ]; then
+        set_acl deny "$PROFILE_FILE"
+        b_form_admitted "$@"
+        clear_acl "$PROFILE_FILE"
+      fi
+    done < <(b_forms)
+    # P and R still require a present profile, and keychain-lock stays R.
+    reset_platform "$platform"
+    rm "$PROFILE_FILE"
+    REASON_WANT="the profile is missing"
+    refused_before_wallet cli-launch profile show
+    refused_before_wallet cli-launch keychain-lock
+    refused_before_wallet provision profile rotate-audit-key
+    refused_before_wallet mcp-launch
+  done
+}
+
+# Prints the command that removes the access control entries of directory
+# $1 on platform $P, as bootstrap names it.
+repair_of() {
+  case "$P" in
+    macos) printf "chmod -N '%s'" "$1" ;;
+    linux) printf "setfacl -b -k '%s'" "$1" ;;
+  esac
+}
+
+# Saves the installed wrapper and the tree below the data root of platform
+# $P for expect_bootstrap_refused_before_install.
+save_installation() {
+  cp "$PREFIX/cli-launch" "$WORK/cli-launch.before"
+  DATA_BEFORE=$(data_snapshot)
+}
+
+# Fails unless the bootstrap run of platform $P refused 65 with reason $1
+# before any install step: no root-owned install and no visudo call, the
+# installed wrapper as saved, and with $2 not set to new, the tree below
+# the data root as saved.
+expect_bootstrap_refused_before_install() {
+  [ "$BOOT_RC" -eq 65 ] || fail "$P bootstrap exited $BOOT_RC, expected 65 with '$1': $BOOT_ERR"
+  [ "$BOOT_ERR" = "bootstrap: refused: $1" ] || fail "$P bootstrap printed '$BOOT_ERR', expected '$1'"
+  if system_log | grep -qE "^(chown 0:0|visudo) "; then
+    fail "$P a refused bootstrap reached an install step: $(system_log)"
+  fi
+  cmp -s "$PREFIX/cli-launch" "$WORK/cli-launch.before" || fail "$P a refused bootstrap replaced a wrapper"
+  if [ "${2-}" != new ] && [ "$(data_snapshot)" != "$DATA_BEFORE" ]; then
+    fail "$P a refused bootstrap changed the tree below the data root"
+  fi
+}
+
+# Fails when the bootstrap run of platform $P reached an account step.
+expect_no_account_step() {
+  if system_log | grep -qE "^(sysadminctl|useradd|usermod|dscl|getent|chown|visudo) |^id -u $ACCOUNT\$|^id -Gn "; then
+    fail "$P bootstrap reached an account step: $(system_log)"
+  fi
+}
+
+# Makes the access control inspection of path $1 fail for the bootstrap
+# copy of platform $P: a failing getfacl for that path on Linux, an ls
+# that fails for it on macOS. restore_edits and clear_acl undo it.
+bootstrap_inspection_fails() {
+  if [ "$P" = linux ]; then
+    printf '%s\n' "$1" >"$WORK/getfacl-target"
+    edit_file "$BASE/deploy/bootstrap.sh" "GETFACL_TOOL='$(rendered_getfacl)'" "GETFACL_TOOL='$WORK/getfacl-fail'"
+  else
+    set_acl fail "$1"
+  fi
+}
+
+case_bootstrap_acl_postcondition() {
+  local platform dir form forms parent
+  for platform in $PLATFORMS; do
+    reset_platform "$platform"
+    echo yes >"$STATE/account_exists"
+    bootstrap_args
+    save_installation
+    case "$P" in
+      macos) forms="allow inherited allow-xattr" ;;
+      linux) forms="access default" ;;
+    esac
+    for dir in "$HOME_DIR" "$RUN_DIR" "$HOME_DIR/tmp" "$DATA_ROOT"; do
+      for form in $forms; do
+        set_acl "$form" "$dir"
+        : >"$STATE/system.log"
+        run_bootstrap "${BOOT_ARGS[@]}"
+        clear_acl "$dir"
+        expect_bootstrap_refused_before_install "$dir carries an access control list; remove it with: $(repair_of "$dir")"
+      done
+      bootstrap_inspection_fails "$dir"
+      : >"$STATE/system.log"
+      run_bootstrap "${BOOT_ARGS[@]}"
+      restore_edits
+      : >"$WORK/getfacl-target"
+      clear_acl "$dir"
+      expect_bootstrap_refused_before_install "$dir cannot be inspected for an access control list"
+    done
+    # A data root that bootstrap creates under a parent whose entries it
+    # inherits refuses the same way.
+    parent=$(dirname "$DATA_ROOT")
+    mv "$DATA_ROOT" "$WORK/data-root.aside"
+    case "$P/$HOST_PLATFORM" in
+      linux/linux) setfacl -d -m "u:$ACCOUNT_UID:r-x" "$parent" || fail "setfacl failed on $parent" ;;
+      macos/macos) chmod +a "everyone allow read,file_inherit,directory_inherit" "$parent" ;;
+      linux/*) set_acl access "$DATA_ROOT" ;;
+      *) set_acl inherited "$DATA_ROOT" ;;
+    esac
+    : >"$STATE/system.log"
+    run_bootstrap "${BOOT_ARGS[@]}"
+    clear_acl "$parent"
+    expect_bootstrap_refused_before_install \
+      "$DATA_ROOT carries an access control list; remove it with: $(repair_of "$DATA_ROOT")" new
+    rm -rf "$DATA_ROOT"
+    mv "$WORK/data-root.aside" "$DATA_ROOT"
+    # An entry on a parent of the data root, and on macOS a deny entry on
+    # the home, do not refuse.
+    case "$P" in
+      macos) set_acl allow "$parent" ;;
+      linux) set_acl access "$parent" ;;
+    esac
+    run_bootstrap "${BOOT_ARGS[@]}"
+    clear_acl "$parent"
+    [ "$BOOT_RC" -eq 0 ] || fail "$P an entry on a parent of the data root refused: $BOOT_ERR"
+    if [ "$P" = macos ]; then
+      for form in deny deny-xattr xattr; do
+        set_acl "$form" "$HOME_DIR"
+        run_bootstrap "${BOOT_ARGS[@]}"
+        clear_acl "$HOME_DIR"
+        [ "$BOOT_RC" -eq 0 ] || fail "$P $form on the home refused: $BOOT_ERR"
+      done
+    fi
+    # getfacl is a Linux prerequisite, checked before any account step.
+    edit_file "$BASE/deploy/bootstrap.sh" "GETFACL_TOOL='$(rendered_getfacl)'" "GETFACL_TOOL='$WORK/getfacl-missing'"
+    : >"$STATE/system.log"
+    save_installation
+    run_bootstrap "${BOOT_ARGS[@]}"
+    restore_edits
+    if [ "$P" = linux ]; then
+      expect_bootstrap_refused_before_install "getfacl is missing at $WORK/getfacl-missing; install the acl package"
+      expect_no_account_step
+    else
+      [ "$BOOT_RC" -eq 0 ] || fail "$P a macOS bootstrap needed getfacl: $BOOT_ERR"
+    fi
+    run_bootstrap "${BOOT_ARGS[@]}"
+    [ "$BOOT_RC" -eq 0 ] || fail "$P the restoring bootstrap exited $BOOT_RC: $BOOT_ERR"
+    # The getfacl path is a fixed value that must fit a quoted word.
+    save_installation
+    edit_file "$BASE/deploy/bootstrap.sh" "GETFACL_TOOL='$(rendered_getfacl)'" "GETFACL_TOOL=\"$WORK/get'facl\""
+    : >"$STATE/system.log"
+    run_bootstrap "${BOOT_ARGS[@]}"
+    restore_edits
+    expect_bootstrap_refused_before_install "a fixed value holds a quote or a line break"
+    # After the repair, a rerun converges.
+    run_bootstrap "${BOOT_ARGS[@]}"
+    [ "$BOOT_RC" -eq 0 ] || fail "$P the rerun after the repair exited $BOOT_RC: $BOOT_ERR"
+  done
+}
+
+case_bootstrap_renders_acl_helper() {
+  local platform wrapper count
+  for platform in $PLATFORMS; do
+    reset_platform "$platform"
+    echo yes >"$STATE/account_exists"
+    bootstrap_args
+    for wrapper in mcp-launch cli-launch provision; do
+      if grep -qE '^[[:space:]]*(\.|source)[[:space:]].*acl-check' "$PREFIX/$wrapper"; then
+        fail "$P the installed $wrapper sources the helper"
+      fi
+      if grep -qE '^# acl-check: (begin|end)$' "$PREFIX/$wrapper"; then
+        fail "$P the installed $wrapper keeps a marker line"
+      fi
+      count=$("$PYTHON" -I -c 'import sys; print(open(sys.argv[1]).read().count(open(sys.argv[2]).read()))' \
+        "$PREFIX/$wrapper" "$DEPLOY/acl-check.sh")
+      [ "$count" -eq 1 ] || fail "$P the installed $wrapper holds the helper text $count times"
+    done
+    # The installed wrappers check access control entries with the
+    # checkout's helper gone.
+    mv "$BASE/deploy/acl-check.sh" "$WORK/acl-check.aside"
+    case "$P" in
+      macos) set_acl allow "$DATA_ROOT" ;;
+      linux) set_acl access "$DATA_ROOT" ;;
+    esac
+    REASON_WANT="the data root carries an access control list"
+    drift_refuses_every_form
+    clear_acl "$DATA_ROOT"
+    run cli-launch profile show
+    [ "$RC" -eq 0 ] || fail "$P the installed wrapper without the checkout refused: $ERR"
+    # A missing helper refuses before any account or install step.
+    save_installation
+    : >"$STATE/system.log"
+    run_bootstrap "${BOOT_ARGS[@]}"
+    mv "$WORK/acl-check.aside" "$BASE/deploy/acl-check.sh"
+    expect_bootstrap_refused_before_install "$BASE/deploy/acl-check.sh is missing"
+    expect_no_account_step
+    # So does a symlink in place of the helper file.
+    mv "$BASE/deploy/acl-check.sh" "$WORK/acl-check.aside"
+    ln -s "$WORK/acl-check.aside" "$BASE/deploy/acl-check.sh"
+    : >"$STATE/system.log"
+    run_bootstrap "${BOOT_ARGS[@]}"
+    rm "$BASE/deploy/acl-check.sh"
+    mv "$WORK/acl-check.aside" "$BASE/deploy/acl-check.sh"
+    expect_bootstrap_refused_before_install "$BASE/deploy/acl-check.sh is missing"
+    expect_no_account_step
+    # A wrapper template without both marker lines, with two begin lines,
+    # with two end lines, or with the end before the begin refuses the
+    # same way.
+    for wrapper in mcp-launch cli-launch provision; do
+      for count in none begins ends reversed; do
+        case "$count" in
+          none)
+            edit_file "$BASE/deploy/$wrapper" "# acl-check: begin" "# acl-check: none"
+            edit_file "$BASE/deploy/$wrapper" "# acl-check: end" "# acl-check: none either"
+            ;;
+          begins) edit_file "$BASE/deploy/$wrapper" "# acl-check: begin" $'# acl-check: begin\n# acl-check: begin' ;;
+          ends) edit_file "$BASE/deploy/$wrapper" "# acl-check: end" $'# acl-check: end\n# acl-check: end' ;;
+          reversed)
+            edit_file "$BASE/deploy/$wrapper" "# acl-check: begin" "# acl-check: swapped"
+            edit_file "$BASE/deploy/$wrapper" "# acl-check: end" "# acl-check: begin"
+            edit_file "$BASE/deploy/$wrapper" "# acl-check: swapped" "# acl-check: end"
+            ;;
+        esac
+        : >"$STATE/system.log"
+        run_bootstrap "${BOOT_ARGS[@]}"
+        restore_edits
+        expect_bootstrap_refused_before_install "$BASE/deploy/$wrapper does not hold one acl-check block"
+        expect_no_account_step
+      done
+    done
+    run_bootstrap "${BOOT_ARGS[@]}"
+    [ "$BOOT_RC" -eq 0 ] || fail "$P the restoring bootstrap exited $BOOT_RC: $BOOT_ERR"
+  done
+}
+
+# The remote-key prompt on the terminal.
+KEY_PROMPT="Remote approval private key (PEM): "
+
+# Prints the scripted terminal pairs that type the lines $@ after the
+# remote-key prompt.
+key_pairs() {
+  "$PYTHON" -I -c 'import json, sys; print(json.dumps([[sys.argv[1], sys.argv[2:]]]))' "$KEY_PROMPT" "$@"
+}
+
+# Prints the scripted terminal pairs that paste a PEM private key after
+# the remote-key prompt: the BEGIN line, $1 body lines of $2 letters, a
+# body line of $3 letters unless $3 is 0, and the END line.
+sized_key_pairs() {
+  "$PYTHON" -I -c 'import json, sys
+count, length, last = map(int, sys.argv[2:5])
+body = ["a" * length] * count + (["b" * last] if last else [])
+print(json.dumps([[sys.argv[1], ["-----BEGIN PRIVATE KEY-----", *body, "-----END PRIVATE KEY-----"]]]))' \
+    "$KEY_PROMPT" "$1" "$2" "$3"
+}
+
+# Runs provision remote-key of platform $P on a scripted terminal with
+# echo on that types pairs $1. Sets the run results, TTY_OUTPUT, and
+# TTY_ECHO.
+paste_remote_key() {
+  : >"$STATE/calls.jsonl"
+  script_tty on "$1"
+  run_bounded provision remote-key
+  close_tty
+}
+
+# Runs wrapper $1 of platform $P with arguments $2... as run does, and
+# fails when it has not ended after five seconds; it then ends it with
+# TERM.
+run_bounded() {
+  local wrapper=$1 tries=0
+  shift
+  RC=0
+  if [ -n "${STDIN_TEXT+set}" ]; then
+    printf '%s' "$STDIN_TEXT" | "$PREFIX/$wrapper" "$@" >"$WORK/run.out" 2>"$WORK/run.err" &
+  else
+    "$PREFIX/$wrapper" "$@" </dev/null >"$WORK/run.out" 2>"$WORK/run.err" &
+  fi
+  PID=$!
+  while kill -0 "$PID" 2>/dev/null; do
+    tries=$((tries + 1))
+    if [ "$tries" -gt 100 ]; then
+      kill -TERM "$PID" 2>/dev/null || true
+      wait "$PID" 2>/dev/null || true
+      fail "$P $wrapper $* did not end within five seconds"
+    fi
+    sleep 0.05
+  done
+  wait "$PID" || RC=$?
+  OUT=$(cat "$WORK/run.out")
+  ERR=$(cat "$WORK/run.err")
+}
+
+# Installs a remote key of platform $P whose bytes a refusal must keep.
+install_old_key() {
+  mkdir -m 700 "$DATA_ROOT/remote"
+  printf 'old key\n' >"$DATA_ROOT/remote/key.pem"
+  chmod 600 "$DATA_ROOT/remote/key.pem"
+}
+
+# Fails unless the remote-key run refused with reason $1 after the
+# predicate, kept the installed key, left no staged file, and, unless $2
+# is untouched, left echo on.
+expect_key_refused() {
+  expect_refusal 65 "$1" "remote-key"
+  expect_native "$PREDICATE"
+  [ "$(cat "$DATA_ROOT/remote/key.pem")" = "old key" ] || fail "$P a refused paste changed key.pem"
+  [ "$(names_in "$DATA_ROOT/remote")" = key.pem ] || fail "$P a refused paste left $(names_in "$DATA_ROOT/remote" | tr '\n' ' ')"
+  if [ "${2-}" != untouched ]; then
+    case "$TTY_ECHO" in
+      *"final on "*) ;;
+      *) fail "$P a refused paste left echo off: $TTY_ECHO" ;;
+    esac
+  fi
+}
+
+case_remote_key_terminal_only() {
+  local platform label want
+  for platform in $PLATFORMS; do
+    for label in "" "EC " "RSA "; do
+      reset_platform "$platform"
+      want="-----BEGIN ${label}PRIVATE KEY-----"$'\n'"$MARKER"$'\n'"MIIE+/="$'\n'"-----END ${label}PRIVATE KEY-----"$'\n'
+      # A key on standard input never reaches the file.
+      STDIN_TEXT=$'-----BEGIN PRIVATE KEY-----\nSTDIN-KEY-LINE\n-----END PRIVATE KEY-----\n' paste_remote_key \
+        "$(key_pairs "-----BEGIN ${label}PRIVATE KEY-----" "$MARKER" "MIIE+/=" "-----END ${label}PRIVATE KEY-----")"
+      [ "$RC" -eq 0 ] || fail "$P remote-key '$label' exited $RC: $ERR"
+      [ "$(cat "$DATA_ROOT/remote/key.pem"; printf x)" = "${want}x" ] ||
+        fail "$P key.pem '$label' holds: $(cat "$DATA_ROOT/remote/key.pem")"
+      [ "$(host_facts "$DATA_ROOT/remote/key.pem")" = "$ACCOUNT_UID 600" ] || fail "$P key.pem is not 0600"
+      [ "$TTY_OUTPUT" = "$KEY_PROMPT" ] || fail "$P remote-key wrote '$TTY_OUTPUT' to the terminal"
+      [ "$TTY_ECHO" = "off off off off final on " ] || fail "$P the echo flag around the paste: $TTY_ECHO"
+      [ -z "$OUT$ERR" ] || fail "$P remote-key wrote output: $OUT$ERR"
+      [ "$(names_in "$DATA_ROOT/remote")" = key.pem ] || fail "$P remote-key left a staged file"
+      expect_native "$PREDICATE"
+    done
+  done
+}
+
+case_remote_key_terminal_errors() {
+  local platform variant mock reason
+  for platform in $PLATFORMS; do
+    for variant in empty-state disable-echo prompt-write; do
+      reset_platform "$platform"
+      install_old_key
+      reason="no terminal is available for the prompt"
+      # shellcheck disable=SC2016 # The mocks expand in the rendered wrapper.
+      case "$variant" in
+        empty-state) mock='stty() { [ "$1" != -g ] || return 0; command stty "$@"; }' ;;
+        disable-echo) mock='stty() { [ "$1" != -echo ] || return 1; command stty "$@"; }' ;;
+        prompt-write)
+          mock='printf() { [ "${2-}" != "Remote approval private key (PEM)" ] || return 1; builtin printf "$@"; }'
+          reason="the terminal does not take the prompt"
+          ;;
+      esac
+      edit_file "$PREFIX/provision" 'prompt_pem() {' "$mock
+prompt_pem() {"
+      : >"$STATE/calls.jsonl"
+      feed_tty ''
+      run_bounded provision remote-key
+      close_tty
+      expect_key_refused "$reason" untouched
+      restore_edits
+    done
+  done
+}
+
+case_remote_key_prompt_refusals() {
+  local platform
+  for platform in $PLATFORMS; do
+    reset_platform "$platform"
+    install_old_key
+    rm "$TTY"
+    : >"$STATE/calls.jsonl"
+    run provision remote-key
+    expect_key_refused "no terminal is available for the prompt" untouched
+    # A terminal path that is no terminal: stty cannot save its state.
+    reset_platform "$platform"
+    install_old_key
+    run provision remote-key
+    expect_key_refused "no terminal is available for the prompt" untouched
+    reset_platform "$platform"
+    install_old_key
+    paste_remote_key "$(key_pairs "")"
+    expect_key_refused "the prompt received no value"
+    paste_remote_key "$(key_pairs "<EOF>")"
+    expect_key_refused "the prompt received no value"
+    paste_remote_key "$(key_pairs "MIIEtest" "-----END PRIVATE KEY-----")"
+    expect_key_refused "the terminal input is not a PEM private key"
+    paste_remote_key "$(key_pairs "-----BEGIN PRIVATE KEY-----" x "-----BEGIN PRIVATE KEY-----" "-----END PRIVATE KEY-----")"
+    expect_key_refused "the terminal input is not a PEM private key"
+    paste_remote_key "$(key_pairs "-----BEGIN EC PRIVATE KEY-----" x "-----END PRIVATE KEY-----")"
+    expect_key_refused "the terminal input is not a PEM private key"
+    paste_remote_key "$(key_pairs "-----BEGIN PRIVATE KEY-----" x "<EOF>")"
+    expect_key_refused "the terminal input ended before the PEM end line"
+    # A last line without a line feed ends the reading: the terminal gives
+    # no second end of input, so a further read would wait.
+    : >"$STATE/calls.jsonl"
+    script_tty on "$(key_pairs "-----BEGIN PRIVATE KEY-----" "<NOEOL>x" "<EOF>" "<EOF>")"
+    run_bounded provision remote-key
+    close_tty
+    expect_key_refused "the terminal input ended before the PEM end line"
+    # 201 lines and 65,537 bytes refuse; 200 lines and 65,536 bytes pass.
+    paste_remote_key "$(sized_key_pairs 199 1 0)"
+    expect_key_refused "the terminal input exceeds the PEM size limit"
+    paste_remote_key "$(sized_key_pairs 65 999 482)"
+    expect_key_refused "the terminal input exceeds the PEM size limit"
+    paste_remote_key "$(sized_key_pairs 198 1 0)"
+    [ "$RC" -eq 0 ] || fail "$P a key of 200 lines exited $RC: $ERR"
+    [ "$(wc -l <"$DATA_ROOT/remote/key.pem" | tr -d ' ')" -eq 200 ] || fail "$P the key of 200 lines differs"
+    paste_remote_key "$(sized_key_pairs 65 999 481)"
+    [ "$RC" -eq 0 ] || fail "$P a key of 65,536 bytes exited $RC: $ERR"
+    [ "$(wc -c <"$DATA_ROOT/remote/key.pem" | tr -d ' ')" -eq 65536 ] || fail "$P the key of 65,536 bytes differs"
+  done
+}
+
+# A wrapper that the harness starts as a background job ignores INT, so
+# the case sends TERM and HUP.
+case_remote_key_signal_restores_terminal() {
+  local platform pid tries signal want
+  for platform in $PLATFORMS; do
+    for signal in TERM HUP; do
+      reset_platform "$platform"
+      install_old_key
+      : >"$STATE/calls.jsonl"
+      script_tty on "[]"
+      "$PREFIX/provision" remote-key </dev/null >"$WORK/run.out" 2>"$WORK/run.err" &
+      pid=$!
+      tries=0
+      until grep -qF "$KEY_PROMPT" "$BASE/tty-output" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || fail "$P remote-key wrote no prompt: $(cat "$WORK/run.err")"
+        sleep 0.05
+      done
+      kill -s "$signal" "$pid"
+      tries=0
+      while kill -0 "$pid" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -le 100 ] || fail "$P remote-key did not end within five seconds of $signal"
+        sleep 0.05
+      done
+      RC=0
+      wait "$pid" || RC=$?
+      close_tty
+      want=$((128 + $(kill -l "$signal")))
+      [ "$RC" -eq "$want" ] || fail "$P remote-key under $signal exited $RC: $(cat "$WORK/run.err")"
+      [ "$TTY_ECHO" = "final on " ] || fail "$P $signal left the echo flag: $TTY_ECHO"
+      [ "$(cat "$DATA_ROOT/remote/key.pem")" = "old key" ] || fail "$P $signal changed key.pem"
+      [ "$(names_in "$DATA_ROOT/remote")" = key.pem ] || fail "$P $signal left a staged file"
+      expect_native "$PREDICATE"
+    done
+  done
+}
+
+# The real error envelope of a held audit writer, as the CLI prints it.
+WRITER_LOCKED_ENVELOPE='{
+  "ok": false,
+  "error": {
+    "code": "internal.unexpected_state",
+    "message": "audit.writer_locked: the audit log'"'"'s writer lock is held by another process; stop the running stellar-agent-mcp server and retry"
+  },
+  "request_id": "req-writer"
+}'
+
+# Writes to file $1 the stand-in of the three wrappers, which each
+# validation root links as prefix/<wrapper>; it reads the root and the
+# wrapper from its own path. It logs its arguments and the digest of a
+# file on its standard input, and it keeps
+# the wallet state that the recipe order depends on in the state directory
+# of the root: the profile, the enrollment, the installed policies, the
+# signatures, enablement, and the final check. A form out of order fails
+# as the wallet refuses it: a lock or a profile form without a profile
+# refuses with 65; an enrollment after a signature, or without a terminal
+# on standard input and standard error, exits 1; an installed-origin
+# enrollment before the origin policy, enablement before the policy that
+# holds the credential, the check without a signature after enablement,
+# and a runtime form before the check exit 1. The root actions that the
+# validators print are files of the state directory: symlink, owner, and
+# acl make profile show refuse with the reason of that drift, and holder
+# stands for the maintainer's MCP server. The conf file holds key=value
+# choices of a case: each fail line names the form words of a step that
+# exits 1; each unknown line those of a step the binary does not know (exit
+# 2); serve=allow lets a serve form start beside a server;
+# eligibility=open lets enroll-signer run after enablement; argument is
+# the exit of a caller --profile (64); race is the answer of
+# rotate-audit-key while the holder runs (locked, refused, rotated,
+# other); mcp makes the server answer with an error, for id 2, without a
+# result, or with both a result and an error, or stay after the end of
+# its input (error, id2, noresult, both, deaf); daemons=replaced makes keychain-unlock start
+# new daemons. The mode file keeps the read-attempt modes: in modes b and
+# d the keychain dump holds no wallet item, in mode d the signer
+# enrollment fails, and in mode h the server writes a status line to
+# standard error. The ceremonies print a single-use URL with the marker on
+# standard error.
 write_validation_wrapper() {
   {
-    printf '#!/bin/bash -p\nLOG=%q\nMODE_FILE=%q\nNAME=%q\nPYTHON=%q\n' \
-      "$1/../calls.log" "$1/../mode" "$2" "$PYTHON"
+    printf '#!/bin/bash -p\nPERL=%q\nMARKER=%q\nWRITER_LOCKED_ENVELOPE=%q\n' \
+      "$PERL" "$MARKER" "$WRITER_LOCKED_ENVELOPE"
     cat <<'STUB'
+ROOT=${0%/prefix/*}
+NAME=${0##*/}
+LOG="$ROOT/calls.log"
+STATE="$ROOT/state"
 {
   printf '%s' "$NAME"
   for word in "$@"; do
@@ -2733,18 +4027,89 @@ write_validation_wrapper() {
   done
   printf '\n'
 } >>"$LOG"
-MODE=$(cat "$MODE_FILE")
-case "$NAME ${1-}" in
+MODE=$(cat "$ROOT/mode")
+FORM="$NAME $*"
+conf() { sed -n "s/^$1=//p" "$ROOT/conf" | head -n 1; }
+has() { [ -e "$STATE/$1" ]; }
+refuse() {
+  echo "stellar-agent-wrapper: refused: $2" >&2
+  exit "$1"
+}
+fail() {
+  printf '{"ok":false,"error":{"code":"stub.%s","message":"refused by the recipe model"}}\n' "$1" >&2
+  exit 1
+}
+digest() {
+  printf 'stdin\t%s\n' "$("$PERL" -MDigest::SHA -e 'binmode STDIN; print Digest::SHA->new(256)->addfile(*STDIN)->hexdigest, "\n"')" >>"$LOG"
+}
+# The checks of tiers P and R on the home and the profile.
+private() {
+  ! has acl || refuse 65 "the home directory carries an access control list"
+  ! has symlink || refuse 65 "the profile is a symlink"
+  ! has owner || refuse 65 "the profile is not owned by the wallet account"
+  has profile || refuse 65 "the profile is missing"
+}
+terminal() { [ -t 0 ] && [ -t 2 ] || fail no_terminal; }
+runtime() { has checked || fail runtime_before_check; }
+! grep -qxF "fail=$FORM" "$ROOT/conf" || fail step
+if grep -qxF "unknown=$FORM" "$ROOT/conf"; then
+  echo "error: unexpected argument found" >&2
+  exit 2
+fi
+case "$*" in
+  *--profile*) refuse "$(conf argument | grep . || echo 64)" "the form is not one of the listed forms" ;;
+esac
+case "$FORM" in
   "mcp-launch ")
+    private
+    runtime
     if [ "$MODE" = h ]; then
       echo "mcp-startup-status-marker (OS status -25293)" >&2
     fi
-    IFS= read -r line || true
-    printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+    printf '%s\t%s\n' "$$" "$ROOT/prefix/bin/stellar-agent-mcp --profile mainnet" >>"$STATE/procs"
+    leave() {
+      grep -v "^$$	" "$STATE/procs" >"$STATE/procs.$$" || true
+      mv "$STATE/procs.$$" "$STATE/procs"
+    }
+    trap 'leave; exit 0' TERM
+    while IFS= read -r line; do
+      case "$line" in
+        *'"initialize"'*)
+          case "$(conf mcp)" in
+            error) printf '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"stub"}}\n' ;;
+            id2) printf '{"jsonrpc":"2.0","id":2,"result":{"protocolVersion":"2025-06-18"}}\n' ;;
+            noresult) printf '{"jsonrpc":"2.0","id":1}\n' ;;
+            both) printf '{"jsonrpc":"2.0","id":1,"result":{},"error":{"code":-32603,"message":"stub"}}\n' ;;
+            whitespace) printf '{ "id" : 1 , "result" : {"error": "nested"} }\n' ;;
+            truncated) printf '{"id":1,"result":{}\n' ;;
+            nested-id) printf '{"nested":{"id":1},"result":{}}\n' ;;
+            nested-result) printf '{"id":1,"nested":{"result":{}}}\n' ;;
+            boolean-id) printf '{"id":true,"result":{}}\n' ;;
+            array) printf '[{"id":1,"result":{}}]\n' ;;
+            *) printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18"}}\n' ;;
+          esac
+          ;;
+      esac
+    done
+    while [ "$(conf mcp)" = deaf ]; do
+      sleep 0.1
+    done
+    leave
     ;;
-  "provision remote-key" | "provision remote-cert" | "provision policy-install" | "provision providers")
-    printf 'stdin\t%s\n' "$("$PYTHON" -I -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')" >>"$LOG"
+  "cli-launch keychain-unlock")
+    if [ "$(conf daemons)" = replaced ] && has profile; then
+      printf '%s\t%s\n' "$$" "dbus-daemon --address=unix:path=$ROOT/home/run/bus" \
+        "$((100000 + $$))" "gnome-keyring-daemon --control-directory=$ROOT/home/run/keyring" >"$STATE/daemons"
+    fi
     ;;
+  "cli-launch profile show")
+    private
+    if [ "$(conf show)" = fail-once ] && has checked && ! has show_failed; then
+      : >"$STATE/show_failed"
+      fail show
+    fi
+    ;;
+  "cli-launch keychain-lock" | "cli-launch audit verify") private ;;
   "cli-launch keychain-access-lists")
     printf 'keychain: "/home/login.keychain-db"\nversion: 512\nclass: "genp"\nattributes:\n'
     if [ "$MODE" != b ] && [ "$MODE" != d ]; then
@@ -2753,51 +4118,99 @@ case "$NAME ${1-}" in
     fi
     printf '    "svce"<blob>="com.example.other"\naccess: 1 entries\n    entry 0:\n        authorizations (1): any\n'
     ;;
-  "cli-launch profile")
-    for word in "$@"; do
-      if [ "$word" = --profile ]; then
-        echo "stellar-agent-wrapper: refused: the form is not one of the listed forms" >&2
-        exit 64
-      fi
-    done
-    if [ "$MODE" = b ] && [ "${2-}" = show ]; then
-      echo "stellar-agent-wrapper: refused: the mainnet state is unreadable; run cli-launch profile enable-mainnet --state" >&2
-      exit 65
+  "cli-launch profile enable-mainnet --state") has enabled || exit 3 ;;
+  "cli-launch profile enable-mainnet --check")
+    private
+    has signed_after_enable || fail unsigned_after_enable
+    : >"$STATE/checked"
+    ;;
+  "cli-launch approve credential enroll "*)
+    private
+    terminal
+    ! has signed || fail enroll_after_sign
+    [ "$4" != --origin-from-installed ] || has origin_policy || fail no_installed_origin
+    echo "Open this URL in your browser: https://wallet.example/enroll/$MARKER" >&2
+    printf '[[credentials]]\nid = "operator-credential"\n'
+    : >"$STATE/enrolled"
+    ;;
+  "cli-launch approve serve "*)
+    private
+    if grep -q stellar-agent-mcp "$STATE/procs" && [ "$(conf serve)" != allow ]; then
+      refuse 66 "the wallet MCP server is running"
     fi
-    if [ "$MODE" = b ] && [ "${3-}" = --state ]; then
-      echo "error: unexpected argument '--state' found" >&2
-      exit 2
+    runtime
+    ;;
+  "cli-launch approve --id "*)
+    private
+    terminal
+    runtime
+    echo "Open this URL in your browser: https://wallet.example/approve/$MARKER" >&2
+    ;;
+  "provision profile init "*)
+    ! has profile || fail profile_exists
+    : >"$STATE/profile"
+    ;;
+  "provision profile rotate-audit-key")
+    private
+    if [ "$(conf rotation)" = fail-control ] && has race_seen && ! has holder; then
+      fail rotation
+    fi
+    if has holder; then
+      : >"$STATE/race_seen"
+      case "$(conf race)" in
+        refused) refuse 66 "the wallet MCP server is running" ;;
+        rotated) ;;
+        other) fail chain_broken ;;
+        *)
+          printf '%s\n' "$WRITER_LOCKED_ENVELOPE" >&2
+          exit 1
+          ;;
+      esac
     fi
     ;;
-  "provision profile")
-    if [ "$MODE" = d ] && [ "${2-}" = enroll-signer ]; then
+  "provision profile enroll-signer")
+    private
+    ! has enabled || [ "$(conf eligibility)" = open ] ||
+      refuse 65 "mainnet is enabled, and this form runs only before enablement"
+    if [ "$MODE" = d ]; then
       echo "error: the keyring refused the signer item" >&2
       exit 1
     fi
     ;;
-  "cli-launch approve")
-    if [ "$MODE" = b ]; then
-      echo "stellar-agent-wrapper: refused: the policy origin is unreadable" >&2
-      exit 65
+  "provision providers" | "provision remote-cert")
+    private
+    digest
+    ;;
+  "provision policy-install")
+    private
+    digest
+    if has enrolled; then
+      : >"$STATE/credential_policy"
+    else
+      : >"$STATE/origin_policy"
     fi
     ;;
+  "provision profile sign-policy")
+    private
+    : >"$STATE/signed"
+    ! has enabled || : >"$STATE/signed_after_enable"
+    ;;
+  "provision profile enable-mainnet")
+    private
+    ! has enabled || refuse 65 "mainnet is enabled, and this form runs only before enablement"
+    has credential_policy && has signed || fail enable_before_credential
+    : >"$STATE/enabled"
+    ;;
+  "provision "*) private ;;
 esac
 exit 0
 STUB
-  } >"$1/$2"
-  chmod 755 "$1/$2"
+  } >"$1"
 }
 
-# Expected record entries of validation script $1.
-validation_entries() {
-  local common="account ownership binary-identity refusal-64 refusal-65 keychain-unlock keychain-lock keychain-unlock-again provisioning-order platform-read-write refusal-66 mcp-stdio cross-user-file-denial cross-user-keyring-denial approval-round-trip"
-  case "$1" in
-    macos) echo "$common access-lists designated-requirement signed-upgrade dialog-counts no-desktop-session" ;;
-    linux) echo "$common daemon-reuse" ;;
-  esac
-}
-
-# Writes the tool stubs of the validation root $1. Each logs its call. In
+# Writes into directory $1 the tool stubs, which each validation root links
+# into its stubs directory; each reads the root from its own path and logs
+# its call in the root's tools.log. In
 # mode a the keychain read attempt is refused with the platform's
 # access-denial text, and the user database tools answer. Its SecurityAgent
 # log holds one item-access, one password, and one other line. In
@@ -2819,16 +4232,30 @@ validation_entries() {
 # codesign -dvvv answers by the hash mode in the file hash-mode: equal
 # prints one CDHash, the same for every file; failed exits 1; absent prints
 # no CDHash line; empty prints an empty one; duplicate prints two; unequal
-# prints a CDHash derived from the file name.
+# prints a CDHash derived from the file name. codesign -d -r- prints one
+# designated requirement for both names, or with requirement-differs one
+# per file name. In mode l, log fails. getent and dscl answer with the
+# home and shell of the conf's home and shell keys, and dscl shows an
+# AuthenticationAuthority with auth=present. launchctl finds a GUI session
+# with gui=present.
 write_validation_tools() {
   local name
-  for name in launchctl who; do
-    printf '#!/bin/bash\nprintf "%%s\\n" "%s $*" >>%q\n' "$name" "$1/tools.log" >"$1/stubs/$name"
-  done
-  {
-    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-    printf '#!/bin/bash\nprintf "%%s\\n" "codesign $*" >>%q\nHASH_MODE=$(cat %q)\n' "$1/tools.log" "$1/hash-mode"
-    cat <<'STUB'
+  cat >"$1/who" <<'STUB'
+#!/bin/bash
+printf '%s\n' "who $*" >>"${0%/stubs/*}/tools.log"
+STUB
+  cat >"$1/launchctl" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+printf '%s\n' "launchctl $*" >>"$ROOT/tools.log"
+grep -qx gui=present "$ROOT/conf" && exit 0
+exit 113
+STUB
+  cat >"$1/codesign" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+printf '%s\n' "codesign $*" >>"$ROOT/tools.log"
+HASH_MODE=$(cat "$ROOT/hash-mode")
 if [ "${1-}" = -dvvv ]; then
   printf 'Executable=%s\nIdentifier=stellar-agent\n' "${2-}" >&2
   case "$HASH_MODE" in
@@ -2843,23 +4270,52 @@ if [ "${1-}" = -dvvv ]; then
     *) echo 'CDHash=0123456789abcdef0123456789abcdef01234567' >&2 ;;
   esac
 fi
+if [ "${1-} ${2-}" = "-d -r-" ]; then
+  printf 'Executable=%s\n' "${3-}" >&2
+  if [ "$HASH_MODE" = requirement-differs ]; then
+    printf 'designated => identifier "%s"\n' "$(basename "${3-}")"
+  else
+    echo 'designated => identifier "stellar-agent" and anchor apple generic'
+  fi
+  [ "$HASH_MODE" != requirement-failed ] || exit 1
+fi
 STUB
-  } >"$1/stubs/codesign"
-  echo equal >"$1/hash-mode"
   for name in dscl getent; do
     {
-      printf '#!/bin/bash\nprintf "%%s\\n" "%s $*" >>%q\n' "$name" "$1/tools.log"
       # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-      printf 'if [ "$(cat %q)" = b ]; then\n  echo "%s: command not found" >&2\n  exit 127\nfi\n' "$1/mode" "$name"
-    } >"$1/stubs/$name"
+      printf '#!/bin/bash\nROOT=${0%%/stubs/*}\nprintf "%%s\\n" "%s $*" >>"$ROOT/tools.log"\n' "$name"
+      # shellcheck disable=SC2016 # The stub body expands when the stub runs.
+      printf 'if [ "$(cat "$ROOT/mode")" = b ]; then\n  echo "%s: command not found" >&2\n  exit 127\nfi\n' "$name"
+      cat <<'STUB'
+shell=$(sed -n 's/^shell=//p' "$ROOT/conf")
+home=$(sed -n 's/^home=//p' "$ROOT/conf")
+home=${home:-$ROOT/home}
+case "${0##*/} $*" in
+  "getent passwd stellar-agent") printf 'stellar-agent:x:4321:4321::%s:%s\n' "$home" "${shell:-/usr/sbin/nologin}" ;;
+  *" AuthenticationAuthority")
+    grep -qx auth=present "$ROOT/conf" || {
+      echo "No such key: AuthenticationAuthority" >&2
+      exit 181
+    }
+    echo "AuthenticationAuthority: ;ShadowHash;"
+    ;;
+  "dscl . -read /Users/stellar-agent "*)
+    printf 'IsHidden: 1\nNFSHomeDirectory: %s\nUserShell: %s\n' "$home" "${shell:-/usr/bin/false}"
+    ;;
+  *) exit 2 ;;
+esac
+STUB
+    } >"$1/$name"
   done
-  {
-    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-    printf '#!/bin/bash\nprintf "%%s\\n" "security $*" >>%q\nMODE=$(cat %q)\n' "$1/tools.log" "$1/mode"
-    cat <<'STUB'
+  write_validation_probes "$1"
+  cat >"$1/security" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+printf '%s\n' "security $*" >>"$ROOT/tools.log"
+MODE=$(cat "$ROOT/mode")
 if [ "${1-}" = find-generic-password ]; then
   case "$MODE" in
-    a | d | e | f)
+    a | d | e | f | h | o)
       echo "security: SecKeychainSearchCopyNext: User interaction is not allowed." >&2
       exit 36
       ;;
@@ -2871,15 +4327,15 @@ if [ "${1-}" = find-generic-password ]; then
   printf 'keychain: "%s"\nclass: "genp"\n' "${4-}"
 fi
 STUB
-  } >"$1/stubs/security"
   {
-    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-    printf '#!/bin/bash\nprintf "%%s\\n" "secret-tool $* bus=${DBUS_SESSION_BUS_ADDRESS-}" >>%q\n' "$1/tools.log"
-    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-    printf 'echo %q\nMODE=$(cat %q)\n' "SECRET-$MARKER" "$1/mode"
+    printf '#!/bin/bash\nSECRET=%q\n' "SECRET-$MARKER"
     cat <<'STUB'
+ROOT=${0%/stubs/*}
+printf '%s\n' "secret-tool $* bus=${DBUS_SESSION_BUS_ADDRESS-}" >>"$ROOT/tools.log"
+echo "$SECRET"
+MODE=$(cat "$ROOT/mode")
 case "$MODE" in
-  a | d)
+  a | d | h | o)
     echo "Could not connect: Permission denied" >&2
     exit 1
     ;;
@@ -2897,13 +4353,17 @@ case "$MODE" in
     ;;
 esac
 STUB
-  } >"$1/stubs/secret-tool"
-  {
-    printf '#!/bin/bash\nprintf "%%s\\n" "log $*" >>%q\n' "$1/tools.log"
-    # shellcheck disable=SC2016 # The stub body expands when the stub runs.
-    printf 'MODE=$(cat %q)\n' "$1/mode"
-    cat <<'STUB'
+  } >"$1/secret-tool"
+  cat >"$1/log" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+printf '%s\n' "log $*" >>"$ROOT/tools.log"
+MODE=$(cat "$ROOT/mode")
 [ "$MODE" != c ] || exit 0
+if [ "$MODE" = l ]; then
+  echo "log: Cannot open the system log store" >&2
+  exit 1
+fi
 echo 'Filtering the log data using "process == "SecurityAgent""'
 echo 'Timestamp               Ty Process[PID:TID]'
 [ "$MODE" != e ] || exit 0
@@ -2914,31 +4374,238 @@ esac
 echo '2026-01-01 10:00:02.000 Df SecurityAgent[90:91] stellar-agent wants to use the "login" keychain.'
 case "$MODE" in
   d) echo '2026-01-01 10:00:03.000 Df SecurityAgent[90:91] <private>' ;;
-  a | b) echo '2026-01-01 10:00:03.000 Df SecurityAgent[90:91] session started' ;;
+  a | b | o) echo '2026-01-01 10:00:03.000 Df SecurityAgent[90:91] session started' ;;
 esac
 STUB
-  } >"$1/stubs/log"
-  chmod 755 "$1/stubs"/*
 }
 
-# Runs validation script $1 of root $2 in mode $3 into the record
-# directory record-<label>, with the label $4 or else the mode. Sets RC.
-run_validation() {
-  local script=$1 root=$2 mode=$3 label=${4:-$3}
-  printf '%s\n' "$mode" >"$root/mode"
+# Writes into directory $1 the operator-side probes, which each validation
+# root links like the tools and which read the root from their own path:
+# id answers for the wallet account with UID 4321, or the operator's UID
+# with walletuid=same in the conf, and the groups in the root's groups file;
+# stat prints "<uid> <mode>" in the GNU and the BSD form; ls -lde lists the
+# home with a deny entry when the conf holds home_acl=deny and an allow
+# entry while the state holds acl, and runs the real ls otherwise; getfacl
+# lists the home with a masked named user while the state holds acl;
+# pgrep matches the command lines of the state's procs and daemons files,
+# unless the conf holds pgrep=no-server or daemons=none, and the holder
+# file as the maintainer's MCP server; sha256sum and shasum
+# print the SHA-256 of a file; sw_vers prints a version. sleep for the
+# settle wait of process-refusal returns once the held server is in the
+# procs file, where pgrep finds it. One polling process enforces a
+# one-second monotonic deadline, with each pause capped by the remaining
+# budget. Any other sleep is the real one.
+write_validation_probes() {
+  local stubs=$1
+  cat >"$stubs/id" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+case "$*" in
+  stellar-agent) echo "uid=4321(stellar-agent) gid=4321(stellar-agent) groups=4321(stellar-agent)" ;;
+  "-Gn stellar-agent") cat "$ROOT/groups" ;;
+  "-u stellar-agent")
+    ! grep -qx walletuid=unavailable "$ROOT/conf" || exit 1
+    grep -qx walletuid=same "$ROOT/conf" && exec /usr/bin/id -u || echo 4321
+    ;;
+  *) exec /usr/bin/id "$@" ;;
+esac
+STUB
+  # The validators call stat and the SHA-256 tools for every entry; perl
+  # starts several times faster than python.
+  # shellcheck disable=SC2016 # The perl program expands when the stub runs.
+  printf '#!/bin/sh\nexec %q -e %q -- "$@"\n' "$PERL" \
+    '@s = stat($ARGV[-1]) or exit 1; printf "%d %o\n", $s[4], $s[2] & 07777' >"$stubs/stat"
+  # shellcheck disable=SC2016 # The perl program expands when the stub runs.
+  printf '#!/bin/sh\nexec %q -MDigest::SHA -e %q -- "$@"\n' "$PERL" \
+    '-f $ARGV[-1] && open(my $f, "<", $ARGV[-1]) or exit 1; binmode $f; print Digest::SHA->new(256)->addfile($f)->hexdigest, " $ARGV[-1]\n"' \
+    >"$stubs/sha256sum"
+  cp "$stubs/sha256sum" "$stubs/shasum"
+  printf '#!/bin/sh\necho 26.0\n' >"$stubs/sw_vers"
+  cat >"$stubs/ls" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+[ "${1-}" = -lde ] || exec /bin/ls "$@"
+printf 'drwx------+ 5 stellar-agent staff 160 Jan 1 00:00 %s\n' "$2"
+index=0
+if grep -qx home_acl=deny "$ROOT/conf"; then
+  echo " 0: group:everyone deny delete"
+  index=1
+fi
+if [ -e "$ROOT/state/acl" ]; then
+  echo " $index: group:everyone allow read"
+fi
+STUB
+  cat >"$stubs/getfacl" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+printf 'user::rwx\n'
+[ ! -e "$ROOT/state/acl" ] || printf 'user:1000:r-x\t#effective:---\n'
+printf 'group::---\n'
+[ ! -e "$ROOT/state/acl" ] || printf 'mask::---\n'
+printf 'other::---\n\n'
+STUB
+  cat >"$stubs/pgrep" <<'STUB'
+#!/bin/bash
+ROOT=${0%/stubs/*}
+for pattern in "$@"; do :; done
+{
+  grep -qx pgrep=no-server "$ROOT/conf" || cat "$ROOT/state/procs"
+  grep -qx daemons=none "$ROOT/conf" || cat "$ROOT/state/daemons"
+  if [ -e "$ROOT/state/holder" ]; then
+    printf '%s\t%s\n' 999 "$ROOT/prefix/bin/stellar-agent-mcp --profile mainnet"
+  fi
+} | PATTERN=$pattern awk -F '\t' 'BEGIN { status = 1 } $2 ~ ENVIRON["PATTERN"] { print $1; status = 0 } END { exit status }'
+STUB
+  {
+    printf '#!/bin/bash\nSETTLE=%q\nPERL=%q\n' "$VALIDATION_SETTLE_SECONDS" "$PERL"
+    cat <<'STUB'
+PROCS="${0%/stubs/*}/state/procs"
+if [ "$*" = "$SETTLE" ]; then
+  exec "$PERL" -MTime::HiRes=clock_gettime,CLOCK_MONOTONIC,sleep -e '
+    my $deadline = clock_gettime(CLOCK_MONOTONIC) + $ARGV[1];
+    while (clock_gettime(CLOCK_MONOTONIC) < $deadline) {
+      exit 0 if -s $ARGV[0];
+      my $remaining = $deadline - clock_gettime(CLOCK_MONOTONIC);
+      last if $remaining <= 0;
+      sleep($remaining < 0.01 ? $remaining : 0.01);
+    }
+  ' "$PROCS" "$SETTLE"
+fi
+exec /bin/sleep "$@"
+STUB
+  } >"$stubs/sleep"
+}
+
+# Prints the scripted terminal pairs of a validation run on root $1: the
+# answer of each prompt and the root actions behind it. Each argument
+# "<prompt>=<line>|<line>..." replaces the lines of that prompt,
+# "<prompt>=<ENTER>" answers it with an empty line alone, and "<prompt>="
+# leaves it unanswered.
+validation_replies() {
+  "$PYTHON" -I - "$1" "$COMMIT_LINE" "${@:2}" <<'PY'
+import json
+import sys
+
+root, commit = sys.argv[1], sys.argv[2]
+pairs = {
+    "account: enter the second field": ["L"],
+    "then press Enter:": [""],
+    "profile-integrity: press Enter": [f"<TOUCH:{root}/state/symlink>", ""],
+    "profile-integrity restore: press Enter": [f"<REMOVE:{root}/state/symlink>", ""],
+    "acl-refusal: press Enter": [f"<TOUCH:{root}/state/acl>", ""],
+    "acl-refusal restore: press Enter": [f"<REMOVE:{root}/state/acl>", ""],
+    "ownership: press Enter": [f"<TOUCH:{root}/state/owner>", ""],
+    "ownership restore: press Enter": [f"<REMOVE:{root}/state/owner>", ""],
+    "enter its approval id:": [f"<TOUCH:{root}/state/holder>", "probe-approval"],
+    "approval-uid: press Enter": [""],
+    "ending with its closing brace:": commit.split("\n"),
+    "Stop the MCP client now": [f"<REMOVE:{root}/state/holder>"],
+    "signed-upgrade: rerun": [f"<APPEND:{root}/prefix/bin/stellar-agent>",
+                              f"<APPEND:{root}/prefix/bin/stellar-agent-mcp>", ""],
+}
+for override in sys.argv[3:]:
+    prompt, _, lines = override.partition("=")
+    if prompt not in pairs:
+        raise SystemExit(f"no prompt {prompt}")
+    if lines == "<ENTER>":
+        pairs[prompt] = [""]
+    elif lines:
+        pairs[prompt] = lines.split("|")
+    else:
+        del pairs[prompt]
+print(json.dumps([[prompt, lines] for prompt, lines in pairs.items()]))
+PY
+}
+
+# The settle wait of process-refusal in the validator copies, in whole
+# seconds. The sleep stub of a validation root ends it once the server is
+# up.
+VALIDATION_SETTLE_SECONDS=1
+
+case_validation_settle_deadline() {
+  local root="$WORK/settle-deadline"
+  mkdir -p "$root/stubs" "$root/state"
+  write_validation_probes "$root/stubs"
+  chmod 755 "$root/stubs/sleep"
+  check_wait_deadline 1.002 0 "$root/state/procs" -1 "$root/stubs/sleep" "$VALIDATION_SETTLE_SECONDS"
+}
+
+# A stellar_pay_commit success result as the MCP client shows it.
+COMMIT_OK='{
+  "ok": true,
+  "data": {
+    "tx_hash": "'"$(printf 'ab%.0s' $(seq 32))"'",
+    "cross_check": {
+      "status": "matched"
+    },
+    "ledger": 4242,
+    "business_id": "probe-business"
+  },
+  "request_id": "req-commit"
+}'
+# The same result on one line, the paste of a validation run unless a case
+# pastes another. The validator parses the paste after each line, with one
+# python start per line.
+COMMIT_LINE='{"ok":true,"data":{"tx_hash":"'"$(printf 'ab%.0s' $(seq 32))"'","cross_check":{"status":"matched"},"ledger":4242,"business_id":"probe-business"},"request_id":"req-commit"}'
+
+# Starts validation script $1 of root $2 for phase $3 into the record
+# directory record-<label $4>, on a scripted terminal that answers with the
+# validation_replies of the elements of the array REPLIES, with the root's
+# tmp directory as TMPDIR. The root's state starts fresh, with the files
+# named in PRESTATE. Sets VALIDATION_PID.
+start_validation() {
+  local script=$1 root=$2 phase=$3 label=$4 name
+  local BASE=$root TTY="$root/tty"
+  local -a options=(--rpc-url https://rpc.example --providers "$root/providers.toml" --policy "$root/policy.toml")
+  if [ "$phase" = signed-origin ]; then
+    options+=(--bind 127.0.0.1:8443 --rp-id wallet.example --cert "$root/cert.pem")
+  fi
   : >"$root/calls.log"
   : >"$root/sudo.log"
   : >"$root/tools.log"
-  rm -f "$root/tty"
-  mkfifo "$root/tty"
-  exec 8<>"$root/tty"
-  printf 'probe-approval\n\n\n\n' >&8
+  reset_validation_state "$root"
+  for name in ${PRESTATE-}; do
+    : >"$root/state/$name"
+  done
+  script_tty on "$(validation_replies "$root" ${REPLIES[@]+"${REPLIES[@]}"})" any
+  mkdir -p "$root/tmp"
+  TMPDIR="$root/tmp" PATH="$root/stubs:$PATH" bash "$script" --record "$root/record-$label" --phase "$phase" \
+    "${options[@]}" </dev/null >"$root/out-$label" 2>"$root/err-$label" &
+  VALIDATION_PID=$!
+}
+
+# Waits for the validation of root $1 that start_validation started, and
+# fails when it has not ended after 120 seconds. Sets RC and TTY_OUTPUT.
+finish_validation() {
+  local BASE=$1 TTY="$1/tty" watchdog expired=0
   RC=0
-  PATH="$root/stubs:$PATH" bash "$script" --record "$root/record-$label" --rpc-url https://rpc.example \
-    --providers "$root/providers.toml" --policy "$root/policy.toml" --cert "$root/cert.pem" \
-    --key "$root/key.pem" --bind 127.0.0.1:8443 --rp-id wallet.example \
-    </dev/null >"$root/out-$label" 2>"$root/err-$label" 8>&- || RC=$?
-  exec 8>&-
+  # The watchdog sends TERM after 120 seconds and exits 1, unless it is
+  # stopped first; it ends early when this shell is gone.
+  # shellcheck disable=SC2016 # The perl program expands when it runs.
+  "$PERL" -e 'my $parent = getppid; for (1 .. 1200) { select undef, undef, undef, 0.1; exit 0 if getppid != $parent } kill "TERM", $ARGV[0]; exit 1' \
+    "$VALIDATION_PID" &
+  watchdog=$!
+  wait "$VALIDATION_PID" || RC=$?
+  kill "$watchdog" 2>/dev/null || true
+  wait "$watchdog" 2>/dev/null || expired=$?
+  close_tty
+  [ "$expired" -ne 1 ] || fail "a validation of $1 did not end within 120 seconds"
+}
+
+# Runs a validation as start_validation does and waits for it.
+run_validation() {
+  start_validation "$@"
+  finish_validation "$2"
+}
+
+# Returns the state of validation root $1 to a freshly bootstrapped host:
+# no wallet state, the two Linux daemons running, and no server.
+reset_validation_state() {
+  rm -rf "$1/state"
+  mkdir "$1/state"
+  : >"$1/state/procs"
+  printf '%s\t%s\n' 111 "dbus-daemon --address=unix:path=$1/home/run/bus" \
+    222 "gnome-keyring-daemon --control-directory=$1/home/run/keyring" >"$1/state/daemons"
 }
 
 # Prints the status line that follows command line $2 in record entry $1.
@@ -2954,19 +4621,21 @@ entry_file() {
   printf '%s/%s\n' "$1" "$(names_in "$1" | grep -E "^[0-9]+-$2\.txt$")"
 }
 
-# Prepares validation root $2 for platform $1: the wrapper, tool, and sudo
-# stubs, and the input files. Its copy of the validation script has the
-# fixed paths pointing into the root. Sets VALIDATION_SCRIPT.
-prepare_validation() {
-  local platform=$1 root=$2 name script
-  mkdir -p "$root/prefix/bin" "$root/home" "$root/stubs"
-  for name in mcp-launch cli-launch provision; do
-    write_validation_wrapper "$root/prefix" "$name"
-  done
-  {
-    printf '#!/bin/bash -p\nLOG=%q\nACCOUNT=%q\n' "$root/sudo.log" "$ACCOUNT"
-    cat <<'STUB'
-printf '%s\n' "$*" >>"$LOG"
+# Writes the wrapper, sudo, and tool stubs of the validation roots into
+# validation-stubs, once per test root at the first validation case: they
+# hold the marker, which no file may hold before. The roots link them,
+# since a macOS host checks each new executable file the first time it
+# runs; the stubs read their root from their own path, and edit_file gives
+# a root its own copy of a stub before it changes it.
+write_validation_stubs() {
+  local stubs="$WORK/validation-stubs.new"
+  rm -rf "$stubs"
+  mkdir "$stubs"
+  write_validation_wrapper "$stubs/wrapper"
+  cat >"$stubs/sudo" <<'STUB'
+#!/bin/bash -p
+ACCOUNT=stellar-agent
+printf '%s\n' "$*" >>"${0%/stubs/*}/sudo.log"
 if [ "${1-}" != -n ] || [ "${2-}" != -u ] || [ "${3-}" != "$ACCOUNT" ]; then
   echo "sudo stub: not a wrapper call" >&2
   exit 1
@@ -2974,15 +4643,60 @@ fi
 shift 3
 exec "$@"
 STUB
-  } >"$root/stubs/sudo"
-  write_validation_tools "$root"
-  # The installed executable under both names, as bootstrap leaves it.
-  printf '#!/bin/bash\n# installed executable fixture\nexit 0\n' >"$root/prefix/bin/stellar-agent"
+  write_validation_tools "$stubs"
+  chmod 755 "$stubs"/*
+  mv "$stubs" "$WORK/validation-stubs"
+}
+
+# Prepares validation root $2 for platform $1: links of the wrapper, tool,
+# and sudo stubs, and the input files. Its copy of the validation script
+# has the fixed paths pointing into the root. Sets VALIDATION_SCRIPT.
+prepare_validation() {
+  local platform=$1 root=$2 name script data stub
+  [ -d "$WORK/validation-stubs" ] || write_validation_stubs
+  mkdir -p "$root/prefix/bin" "$root/home" "$root/stubs"
+  for name in mcp-launch cli-launch provision; do
+    ln -f "$WORK/validation-stubs/wrapper" "$root/prefix/$name"
+  done
+  for stub in "$WORK/validation-stubs"/*; do
+    [ "${stub##*/}" = wrapper ] || ln -f "$stub" "$root/stubs/${stub##*/}"
+  done
+  echo equal >"$root/hash-mode"
+  : >"$root/conf"
+  echo stellar-agent >"$root/groups"
+  # The installed executable under both names, as bootstrap leaves it. Run
+  # directly, as the approval-uid probe runs it, it answers as the conf's
+  # uid key says: approved exits 0, other refuses with another code, and
+  # by default the UID check refuses.
+  {
+    printf '#!/bin/bash\n# installed executable fixture\nCONF=%q\n' "$root/conf"
+    cat <<'STUB'
+case "$(sed -n 's/^uid=//p' "$CONF")" in
+  approved) exit 0 ;;
+  other) echo '{"ok":false,"error":{"code":"profile.keyring_unavailable","message":"stub"}}' ;;
+  *) echo '{"ok":false,"error":{"code":"approval.user_mismatch","message":"stub"}}' ;;
+esac
+exit 1
+STUB
+  } >"$root/prefix/bin/stellar-agent"
   cp "$root/prefix/bin/stellar-agent" "$root/prefix/bin/stellar-agent-mcp"
-  chmod 755 "$root/prefix/bin/stellar-agent" "$root/prefix/bin/stellar-agent-mcp"
+  printf 'deploy-test-project\n' >"$root/project"
+  printf 'sudoers\n' >"$root/sudoers"
+  chmod 755 "$root/prefix" "$root/prefix/bin" "$root/prefix/bin/stellar-agent" "$root/prefix/bin/stellar-agent-mcp"
+  chmod 644 "$root/project"
+  chmod 440 "$root/sudoers"
+  # The profile of the data root, which the operator cannot read.
+  case "$platform" in
+    macos) data="$root/home/Library/Application Support/Soneso.stellar-agent" ;;
+    linux) data="$root/home/.local/share/stellar-agent" ;;
+  esac
+  mkdir -p "$data/profiles"
+  printf 'network = "mainnet"\n' >"$data/profiles/mainnet.toml"
+  chmod 000 "$data/profiles/mainnet.toml"
+  VALIDATION_PROFILE="$data/profiles/mainnet.toml"
   script="$root/validate-$platform.sh"
   cp "$DEPLOY/validate-$platform.sh" "$script"
-  replace_line "$script" "ACCOUNT=stellar-agent" "ACCOUNT='$ACCOUNT'"
+  cp "$DEPLOY/validation-common.sh" "$root/validation-common.sh"
   replace_line "$script" "PREFIX=/usr/local/libexec/stellar-agent" "PREFIX='$root/prefix'"
   case "$platform" in
     macos) replace_line "$script" "HOME_DIR=/Users/stellar-agent" "HOME_DIR='$root/home'" ;;
@@ -2995,134 +4709,227 @@ STUB
     replace_line "$script" "SECURITY=/usr/bin/security" "SECURITY='$root/stubs/security'"
   fi
   replace_line "$script" "TTY_PATH=/dev/tty" "TTY_PATH='$root/tty'"
-  replace_line "$script" "SETTLE_SECONDS=3" "SETTLE_SECONDS=1"
-  replace_line "$script" "RESPONSE_SECONDS=5" "RESPONSE_SECONDS=1"
-  printf '%s' "$KEY_PEM" | sed "s/MIIEtest/$MARKER/" >"$root/key.pem"
+  replace_line "$script" "ROOT_UID=0" "ROOT_UID=$ACCOUNT_UID"
+  replace_line "$script" "SETTLE_SECONDS=3" "SETTLE_SECONDS=$VALIDATION_SETTLE_SECONDS"
+  replace_line "$script" "RESPONSE_SECONDS=5" "RESPONSE_SECONDS=2"
+  replace_line "$script" "CLIENT_SECONDS=5" "CLIENT_SECONDS=1"
+  replace_line "$script" "MCP_RELEASE_SECONDS=60" "MCP_RELEASE_SECONDS=2"
   printf '%s' "$CERT_PEM" >"$root/cert.pem"
   printf '%s' "$POLICY_TEXT" >"$root/policy.toml"
   printf '%s' "$FRAGMENT" >"$root/providers.toml"
   VALIDATION_SCRIPT=$script
 }
 
+# The observations a record must hold, with their platforms and phases,
+# specified apart from validation-common.sh and the record page.
+REQUIRED_OBSERVATIONS="account both both
+private-directories both both
+profile-integrity both both
+installed-ownership both both
+acl-refusal both both
+argument-refusal both both
+ownership-eligibility-refusal both both
+process-refusal both both
+keychain-unlock both both
+keychain-lock both both
+file-denial both both
+keyring-denial both both
+mcp-stdio both both
+platform-write both both
+platform-read both both
+provisioning-local both local
+provisioning-signed-origin both signed-origin
+approval-commit both both
+integrated-interfaces both both
+audit-writer-race both both
+approval-uid both both
+daemon-reuse linux both
+access-lists macos both
+designated-requirement macos both
+signed-upgrade macos both
+dialog-counts macos both
+no-desktop-session macos both"
+
+# Prints the required observations of platform $1 and phase $2, sorted.
+required_observations() {
+  local id platforms phases
+  while read -r id platforms phases; do
+    case "$platforms" in both | "$1") ;; *) continue ;; esac
+    case "$phases" in both | "$2") ;; *) continue ;; esac
+    printf '%s\n' "$id"
+  done <<<"$REQUIRED_OBSERVATIONS" | LC_ALL=C sort
+}
+
+# Prints the assessment of entry $2 in record directory $1.
+assessment_of() {
+  sed -n 's/^assessment: //p' "$(entry_file "$1" "$2")"
+}
+
+# Fails unless entry $2 of record directory $1 has assessment $3.
+expect_assessment() {
+  local got
+  got=$(assessment_of "$1" "$2")
+  [ "$got" = "$3" ] || fail "$2 has assessment '$got', expected '$3': $(cat "$(entry_file "$1" "$2")")"
+}
+
+# Fails unless record directory $1 holds exactly one entry for each
+# required observation of platform $2 and phase $3 and the binary-identity
+# entry, each with its header and one assessment as its last line.
+expect_record_complete() {
+  local record=$1 got want name field
+  got=$(names_in "$record" | sed -E 's/^[0-9]+-//; s/\.txt$//' | grep -vx binary-identity | LC_ALL=C sort)
+  want=$(required_observations "$2" "$3")
+  [ "$got" = "$want" ] || fail "$2 $3 entries:
+$got
+expected:
+$want"
+  names_in "$record" | grep -qE '^[0-9]+-binary-identity\.txt$' || fail "$2 $3 has no binary-identity entry"
+  for name in $(names_in "$record"); do
+    for field in observation phase platform executable-sha256; do
+      grep -q "^$field: ." "$record/$name" || fail "$2 $3 $name has no $field line"
+    done
+    grep -qx "phase: $3" "$record/$name" || fail "$2 $3 $name names another phase"
+    [ "$(grep -c '^assessment: ' "$record/$name")" -eq 1 ] || fail "$2 $3 $name has no single assessment"
+    tail -n 1 "$record/$name" | grep -qxE 'assessment: (ok|failed|incomplete|not applicable)' ||
+      fail "$2 $3 $name does not end with its assessment"
+  done
+}
+
+# Fails unless every entry of record directory $1 is ok except the IDs $2...,
+# whose assessments the case checks itself.
+expect_others_ok() {
+  local record=$1 name id
+  shift
+  for name in $(names_in "$record"); do
+    id=$(printf '%s' "$name" | sed -E 's/^[0-9]+-//; s/\.txt$//')
+    case " $* " in
+      *" $id "*) continue ;;
+    esac
+    [ "$(assessment_of "$record" "$id")" = ok ] || fail "$id is not ok: $(cat "$record/$name")"
+  done
+}
+
+# Fails when a file below the record, output, and log files of validation
+# root $1 holds the marker.
+expect_marker_unsaved() {
+  if grep -rqF -- "$MARKER" "$1"/record-* "$1"/out-* "$1"/err-* "$1/calls.log" "$1/sudo.log" "$1/tools.log"; then
+    fail "a record, output, or log file of $1 holds the marker: $(grep -rlF -- "$MARKER" "$1"/record-* "$1"/out-* "$1"/err-* "$1"/*.log)"
+  fi
+}
+
 case_validation_scripts_record_every_item() {
-  local platform script root entries name sudo_line record file presence_line
+  local platform script root phase record file sudo_line presence_line
   for platform in $PLATFORMS; do
     root="$WORK/validate-$platform"
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
-    presence_line="$root/stubs/sudo -n -u $ACCOUNT $root/prefix/cli-launch keychain-access-lists"
-
-    run_validation "$script" "$root" a
-    record="$root/record-a"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh exited $RC: $(cat "$root/err-a")"
-    entries=$(names_in "$record" | sed -E 's/^[0-9]+-//; s/\.txt$//' | tr '\n' ' ')
-    [ "$entries" = "$(validation_entries "$platform") " ] || fail "validate-$platform.sh entries: $entries"
-    for name in $(names_in "$record"); do
-      grep -q '^status: ' "$record/$name" || fail "validate-$platform.sh $name records no status"
+    presence_line="$root/stubs/sudo -n -u stellar-agent $root/prefix/cli-launch keychain-access-lists"
+    echo o >"$root/mode"
+    for phase in local signed-origin; do
+      # The commit result as the MCP client shows it, over several lines.
+      REPLIES=("ending with its closing brace:=${COMMIT_OK//$'\n'/|}")
+      run_validation "$script" "$root" "$phase" "$phase"
+      unset REPLIES
+      record="$root/record-$phase"
+      [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC: $(cat "$root/out-$phase" "$root/err-$phase")"
+      [ "$(host_facts "$record")" = "$ACCOUNT_UID 700" ] || fail "the record directory is not mode 0700"
+      expect_record_complete "$record" "$platform" "$phase"
+      expect_others_ok "$record"
+      while IFS= read -r sudo_line; do
+        case "$sudo_line" in
+          "-n -u stellar-agent $root/prefix/mcp-launch" | "-n -u stellar-agent $root/prefix/cli-launch "* | \
+            "-n -u stellar-agent $root/prefix/provision "*) ;;
+          *) fail "validate-$platform.sh called sudo outside the wrappers: $sudo_line" ;;
+        esac
+      done <"$root/sudo.log"
+      if [ "$phase" = local ]; then
+        grep -qxF "cli-launch${TAB}approve${TAB}--id${TAB}probe-approval${TAB}--open-by-operator" "$root/calls.log" ||
+          fail "validate-$platform.sh did not run the operator-open approval"
+      else
+        grep -qxF "cli-launch${TAB}approve${TAB}--id${TAB}probe-approval" "$root/calls.log" ||
+          fail "validate-$platform.sh did not run the signed-origin approval"
+        grep -qxF "provision${TAB}remote-key" "$root/calls.log" || fail "validate-$platform.sh did not run remote-key"
+      fi
+      # The enrollment ceremony keeps its exported entry.
+      grep -qxF '  [[credentials]]' "$(entry_file "$record" "provisioning-$phase")" ||
+        fail "no exported entry: $(cat "$(entry_file "$record" "provisioning-$phase")")"
+      file=$(entry_file "$record" integrated-interfaces)
+      if [ "$phase" = signed-origin ]; then
+        grep -qx "step enroll: ok (entry provisioning-$phase)" "$file" || fail "no installed-origin enrollment: $(cat "$file")"
+      elif grep -q '^step enroll:' "$file"; then
+        fail "the local phase references an installed-origin enrollment"
+      fi
+      # The operator's listing of the home names the home.
+      grep -A1 -x 'home listing:' "$(entry_file "$record" private-directories)" | grep -qF "$root/home" ||
+        fail "no home listing: $(cat "$(entry_file "$record" private-directories)")"
+      # The writer lock evidence keeps the subcode alone.
+      file=$(entry_file "$record" audit-writer-race)
+      grep -qx 'token: audit.writer_locked' "$file" || fail "no writer lock token: $(cat "$file")"
+      grep -qx 'contender exit: 1' "$file" || fail "no contender exit: $(cat "$file")"
+      grep -qx 'holder pid: 999' "$file" || fail "no holder pid: $(cat "$file")"
+      if grep -qF 'held by another process' "$file"; then
+        fail "the writer lock entry copies the message text"
+      fi
+      # The commit result keeps its hash and ledger, marked operator-entered.
+      file=$(entry_file "$record" approval-commit)
+      grep -qx "tx_hash: $(printf 'ab%.0s' $(seq 32)) (operator-entered)" "$file" || fail "no commit hash: $(cat "$file")"
+      grep -qx 'ledger: 4242 (operator-entered)' "$file" || fail "no commit ledger: $(cat "$file")"
+      file=$(entry_file "$record" approval-uid)
+      grep -qx 'wallet account uid: 4321' "$file" || fail "no wallet account uid: $(cat "$file")"
+      grep -qx 'error codes: approval.user_mismatch' "$file" || fail "no UID refusal code: $(cat "$file")"
+      # The keyring read attempt of the operator account is refused with the
+      # access-denial text for a signer item that exists, which is a denial.
+      file=$(entry_file "$record" keyring-denial)
+      if [ "$platform" = macos ]; then
+        [ "$(status_after "$file" "$presence_line")" = "status: ok (the dump holds the stellar-agent-signer-mainnet item)" ] ||
+          fail "macos records no signer item before the keychain read: $(cat "$file")"
+        [ "$(status_after "$file" "$root/stubs/security find-generic-password -s stellar-agent-signer-mainnet $root/home/Library/Keychains/login.keychain-db")" = "status: denied" ] ||
+          fail "macos records no denied keychain read: $(cat "$file")"
+        grep -qx 'exit: 36' "$file" || fail "macos records no exit code of the keychain read"
+        grep -qF 'User interaction is not allowed.' "$file" || fail "macos records no error of the keychain read"
+        # The access lists keep the wallet's item only, read without -d, -g, or -w.
+        file=$(entry_file "$record" access-lists)
+        grep -qx 'status: ok (1 wallet items)' "$file" || fail "macos access lists: $(cat "$file")"
+        grep -qF '"svce"<blob>="stellar-agent-signer-mainnet"' "$file" || fail "macos access lists miss the wallet item"
+        grep -qF 'authorizations (1): decrypt' "$file" || fail "macos access lists miss the wallet item's access list"
+        if grep -qF 'com.example.other' "$file"; then
+          fail "macos access lists record another item"
+        fi
+        if grep -E '^security ' "$root/tools.log" | grep -qE ' -(d|g|w)( |$)'; then
+          fail "macos called security with -d, -g, or -w: $(cat "$root/tools.log")"
+        fi
+        grep -E '^log show --style compact --start ' "$root/tools.log" | grep -qF ' --end ' ||
+          fail "macos read the log without a bounded window: $(cat "$root/tools.log")"
+      else
+        grep -qx 'signer item: present (provision profile enroll-signer exited 0 in this run)' "$file" ||
+          fail "linux records no signer item before the keyring read: $(cat "$file")"
+        [ "$(status_after "$file" "env DBUS_SESSION_BUS_ADDRESS=unix:path=$root/home/run/bus secret-tool lookup service stellar-agent-signer-mainnet")" = "status: denied" ] ||
+          fail "linux records no denied keyring read: $(cat "$file")"
+        grep -qx 'exit: 1' "$file" || fail "linux records no exit code of the keyring read"
+        grep -qF 'Could not connect: Permission denied' "$file" || fail "linux records no error of the keyring read"
+        grep -qxF "secret-tool lookup service stellar-agent-signer-mainnet bus=unix:path=$root/home/run/bus" "$root/tools.log" ||
+          fail "linux did not ask the wallet account's session bus"
+      fi
+      expect_marker_unsaved "$root"
     done
-    grep -qx 'status: refused' "$(entry_file "$record" refusal-64)" ||
-      fail "validate-$platform.sh records no refusal for the caller profile"
-    grep -qx 'status: ok (the first standard output line is a JSON-RPC message)' "$(entry_file "$record" mcp-stdio)" ||
-      fail "validate-$platform.sh records no MCP stdio response"
-    while IFS= read -r sudo_line; do
-      case "$sudo_line" in
-        "-n -u $ACCOUNT $root/prefix/mcp-launch" | "-n -u $ACCOUNT $root/prefix/cli-launch "* | \
-          "-n -u $ACCOUNT $root/prefix/provision "*) ;;
-        *) fail "validate-$platform.sh called sudo outside the wrappers: $sudo_line" ;;
-      esac
-    done <"$root/sudo.log"
-    grep -qxF "cli-launch${TAB}approve${TAB}--id${TAB}probe-approval${TAB}--open-by-operator" "$root/calls.log" ||
-      fail "validate-$platform.sh did not run the guided approval"
-    grep -qxF "stdin${TAB}$(file_sha "$root/key.pem")" "$root/calls.log" ||
-      fail "validate-$platform.sh did not hand the key file to the wrapper on standard input"
-    # The keyring read attempt of the operator account is refused with the
-    # access-denial text for a signer item that exists, which is a denial.
-    file=$(entry_file "$record" cross-user-keyring-denial)
     if [ "$platform" = macos ]; then
-      [ "$(status_after "$file" "$presence_line")" = "status: ok (the dump holds the stellar-agent-signer-mainnet item)" ] ||
-        fail "macos records no signer item before the keychain read: $(cat "$file")"
-      [ "$(status_after "$file" "$root/stubs/security find-generic-password -s stellar-agent-signer-mainnet $root/home/Library/Keychains/login.keychain-db")" = "status: denied" ] ||
-        fail "macos records no denied keychain read: $(cat "$file")"
-      grep -qx 'exit: 36' "$file" || fail "macos records no exit code of the keychain read"
-      grep -qF 'User interaction is not allowed.' "$file" || fail "macos records no error of the keychain read"
-    else
-      grep -qx 'signer item: present (provision profile enroll-signer exited 0 in this run)' "$file" ||
-        fail "linux records no signer item before the keyring read: $(cat "$file")"
-      [ "$(status_after "$file" "env DBUS_SESSION_BUS_ADDRESS=unix:path=$root/home/run/bus secret-tool lookup service stellar-agent-signer-mainnet")" = "status: denied" ] ||
-        fail "linux records no denied keyring read: $(cat "$file")"
-      grep -qx 'exit: 1' "$file" || fail "linux records no exit code of the keyring read"
-      grep -qF 'Could not connect: Permission denied' "$file" || fail "linux records no error of the keyring read"
-      grep -qxF "secret-tool lookup service stellar-agent-signer-mainnet bus=unix:path=$root/home/run/bus" "$root/tools.log" ||
-        fail "linux did not ask the wallet account's session bus"
-    fi
-    if [ "$platform" = macos ]; then
-      # The access lists keep the wallet's item only, read without -d, -g, or -w.
-      file=$(entry_file "$record" access-lists)
-      grep -qx 'status: ok (1 wallet items)' "$file" || fail "macos access lists: $(cat "$file")"
-      grep -qF '"svce"<blob>="stellar-agent-signer-mainnet"' "$file" || fail "macos access lists miss the wallet item"
-      grep -qF 'authorizations (1): decrypt' "$file" || fail "macos access lists miss the wallet item's access list"
-      if grep -qF 'com.example.other' "$file"; then
-        fail "macos access lists record another item"
-      fi
-      grep -qxF "cli-launch${TAB}keychain-access-lists" "$root/calls.log" ||
-        fail "macos did not read the access lists through the wrapper"
-      if grep -E '^security ' "$root/tools.log" | grep -qE ' -(d|g|w)( |$)'; then
-        fail "macos called security with -d, -g, or -w: $(cat "$root/tools.log")"
-      fi
-      # The dialog counts tell the item-access prompt from the others.
-      file=$(entry_file "$record" dialog-counts)
+      # Mode a: the dialog counts tell the item-access prompt from the
+      # others, and the failed dialog observation fails the record.
+      echo a >"$root/mode"
+      run_validation "$script" "$root" local mode-a
+      [ "$RC" -eq 1 ] || fail "validate-macos.sh with an item-access prompt exited $RC"
+      file=$(entry_file "$root/record-mode-a" dialog-counts)
       grep -qx 'item-access prompts: 1' "$file" || fail "macos dialog counts: $(cat "$file")"
       grep -qx 'password prompts: 1' "$file" || fail "macos password prompts: $(cat "$file")"
       grep -qx 'other SecurityAgent lines: 1' "$file" || fail "macos other lines: $(cat "$file")"
       grep -qx 'status: failed (item-access prompts appeared)' "$file" ||
         fail "macos dialog counts with an item-access prompt: $(cat "$file")"
-      grep -E '^log show --style compact --start ' "$root/tools.log" | grep -qF ' --end ' ||
-        fail "macos read the log without a bounded window: $(cat "$root/tools.log")"
+      expect_assessment "$root/record-mode-a" dialog-counts failed
+      expect_others_ok "$root/record-mode-a" dialog-counts
     fi
-
-    run_validation "$script" "$root" b
-    record="$root/record-b"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh in mode b exited $RC: $(cat "$root/err-b")"
-    # An unreadable state or policy origin is a refusal, and only a missing
-    # command or an unknown verb is not available.
-    file=$(entry_file "$record" refusal-65)
-    [ "$(status_after "$file" "wallet cli-launch profile show")" = "status: refused" ] ||
-      fail "validate-$platform.sh records an unreadable state as: $(cat "$file")"
-    grep -qF 'the mainnet state is unreadable' "$file" || fail "validate-$platform.sh drops the refusal text"
-    file=$(entry_file "$record" approval-round-trip)
-    [ "$(grep -cx 'status: refused' "$file")" -eq 2 ] ||
-      fail "validate-$platform.sh records an unreadable origin as: $(cat "$file")"
-    grep -qF 'the policy origin is unreadable' "$file" || fail "validate-$platform.sh drops the origin refusal text"
-    file=$(entry_file "$record" provisioning-order)
-    [ "$(status_after "$file" "wallet cli-launch profile enable-mainnet --state")" = "status: not available" ] ||
-      fail "validate-$platform.sh records an unknown option as: $(cat "$file")"
-    if grep -qx 'status: not available' "$(entry_file "$record" refusal-65)"; then
-      fail "validate-$platform.sh records a refusal as not available"
+    if names_in "$root/tmp" | grep -q '^stellar-agent-uid\.'; then
+      fail "validate-$platform.sh left a UID fixture"
     fi
-    file=$(entry_file "$record" account)
-    case "$platform" in
-      macos) name="dscl . -read /Users/$ACCOUNT UserShell NFSHomeDirectory IsHidden" ;;
-      linux) name="getent passwd $ACCOUNT" ;;
-    esac
-    [ "$(status_after "$file" "$name")" = "status: not available" ] ||
-      fail "validate-$platform.sh records a missing command as: $(cat "$file")"
-    file=$(entry_file "$record" cross-user-keyring-denial)
-    grep -qx 'status: failed (the read succeeded)' "$file" ||
-      fail "validate-$platform.sh records a successful keyring read as: $(cat "$file")"
-    if [ "$platform" = macos ]; then
-      grep -qx 'status: failed (the dump holds no wallet item)' "$(entry_file "$record" access-lists)" ||
-        fail "macos access lists without a wallet item: $(cat "$(entry_file "$record" access-lists)")"
-      file=$(entry_file "$record" dialog-counts)
-      grep -qx 'item-access prompts: 0' "$file" || fail "macos dialog counts in mode b: $(cat "$file")"
-      grep -qx 'readable SecurityAgent lines: 2' "$file" || fail "macos readable lines in mode b: $(cat "$file")"
-      grep -qx 'status: ok (no item-access prompt)' "$file" ||
-        fail "macos dialog counts without an item-access prompt: $(cat "$file")"
-    fi
-    if grep -rqF -- "$MARKER" "$root/record-a" "$root/record-b" "$root/out-a" "$root/out-b" "$root/err-a" \
-      "$root/err-b" "$root/calls.log" "$root/sudo.log" "$root/tools.log"; then
-      fail "validate-$platform.sh recorded the key material or the keyring secret"
-    fi
-    rm -f "$root/key.pem"
   done
 }
 
@@ -3138,16 +4945,21 @@ case_validation_read_needs_denial_evidence() {
     root="$WORK/evidence-$platform"
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
-    presence_line="$root/stubs/sudo -n -u $ACCOUNT $root/prefix/cli-launch keychain-access-lists"
+    presence_line="$root/stubs/sudo -n -u stellar-agent $root/prefix/cli-launch keychain-access-lists"
     case "$platform" in
       macos) read_line="$root/stubs/security find-generic-password -s stellar-agent-signer-mainnet $root/home/Library/Keychains/login.keychain-db" ;;
       linux) read_line="env DBUS_SESSION_BUS_ADDRESS=unix:path=$root/home/run/bus secret-tool lookup service stellar-agent-signer-mainnet" ;;
     esac
 
-    run_validation "$script" "$root" c
+    # Each mode's exit code follows from its assessments: an inconclusive
+    # read or dialog count is incomplete (2), a failed provisioning step or
+    # an item-access prompt is failed (1).
+    echo c >"$root/mode"
+    run_validation "$script" "$root" local c
     record="$root/record-c"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh in mode c exited $RC: $(cat "$root/err-c")"
-    file=$(entry_file "$record" cross-user-keyring-denial)
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh in mode c exited $RC: $(cat "$root/err-c")"
+    expect_assessment "$record" keyring-denial incomplete
+    file=$(entry_file "$record" keyring-denial)
     [ "$(status_after "$file" "$read_line")" = "status: inconclusive (no access-denial text in standard error)" ] ||
       fail "validate-$platform.sh records a read without denial text as: $(cat "$file")"
     if grep -qx 'status: denied' "$file"; then
@@ -3168,10 +4980,13 @@ case_validation_read_needs_denial_evidence() {
       grep -qF 'Cannot autolaunch D-Bus without X11' "$file" || fail "linux drops the autolaunch text"
     fi
 
-    run_validation "$script" "$root" d
+    echo d >"$root/mode"
+    run_validation "$script" "$root" local d
     record="$root/record-d"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh in mode d exited $RC: $(cat "$root/err-d")"
-    file=$(entry_file "$record" cross-user-keyring-denial)
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh in mode d exited $RC: $(cat "$root/err-d")"
+    expect_assessment "$record" provisioning-local failed
+    expect_assessment "$record" keyring-denial incomplete
+    file=$(entry_file "$record" keyring-denial)
     [ "$(status_after "$file" "$read_line")" = "status: inconclusive (the signer item is not shown present)" ] ||
       fail "validate-$platform.sh records a refused read of an absent item as: $(cat "$file")"
     if [ "$platform" = macos ]; then
@@ -3184,14 +4999,15 @@ case_validation_read_needs_denial_evidence() {
       grep -qx 'status: inconclusive (redacted dialog lines observed)' "$file" ||
         fail "macos records a redacted log as: $(cat "$file")"
     else
-      grep -qx 'signer item: not shown present (provision profile enroll-signer exited 1 in this run)' "$file" ||
+      grep -qx 'signer item: not shown present (provision profile enroll-signer: unexpected (exit 1))' "$file" ||
         fail "linux records a failed enrollment as: $(cat "$file")"
       grep -qF 'Could not connect: Permission denied' "$file" || fail "linux drops the refusal text"
     fi
 
-    run_validation "$script" "$root" e
+    echo e >"$root/mode"
+    run_validation "$script" "$root" local e
     record="$root/record-e"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh in mode e exited $RC: $(cat "$root/err-e")"
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh in mode e exited $RC: $(cat "$root/err-e")"
     if [ "$platform" = macos ]; then
       file=$(entry_file "$record" dialog-counts)
       grep -qx 'output lines: 2' "$file" || fail "macos banner-only log line count: $(cat "$file")"
@@ -3199,7 +5015,7 @@ case_validation_read_needs_denial_evidence() {
       grep -qx 'status: inconclusive (no dialog lines observed)' "$file" ||
         fail "macos records a banner-only log as: $(cat "$file")"
     else
-      file=$(entry_file "$record" cross-user-keyring-denial)
+      file=$(entry_file "$record" keyring-denial)
       grep -qx 'signer item: present (provision profile enroll-signer exited 0 in this run)' "$file" ||
         fail "linux records no signer item before the AuthFailed read: $(cat "$file")"
       [ "$(status_after "$file" "$read_line")" = "status: inconclusive (authentication error without an access denial)" ] ||
@@ -3207,9 +5023,14 @@ case_validation_read_needs_denial_evidence() {
       grep -qF 'org.freedesktop.DBus.Error.AuthFailed' "$file" || fail "linux drops the AuthFailed text"
     fi
 
-    run_validation "$script" "$root" f
+    echo f >"$root/mode"
+    run_validation "$script" "$root" local f
     record="$root/record-f"
-    [ "$RC" -eq 0 ] || fail "validate-$platform.sh in mode f exited $RC: $(cat "$root/err-f")"
+    if [ "$platform" = macos ]; then
+      [ "$RC" -eq 0 ] || fail "validate-macos.sh in mode f exited $RC: $(cat "$root/err-f")"
+    else
+      [ "$RC" -eq 2 ] || fail "validate-linux.sh in mode f exited $RC: $(cat "$root/err-f")"
+    fi
     if [ "$platform" = macos ]; then
       file=$(entry_file "$record" dialog-counts)
       grep -qx 'readable SecurityAgent lines: 1' "$file" || fail "macos records beside the banner: $(cat "$file")"
@@ -3219,9 +5040,10 @@ case_validation_read_needs_denial_evidence() {
         fail "macos records one password event beside the banner as: $(cat "$file")"
 
       # A hexadecimal thread id is part of an event record.
-      run_validation "$script" "$root" g
+      echo g >"$root/mode"
+      run_validation "$script" "$root" local g
       record="$root/record-g"
-      [ "$RC" -eq 0 ] || fail "validate-macos.sh in mode g exited $RC: $(cat "$root/err-g")"
+      [ "$RC" -eq 1 ] || fail "validate-macos.sh in mode g exited $RC: $(cat "$root/err-g")"
       file=$(entry_file "$record" dialog-counts)
       grep -qx 'readable SecurityAgent lines: 2' "$file" || fail "macos drops a hexadecimal thread id: $(cat "$file")"
       grep -qx 'password prompts: 1' "$file" || fail "macos password prompt in mode g: $(cat "$file")"
@@ -3232,27 +5054,22 @@ case_validation_read_needs_denial_evidence() {
         fail "validate-macos.sh recorded the key material or the keyring secret in mode g"
       fi
 
-      run_validation "$script" "$root" h
+      echo h >"$root/mode"
+      run_validation "$script" "$root" local h
       record="$root/record-h"
       [ "$RC" -eq 0 ] || fail "validate-macos.sh in mode h exited $RC: $(cat "$root/err-h")"
       file=$(entry_file "$record" mcp-stdio)
       grep -qx '  mcp-startup-status-marker (OS status -25293)' "$file" ||
         fail "macos drops MCP startup stderr: $(cat "$file")"
-      grep -qx 'status: ok (the first standard output line is a JSON-RPC message)' "$file" ||
-        fail "macos mixes MCP stderr into stdout: $(cat "$file")"
+      expect_assessment "$record" mcp-stdio ok
     else
-      file=$(entry_file "$record" cross-user-keyring-denial)
+      file=$(entry_file "$record" keyring-denial)
       [ "$(status_after "$file" "$read_line")" = "status: inconclusive (authentication error without an access denial)" ] ||
         fail "linux records an exhausted authentication as: $(cat "$file")"
       grep -qF 'Exhausted all available authentication mechanisms' "$file" ||
         fail "linux drops the exhausted authentication text"
     fi
-    if grep -rqF -- "$MARKER" "$root/record-c" "$root/record-d" "$root/record-e" "$root/record-f" "$root/out-c" \
-      "$root/out-d" "$root/out-e" "$root/out-f" "$root/err-c" "$root/err-d" "$root/err-e" "$root/err-f" \
-      "$root/calls.log" "$root/sudo.log" "$root/tools.log"; then
-      fail "validate-$platform.sh recorded the key material or the keyring secret"
-    fi
-    rm -f "$root/key.pem"
+    expect_marker_unsaved "$root"
   done
 }
 
@@ -3266,8 +5083,9 @@ case_validation_records_binary_identity() {
     prepare_validation "$platform" "$root"
     script=$VALIDATION_SCRIPT
     bin="$root/prefix/bin"
+    echo o >"$root/mode"
 
-    run_validation "$script" "$root" a equal
+    run_validation "$script" "$root" local equal
     [ "$RC" -eq 0 ] || fail "validate-$platform.sh with equal files exited $RC: $(cat "$root/err-equal")"
     file=$(entry_file "$root/record-equal" binary-identity)
     [ "$(status_after "$file" "cmp $bin/stellar-agent $bin/stellar-agent-mcp")" = "status: ok (equal bytes)" ] ||
@@ -3281,7 +5099,7 @@ case_validation_records_binary_identity() {
     fi
 
     printf '# other bytes\n' >>"$bin/stellar-agent-mcp"
-    run_validation "$script" "$root" a unequal-bytes
+    run_validation "$script" "$root" local unequal-bytes
     [ "$RC" -eq 1 ] || fail "validate-$platform.sh with unequal files exited $RC"
     grep -qF "are not one executable; run bootstrap again with the same --cli source" "$root/err-unequal-bytes" ||
       fail "validate-$platform.sh with unequal files printed: $(cat "$root/err-unequal-bytes")"
@@ -3291,12 +5109,13 @@ case_validation_records_binary_identity() {
     grep -qx 'identity: failed' "$file" || fail "validate-$platform.sh unequal files identity: $(cat "$file")"
 
     mv "$bin/stellar-agent-mcp" "$root/alias.saved"
-    run_validation "$script" "$root" a missing-alias
+    run_validation "$script" "$root" local missing-alias
     [ "$RC" -eq 1 ] || fail "validate-$platform.sh without the alias exited $RC"
     file=$(entry_file "$root/record-missing-alias" binary-identity)
     [ "$(status_after "$file" "cmp $bin/stellar-agent $bin/stellar-agent-mcp")" = "status: failed (an installed name is missing)" ] ||
       fail "validate-$platform.sh records a missing alias as: $(cat "$file")"
     grep -qx 'identity: failed' "$file" || fail "validate-$platform.sh missing alias identity: $(cat "$file")"
+    expect_assessment "$root/record-missing-alias" installed-ownership incomplete
     cp "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 
     if [ "$platform" = macos ]; then
@@ -3307,7 +5126,7 @@ case_validation_records_binary_identity() {
           *) label="status: failed (no single nonempty CDHash)" ;;
         esac
         echo "$mode" >"$root/hash-mode"
-        run_validation "$script" "$root" a "hash-$mode"
+        run_validation "$script" "$root" local "hash-$mode"
         [ "$RC" -eq 1 ] || fail "validate-macos.sh in hash mode $mode exited $RC"
         file=$(entry_file "$root/record-hash-$mode" binary-identity)
         grep -qxF "$label" "$file" || fail "macos hash mode $mode records: $(cat "$file")"
@@ -3318,7 +5137,1057 @@ case_validation_records_binary_identity() {
       done
       echo equal >"$root/hash-mode"
     fi
-    rm -f "$root/key.pem"
+  done
+}
+
+# Prints the 1-based line numbers of the wrapper calls of validation root
+# $1 whose logged words, joined by tabs, equal $2.
+call_lines() {
+  grep -nxF -- "$2" "$1/calls.log" | cut -d: -f1 | tr '\n' ' ' | sed 's/ $//'
+}
+
+# The trace steps of each phase, in recipe order.
+LOCAL_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers enroll policy-edit policy-install sign-policy enable-mainnet sign-policy-again state check"
+SIGNED_STEPS="unlock init rotate-audit-key enroll-owner-key enroll-signer bind-signer rotate-nonce-key rotate-attestation-key providers remote-config remote-cert remote-key origin-policy-install enroll policy-edit policy-install sign-policy enable-mainnet sign-policy-again state check"
+
+case_validation_recipe_orders() {
+  local platform root script phase record steps want lock check signs enable installs digest before_digest
+  for platform in $PLATFORMS; do
+    root="$WORK/orders-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    for phase in local signed-origin; do
+      before_digest="stdin${TAB}$(file_sha "$root/policy.toml")"
+      REPLIES=("then press Enter:=<APPEND:$root/policy.toml>|")
+      run_validation "$script" "$root" "$phase" "$phase"
+      unset REPLIES
+      record="$root/record-$phase"
+      [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC: $(cat "$root/out-$phase")"
+      expect_assessment "$record" "provisioning-$phase" ok
+      # Every trace step is recorded ok, in recipe order: the unlock in
+      # its own entry, the others in the phase's entry.
+      steps=$(cat "$(entry_file "$record" keychain-unlock)" "$(entry_file "$record" "provisioning-$phase")" |
+        sed -n 's/^step \([a-z-]*\): ok$/\1/p' | tr '\n' ' ' | sed 's/ $//')
+      want=$LOCAL_STEPS
+      [ "$phase" = local ] || want=$SIGNED_STEPS
+      [ "$steps" = "$want" ] || fail "$platform $phase trace: $steps"
+      case "$TTY_OUTPUT" in
+        *"Add the exported entry to $root/policy.toml, then press Enter:"*) ;;
+        *) fail "$platform $phase did not pause for the policy edit" ;;
+      esac
+      # The lock runs only after the final check, and the second
+      # signature follows enablement.
+      lock=$(call_lines "$root" "cli-launch${TAB}keychain-lock")
+      check=$(call_lines "$root" "cli-launch${TAB}profile${TAB}enable-mainnet${TAB}--check")
+      [ -n "$lock" ] && [ -n "$check" ] && [ "${lock%% *}" -gt "$check" ] ||
+        fail "$platform $phase locked at lines '$lock', checked at '$check'"
+      signs=$(call_lines "$root" "provision${TAB}profile${TAB}sign-policy")
+      enable=$(call_lines "$root" "provision${TAB}profile${TAB}enable-mainnet")
+      [ "$(wc -w <<<"$signs" | tr -d ' ')" -eq 2 ] && [ "${signs%% *}" -lt "$enable" ] &&
+        [ "${signs##* }" -gt "$enable" ] || fail "$platform $phase signed at '$signs', enabled at '$enable'"
+      # Each policy-install opens the policy file again: the signed-origin
+      # phase installs it twice, before and after the enrollment.
+      installs=$(call_lines "$root" "provision${TAB}policy-install")
+      digest="stdin${TAB}$(file_sha "$root/policy.toml")"
+      [ "$digest" != "$before_digest" ] || fail "the policy edit did not change its bytes"
+      [ "$(grep -cxF "$digest" "$root/calls.log")" -eq 1 ] || fail "$platform $phase did not install the edited policy"
+      if [ "$phase" = local ]; then
+        [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 1 ] || fail "$platform local installed at '$installs'"
+      else
+        [ "$(wc -w <<<"$installs" | tr -d ' ')" -eq 2 ] || fail "$platform signed-origin installed at '$installs'"
+        [ "$(grep -cxF "$before_digest" "$root/calls.log")" -eq 1 ] || fail "$platform signed-origin did not install the original policy"
+        [ "${installs%% *}" -lt "$(call_lines "$root" "cli-launch${TAB}approve${TAB}credential${TAB}enroll${TAB}--origin-from-installed")" ] ||
+          fail "$platform signed-origin enrolled before the origin policy"
+      fi
+    done
+  done
+}
+
+case_validation_prerequisite_failure() {
+  local platform root script record id
+  for platform in $PLATFORMS; do
+    root="$WORK/prerequisite-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    printf 'fail=provision profile enroll-signer\n' >"$root/conf"
+    run_validation "$script" "$root" local failed
+    record="$root/record-failed"
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with a failed step exited $RC"
+    expect_record_complete "$record" "$platform" local
+    expect_assessment "$record" provisioning-local failed
+    grep -qx 'step enroll-signer: unexpected (exit 1)' "$(entry_file "$record" provisioning-local)" ||
+      fail "no unexpected enroll-signer step: $(cat "$(entry_file "$record" provisioning-local)")"
+    for id in bind-signer providers enroll policy-edit sign-policy check; do
+      grep -qx "step $id: blocked" "$(entry_file "$record" provisioning-local)" || fail "step $id is not blocked"
+    done
+    for id in keychain-lock platform-read platform-write private-directories profile-integrity acl-refusal \
+      ownership-eligibility-refusal process-refusal mcp-stdio file-denial approval-uid approval-commit \
+      audit-writer-race integrated-interfaces; do
+      expect_assessment "$record" "$id" incomplete
+      grep -qx 'reason: blocked: the provisioning trace of this phase did not complete' "$(entry_file "$record" "$id")" ||
+        fail "$id records no blocked reason"
+    done
+    # No dependent action ran.
+    if grep -E "^(cli-launch${TAB}approve|cli-launch${TAB}keychain-lock|mcp-launch|provision${TAB}profile${TAB}bind-signer)" \
+      "$root/calls.log"; then
+      fail "validate-$platform.sh ran a step after the failed one"
+    fi
+    case "$TTY_OUTPUT" in
+      *"enter its approval id"* | *"press Enter after"*) fail "validate-$platform.sh asked for a dependent action" ;;
+    esac
+    # An unlock before init that fails blocks the whole trace.
+    printf 'fail=cli-launch keychain-unlock\n' >"$root/conf"
+    run_validation "$script" "$root" local locked
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with a failed unlock exited $RC"
+    expect_assessment "$root/record-locked" keychain-unlock failed
+    expect_assessment "$root/record-locked" provisioning-local failed
+    grep -qx 'step init: blocked' "$(entry_file "$root/record-locked" provisioning-local)" || fail "init is not blocked"
+    if grep -q "^provision${TAB}" "$root/calls.log"; then
+      fail "validate-$platform.sh ran a provision form after a failed unlock"
+    fi
+    # A verb the binary does not know is recorded as not available.
+    printf 'unknown=cli-launch profile enable-mainnet --state\n' >"$root/conf"
+    run_validation "$script" "$root" local unknown
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with an unknown verb exited $RC"
+    grep -qx 'not available: a command, verb, or option is missing' "$(entry_file "$root/record-unknown" provisioning-local)" ||
+      fail "the unknown verb is not recorded as not available"
+    grep -qx 'step state: unexpected (exit 2)' "$(entry_file "$root/record-unknown" provisioning-local)" ||
+      fail "the unknown verb is no unexpected step"
+  done
+}
+
+# Prints the observation IDs and platforms of the record table of the
+# validation page, as "<id> <platforms>" lines: the rows whose first cell
+# is a backticked ID.
+documented_observations() {
+  # shellcheck disable=SC2016 # The backticks are the Markdown code marks of the table.
+  sed -n 's/^| `\([a-z-]*\)` | \([a-zA-Z]*\) |.*/\1 \2/p' "$DEPLOY/../../docs/maintainers/dedicated-user-validation.md" |
+    sed 's/ macOS$/ macos/; s/ Linux$/ linux/' | LC_ALL=C sort
+}
+
+case_validation_table_coverage() {
+  local documented declared required platform root
+  documented=$(documented_observations)
+  declared=$(sed -n '/^OBSERVATIONS="/,/"$/p' "$DEPLOY/validation-common.sh" | sed 's/^OBSERVATIONS="//; s/"$//' |
+    awk '{ print $1, $2 }' | LC_ALL=C sort)
+  required=$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | awk '{ print $1, $2 }' | LC_ALL=C sort)
+  [ -n "$documented" ] || fail "the record table holds no observation ID"
+  [ "$documented" = "$required" ] || fail "the record table differs from the required observations:
+$documented
+expected:
+$required"
+  [ "$declared" = "$required" ] || fail "validation-common.sh differs from the required observations:
+$declared
+expected:
+$required"
+  [ "$(sed -n '/^OBSERVATIONS="/,/"$/p' "$DEPLOY/validation-common.sh" | sed 's/^OBSERVATIONS="//; s/"$//' |
+    LC_ALL=C sort)" = "$(printf '%s\n' "$REQUIRED_OBSERVATIONS" | LC_ALL=C sort)" ] ||
+    fail "validation-common.sh assigns other phases than the required observations"
+  # A validator that lost one collector names the missing entry and exits
+  # 2, though the ID stays in the declared list.
+  for platform in $PLATFORMS; do
+    root="$WORK/coverage-$platform"
+    prepare_validation "$platform" "$root"
+    echo o >"$root/mode"
+    replace_line "$VALIDATION_SCRIPT" observe_file_denial ":"
+    run_validation "$VALIDATION_SCRIPT" "$root" local lost
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh without a collector exited $RC"
+    grep -qxF "validate-$platform.sh: the record holds no file-denial entry" "$root/err-lost" ||
+      fail "validate-$platform.sh does not name the missing entry: $(cat "$root/err-lost")"
+  done
+}
+
+case_validation_guided_evidence() {
+  local platform root script record file tries
+  for platform in $PLATFORMS; do
+    root="$WORK/guided-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    run_validation "$script" "$root" local restored
+    record="$root/record-restored"
+    [ "$RC" -eq 0 ] || fail "validate-$platform.sh exited $RC: $(cat "$root/out-restored")"
+    # Every drift was put in place and removed, each restore was followed by
+    # a control that exited 0, and the commands quote their paths.
+    for file in symlink acl owner holder; do
+      [ ! -e "$root/state/$file" ] || fail "the drift $file was not restored"
+    done
+    for file in profile-integrity acl-refusal ownership-eligibility-refusal; do
+      [ "$(grep -c '^root step .*: run by the operator$' "$(entry_file "$record" "$file")")" -eq 2 ] ||
+        fail "$file records no root step and restore: $(cat "$(entry_file "$record" "$file")")"
+      [ "$(tail -n 3 "$(entry_file "$record" "$file")" | grep -c '^exit: 0$')" -eq 1 ] ||
+        fail "$file records no control after the restore: $(cat "$(entry_file "$record" "$file")")"
+    done
+    grep -qF "root command: chown 0 '$root/home/" "$(entry_file "$record" ownership-eligibility-refusal)" ||
+      fail "the ownership command does not quote the profile path"
+    # An answer without the root action is no evidence: the wrapper does
+    # not refuse, and the observation fails.
+    REPLIES=("profile-integrity: press Enter=<ENTER>" "acl-refusal: press Enter=<ENTER>" "ownership: press Enter=<ENTER>")
+    run_validation "$script" "$root" local unproven
+    unset REPLIES
+    record="$root/record-unproven"
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with unproven root steps exited $RC"
+    expect_assessment "$record" profile-integrity failed
+    expect_assessment "$record" acl-refusal failed
+    expect_assessment "$record" ownership-eligibility-refusal failed
+    # A refusal with the reason of another drift is no evidence either.
+    REPLIES=("profile-integrity: press Enter=<TOUCH:$root/state/acl>|" \
+      "profile-integrity restore: press Enter=<REMOVE:$root/state/acl>|")
+    run_validation "$script" "$root" local other-drift
+    unset REPLIES
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with another drift exited $RC"
+    expect_assessment "$root/record-other-drift" profile-integrity failed
+    # TERM while the UID fixture waits for its root step removes the
+    # fixture directory.
+    REPLIES=("approval-uid: press Enter=")
+    start_validation "$script" "$root" local uid-term
+    unset REPLIES
+    tries=0
+    until grep -qF "approval-uid: press Enter" "$root/tty-output" 2>/dev/null; do
+      tries=$((tries + 1))
+      [ "$tries" -le 600 ] || fail "validate-$platform.sh never asked for the UID fixture"
+      sleep 0.1
+    done
+    names_in "$root/tmp" | grep -q '^stellar-agent-uid\.' || fail "validate-$platform.sh made no UID fixture"
+    kill -TERM "$VALIDATION_PID"
+    finish_validation "$root"
+    [ "$RC" -eq 143 ] || fail "validate-$platform.sh under TERM exited $RC"
+    if names_in "$root/tmp" | grep -q '^stellar-agent-uid\.'; then
+      fail "validate-$platform.sh left the UID fixture after TERM"
+    fi
+  done
+}
+
+case_validation_missing_observation() {
+  local platform root script record platforms entry reply label index id invalid_commit='}'
+  # Invalid input reaches the parser's line bound without leaving it waiting.
+  for index in $(seq 199); do invalid_commit="$invalid_commit| "; done
+  for platform in $PLATFORMS; do
+    root="$WORK/missing-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    index=0
+    # Each guided observation, withheld in turn: the platforms that ask for
+    # it, the entries it leaves incomplete, and the reply that withholds it.
+    while IFS='|' read -r platforms entry reply; do
+      case "$platforms" in
+        both | "$platform") ;;
+        *) continue ;;
+      esac
+      index=$((index + 1))
+      label="missing-$index"
+      REPLIES=("$reply")
+      run_validation "$script" "$root" local "$label"
+      unset REPLIES
+      record="$root/record-$label"
+      [ "$RC" -eq 2 ] || fail "validate-$platform.sh without $entry exited $RC: $(cat "$root/out-$label")"
+      expect_record_complete "$record" "$platform" local
+      # shellcheck disable=SC2086 # The entry list splits on spaces by design.
+      for id in $entry; do
+        expect_assessment "$record" "$id" incomplete
+      done
+      # shellcheck disable=SC2086 # The entry list splits on spaces by design.
+      expect_others_ok "$record" $entry
+    done <<WITHHELD
+linux|account|account: enter the second field=skip
+both|profile-integrity|profile-integrity: press Enter=skip
+both|acl-refusal|acl-refusal: press Enter=skip
+both|ownership-eligibility-refusal|ownership: press Enter=skip
+both|approval-uid approval-commit audit-writer-race|enter its approval id:=<ENTER>
+both|approval-uid approval-commit audit-writer-race|enter its approval id:=probe/approval
+both|approval-uid|approval-uid: press Enter=skip
+both|approval-commit audit-writer-race|ending with its closing brace:=$invalid_commit
+both|audit-writer-race|Stop the MCP client now=<ENTER>
+both|profile-integrity|profile-integrity restore: press Enter=<REMOVE:$root/state/symlink>|skip
+both|acl-refusal|acl-refusal restore: press Enter=<REMOVE:$root/state/acl>|skip
+macos|signed-upgrade|signed-upgrade: rerun=skip
+WITHHELD
+  done
+}
+
+case_validation_evidence_not_exit_code() {
+  local platform root script record id answer
+  for platform in $PLATFORMS; do
+    root="$WORK/exit-code-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    # Run A, failures: a wrong refusal code, a lock that fails, a read of the
+    # profile that succeeds, an MCP error response that still is JSON-RPC,
+    # a serve form that starts beside a server, a pre-enablement form that
+    # runs after enablement, an operator copy that approves, an approval
+    # that fails, a prefix with another mode, missing Linux daemons, a GUI
+    # session, and an upgrade that leaves the executable as it was.
+    printf '%s\n' argument=65 "fail=cli-launch keychain-lock" mcp=error serve=allow eligibility=open uid=approved \
+      "fail=cli-launch approve --id probe-approval --open-by-operator" daemons=none gui=present >"$root/conf"
+    chmod 600 "$VALIDATION_PROFILE"
+    chmod 750 "$root/prefix/bin"
+    REPLIES=("signed-upgrade: rerun=<ENTER>")
+    run_validation "$script" "$root" local failures
+    unset REPLIES
+    chmod 755 "$root/prefix/bin"
+    chmod 000 "$VALIDATION_PROFILE"
+    record="$root/record-failures"
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with failing evidence exited $RC"
+    for id in installed-ownership argument-refusal keychain-lock file-denial mcp-stdio process-refusal \
+      ownership-eligibility-refusal approval-uid; do
+      expect_assessment "$record" "$id" failed
+    done
+    expect_assessment "$record" platform-read incomplete
+    expect_assessment "$record" audit-writer-race incomplete
+    grep -qx 'reason: the approval did not exit 0' "$(entry_file "$record" approval-commit)" ||
+      fail "the failed approval is not named: $(cat "$(entry_file "$record" approval-commit)")"
+    if [ "$platform" = linux ]; then
+      expect_assessment "$record" daemon-reuse failed
+      expect_assessment "$record" platform-write incomplete
+    else
+      expect_assessment "$record" no-desktop-session failed
+      expect_assessment "$record" signed-upgrade failed
+    fi
+    # Run B, substitutes: a contender stopped by the wrapper, a UID probe
+    # answered by another check, a held server that pgrep cannot see, and a
+    # profile read that fails without an access denial are incomplete.
+    printf '%s\n' race=refused uid=other pgrep=no-server >"$root/conf"
+    mv "$VALIDATION_PROFILE" "$VALIDATION_PROFILE.aside"
+    run_validation "$script" "$root" local substitutes
+    mv "$VALIDATION_PROFILE.aside" "$VALIDATION_PROFILE"
+    record="$root/record-substitutes"
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh with substituted evidence exited $RC"
+    expect_assessment "$record" audit-writer-race incomplete
+    grep -qx 'reason: the wrapper refused before the native verb' "$(entry_file "$record" audit-writer-race)" ||
+      fail "the wrapper refusal is not named: $(cat "$(entry_file "$record" audit-writer-race)")"
+    expect_assessment "$record" approval-uid incomplete
+    grep -qx 'reason: another check answered first: profile.keyring_unavailable' "$(entry_file "$record" approval-uid)" ||
+      fail "the other code is not named: $(cat "$(entry_file "$record" approval-uid)")"
+    expect_assessment "$record" process-refusal incomplete
+    expect_assessment "$record" file-denial incomplete
+    expect_others_ok "$record" audit-writer-race approval-uid process-refusal file-denial
+    # Run C: a contender that rotates the key shows no held writer, and a
+    # wallet account with the operator's UID proves no UID binding.
+    printf '%s\n' race=rotated walletuid=same >"$root/conf"
+    run_validation "$script" "$root" local rotated
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh with a rotated key exited $RC"
+    grep -qx 'reason: the server did not hold the audit writer; the audit key was rotated' \
+      "$(entry_file "$root/record-rotated" audit-writer-race)" || fail "the rotation is not named"
+    expect_assessment "$root/record-rotated" approval-uid incomplete
+    expect_others_ok "$root/record-rotated" audit-writer-race approval-uid
+    # Run D: an audit verify that fails fails the read and the control after
+    # the writer lock, though the contender met the held writer.
+    printf '%s\n' "fail=cli-launch audit verify" >"$root/conf"
+    run_validation "$script" "$root" local verify
+    [ "$RC" -eq 1 ] || fail "validate-$platform.sh with a failing audit verify exited $RC"
+    expect_assessment "$root/record-verify" platform-read failed
+    expect_assessment "$root/record-verify" audit-writer-race failed
+    grep -qx 'reason: a control after the release did not exit 0' "$(entry_file "$root/record-verify" audit-writer-race)" ||
+      fail "the failed control is not named"
+    if [ "$platform" = linux ]; then
+      grep -qx 'reason: the repeated unlock or audit verify did not exit 0' "$(entry_file "$root/record-verify" daemon-reuse)" ||
+        fail "the failed audit verify of daemon-reuse is not named"
+    fi
+    # Runs E and F: an answer for another id, an answer without a result, a
+    # contender that fails with another error, and replaced Linux daemons
+    # fail.
+    for answer in id2 noresult both; do
+      printf '%s\n' "mcp=$answer" daemons=replaced >"$root/conf"
+      [ "$answer" != id2 ] || echo race=other >>"$root/conf"
+      run_validation "$script" "$root" local "mcp-$answer"
+      [ "$RC" -eq 1 ] || fail "validate-$platform.sh with the MCP answer $answer exited $RC"
+      expect_assessment "$root/record-mcp-$answer" mcp-stdio failed
+      if [ "$answer" = id2 ]; then
+        grep -qx 'reason: the contender failed with another error: stub.chain_broken' \
+          "$(entry_file "$root/record-mcp-$answer" audit-writer-race)" || fail "the other contender error is not named"
+      fi
+      if [ "$platform" = linux ]; then
+        expect_assessment "$root/record-mcp-$answer" daemon-reuse failed
+        expect_others_ok "$root/record-mcp-$answer" mcp-stdio daemon-reuse audit-writer-race
+      else
+        expect_others_ok "$root/record-mcp-$answer" mcp-stdio audit-writer-race
+      fi
+    done
+    expect_assessment "$root/record-mcp-noresult" audit-writer-race ok
+  done
+}
+
+case_validation_initialize_json() {
+  local platform root script answer expected
+  for platform in $PLATFORMS; do
+    root="$WORK/json-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    for answer in whitespace truncated nested-id nested-result boolean-id array id2 noresult both; do
+      printf 'mcp=%s\n' "$answer" >"$root/conf"
+      run_validation "$script" "$root" local "$answer"
+      expected=failed
+      [ "$answer" != whitespace ] || expected=ok
+      expect_assessment "$root/record-$answer" mcp-stdio "$expected"
+    done
+  done
+}
+
+case_validation_commit_json() {
+  local platform root script lines expected hash ledger index
+  hash=$(printf 'cd%.0s' $(seq 32))
+  for platform in $PLATFORMS; do
+    root="$WORK/commit-json-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    index=0
+    while IFS='~' read -r expected ledger lines; do
+      index=$((index + 1))
+      REPLIES=("ending with its closing brace:=$lines")
+      run_validation "$script" "$root" local "commit-$index"
+      unset REPLIES
+      expect_assessment "$root/record-commit-$index" approval-commit "$expected"
+      if [ "$expected" = ok ]; then
+        grep -qx "tx_hash: $hash (operator-entered)" "$(entry_file "$root/record-commit-$index" approval-commit)" || fail "the parsed hash differs"
+        grep -qx "ledger: $ledger (operator-entered)" "$(entry_file "$root/record-commit-$index" approval-commit)" || fail "the parsed ledger differs"
+      elif grep -qF "$hash" "$(entry_file "$root/record-commit-$index" approval-commit)"; then
+        fail "an invalid envelope recorded its hash"
+      fi
+      expect_marker_unsaved "$root"
+    done <<JSON
+ok~4242~{ "ok" : true , "data" : { "tx_hash" : "$hash", "ledger":4242}, "extra":"$MARKER" }
+ok~0~{"ok":true,"data":{"tx_hash":"$hash","ledger":0}}
+ok~none~{|"ok": true,|"data": {|"tx_hash":"$hash"|}|}
+ok~none~{"ok":true,"data":{"tx_hash":"$hash","ledger":"$MARKER"}}
+ok~none~{"ok":true,"data":{"tx_hash":"$hash","ledger":true}}
+ok~none~{"ok":true,"data":{"tx_hash":"$hash","ledger":-1}}
+incomplete~-~{"nested":{"ok":true},"data":{"tx_hash":"$hash"}}
+incomplete~-~{"ok":true,"tx_hash":"$hash"}
+incomplete~-~{"ok":true,"data":{"nested":{"tx_hash":"$hash"}}}
+incomplete~-~{"ok":1,"data":{"tx_hash":"$hash"}}
+incomplete~-~{"ok":true,"data":{"tx_hash":123}}
+incomplete~-~[{"ok":true,"data":{"tx_hash":"$hash"}}]
+JSON
+  done
+}
+
+case_validation_commit_line_bound() {
+  local platform root script lines hash index
+  hash=$(printf 'cd%.0s' $(seq 32))
+  for platform in $PLATFORMS; do
+    root="$WORK/commit-bound-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    # The closing brace is line 201. At 200 lines the evidence is incomplete.
+    lines="{\"ok\":true,\"data\":{\"tx_hash\":\"$hash\"}"
+    for index in $(seq 199); do lines="$lines| "; done
+    REPLIES=("ending with its closing brace:=$lines|}")
+    run_validation "$script" "$root" local bounded
+    unset REPLIES
+    expect_assessment "$root/record-bounded" approval-commit incomplete
+    # Nonfinite literals are parser extensions, not valid JSON evidence.
+    lines="{\"ok\":true,\"data\":{\"tx_hash\":\"$hash\"},\"extra\":NaN}"
+    for index in $(seq 199); do lines="$lines| "; done
+    REPLIES=("ending with its closing brace:=$lines")
+    run_validation "$script" "$root" local invalid-number
+    unset REPLIES
+    expect_assessment "$root/record-invalid-number" approval-commit incomplete
+  done
+}
+
+case_validation_commit_result_needs_success() {
+  local platform root script record lines hash
+  hash=$(printf 'cd%.0s' $(seq 32))
+  for platform in $PLATFORMS; do
+    root="$WORK/commit-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    # An unknown outcome carries a real hash in its details; a plain error
+    # carries none; a success result without a full hash proves no commit.
+    # Each leaves the round trip incomplete.
+    for lines in "{|  \"ok\": false,|  \"error\": {|    \"code\": \"submission.tx_timeout\",|    \"details\": {|      \"tx_hash\": \"$hash\",|      \"outcome\": \"unknown\"|    }|  }|}" \
+      "{|  \"ok\": false,|  \"error\": {|    \"code\": \"policy.denied\"|  }|}" \
+      "{|  \"ok\": true,|  \"data\": {|    \"tx_hash\": \"cdcd\"|  }|}"; do
+      REPLIES=("ending with its closing brace:=$lines")
+      run_validation "$script" "$root" local unsettled
+      unset REPLIES
+      record="$root/record-unsettled"
+      [ "$RC" -eq 2 ] || fail "validate-$platform.sh with an unsettled commit exited $RC"
+      expect_assessment "$record" approval-commit incomplete
+      expect_assessment "$record" audit-writer-race incomplete
+      if grep -qF "$hash" "$(entry_file "$record" approval-commit)"; then
+        fail "an unsettled commit recorded its hash"
+      fi
+      mv "$record" "$root/record-unsettled-$((RANDOM))"
+    done
+  done
+}
+
+case_validation_sensitive_output_never_saved() {
+  local platform root script phase
+  for platform in $PLATFORMS; do
+    root="$WORK/sensitive-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    for phase in local signed-origin; do
+      run_validation "$script" "$root" "$phase" "$phase"
+      [ "$RC" -eq 0 ] || fail "validate-$platform.sh $phase exited $RC"
+      # The single-use URLs of the ceremonies reach the terminal and no file.
+      case "$TTY_OUTPUT" in
+        *"approve/$MARKER"*) ;;
+        *) fail "validate-$platform.sh $phase showed no approval URL on the terminal" ;;
+      esac
+      case "$TTY_OUTPUT" in
+        *"enroll/$MARKER"*) ;;
+        *) fail "validate-$platform.sh $phase showed no enrollment URL on the terminal" ;;
+      esac
+      expect_marker_unsaved "$root"
+      if [ -n "$(find "$root/record-$phase" -name '.*')" ]; then
+        fail "validate-$platform.sh $phase left a transient file: $(find "$root/record-$phase" -name '.*')"
+      fi
+    done
+  done
+}
+
+case_validation_refuses_a_provisioned_host() {
+  local platform root script record
+  for platform in $PLATFORMS; do
+    root="$WORK/provisioned-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    PRESTATE=profile run_validation "$script" "$root" local provisioned
+    record="$root/record-provisioned"
+    [ "$RC" -eq 2 ] || fail "validate-$platform.sh on a provisioned host exited $RC"
+    expect_record_complete "$record" "$platform" local
+    expect_assessment "$record" provisioning-local incomplete
+    grep -qx 'reason: the installation is not fresh' "$(entry_file "$record" provisioning-local)" ||
+      fail "the provisioned host is not named"
+    if grep -q "^provision${TAB}" "$root/calls.log"; then
+      fail "validate-$platform.sh ran a provision form on a provisioned host: $(grep "^provision" "$root/calls.log")"
+    fi
+  done
+}
+
+case_validation_joins_its_clients() {
+  local platform root script record signal tries child leaked
+  for platform in $PLATFORMS; do
+    root="$WORK/clients-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    run_validation "$script" "$root" local normal
+    record="$root/record-normal"
+    expect_assessment "$record" process-refusal ok
+    expect_assessment "$record" mcp-stdio ok
+    grep -qx 'server end: joined' "$(entry_file "$record" mcp-stdio)" || fail "the server was not joined"
+    # Reset inherited SIGINT handling before exec so a background fixture
+    # can exercise the same INT trap as an interactive collector.
+    # shellcheck disable=SC2016 # The launcher expands its arguments.
+    printf '#!/bin/bash\nexec %q -c %q %q "$@"\n' "$PYTHON" \
+      'import os, signal, sys; signal.signal(signal.SIGINT, signal.SIG_DFL); os.execv("/bin/bash", ["bash", *sys.argv[1:]])' \
+      "$script" >"$root/signal-launcher"
+    for signal in TERM HUP INT EXIT; do
+      : >"$root/conf"
+      edit_file "$root/validation-common.sh" 'SERVER_PID=""' "SERVER_PID=\"\"
+wait() { printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/join-$signal'; builtin wait \"\$@\"; }"
+      if [ "$signal" = EXIT ]; then
+        # shellcheck disable=SC2016 # Match the source expression literally.
+        edit_file "$root/validation-common.sh" '  sleep "$SETTLE_SECONDS"' '  exit 9'
+      else
+        # shellcheck disable=SC2016 # Match the source expression literally.
+        edit_file "$root/validation-common.sh" '  sleep "$SETTLE_SECONDS"' '  while :; do sleep 0.1; done'
+      fi
+      start_validation "$root/signal-launcher" "$root" local "interrupted-$signal"
+      if [ "$signal" != EXIT ]; then
+        tries=0
+        until [ -s "$root/state/procs" ]; do
+          tries=$((tries + 1))
+          [ "$tries" -lt 200 ] || fail "the client never started"
+          sleep 0.05
+        done
+        kill -s "$signal" "$VALIDATION_PID"
+      fi
+      finish_validation "$root"
+      leaked=no
+      # Stop any surviving fixture before asserting, including under a mutant.
+      while IFS=$'\t' read -r child _; do
+        if kill -0 "$child" 2>/dev/null; then
+          leaked=yes
+          kill -TERM "$child" 2>/dev/null || true
+        fi
+      done <"$root/state/procs"
+      tries=0
+      while pgrep -f -- "$root/prefix/mcp-launch" >/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 200 ] || fail "the fixture cleanup did not finish"
+        sleep 0.05
+      done
+      [ "$leaked" = no ] || fail "$signal left a collector-owned client"
+      ! grep -q '^assessment: failed' "$(entry_file "$root/record-interrupted-$signal" process-refusal)" || fail "$signal recorded a timeout after a successful join"
+      grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/join-$signal" || fail "$signal did not join the tracked child"
+      [ ! -e "$root/record-interrupted-$signal/.server-input" ] || fail "$signal left the server FIFO"
+      restore_edits
+    done
+  done
+}
+
+# Stops the timeout fixtures even when an assertion or mutation fails.
+stop_timeout_servers() {
+  local child tries
+  while IFS=$'\t' read -r child _; do
+    kill -TERM "$child" 2>/dev/null || true
+    tries=0
+    while pgrep -f -- "$root/prefix/mcp-launch" | grep -qx "$child"; do
+      tries=$((tries + 1))
+      [ "$tries" -lt 100 ] || break
+      sleep 0.05
+    done
+  done <"$root/state/procs"
+}
+
+case_validation_unreachable_server() {
+  local platform root script variant record started elapsed escaped_root intervals expected_rc monitor entry
+  for platform in $PLATFORMS; do
+    for variant in monitor detached exit exit-tty; do
+      root="$WORK/unreachable-$platform-$variant"
+      escaped_root=${root//./\\.}
+      prepare_validation "$platform" "$root"
+      script=$VALIDATION_SCRIPT
+      intervals=20 expected_rc=1
+      if [[ "$variant" = exit* ]]; then
+        intervals=10 expected_rc=9
+        # shellcheck disable=SC2016 # Match the source expression literally.
+        edit_file "$root/validation-common.sh" '  sleep "$SETTLE_SECONDS"' '  sleep "$SETTLE_SECONDS"; exit 9'
+        if [ "$variant" = exit-tty ]; then
+          # A terminal that cannot be written must not prevent cleanup.
+          # shellcheck disable=SC2016 # The validator expands RECORD.
+          edit_file "$root/validation-common.sh" '; exit 9' '; TTY_PATH="$RECORD"; exit 9'
+        fi
+      fi
+      echo o >"$root/mode"
+      printf 'mcp=deaf\n' >"$root/conf"
+      # Exercise monitor liveness independently of wallet-side discovery.
+      [ "$variant" != monitor ] || printf 'pgrep=no-server\n' >>"$root/conf"
+      if [ "$variant" = detached ]; then
+        # The tracked sudo exits while its server keeps the FIFO open.
+        # kill -0 on that tracked PID fails although the server lives.
+        # shellcheck disable=SC2016 # The sudo stub expands its arguments.
+        edit_file "$root/stubs/sudo" 'exec "$@"' 'case "$1" in
+  */mcp-launch) "$@" <&0 & exit 0 ;;
+  *) exec "$@" ;;
+esac'
+      fi
+      # Model EPERM on a live sudo monitor. Refuse an unsafe wait before
+      # it can hang the harness, and log the call for an independent assertion.
+      edit_file "$root/validation-common.sh" 'SERVER_PID=""' "SERVER_PID=\"\"
+kill() { printf '%s\\n' \"signal \$*\" >>'$root/lifecycle'; return 1; }
+sleep() {
+  if [ \"\${FUNCNAME[1]}\" = wait_gone ]; then printf '%s\\n' \"\$*\" >>'$root/join-sleeps'; fi
+  command sleep \"\$@\"
+}
+wait() {
+  if ps -p \"\$1\" >/dev/null 2>&1; then
+    echo live-wait >>'$root/lifecycle'; return 9
+  fi
+  printf '%s\\n' \"wait \$* tracked=\$SERVER_PID\" >>'$root/lifecycle'
+  builtin wait \"\$@\" || true
+  return 7
+}"
+      # shellcheck disable=SC2016 # Capture the monitor in the validator.
+      edit_file "$root/validation-common.sh" '  SERVER_PID=$!' "  SERVER_PID=\$!
+  printf '%s\\n' \"\$SERVER_PID\" >>'$root/monitors'"
+      trap 'stop_timeout_servers; restore_edits' EXIT
+      started=$SECONDS
+      run_validation "$script" "$root" local "$variant"
+      elapsed=$((SECONDS - started))
+      stop_timeout_servers
+      record="$root/record-$variant"
+      [ "$elapsed" -lt 15 ] || fail "the $variant collector exceeded the shutdown bound: $elapsed seconds"
+      [ "$(grep -cx '0.1' "$root/join-sleeps")" -eq "$intervals" ] || fail "the $variant join did not wait ten intervals per server"
+      [ "$RC" -eq "$expected_rc" ] || fail "the $variant collector exited $RC"
+      expect_assessment "$record" process-refusal failed
+      grep -qx 'server end: running' "$(entry_file "$record" process-refusal)" || fail "the $variant timeout was not recorded"
+      if [[ "$variant" != exit* ]]; then
+        expect_assessment "$record" mcp-stdio failed
+        grep -qx 'server end: running' "$(entry_file "$record" mcp-stdio)" || fail "the $variant stdio timeout was not recorded"
+      fi
+      for entry in "$record"/[0-9]*.txt; do
+        [ "$(grep -c '^assessment:' "$entry")" -eq 1 ] || fail "the $variant cleanup duplicated or omitted an assessment"
+      done
+      if [ "$variant" != exit-tty ]; then
+        case "$TTY_OUTPUT" in
+          *"pkill -TERM -u stellar-agent -f -- '^$escaped_root/prefix/bin/stellar-agent-mcp( |$)'"*) ;;
+          *) fail "the $variant timeout omitted the root cleanup command" ;;
+        esac
+        while read -r monitor; do
+          case "$TTY_OUTPUT" in
+            *"sudo monitor (PID $monitor)"*) ;;
+            *) fail "the $variant timeout omitted the monitor PID" ;;
+          esac
+        done <"$root/monitors"
+      fi
+      if [ -e "$root/lifecycle" ]; then
+        ! grep -Eq '^(live-wait|signal)' "$root/lifecycle" || fail "the $variant collector tried an unsafe wait or signal"
+      fi
+      if [ "$variant" = detached ]; then
+        [ "$(grep -c '^wait ' "$root/lifecycle")" -eq 2 ] || fail "detached monitors were not reaped exactly once"
+        grep -Eq '^wait ([0-9]+) tracked=\1$' "$root/lifecycle" || fail "a detached monitor lost its identity before wait"
+      else
+        [ ! -e "$root/lifecycle" ] || fail "a live monitor was reaped"
+      fi
+      [ ! -e "$record/.server-input" ] || fail "the timeout left its FIFO"
+      restore_edits
+      trap restore_edits EXIT
+    done
+  done
+}
+
+case_validation_json_isolated() {
+  local platform root script module
+  for platform in $PLATFORMS; do
+    root="$WORK/isolated-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    for module in json re; do
+      printf 'raise RuntimeError("local module must not load")\n' >"$root/$module.py"
+    done
+    # Keep both the working directory and PYTHONPATH hostile to imports.
+    (
+      cd "$root"
+      export PYTHONPATH="$root"
+      REPLIES=("enter its approval id:=<ENTER>")
+      run_validation "$script" "$root" local isolated
+      expect_assessment "$root/record-isolated" mcp-stdio ok
+    )
+  done
+}
+
+case_validation_refuses_key_option() {
+  local platform root script arguments option value omitted
+  local -a options
+  for platform in $PLATFORMS; do
+    root="$WORK/options-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    while IFS= read -r arguments; do
+      RC=0
+      # shellcheck disable=SC2086 # The argument words split on spaces by design.
+      PATH="$root/stubs:$PATH" bash "$script" --record "$root/record-usage" $arguments \
+        </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+      [ "$RC" -eq 64 ] || fail "validate-$platform.sh '$arguments' exited $RC"
+      [ ! -e "$root/record-usage" ] || fail "validate-$platform.sh '$arguments' created the record directory"
+    done <<USAGE
+--phase local --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml --key $root/cert.pem
+--rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml
+--phase both --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml
+--phase local --providers $root/providers.toml --policy $root/policy.toml
+--phase local --rpc-url https://rpc.example --providers $root/providers.toml --policy $root/policy.toml --bind 127.0.0.1:8443
+--phase local --rpc-url https://rpc.example --providers
+USAGE
+    for option in --bind --rp-id --cert; do
+      for value in '' supplied; do
+        RC=0
+        PATH="$root/stubs:$PATH" bash "$script" --record "$root/record-usage" --phase local \
+          --rpc-url https://rpc.example --providers "$root/providers.toml" --policy "$root/policy.toml" \
+          "$option" "$value" </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+        [ "$RC" -eq 64 ] || fail "$platform local $option '$value' exited $RC"
+        [ ! -e "$root/record-usage" ] || fail "$platform local $option created a record"
+      done
+    done
+    for omitted in --bind --rp-id --cert; do
+      options=(--record "$root/record-usage" --phase signed-origin --rpc-url https://rpc.example
+        --providers "$root/providers.toml" --policy "$root/policy.toml")
+      [ "$omitted" = --bind ] || options+=(--bind 127.0.0.1:8443)
+      [ "$omitted" = --rp-id ] || options+=(--rp-id wallet.example)
+      [ "$omitted" = --cert ] || options+=(--cert "$root/cert.pem")
+      RC=0
+      PATH="$root/stubs:$PATH" bash "$script" "${options[@]}" \
+        </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+      [ "$RC" -eq 64 ] || fail "$platform signed-origin without $omitted exited $RC"
+      [ ! -e "$root/record-usage" ] || fail "$platform signed-origin without $omitted created a record"
+    done
+    for omitted in --record --providers --policy; do
+      options=(--phase local --rpc-url https://rpc.example)
+      [ "$omitted" = --record ] || options+=(--record "$root/record-usage")
+      [ "$omitted" = --providers ] || options+=(--providers "$root/providers.toml")
+      [ "$omitted" = --policy ] || options+=(--policy "$root/policy.toml")
+      RC=0
+      PATH="$root/stubs:$PATH" bash "$script" "${options[@]}" \
+        </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+      [ "$RC" -eq 64 ] || fail "$platform without $omitted exited $RC"
+      [ ! -e "$root/record-usage" ] || fail "$platform without $omitted created a record"
+    done
+    # An existing record directory refuses and stays as it is.
+    mkdir "$root/record-usage"
+    RC=0
+    PATH="$root/stubs:$PATH" bash "$script" --record "$root/record-usage" --phase local --rpc-url https://rpc.example \
+      --providers "$root/providers.toml" --policy "$root/policy.toml" </dev/null >"$root/out-usage" 2>"$root/err-usage" || RC=$?
+    [ "$RC" -eq 64 ] || fail "validate-$platform.sh into an existing record exited $RC"
+    [ -z "$(names_in "$root/record-usage")" ] || fail "validate-$platform.sh wrote into an existing record"
+    rmdir "$root/record-usage"
+  done
+}
+
+case_validation_acl_measurements() {
+  local platform root script variant side result tool output other original
+  for platform in $PLATFORMS; do
+    other="$WORK/measurement-$platform-other"
+    prepare_validation "$platform" "$other"
+    tool=getfacl
+    [ "$platform" != macos ] || tool='ls'
+    original="$WORK/measurement-$platform-original"
+    cp "$other/stubs/$tool" "$original"
+    for variant in before-failed after-failed both-failed before-empty after-empty; do
+      root="$WORK/measurement-$platform-$variant"
+      prepare_validation "$platform" "$root"
+      script=$VALIDATION_SCRIPT
+      echo o >"$root/mode"
+      side=${variant%-*}
+      result=${variant#*-}
+      output='exit 0'
+      [ "$result" != failed ] || output='echo inspection-failed; exit 1'
+      edit_file "$root/stubs/$tool" '#!/bin/bash' "#!/bin/bash
+stage=before
+[ ! -e '$root/state/acl-restored' ] || stage=after
+if [ '$side' = both ] || [ \"\$stage\" = '$side' ]; then $output; fi"
+      cmp -s "$original" "$other/stubs/$tool" || fail "$platform ACL stub edit changed the other root"
+      REPLIES=("acl-refusal restore: press Enter=<REMOVE:$root/state/acl>|<TOUCH:$root/state/acl-restored>|")
+      run_validation "$script" "$root" local missing
+      unset REPLIES
+      expect_assessment "$root/record-missing" acl-refusal incomplete
+      grep -qx 'reason: an ACL listing failed or was empty' "$(entry_file "$root/record-missing" acl-refusal)" || fail "the missing ACL measurement is not named"
+      grep -qx 'exit: 0' "$(entry_file "$root/record-missing" acl-refusal)" || fail "the ACL restore control did not run"
+      [ -e "$root/state/acl-restored" ] && [ ! -e "$root/state/acl" ] || fail "the ACL fixture was not restored"
+      restore_edits
+    done
+  done
+}
+
+case_validation_upgrade_measurements() {
+  local root script variant side result output
+  for variant in before-failed after-failed before-invalid after-invalid; do
+    root="$WORK/digest-$variant"
+    prepare_validation macos "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    side=${variant%-*}
+    result=${variant#*-}
+    output='echo invalid; exit 0'
+    [ "$result" != failed ] || output='exit 1'
+    edit_file "$root/stubs/shasum" '#!/bin/sh' "#!/bin/sh
+stage=before
+[ ! -e '$root/state/upgraded' ] || stage=after
+if [ \"\$stage\" = '$side' ]; then $output; fi"
+    REPLIES=("signed-upgrade: rerun=<APPEND:$root/prefix/bin/stellar-agent>|<APPEND:$root/prefix/bin/stellar-agent-mcp>|<TOUCH:$root/state/upgraded>|")
+    run_validation "$script" "$root" local missing
+    unset REPLIES
+    expect_assessment "$root/record-missing" signed-upgrade incomplete
+    grep -qx 'exit: 0' "$(entry_file "$root/record-missing" signed-upgrade)" || fail "the upgrade audit control did not run"
+    restore_edits
+  done
+}
+
+case_validation_acl_fixture_restores_the_home() {
+  local platform root script record file tries
+  for platform in $PLATFORMS; do
+    root="$WORK/acl-fixture-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    if [ "$platform" = macos ]; then
+      # A deny entry of the user template stays: the restore removes the
+      # injected entry alone, and no command removes every entry.
+      printf 'home_acl=deny\n' >"$root/conf"
+      run_validation "$script" "$root" local deny
+      [ "$RC" -eq 0 ] || fail "validate-macos.sh with a deny-only home exited $RC"
+      file=$(entry_file "$root/record-deny" acl-refusal)
+      expect_assessment "$root/record-deny" acl-refusal ok
+      [ "$(grep -c '^   0: group:everyone deny delete$' "$file")" -eq 2 ] || fail "the deny entry is not in both listings: $(cat "$file")"
+      grep -qF "root command: chmod -a \"everyone allow read\" '$root/home'" "$file" || fail "no single-entry restore: $(cat "$file")"
+      case "$TTY_OUTPUT" in
+        *"chmod -N"*) fail "validate-macos.sh printed chmod -N" ;;
+      esac
+      : >"$root/conf"
+    fi
+    if [ "$platform" = linux ]; then
+      run_validation "$script" "$root" local commands
+      file=$(entry_file "$root/record-commands" acl-refusal)
+      grep -qxF "root command: setfacl -m u:$(id -u):r-x,m::--- '$root/home'" "$file" || fail "no Linux inject command: $(cat "$file")"
+      grep -qxF "root command: setfacl -b '$root/home'" "$file" || fail "no Linux restore command: $(cat "$file")"
+      grep -qF "  user:1000:r-x" "$file" && fail "the listing before holds the injected entry"
+      expect_assessment "$root/record-commands" acl-refusal ok
+    fi
+    # A restore that leaves the listing changed fails the observation.
+    REPLIES=("acl-refusal restore: press Enter=<ENTER>")
+    run_validation "$script" "$root" local changed
+    unset REPLIES
+    expect_assessment "$root/record-changed" acl-refusal failed
+    grep -qx 'reason: the listing after the restore differs from the one before' \
+      "$(entry_file "$root/record-changed" acl-refusal)" || fail "the changed listing is not named"
+    # TERM before the restore is confirmed prints the restore command and
+    # records the observation incomplete.
+    REPLIES=("acl-refusal restore: press Enter=")
+    start_validation "$script" "$root" local interrupted
+    unset REPLIES
+    tries=0
+    until grep -qF "acl-refusal restore: press Enter" "$root/tty-output" 2>/dev/null; do
+      tries=$((tries + 1))
+      [ "$tries" -le 600 ] || fail "validate-$platform.sh never asked for the restore"
+      sleep 0.1
+    done
+    kill -TERM "$VALIDATION_PID"
+    finish_validation "$root"
+    [ "$RC" -eq 143 ] || fail "validate-$platform.sh under TERM exited $RC"
+    file=$(entry_file "$root/record-interrupted" acl-refusal)
+    [ "$(tail -n 2 "$file")" = "reason: interrupted before the restore was confirmed
+assessment: incomplete" ] || fail "the interrupted fixture records: $(cat "$file")"
+    case "$TTY_OUTPUT" in
+      *"The home still carries the injected entry. As root, run:"*) ;;
+      *) fail "validate-$platform.sh printed no restore command under TERM" ;;
+    esac
+  done
+}
+
+# Runs the validation of root $2 with script $1 in the local phase under
+# label $3 and fails unless it exits $4 and entry $5 has assessment $6.
+expect_run_assessment() {
+  run_validation "$1" "$2" local "$3"
+  [ "$RC" -eq "$4" ] || fail "validation $3 exited $RC, expected $4"
+  expect_assessment "$2/record-$3" "$5" "$6"
+}
+
+case_validation_account_assessment() {
+  local platform root script
+  for platform in $PLATFORMS; do
+    root="$WORK/account-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    case "$platform" in
+      linux) echo "stellar-agent sudo" >"$root/groups" ;;
+      macos) echo "staff admin" >"$root/groups" ;;
+    esac
+    expect_run_assessment "$script" "$root" admin 1 account failed
+    echo stellar-agent >"$root/groups"
+    printf 'home=/elsewhere\n' >"$root/conf"
+    expect_run_assessment "$script" "$root" home 1 account failed
+    printf 'shell=/bin/bash\n' >"$root/conf"
+    expect_run_assessment "$script" "$root" shell 1 account failed
+    if [ "$platform" = linux ]; then
+      : >"$root/conf"
+      REPLIES=("account: enter the second field=P")
+      expect_run_assessment "$script" "$root" unlocked 1 account failed
+      unset REPLIES
+    else
+      printf 'auth=present\n' >"$root/conf"
+      expect_run_assessment "$script" "$root" authority 1 account failed
+    fi
+    # Mode b: the user database tool is missing, the read attempt
+    # succeeds, and the keychain dump holds no wallet item.
+    : >"$root/conf"
+    echo b >"$root/mode"
+    expect_run_assessment "$script" "$root" mode-b 1 account incomplete
+    grep -qx 'not available: '"$([ "$platform" = linux ] && echo getent || echo dscl)"' is missing' \
+      "$(entry_file "$root/record-mode-b" account)" || fail "the missing tool is not named"
+    expect_assessment "$root/record-mode-b" keyring-denial failed
+    if [ "$platform" = macos ]; then
+      expect_assessment "$root/record-mode-b" platform-write incomplete
+      expect_assessment "$root/record-mode-b" access-lists failed
+    fi
+  done
+}
+
+# Failed prerequisites and controls stay negative evidence. UID lookup and
+# path matching use the public validators on both platform renderings.
+case_validation_review_evidence() {
+  local platform root script
+  for platform in $PLATFORMS; do
+    root="$WORK/evidence+[x](y)-$platform"
+    prepare_validation "$platform" "$root"
+    script=$VALIDATION_SCRIPT
+    echo o >"$root/mode"
+    printf 'show=fail-once\n' >"$root/conf"
+    run_validation "$script" "$root" local show
+    expect_assessment "$root/record-show" private-directories failed
+    expect_assessment "$root/record-show" profile-integrity failed
+    expect_assessment "$root/record-show" file-denial incomplete
+    expect_assessment "$root/record-show" process-refusal ok
+    printf 'rotation=fail-control\n' >"$root/conf"
+    run_validation "$script" "$root" local rotation
+    expect_assessment "$root/record-rotation" audit-writer-race failed
+    grep -qx 'control rotate-audit-key exit: 1' "$(entry_file "$root/record-rotation" audit-writer-race)" || fail "the rotation control did not fail"
+    grep -qx 'control audit verify exit: 0' "$(entry_file "$root/record-rotation" audit-writer-race)" || fail "the audit control did not pass"
+    printf 'walletuid=unavailable\n' >"$root/conf"
+    run_validation "$script" "$root" local uid
+    expect_assessment "$root/record-uid" approval-uid incomplete
+    if [ "$platform" = macos ]; then
+      expect_assessment "$root/record-uid" no-desktop-session incomplete
+    fi
+  done
+}
+
+case_validation_macos_probe_failures() {
+  local root="$WORK/macos-probes" script
+  prepare_validation macos "$root"
+  script=$VALIDATION_SCRIPT
+  echo o >"$root/mode"
+  echo requirement-differs >"$root/hash-mode"
+  expect_run_assessment "$script" "$root" requirement 1 designated-requirement failed
+  echo equal >"$root/hash-mode"
+  echo requirement-failed >"$root/hash-mode"
+  expect_run_assessment "$script" "$root" requirement-failed 1 designated-requirement failed
+  echo equal >"$root/hash-mode"
+  echo l >"$root/mode"
+  run_validation "$script" "$root" local log
+  expect_assessment "$root/record-log" dialog-counts incomplete
+  grep -qx 'reason: log show exited 1' "$(entry_file "$root/record-log" dialog-counts)" ||
+    fail "the failed log is not named: $(cat "$(entry_file "$root/record-log" dialog-counts)")"
+  echo o >"$root/mode"
+  REPLIES=("signed-upgrade: rerun=<APPEND:$root/prefix/bin/stellar-agent>|")
+  expect_run_assessment "$script" "$root" one-name 1 signed-upgrade failed
+  unset REPLIES
+  grep -qx 'identity: failed' "$(entry_file "$root/record-one-name" signed-upgrade)" ||
+    fail "the upgrade of one name records no failed identity"
+  cp "$root/prefix/bin/stellar-agent" "$root/prefix/bin/stellar-agent-mcp"
+  printf 'fail=cli-launch keychain-access-lists\n' >"$root/conf"
+  expect_run_assessment "$script" "$root" dump 1 access-lists failed
+  grep -qx 'reason: keychain-access-lists did not exit 0' "$(entry_file "$root/record-dump" access-lists)" ||
+    fail "the failed dump is not named"
+  expect_assessment "$root/record-dump" platform-write incomplete
+  expect_assessment "$root/record-dump" keyring-denial incomplete
+}
+
+# The dedicated-account passages state the delivered rules: the terminal
+# remote key, the ACL rule with the Linux prerequisite, the strict tier B
+# profile, the phases, options, and exit codes of the validators, and an
+# applicable Linux ACL row. They keep no old stdin key instruction, no
+# skipped-step rule, and no dependency label.
+case_dedicated_docs_contract() {
+  local recipe="$DEPLOY/../../docs/dedicated-user.md" record="$DEPLOY/../../docs/maintainers/dedicated-user-validation.md"
+  local text
+  for text in "\`remote-key\` reads the private key from the operator's terminal, never from stdin" \
+    "install the \`acl\` package first" "deny entries alone are accepted" \
+    "a present profile must be private" "They still refuse an existing profile that is not private."; do
+    grep -qF -- "$text" "$recipe" || fail "the recipe does not state: $text"
+  done
+  for text in "certificates, and keys through stdin" "install stdin PEM bytes" "Required dependency" \
+    "need an integrated deployment build" "require the integrated interfaces"; do
+    if tr '\n' ' ' <"$recipe" | grep -qF -- "$text"; then
+      fail "the recipe still states: $text"
+    fi
+  done
+  for text in "\`--phase local\`" "\`--phase signed-origin\`" \
+    "\`--bind\`, \`--rp-id\`, and \`--cert\` are required in the signed-origin phase and refused in the local phase." \
+    "The script exits 1 when an observation or the binary identity failed, 2 when one is incomplete, 0 when every observation is ok, and 64 for a usage error." \
+    "copy its record directory off the host, then reset the host" "No real-host run is recorded here." \
+    "deny entries alone are accepted" "| \`acl-refusal\` | both | Extended ACL refusal | Not recorded | Not recorded |"; do
+    grep -qF -- "$text" "$record" || fail "the record page does not state: $text"
+  done
+  for text in "Required dependency" "records \`skipped\`" "\`--key\`, \`--bind\`"; do
+    if grep -qF -- "$text" "$record"; then
+      fail "the record page still states: $text"
+    fi
   done
 }
 
@@ -3364,9 +6233,45 @@ bootstrap_refuses_directory_destinations
 bootstrap_takes_no_secret
 bootstrap_rerun_converges
 bootstrap_rerun_refuses_admin_account
+private_path_drift_all_wrappers
+acl_inspection_error_refuses
+helper_directory_drift_before_wallet
+private_directory_recheck_after_creation
+tier_b_existing_profile_private
+bootstrap_acl_postcondition
+bootstrap_renders_acl_helper
+remote_key_terminal_only
+remote_key_prompt_refusals
+remote_key_terminal_errors
+remote_key_signal_restores_terminal
+terminal_ready_deadline
+validation_settle_deadline
 validation_scripts_record_every_item
 validation_read_needs_denial_evidence
-validation_records_binary_identity"
+validation_records_binary_identity
+validation_recipe_orders
+validation_prerequisite_failure
+validation_table_coverage
+validation_guided_evidence
+validation_missing_observation
+validation_evidence_not_exit_code
+validation_commit_result_needs_success
+validation_initialize_json
+validation_commit_json
+validation_commit_line_bound
+validation_sensitive_output_never_saved
+validation_refuses_a_provisioned_host
+validation_joins_its_clients
+validation_unreachable_server
+validation_json_isolated
+validation_refuses_key_option
+validation_acl_fixture_restores_the_home
+validation_acl_measurements
+validation_upgrade_measurements
+validation_account_assessment
+validation_macos_probe_failures
+validation_review_evidence
+dedicated_docs_contract"
 
 main() {
   local selected=$CASES name passed=0 total=0 failures="" rc platform
@@ -3385,6 +6290,7 @@ main() {
   fi
   write_native_body
   write_tty_fixture
+  write_getfacl_failures
   for platform in $PLATFORMS; do
     install_platform "$platform"
   done

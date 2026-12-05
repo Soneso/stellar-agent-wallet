@@ -20,7 +20,13 @@
 #       the account, in the same database;
 #   R3  creates the home, <home>/run, <home>/tmp, the data root, and its
 #       parents, each account-owned with mode 0700, because handing a
-#       directory in a root-owned parent to another account needs root;
+#       directory in a root-owned parent to another account needs root.
+#       It refuses a home, run, tmp, or data root that carries an access
+#       control entry that grants access, names the directory and the
+#       repair, and removes no entry itself: every wrapper refuses such a
+#       directory. A directory whose access control list cannot be read
+#       refuses too. Before any account or install step, a Linux host
+#       without getfacl refuses;
 #   R4  installs the wrappers and the executable under both names
 #       root-owned with mode 0755 under the prefix, so the wallet cannot
 #       write its own executables;
@@ -43,7 +49,10 @@
 #
 # The wrapper and sudoers sources beside this script are templates. The
 # installed files are self-contained: they source nothing and carry the
-# fixed paths and values below.
+# fixed paths and values below, and each wrapper carries the text of
+# acl-check.sh in place of its acl-check block. Bootstrap refuses before
+# any account or install step when acl-check.sh is missing or a wrapper
+# template does not hold exactly one such block.
 #
 # Exit codes: 0 when the host is set up, 64 for a usage error, and 65 when a
 # check refuses.
@@ -65,6 +74,7 @@ SECURITY_TOOL=/usr/bin/security
 DBUS_DAEMON_TOOL=/usr/bin/dbus-daemon
 GNOME_KEYRING_DAEMON_TOOL=/usr/bin/gnome-keyring-daemon
 ENV_TOOL=/usr/bin/env
+GETFACL_TOOL=/usr/bin/getfacl
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 HOST_SYSTEM=$(uname -s)
@@ -72,6 +82,9 @@ HOST_SYSTEM=$(uname -s)
 SOURCE_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
 MARKER_ON=STELLAR_AGENT_BUILD_MAINNET_WRITE=on
 MARKER_OFF=STELLAR_AGENT_BUILD_MAINNET_WRITE=off
+ACL_HELPER="$SOURCE_DIR/acl-check.sh"
+ACL_BEGIN="# acl-check: begin"
+ACL_END="# acl-check: end"
 STAGED_FILES=()
 
 cleanup() {
@@ -128,11 +141,27 @@ require_plain_value() {
 }
 
 # Renders template $1 into file $2, replacing each placeholder with its
-# fixed value, and refuses when a placeholder remains.
+# fixed value, and refuses when a placeholder remains. With $3 set to
+# acl-check, the marked acl-check block of the template, marker lines
+# included, becomes the text of acl-check.sh.
 render() {
-  local line
+  local line in_block=no
   : >"$2"
   while IFS= read -r line || [ -n "$line" ]; do
+    if [ "${3-}" = acl-check ]; then
+      case "$line" in
+        "$ACL_BEGIN")
+          in_block=yes
+          cat -- "$ACL_HELPER" >>"$2"
+          continue
+          ;;
+        "$ACL_END")
+          in_block=no
+          continue
+          ;;
+      esac
+      [ "$in_block" = no ] || continue
+    fi
     line=${line//@PLATFORM@/$PLATFORM}
     line=${line//@ACCOUNT@/$ACCOUNT}
     line=${line//@OPERATOR@/$OPERATOR}
@@ -148,11 +177,30 @@ render() {
     line=${line//@DBUS_DAEMON@/$DBUS_DAEMON_TOOL}
     line=${line//@GNOME_KEYRING_DAEMON@/$GNOME_KEYRING_DAEMON_TOOL}
     line=${line//@ENV@/$ENV_TOOL}
+    line=${line//@GETFACL@/$GETFACL_TOOL}
     printf '%s\n' "$line" >>"$2"
   done <"$1"
   if grep -qE '@[A-Z_]+@' "$2"; then
     refuse 65 "a placeholder of $(basename "$1") has no value"
   fi
+}
+
+# Refuses unless acl-check.sh beside this script is a regular file and each
+# wrapper template holds one acl-check begin line followed by one end line,
+# the block that render replaces.
+require_acl_helper() {
+  local wrapper
+  if [ -L "$ACL_HELPER" ] || [ ! -f "$ACL_HELPER" ]; then
+    refuse 65 "$ACL_HELPER is missing"
+  fi
+  for wrapper in mcp-launch cli-launch provision; do
+    if ! awk -v begin="$ACL_BEGIN" -v end="$ACL_END" '
+      $0 == begin { begins++; if (ends) disordered = 1 }
+      $0 == end { ends++; if (!begins) disordered = 1 }
+      END { exit !(begins == 1 && ends == 1 && !disordered) }' "$SOURCE_DIR/$wrapper" 2>/dev/null; then
+      refuse 65 "$SOURCE_DIR/$wrapper does not hold one acl-check block"
+    fi
+  done
 }
 
 # Refuses a binary without the mainnet-write on marker, with the off
@@ -294,12 +342,24 @@ restrict_account() {
   esac
 }
 
+# Prints the command that removes every access control entry of directory
+# $1.
+acl_repair() {
+  case "$PLATFORM" in
+    macos) printf "chmod -N '%s'" "$1" ;;
+    linux) printf "setfacl -b -k '%s'" "$1" ;;
+  esac
+}
+
 # Enters directory $1 of the current directory, creating it when missing,
 # and gives it to the account with mode 0700. The change goes through ".",
 # after a check that the entered directory is the named one, so a symlink
-# the account swaps in cannot redirect a root operation.
+# the account swaps in cannot redirect a root operation. With $2 set to
+# inspect, it then refuses a directory that carries an access control
+# entry that grants access, with the repair, and one whose access control
+# list cannot be read. Bootstrap removes no entry itself.
 enter_private_dir() {
-  local expected
+  local expected rc=0
   if [ -L "$1" ]; then
     refuse 65 "$(pwd -P)/$1 is a symlink"
   fi
@@ -313,22 +373,33 @@ enter_private_dir() {
   fi
   chown "$ACCOUNT" .
   chmod 700 .
+  if [ "${2-}" = inspect ]; then
+    acl_state . || rc=$?
+    case "$rc" in
+      0) ;;
+      1) refuse 65 "$expected carries an access control list; remove it with: $(acl_repair "$expected")" ;;
+      *) refuse 65 "$expected cannot be inspected for an access control list" ;;
+    esac
+  fi
 }
 
 # R3: the home, its run and tmp directories, and the data root with its
-# parents. Directories below the data root stay as they are.
+# parents. Directories below the data root stay as they are. The home,
+# run, tmp, and the data root are inspected for access control entries;
+# the parents of the data root are reached only through the home.
 create_directories() {
   local component
   say "R3 sets up the home and data root of $ACCOUNT"
   (
     cd -P -- "$(dirname "$HOME_DIR")"
-    enter_private_dir "$(basename "$HOME_DIR")"
-    (enter_private_dir run)
-    (enter_private_dir tmp)
+    enter_private_dir "$(basename "$HOME_DIR")" inspect
+    (enter_private_dir run inspect)
+    (enter_private_dir tmp inspect)
     IFS=/
-    for component in $DATA_RELATIVE; do
+    for component in ${DATA_RELATIVE%/*}; do
       enter_private_dir "$component"
     done
+    enter_private_dir "${DATA_RELATIVE##*/}" inspect
   )
 }
 
@@ -363,7 +434,7 @@ install_executables() {
   fi
   for wrapper in mcp-launch cli-launch provision; do
     stage_in "$PREFIX"
-    render "$SOURCE_DIR/$wrapper" "$STAGED"
+    render "$SOURCE_DIR/$wrapper" "$STAGED" acl-check
     install_staged "$STAGED" 755 "$PREFIX/$wrapper"
   done
 }
@@ -458,9 +529,16 @@ main() {
   fi
   for value in "$ACCOUNT" "$OPERATOR" "$HOME_DIR" "$DATA_ROOT" "$PROFILE" "$PREFIX" "$PREFIX_RE" \
     "$PROJECT_FILE" "$WRAPPER_PATH" "$TTY_PATH" "$SECURITY_TOOL" "$DBUS_DAEMON_TOOL" "$GNOME_KEYRING_DAEMON_TOOL" \
-    "$ENV_TOOL"; do
+    "$ENV_TOOL" "$GETFACL_TOOL"; do
     require_plain_value "$value"
   done
+  require_acl_helper
+  if [ "$PLATFORM" = linux ] && [ ! -x "$GETFACL_TOOL" ]; then
+    refuse 65 "getfacl is missing at $GETFACL_TOOL; install the acl package"
+  fi
+  GETFACL=$GETFACL_TOOL
+  # shellcheck source-path=SCRIPTDIR source=acl-check.sh
+  . "$ACL_HELPER"
 
   take_lock
   if id -u "$ACCOUNT" >/dev/null 2>&1; then
