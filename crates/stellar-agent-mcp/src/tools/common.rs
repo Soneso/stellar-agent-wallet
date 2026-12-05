@@ -283,8 +283,9 @@ fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
     ToolError::Business(policy_clock_result(error))
 }
 
-/// The tool result of [`policy_clock_refusal`].
-fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
+/// The tool result of [`policy_clock_refusal`]. The owned payment and
+/// toolset clock reads return it for an unreadable core clock.
+pub(crate) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
     )))
@@ -2834,9 +2835,11 @@ impl WalletServer {
         .await
     }
 
-    /// Evaluates a toolset payment's effects before the routed account read.
-    /// The routed gate strictly checks its own reserve and floor criteria.
-    /// The Testnet route carries this provisional outer outcome.
+    /// Evaluates a toolset payment's effects before the routed account read,
+    /// in its own frame and instant, deferring `minimum_reserve` and
+    /// `balance_floor`. The off-mainnet route carries this provisional outer
+    /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
+    /// evaluates the same outer rule strictly in the routed frame.
     /// This gate records no spending and supplies no account views.
     /// Its only caller passes a value on a server without mainnet context.
     pub(crate) async fn dispatch_gate_provisional(
@@ -3585,20 +3588,28 @@ impl WalletServer {
     /// commit's governing outcome, composed with the invocation's outer
     /// `stellar_toolset_invoke` rule.
     ///
-    /// Without a mainnet context the outer outcome is `carried`, the
-    /// invocation's outer gate outcome. With one, the outer rule evaluates
+    /// On every chain the outer rule evaluates strictly: over
     /// `authoritative_args` plus the raw `toolset` and `action`, with the
-    /// payment's value class and views, in `routed`'s frame and instant.
-    /// An approval requirement of either rule governs, the routed one on a
-    /// tie. When only the outer rule requires approval, its request and
-    /// mainnet decision govern. The routed effects stay the audit and hold
-    /// source, and the earlier absolute end of both rules bounds the result.
+    /// payment's value class and the supplied account and identity views, in
+    /// `routed`'s frame and instant. The strict outcome composes with
+    /// `routed` first: an approval requirement of either rule governs, the
+    /// routed one on a tie, and when only the outer rule requires approval
+    /// its request and mainnet decision govern. The routed effects stay the
+    /// audit and hold source, and the earlier absolute end bounds the
+    /// result.
+    ///
+    /// `carried`, the off-mainnet invocation's provisional outer gate
+    /// outcome, then composes as a further constraint: its approval
+    /// requirement governs when the fresh result allows, a fresh request
+    /// wins a tie with it, and its absolute end, never restarted, bounds the
+    /// result.
     ///
     /// # Errors
     ///
-    /// The denial's wire code when the outer rule denies, on every chain;
-    /// `policy.unexpected_decision` for an end that does not lie after the
-    /// routed instant; and the outer evaluation's own refusals.
+    /// The denial's wire code when the strict outer rule denies, on every
+    /// chain and before any check of `carried`; `policy.unexpected_decision`
+    /// for an end, `carried`'s included, that does not lie after the routed
+    /// instant; and the outer evaluation's own refusals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the outer rule reads the raw names, the payment's arguments, and its views"
@@ -3616,28 +3627,34 @@ impl WalletServer {
     ) -> Result<DispatchOutcome, ToolError> {
         let snapshot = Arc::clone(routed.snapshot()?);
         let now_ms = snapshot.policy.now_ms();
-        let outer = match carried {
-            Some(carried) => carried_outer_evaluation(carried, now_ms)?,
-            None => {
-                let mut outer_args = authoritative_args.clone();
-                outer_args["toolset"] = Value::String(toolset.to_owned());
-                outer_args["action"] = Value::String(action.to_owned());
-                self.evaluate_policy_in_snapshot(
-                    "stellar_toolset_invoke",
-                    &outer_args,
-                    chain_id,
-                    Some(stellar_agent_core::policy::v1::value::derive_value_class(
-                        "stellar_pay_commit",
-                        authoritative_args,
-                    )),
-                    account_view,
-                    identity_view,
-                    &snapshot,
-                )
-                .await?
-            }
-        };
-        compose_toolset_outer(routed, outer, now_ms, self.mainnet_context.is_some())
+        let mainnet = self.mainnet_context.is_some();
+        let mut outer_args = authoritative_args.clone();
+        outer_args["toolset"] = Value::String(toolset.to_owned());
+        outer_args["action"] = Value::String(action.to_owned());
+        let strict = self
+            .evaluate_policy_in_snapshot(
+                "stellar_toolset_invoke",
+                &outer_args,
+                chain_id,
+                Some(stellar_agent_core::policy::v1::value::derive_value_class(
+                    "stellar_pay_commit",
+                    authoritative_args,
+                )),
+                account_view,
+                identity_view,
+                &snapshot,
+            )
+            .await?;
+        let governing = compose_toolset_outer(routed, strict, now_ms, mainnet)?;
+        match carried {
+            Some(carried) => compose_toolset_outer(
+                governing,
+                carried_outer_evaluation(carried, now_ms)?,
+                now_ms,
+                mainnet,
+            ),
+            None => Ok(governing),
+        }
     }
 
     /// The payer's account input of a mainnet x402 preparation of `tool`
@@ -3909,7 +3926,9 @@ enum GateMode<'a> {
     Preparation,
     /// Settles reservations like `Strict` and defers `minimum_reserve` and
     /// `balance_floor`. The routed gate checks its own criteria against a live
-    /// account read; Testnet retains the provisional outer outcome.
+    /// account read, and the strict outer evaluation in the routed frame
+    /// checks the outer rule's; the off-mainnet route carries this
+    /// provisional outer outcome as a constraint.
     Provisional,
     /// Hydrates from the approval facade's verified image. The frame
     /// evaluates at the instant the facade read that image.
@@ -4053,7 +4072,8 @@ fn stricter_outcome(
 
 /// The outer rule's outcome a toolset invocation carries from its outer
 /// gate, as an evaluation read at the routed instant `now_ms`: its lifetime
-/// is what remains of its absolute end.
+/// is what remains of its absolute end. It constrains the strict outer
+/// composition and never replaces the strict evaluation.
 ///
 /// # Errors
 ///
@@ -4133,28 +4153,29 @@ fn envelope_decode_error_kind(
 ///    On failure: indistinguishability — `Expired`/`HmacMismatch` collapse
 ///    to a single generic message; other variants use `wire_code()` + Display.
 /// 2. Acquire `replay_window` lock briefly (no I/O inside lock). With a
-///    `restriction`, refuse `toolset.grant_expired` when its grant has ended
-///    on a fresh mainnet clock, recording nothing. Then evict expired and
-///    record the nonce. On `Replayed` → typed `nonce.replayed` error.
+///    `restriction`, on any chain, refuse `toolset.grant_expired` when its
+///    grant has ended on a fresh authorization clock, recording nothing.
+///    Then evict expired and record the nonce. On `Replayed` → typed
+///    `nonce.replayed` error.
 ///
 /// The caller keeps ownership of the restriction for the signing that follows.
 ///
 /// # Errors
 ///
-/// Returns `rmcp::ErrorData::internal_error` with the wire codes below.  All
-/// wire codes are byte-identical to the pre-extraction inline code; see
-/// [`stellar_agent_nonce::NonceError::wire_code`] for the source of truth on
-/// the per-variant mapping (the table below mirrors that mapping plus the
-/// indistinguishability collapse).
+/// Returns [`ToolError::Business`] with the wire codes below, except a
+/// `spawn_blocking` join failure, which is [`ToolError::Protocol`]
+/// `internal_error`. The nonce wire codes follow
+/// [`stellar_agent_nonce::NonceError::wire_code`] (the table below mirrors
+/// that mapping plus the indistinguishability collapse).
 ///
-/// | Wire code | Trigger | Detail format |
-/// |---|---|---|
-/// | `nonce.expired` | `NonceError::Expired` OR `NonceError::HmacMismatch` (indistinguishability collapse) | `"nonce expired or invalid; re-simulate to obtain a fresh nonce"` |
-/// | `nonce.replayed` | replay window already contains this nonce | `"this nonce has already been used; re-simulate to obtain a fresh nonce"` |
-/// | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
-/// | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
-/// | `toolset.grant_expired` | the restricting grant ended before the window lock was held | fixed message |
-/// | `internal_error` | the mainnet clock is unavailable for a restriction | `"clock unavailable: <e>"` |
+/// | Channel | Wire code | Trigger | Detail format |
+/// |---|---|---|---|
+/// | business | `nonce.expired` | `NonceError::Expired` OR `NonceError::HmacMismatch` (indistinguishability collapse) | `"nonce expired or invalid; re-simulate to obtain a fresh nonce"` |
+/// | business | `nonce.replayed` | replay window already contains this nonce | `"this nonce has already been used; re-simulate to obtain a fresh nonce"` |
+/// | business | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
+/// | protocol | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
+/// | business | `toolset.grant_expired` | the restricting grant ended before the window lock was held | fixed message |
+/// | business | `wallet.clock_error` | the authorization clock is unavailable for a restriction, recording nothing | the wallet clock error envelope |
 ///
 /// # Design notes
 ///
@@ -4229,12 +4250,8 @@ pub(crate) async fn commit_envelope_and_verify_nonce(
     // A restricting grant must still be live after both waits above, on a
     // clock read now, before the window records the nonce.
     if let Some(restriction) = restriction {
-        let now = stellar_agent_network::clock::now_ms().map_err(|e| {
-            ToolError::Protocol(ErrorData::internal_error(
-                format!("internal_error: clock unavailable: {e}"),
-                None,
-            ))
-        })?;
+        let now = stellar_agent_network::clock::now_ms()
+            .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         if restriction.check_unexpired(now).is_err() {
             return Err(ToolError::Business(business_error_result(
                 "toolset.grant_expired",
@@ -6420,6 +6437,378 @@ pub(crate) mod tests {
         // the same crate.
         server.policy_engine = Arc::new(engine);
         server
+    }
+
+    /// An observed source account for the strict outer rule.
+    struct ObservedSource {
+        balance: i64,
+        observed_at_ms: u64,
+    }
+
+    impl stellar_agent_core::policy::v1::AccountReservesView for ObservedSource {
+        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
+            2 * base_reserve_stroops
+        }
+
+        fn balance_stroops(
+            &self,
+        ) -> Result<i64, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+            Ok(self.balance)
+        }
+
+        fn observation(&self) -> Option<stellar_agent_core::policy::v1::AccountObservation> {
+            Some(stellar_agent_core::policy::v1::AccountObservation {
+                ledger_sequence: 9,
+                close_time_floor_ms: self.observed_at_ms,
+                observed_at_ms: self.observed_at_ms,
+            })
+        }
+
+        fn effective_native_reservations_stroops(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// An identity whose account names no home domain.
+    struct NoHomeDomain;
+
+    impl stellar_agent_core::policy::v1::AccountIdentityView for NoHomeDomain {
+        fn home_domain(&self) -> Option<String> {
+            None
+        }
+
+        fn account_id(&self) -> &str {
+            "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
+        }
+    }
+
+    /// The governing toolset helper composes a strict outer evaluation with
+    /// the routed outcome before it composes the carried outer outcome.
+    ///
+    /// Each case evaluates real outcomes: the carried outcome through the
+    /// provisional gate of a policy whose outer rule decides it, the routed
+    /// outcome through the commit gate of a second policy, and the strict
+    /// outer evaluation of that second policy in the routed frame against
+    /// an observed account. The payment debits 234 stroops plus a 137-stroop
+    /// fee from a 10 000-stroop balance, so 9 629 stroops remain.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn strict_outer_composition_preserves_carried_authority() {
+        use stellar_agent_core::policy::v1::criteria::Criterion;
+        use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
+        use stellar_agent_core::policy::v1::criteria::home_domain_resolved::HomeDomainResolvedCriterion;
+        use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
+        use stellar_agent_core::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
+
+        const START: u64 = 1_800_000_000_000;
+        const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        fn approve(reason: &str, ttl_seconds: u32) -> Decision {
+            let mut request =
+                stellar_agent_core::policy::ApprovalRequest::new(String::new(), ttl_seconds);
+            request.reason = Some(reason.to_owned());
+            Decision::RequireApproval(request)
+        }
+        fn rule(tool: &str, criteria: Vec<Box<dyn Criterion>>, decision: Decision) -> PolicyRule {
+            PolicyRule {
+                r#match: RuleMatch {
+                    tool: tool.to_owned(),
+                    chain: "stellar:testnet".to_owned(),
+                },
+                criteria,
+                decision,
+                allow_opaque_signing: false,
+            }
+        }
+        fn engine(rules: Vec<PolicyRule>) -> PolicyEngineV1 {
+            PolicyEngineV1::new(
+                PolicyDocument {
+                    version: 2,
+                    scope: ScopeId::AllProfiles,
+                    signature: None,
+                    rules,
+                },
+                "acct".to_owned(),
+            )
+        }
+
+        /// One case: the carried outer decision and the instant it is
+        /// captured at, the routed decision, the strict outer rule's floor
+        /// and decision, and the expected wire code or approval reason and
+        /// absolute end.
+        struct Case {
+            label: &'static str,
+            carried: Option<(Decision, u64)>,
+            routed: Decision,
+            floor: Option<i128>,
+            strict: Decision,
+            identity: bool,
+            expected: Result<(Option<&'static str>, u64), &'static str>,
+        }
+        let at = |offset: u64| START + offset;
+        let cases = [
+            Case {
+                label: "a floor denial after a carried Allow",
+                carried: Some((Decision::Allow, at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a floor denial after a carried approval",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a floor denial beats an expired carried interval",
+                carried: Some((approve("carried", 1), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a permitting strict outcome refuses an expired carried interval",
+                carried: Some((approve("carried", 1), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("policy.unexpected_decision"),
+            },
+            Case {
+                label: "a carried approval governs a routed and strict Allow",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Ok((Some("carried"), at(300_000))),
+            },
+            Case {
+                label: "the routed approval wins its tie with the strict one",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: approve("routed", 600),
+                floor: None,
+                strict: approve("strict", 600),
+                identity: false,
+                expected: Ok((Some("routed"), at(300_000))),
+            },
+            Case {
+                label: "the fresh strict request wins over the carried one, bounded by its end",
+                carried: Some((approve("carried", 120), at(0))),
+                routed: Decision::Allow,
+                floor: None,
+                strict: approve("strict", 600),
+                identity: false,
+                expected: Ok((Some("strict"), at(120_000))),
+            },
+            Case {
+                label: "a strict approval governs a carried Allow",
+                carried: Some((Decision::Allow, at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: approve("strict", 60),
+                identity: false,
+                expected: Ok((Some("strict"), at(1_000 + 60_000))),
+            },
+            Case {
+                label: "the shorter strict end bounds a carried approval",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: None,
+                strict: approve("strict", 30),
+                identity: false,
+                expected: Ok((Some("strict"), at(1_000 + 30_000))),
+            },
+            Case {
+                label: "the identity view reaches the strict outer rule",
+                carried: None,
+                routed: Decision::Allow,
+                floor: None,
+                strict: Decision::Allow,
+                identity: true,
+                expected: Ok((None, 0)),
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in cases {
+            let routed_at = at(1_000);
+            let mut outer: Vec<Box<dyn Criterion>> = Vec::new();
+            if let Some(min) = case.floor {
+                outer.push(Box::new(BalanceFloorCriterion::new(min)));
+            }
+            if case.identity {
+                outer.push(Box::new(HomeDomainResolvedCriterion::new()));
+            }
+            let server = make_server_with_engine(engine(vec![
+                rule("stellar_pay_commit", vec![], case.routed.clone()),
+                rule("stellar_toolset_invoke", outer, case.strict.clone()),
+            ]));
+            let envelope = crate::tools::pay::tests::prepare_commit_test(
+                &server,
+                DEST,
+                &stellar_agent_network::Asset::Native,
+                &stellar_xdr::Memo::None,
+            );
+            let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+                &envelope,
+                "stellar_pay_commit",
+            )
+            .unwrap();
+            args["chain_id"] = Value::String("stellar:testnet".to_owned());
+            let raw =
+                serde_json::json!({ "toolset": "pay-toolset", "action": "stellar_pay_commit" });
+            let carried = match &case.carried {
+                Some((decision, captured_at)) => {
+                    let carrier = make_server_with_engine(engine(vec![rule(
+                        "stellar_toolset_invoke",
+                        vec![],
+                        decision.clone(),
+                    )]));
+                    let _instant = set_query_time_for_test(*captured_at);
+                    Some(
+                        carrier
+                            .dispatch_gate_provisional(
+                                "stellar_toolset_invoke",
+                                &raw,
+                                "stellar:testnet",
+                                stellar_agent_core::policy::v1::value::derive_value_class(
+                                    "stellar_pay_commit",
+                                    &args,
+                                ),
+                            )
+                            .await
+                            .unwrap(),
+                    )
+                }
+                None => None,
+            };
+            let _instant = set_query_time_for_test(routed_at);
+            let routed = server
+                .dispatch_gate("stellar_pay_commit", &args, "stellar:testnet")
+                .await
+                .unwrap();
+            let routed_effects = match &routed {
+                DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
+                DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
+            };
+            let frame = Arc::clone(routed.snapshot().unwrap());
+            let source = ObservedSource {
+                balance: 10_000,
+                observed_at_ms: routed_at,
+            };
+            let composed = server
+                .toolset_governing_outcome(
+                    routed,
+                    carried,
+                    "pay-toolset",
+                    "stellar_pay_commit",
+                    &args,
+                    "stellar:testnet",
+                    Some(&source as &dyn stellar_agent_core::policy::v1::AccountReservesView),
+                    case.identity.then_some(
+                        &NoHomeDomain as &dyn stellar_agent_core::policy::v1::AccountIdentityView,
+                    ),
+                )
+                .await;
+            let label = case.label;
+            match (composed, case.expected) {
+                (Err(ToolError::Business(result)), Err(code)) => {
+                    let actual = assert_business_envelope(&result).0;
+                    if actual != code {
+                        failures.push(format!("{label}: refuses {actual}, not {code}"));
+                    }
+                }
+                (Ok(composed), Ok((reason, end))) => {
+                    if !Arc::ptr_eq(composed.snapshot().unwrap(), &frame) {
+                        failures.push(format!("{label}: the routed frame governs"));
+                    }
+                    let (request, effects) = match &composed {
+                        DispatchOutcome::Allow(allowed) => (None, &allowed.value_effects),
+                        DispatchOutcome::RequireApproval(approval) => {
+                            (approval.request.reason.as_deref(), &approval.value_effects)
+                        }
+                    };
+                    if request != reason {
+                        failures.push(format!("{label}: request {request:?}, not {reason:?}"));
+                    }
+                    if format!("{effects:?}") != format!("{routed_effects:?}") {
+                        failures.push(format!("{label}: the routed effects stay"));
+                    }
+                    let interval = composed.captured_interval().unwrap();
+                    if interval.0 != routed_at || (end != 0 && interval.1 != end) {
+                        failures.push(format!(
+                            "{label}: interval {interval:?}, not ({routed_at}, {end})"
+                        ));
+                    }
+                }
+                (composed, expected) => failures.push(format!(
+                    "{label}: expected {expected:?}, got {:?}",
+                    composed.map(|outcome| outcome.captured_interval())
+                )),
+            }
+        }
+
+        // Without the identity view the strict outer identity criterion
+        // fails closed.
+        let server = make_server_with_engine(engine(vec![
+            rule("stellar_pay_commit", vec![], Decision::Allow),
+            rule(
+                "stellar_toolset_invoke",
+                vec![Box::new(HomeDomainResolvedCriterion::new())],
+                Decision::Allow,
+            ),
+        ]));
+        let envelope = crate::tools::pay::tests::prepare_commit_test(
+            &server,
+            DEST,
+            &stellar_agent_network::Asset::Native,
+            &stellar_xdr::Memo::None,
+        );
+        let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &envelope,
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        args["chain_id"] = Value::String("stellar:testnet".to_owned());
+        let routed = server
+            .dispatch_gate("stellar_pay_commit", &args, "stellar:testnet")
+            .await
+            .unwrap();
+        let composed = server
+            .toolset_governing_outcome(
+                routed,
+                None,
+                "pay-toolset",
+                "stellar_pay_commit",
+                &args,
+                "stellar:testnet",
+                None,
+                None,
+            )
+            .await;
+        match composed {
+            Err(ToolError::Business(result))
+                if assert_business_envelope(&result).0 == "policy.engine_required" => {}
+            other => failures.push(format!(
+                "an absent identity view fails closed: {:?}",
+                other.map(|outcome| outcome.captured_interval())
+            )),
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[tokio::test]
@@ -22636,6 +23025,63 @@ mod restricted_nonce_tests {
                 .unwrap(),
             1
         );
+    }
+
+    /// The restriction clock, read under the replay lock after a live lease,
+    /// fails as the typed `wallet.clock_error` business result and records
+    /// nothing; the same nonce then records once on a readable clock.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn restriction_clock_failure_is_business_before_replay() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let (live, _grants, _end) = lease(&sandbox.path().join("toolsets"));
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let held = window.lock().await;
+        let replay_waiting = Arc::new(tokio::sync::Notify::new());
+        REPLAY_WAIT.with_borrow_mut(|slot| *slot = Some(Arc::clone(&replay_waiting)));
+        let (result, failure) = tokio::join!(
+            commit_envelope_and_verify_nonce(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                Some(&live),
+            ),
+            async {
+                replay_waiting.notified().await;
+                // The clock fails only once the call waits for the lock.
+                let failure = stellar_agent_network::clock::set_clock_error_for_test();
+                drop(held);
+                failure
+            }
+        );
+        REPLAY_WAIT.with_borrow_mut(|slot| *slot = None);
+        assert!(
+            matches!(result, Err(ToolError::Business(_))),
+            "the restriction clock refuses as a business result: {result:?}"
+        );
+        assert_eq!(result.unwrap_err().code(), "wallet.clock_error");
+        assert!(
+            window.lock().await.is_empty(),
+            "a failed clock records nothing"
+        );
+        drop(failure);
+        drop(clock);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        verify(&mint, &window, &nonce, Some(&live), now)
+            .await
+            .unwrap();
+        assert_eq!(window.lock().await.len(), 1, "the nonce records once");
     }
 
     /// Calls all eight classic MCP tools (four prepares plus four commits in

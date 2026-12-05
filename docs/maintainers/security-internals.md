@@ -2331,12 +2331,14 @@ own rule.
 On testnet, the toolset outer gate evaluates payment effects provisionally.
 Sign-payment uses the decoded envelope.
 stellar_pay uses the routed arguments and the payment parser's resolved amount.
-The provisional outer gate defers `minimum_reserve` and `balance_floor`.
-The Testnet route carries that provisional outcome without strictly reevaluating those outer criteria.
-Public protected Testnet execution remains latched; shared accounting helpers do not remove that boundary.
+The provisional outer gate defers `minimum_reserve` and `balance_floor`, in its own snapshot and instant.
 It reads the spending window and records nothing.
+The routed preparation and envelope commit then evaluate the same profile-bound outer rule strictly in the routed snapshot and instant, over the authoritative payment facts, the same raw names, the selected source view and the routed identity view.
+`toolset_governing_outcome` composes that strict outcome with the routed outcome first, so a strict denial refuses with its own code before the carried interval is checked.
+The carried provisional outcome then composes as a constraint: its approval requirement and absolute end still apply, and a fresh approval request wins a tie with it.
+Public protected Testnet execution remains latched; shared accounting helpers do not remove that boundary.
 The routed commit enforces approval and records once after confirmation.
-The outer gate has no identity view, so HOME_DOMAIN remains unverifiable.
+The early outer gate has no identity view, so a HOME_DOMAIN criterion it evaluates remains unverifiable.
 On mainnet, `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions, through mainnet write admission; every other toolset action refuses.
 These actions skip the provisional outer gate.
 Their routed handler evaluates the outer `stellar_toolset_invoke` rule in its own policy snapshot with its account view.
@@ -3749,8 +3751,8 @@ The CLI helpers `classic_floor_source_requesting` and `mainnet_floor_source_requ
 Their non-requesting wrappers delegate to them; each evaluation instant follows its read.
 MCP pay, claim, create-account, and trustline preparations and commits use observed floor facts too.
 Off mainnet, direct commits select floors from their own rule; a prepare-only floor adds no floor readiness, account, or history read.
-Toolset payment preparation and commit also select the outer invocation descriptor and forward the selected source view.
-This view forwarding does not replace Testnet's carried provisional outer outcome.
+Toolset payment preparation and commit also select the outer invocation descriptor and forward the selected source view to the strict outer evaluation on every chain.
+On Testnet that strict evaluation applies the outer floor and reserve that the carried provisional outer outcome deferred.
 Mainnet commits consider both rules, and the classic resolver reads and evaluates the source again before minting. Both mainnet x402 preparations read the enrolled payer before `dispatch_preparation` through `x402_payer_view`: a floor rule reads `FloorSource`, and a rule with `minimum_reserve` alone reads a bounded plain view. The x402 intent resolver reads `FloorSource` for the payer. `refuse_uncovered_floor` refuses a permitting strict decision whose deciding rule carries a floor with `account.unread` unless its view carries an observation and a projected reservation sum, which only a `FloorSource` on a marked file supplies. Classic resolution binds the routed first-rule floor and, for a restricted MCP payment, the outer first-rule floor into one `CheckedFloor`.
 Both x402 intent consumers retain singleton first-rule binding.
 The proof repeats the projection on the locked image with the request's amounts. The action refuses `account.floor_refused` when exposure committed after the read takes the balance below the floor.
@@ -3771,7 +3773,7 @@ keeps each domain it relies on live with a scheduled
 
 ### `minimum_reserve` is inapplicable to smart-account verbs
 
-`account_view` is populated for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. A restricted Mainnet payment shares that source view with its outer toolset evaluation. It is also populated for the mainnet x402 tools, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
+`account_view` is populated for classic-account tools (`stellar_pay`, `stellar_create_account`, `stellar_claim`, `stellar_trustline`) and the SEP-43 effects gate, whose acting account is a plain Stellar account with a classic `AccountEntry`. A toolset payment on every admitted chain shares that source view with its strict outer toolset evaluation. It is also populated for the mainnet x402 tools, whose payer is the enrolled G account, under a rule with `minimum_reserve` or `balance_floor`. The smart-account verbs (MCP `stellar_dex_trade` / `stellar_defindex_vault_deposit` / `stellar_defindex_vault_withdraw`, and the corresponding CLI `trade` / `vault` commands) act through a deployed smart-account contract (C-strkey). A contract has no classic `AccountEntry`, so there is no reserve state to fetch and `account_view` stays `None` on these tools by design. A rule that configures `minimum_reserve` on one of them fails closed on every call via the criterion's own `CriterionEvaluationFailed` path. The same applies to `identity_view` on these tools: the DeFi counterparty (pool / router / vault) is a contract, so a configured identity-class criterion (`home_domain_resolved`) is equally unanswerable and fails closed. Operators should not configure `minimum_reserve` or identity-class criteria on rules matching the smart-account verbs.
 
 ### Fail-closed registry construction
 

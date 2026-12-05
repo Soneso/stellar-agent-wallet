@@ -360,8 +360,8 @@ Off mainnet, each direct commit selects floors from its own rule. A floor only o
 the preparation rule adds no floor readiness, account, or history read to the commit.
 Toolset payment preparation and commit also select the outer invocation rule
 and forward one observed floor source to their evaluations. On testnet, the
-outer toolset floor is read, and the carried provisional outer outcome does not
-enforce it.
+early outer gate defers the floor and reserve, and the routed preparation and
+envelope commit evaluate the same outer rule strictly against that source.
 Mainnet resolution enforces the greater routed and outer first-rule floor under the mint lock.
 On mainnet, commits consider both rules and refuse `account.unread` when the
 commit rule's floor is missing or below the preparation rule's floor.

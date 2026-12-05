@@ -3725,3 +3725,7 @@ async fn every_commit_row_keeps_its_approval_state_and_window_across_restart() {
 // The toolset payment commit row, stellar_toolset_invoke/stellar_pay_commit.
 #[path = "approval_cap_toolset_rows.rs"]
 mod toolset_rows;
+
+// Payment clock boundaries and the strict outer toolset rule.
+#[path = "payment_clock_outer_floor.rs"]
+mod payment_clock_outer_floor;

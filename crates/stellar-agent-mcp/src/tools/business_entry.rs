@@ -413,9 +413,10 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// The outer error is a durable or lock refusal for the wallet error
-    /// envelope. The inner error is an inbox refusal for the payment
-    /// recovery mapping.
+    /// The outer error is a durable or lock refusal, or the typed wallet
+    /// clock error when the insertion clock cannot be read before any
+    /// approval work, for the wallet error envelope. The inner error is an
+    /// inbox refusal for the payment recovery mapping.
     pub(crate) fn payment_pending_approval<W: InboxWrite<Error = ApprovalError>>(
         &self,
         handle: Option<&OperationHandle>,
@@ -423,10 +424,11 @@ impl WalletServer {
         interval: (u64, u64),
         write: impl FnOnce(u64) -> W,
     ) -> Result<Result<PendingApproval, ApprovalError>, WalletError> {
-        let now = match self.clock.now_unix_ms() {
-            Ok(now) => now,
-            Err(error) => return Ok(Err(crate::tools::pay::approval_storage_error(error))),
-        };
+        let now = self.clock.now_unix_ms().map_err(|error| {
+            WalletError::WalletState(stellar_agent_core::error::WalletStateError::clock_error(
+                &error,
+            ))
+        })?;
         match self.start_approval(
             handle,
             ApprovedKind::Payment,

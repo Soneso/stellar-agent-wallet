@@ -531,7 +531,9 @@ impl WalletServer {
         // from ALL_MATRIX_TOOL_NAMES can appear here.
         //
         // The routed handler evaluates its tool-specific arguments and live
-        // account views. Its strict decision and approval govern submission.
+        // account views, and evaluates the outer rule strictly in the same
+        // frame. Those strict decisions and approvals, bounded by the early
+        // outer outcome carried here, govern submission.
         let preparation =
             (tool_name == "stellar_pay").then_some(super::pay::ToolsetPreparationContext {
                 toolset: toolset_name,
@@ -604,8 +606,11 @@ impl WalletServer {
     /// over its raw toolset and action names.
     ///
     /// Payment effects come from the envelope or the routed arguments, and
-    /// only without a mainnet context. The routed gate enforces approval and
-    /// reads live account state.
+    /// only without a mainnet context. Off mainnet this early gate evaluates
+    /// provisionally, deferring `minimum_reserve` and `balance_floor`; the
+    /// routed stage then evaluates the same outer rule strictly over the
+    /// authoritative payment facts and the same raw names, and keeps this
+    /// outcome as a constraint.
     pub(crate) async fn toolset_outer_gate(
         &self,
         toolset: &str,
@@ -927,8 +932,10 @@ impl WalletServer {
         let process_uid = process_uid_for_attestation().map_err(|e| {
             rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
         })?;
-        let now_unix_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
 
         let (attestation_key, attestation_binding) =
             match self.load_gated_attestation_key(&profile_name) {
@@ -1209,8 +1216,10 @@ impl WalletServer {
             return Ok(result);
         }
         drop(spent);
-        let now_unix_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
         let smart_account = match &entry.kind {
             ApprovalKind::RuleProposalSimulated { smart_account, .. } => smart_account.clone(),
             // The commit spends a rule-proposal approval before its install
@@ -2771,7 +2780,9 @@ impl WalletServer {
 
     /// Builds the toolset context of a payment commit for `invoke` from the
     /// gated resolver's `resolved` outcome. Without a mainnet context it runs
-    /// the invocation's outer gate and carries its outcome.
+    /// the invocation's early outer gate and carries its outcome; the commit
+    /// then evaluates the outer rule strictly in its routed frame and keeps
+    /// the carried outcome as a constraint.
     ///
     /// # Errors
     ///

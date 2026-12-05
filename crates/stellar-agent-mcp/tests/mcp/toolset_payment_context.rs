@@ -61,14 +61,35 @@ fn testnet_requirements() -> stellar_agent_core::profile::ProtectionRequirements
 }
 
 /// Answers each tool with its configured decision, `Allow` otherwise, and
-/// records every evaluated tool name and its arguments.
+/// records every evaluated tool name and its arguments, the instant of each
+/// evaluation, and which evaluations were provisional.
 #[derive(Clone, Default)]
 pub(super) struct PerToolEngine {
     decisions: Arc<Mutex<HashMap<&'static str, Decision>>>,
     evaluated: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    instants: Arc<Mutex<Vec<u64>>>,
+    /// The indices in `evaluated` of the provisional evaluations.
+    provisional: Arc<Mutex<Vec<usize>>>,
+    /// Advances the scripted wall clock after early admission.
+    advance_after_provisional: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl PerToolEngine {
+    /// Each evaluation of `tool`, in order: whether it was provisional and
+    /// its instant.
+    fn modes_for(&self, tool: &str) -> Vec<(bool, u64)> {
+        let provisional = self.provisional.lock().unwrap();
+        let instants = self.instants.lock().unwrap();
+        self.evaluated
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name == tool)
+            .map(|(at, _)| (provisional.contains(&at), instants[at]))
+            .collect()
+    }
+
     pub(super) fn decide(&self, tool: &'static str, decision: Decision) {
         self.decisions.lock().unwrap().insert(tool, decision);
     }
@@ -94,6 +115,8 @@ impl PerToolEngine {
 
     pub(super) fn clear(&self) {
         self.evaluated.lock().unwrap().clear();
+        self.instants.lock().unwrap().clear();
+        self.provisional.lock().unwrap().clear();
     }
 }
 
@@ -134,12 +157,13 @@ impl PolicyEngine for PerToolEngine {
         _counterparty_cache: Option<&dyn CounterpartyCacheView>,
         _sep10_sessions: Option<&dyn Sep10SessionView>,
         _sep45_sessions: Option<&dyn Sep45SessionView>,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<Decision, PolicyError> {
         self.evaluated
             .lock()
             .unwrap()
             .push((tool.name.clone(), args.clone()));
+        self.instants.lock().unwrap().push(now_ms);
         Ok(self
             .decisions
             .lock()
@@ -147,6 +171,39 @@ impl PolicyEngine for PerToolEngine {
             .get(tool.name.as_str())
             .cloned()
             .unwrap_or(Decision::Allow))
+    }
+
+    fn evaluate_provisional(
+        &self,
+        tool: &ToolDescriptor,
+        args: &serde_json::Value,
+        profile: &Profile,
+        value: stellar_agent_core::policy::v1::ValueClass,
+        account_view: Option<&dyn AccountReservesView>,
+        identity_view: Option<&dyn AccountIdentityView>,
+        counterparty_cache: Option<&dyn CounterpartyCacheView>,
+        sep10_sessions: Option<&dyn Sep10SessionView>,
+        sep45_sessions: Option<&dyn Sep45SessionView>,
+        now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::Evaluation, PolicyError> {
+        let at = self.evaluated.lock().unwrap().len();
+        self.provisional.lock().unwrap().push(at);
+        let result = self.evaluate_with_value_full(
+            tool,
+            args,
+            profile,
+            value,
+            account_view,
+            identity_view,
+            counterparty_cache,
+            sep10_sessions,
+            sep45_sessions,
+            now_ms,
+        );
+        if let Some(clock) = &self.advance_after_provisional {
+            clock.fetch_add(1_000, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
     }
 }
 
@@ -834,6 +891,191 @@ fn code(body: &serde_json::Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+/// The strict outer evaluation adds no execution route. Off mainnet an
+/// early outer denial still refuses both toolset payment actions before the
+/// routed evaluation, the routed account read, grant work, approval, nonce
+/// use or send, and evaluates the outer rule once. On a protected testnet
+/// profile, and on mainnet in a build without `mainnet-write`, the direct
+/// and toolset payment calls refuse before any policy evaluation, account
+/// read or send. An admitted toolset preparation evaluates the outer rule
+/// twice, first provisionally, and its direct twin not at all.
+#[tokio::test]
+#[serial]
+async fn toolset_outer_change_preserves_execution_boundaries() {
+    use stellar_agent_core::profile::ProtectionSetting;
+    let account_reads = |requests: &[wiremock::Request]| {
+        requests
+            .iter()
+            .filter(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .is_ok_and(|body| body["method"] == "getLedgerEntries")
+            })
+            .count()
+    };
+    let h = Harness::new("boundary-early-denial").await;
+    let prepared = h.prepare(DEST_G, AMOUNT).await;
+    let commit = h.commit_args(&prepared, DEST_G, AMOUNT);
+    h.engine.clear();
+    h.engine.decide(
+        "stellar_toolset_invoke",
+        Decision::Deny(DenyReason::ExplicitRuleDeny),
+    );
+    let grant_bytes = std::fs::read(&h.grants).unwrap();
+    for (action, args) in [
+        (
+            "stellar_pay",
+            json!({"chain_id": "stellar:testnet", "source": h.source, "destination": DEST_G,
+                "asset": "native", "amount_in_stroops": AMOUNT.to_string()}),
+        ),
+        (ACTION, commit.clone()),
+    ] {
+        let reads = account_reads(&h.rpc.received_requests().await.unwrap());
+        let result = h
+            .server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: TOOLSET.into(),
+                action: action.into(),
+                chain_id: Some("stellar:testnet".into()),
+                args,
+            })
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            code(&body),
+            "policy.deny.explicit_rule_deny",
+            "{action}: {body}"
+        );
+        assert_eq!(
+            h.engine.evaluations(),
+            ["stellar_toolset_invoke"],
+            "{action}: only the early outer gate evaluates"
+        );
+        assert_eq!(
+            account_reads(&h.rpc.received_requests().await.unwrap()),
+            reads,
+            "{action}: no routed account read"
+        );
+        h.engine.clear();
+    }
+    assert!(h.pending().is_empty());
+    assert_eq!(std::fs::read(&h.grants).unwrap(), grant_bytes);
+    assert_eq!(h.sends().await, 0);
+
+    // An admitted preparation: two outer evaluations on the toolset route,
+    // none on the direct route.
+    h.engine.decide("stellar_toolset_invoke", Decision::Allow);
+    h.prepare(DEST_G, AMOUNT).await;
+    assert!(
+        h.engine.modes_for("stellar_toolset_invoke").is_empty(),
+        "a direct payment evaluates no outer rule"
+    );
+    let result = h
+        .server
+        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+            toolset: TOOLSET.into(),
+            action: "stellar_pay".into(),
+            chain_id: Some("stellar:testnet".into()),
+            args: json!({"chain_id": "stellar:testnet", "source": h.source,
+                "destination": DEST_G, "asset": "native", "amount_in_stroops": AMOUNT.to_string()}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    assert_eq!(
+        h.engine
+            .modes_for("stellar_toolset_invoke")
+            .iter()
+            .map(|(provisional, _)| *provisional)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+
+    // Profiles the admission latches refuse.
+    let mut cases = vec![(
+        "protected testnet",
+        Profile::builder_testnet_named(
+            "boundary-protected",
+            "svc",
+            "boundary-protected",
+            "n-svc",
+            "n-acct",
+        )
+        .rpc_url(h.rpc.uri())
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build(),
+        "stellar:testnet",
+    )];
+    // The build marker that the server's mainnet refusal reads.
+    if !stellar_agent_core::build_info::MAINNET_WRITE {
+        let mainnet =
+            Profile::builder_mainnet(h.rpc.uri(), "svc", "boundary-mainnet", "n-svc", "n-acct")
+                .with_noop_engine()
+                .build();
+        cases.push(("mainnet without mainnet-write", mainnet, "stellar:mainnet"));
+    }
+    for (label, profile, chain) in cases {
+        let engine = PerToolEngine::default();
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_policy_engine_for_test(Arc::new(engine.clone()));
+        server.set_approval_dir_for_test(h.approval.path().to_path_buf());
+        server.set_grant_store_path_for_test(h.grants.clone());
+        server.set_toolsets_root_for_test(h.toolsets.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(crate::common::toolset_pin_key());
+        let requests = h.rpc.received_requests().await.unwrap().len();
+        let mut prepare = json!({"chain_id": chain, "source": h.source, "destination": DEST_G,
+            "asset": "native", "amount_in_stroops": AMOUNT.to_string()});
+        let mut commit = commit.clone();
+        commit["chain_id"] = json!(chain);
+        let answers = [
+            server
+                .call_stellar_pay(serde_json::from_value(prepare.clone()).unwrap())
+                .await,
+            server
+                .call_stellar_pay_commit(serde_json::from_value(commit.clone()).unwrap())
+                .await,
+            server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.into(),
+                    action: "stellar_pay".into(),
+                    chain_id: Some(chain.into()),
+                    args: std::mem::take(&mut prepare),
+                })
+                .await,
+            server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.into(),
+                    action: ACTION.into(),
+                    chain_id: Some(chain.into()),
+                    args: commit,
+                })
+                .await,
+        ];
+        for answer in answers {
+            let answer = answer.unwrap();
+            assert_eq!(answer.is_error, Some(true), "{label}: {answer:?}");
+            if chain == "stellar:mainnet" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&answer.content[0].as_text().unwrap().text).unwrap();
+                assert_eq!(
+                    code(&body),
+                    "network.mainnet_write_forbidden",
+                    "{label}: {body}"
+                );
+            }
+        }
+        assert!(engine.evaluations().is_empty(), "{label}: no evaluation");
+        assert_eq!(
+            h.rpc.received_requests().await.unwrap().len(),
+            requests,
+            "{label}: no request"
+        );
+    }
+    assert!(h.pending().is_empty());
+}
+
 /// A context binds the exact invocation it was resolved for: a G grant
 /// covers the G, M0, and M`u64::MAX` spellings as distinct leases, and a
 /// context resolved for one spelling refuses another's envelope with
@@ -920,17 +1162,32 @@ async fn direct_commit_after_a_context_commit_equals_a_fresh_server() {
 /// Off mainnet the outer gate's own outcome takes part: an outer approval
 /// requirement over a routed `Allow` queues the outer rule's request, and an
 /// outer `Allow` submits once without approval. The outer rule evaluates
-/// once, at the outer gate, over the raw names.
+/// provisionally over raw names, then strictly over authoritative payment
+/// facts and the same raw names in the routed snapshot.
 #[tokio::test]
 #[serial]
 async fn carried_outer_outcome_governs_off_mainnet() {
+    fn distinct_instants(h: &mut Harness) -> (u64, stellar_agent_core::timefmt::test_clock::Guard) {
+        let early = now_unix_ms().unwrap();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(early));
+        h.engine.advance_after_provisional = Some(Arc::clone(&clock));
+        h.server
+            .set_policy_engine_for_test(Arc::new(h.engine.clone()));
+        let guard = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                Ok(clock.load(std::sync::atomic::Ordering::SeqCst))
+            }),
+        ));
+        (early, guard)
+    }
     for required in [true, false] {
-        let h = Harness::new(if required {
+        let mut h = Harness::new(if required {
             "carried-proposal-approval"
         } else {
             "carried-proposal-allow"
         })
         .await;
+        let (early, _clock) = distinct_instants(&mut h);
         if required {
             h.engine
                 .decide("stellar_toolset_invoke", approval("outer-proposal", 300));
@@ -957,10 +1214,38 @@ async fn carried_outer_outcome_governs_off_mainnet() {
             !required,
             "the carried outer preparation requirement governs consent: {body}"
         );
+        let mut strict_args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            body["data"]["envelope_xdr"].as_str().unwrap(),
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        strict_args["chain_id"] = json!("stellar:testnet");
+        strict_args["toolset"] = json!(TOOLSET);
+        strict_args["action"] = json!("stellar_pay");
         assert_eq!(
             h.engine.arguments_for("stellar_toolset_invoke"),
-            vec![json!({ "toolset": TOOLSET, "action": "stellar_pay" })],
-            "the provisional outer outcome is evaluated exactly once"
+            vec![
+                json!({ "toolset": TOOLSET, "action": "stellar_pay" }),
+                strict_args
+            ],
+            "early admission is followed by strict governing evaluation"
+        );
+        let outer = h.engine.modes_for("stellar_toolset_invoke");
+        let routed = h.engine.modes_for("stellar_pay");
+        assert_eq!(
+            outer
+                .iter()
+                .map(|(provisional, _)| *provisional)
+                .collect::<Vec<_>>(),
+            [true, false],
+            "the early evaluation is provisional and the governing one strict"
+        );
+        assert_eq!(routed.len(), 1, "one routed preparation evaluation");
+        assert_eq!(outer[0].1, early, "early admission snapshot");
+        assert_eq!(routed[0].1, early + 1_000, "later routed snapshot");
+        assert_eq!(
+            outer[1].1, routed[0].1,
+            "the strict outer evaluation shares the routed instant"
         );
         let pending = h.pending();
         assert_eq!(pending.len(), usize::from(required));
@@ -975,10 +1260,11 @@ async fn carried_outer_outcome_governs_off_mainnet() {
         assert_eq!(std::fs::read(&h.grants).unwrap(), grant_bytes);
     }
 
-    let h = Harness::new("carried-outer").await;
+    let mut h = Harness::new("carried-outer").await;
     let prepared = h.prepare(DEST_G, AMOUNT).await;
     let args = h.commit_args(&prepared, DEST_G, AMOUNT);
     h.engine.clear();
+    let (early, clock) = distinct_instants(&mut h);
     h.engine
         .decide("stellar_toolset_invoke", approval("outer-rule", 300));
     let body = h.protocol_commit(&args).await;
@@ -986,11 +1272,37 @@ async fn carried_outer_outcome_governs_off_mainnet() {
     let pending = h.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].reason.as_deref(), Some("outer-rule"));
+    let mut strict_args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+        args["envelope_xdr"].as_str().unwrap(),
+        "stellar_pay_commit",
+    )
+    .unwrap();
+    strict_args["chain_id"] = json!("stellar:testnet");
+    strict_args["toolset"] = json!(TOOLSET);
+    strict_args["action"] = json!(ACTION);
     assert_eq!(
         h.engine.arguments_for("stellar_toolset_invoke"),
-        vec![json!({ "toolset": TOOLSET, "action": ACTION })]
+        vec![json!({ "toolset": TOOLSET, "action": ACTION }), strict_args]
+    );
+    let outer = h.engine.modes_for("stellar_toolset_invoke");
+    let routed = h.engine.modes_for(ACTION);
+    assert_eq!(
+        outer
+            .iter()
+            .map(|(provisional, _)| *provisional)
+            .collect::<Vec<_>>(),
+        [true, false],
+        "the early commit evaluation is provisional and the governing one strict"
+    );
+    assert_eq!(routed.len(), 1, "one routed commit evaluation");
+    assert_eq!(outer[0].1, early, "early commit admission snapshot");
+    assert_eq!(routed[0].1, early + 1_000, "later routed commit snapshot");
+    assert_eq!(
+        outer[1].1, routed[0].1,
+        "the strict outer evaluation shares the routed commit instant"
     );
     assert_eq!(h.sends().await, 0);
+    drop(clock);
 
     let control = Harness::new("carried-outer-allow").await;
     let prepared = control.prepare(DEST_G, AMOUNT).await;
