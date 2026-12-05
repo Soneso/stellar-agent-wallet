@@ -2990,7 +2990,7 @@ pub(crate) mod tests {
             .recorder(vec![], Some(Arc::clone(&fx.writer)))
             .with_operation(Some(attempt));
         recorder
-            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
             .await
             .unwrap();
         let hash = stellar_agent_core::hex::decode_hex32(&intent.tx_hash).unwrap();

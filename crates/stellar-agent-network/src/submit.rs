@@ -50,6 +50,10 @@
 //! header; blind backoff is used instead.  Retry-After / transport-429-on-send
 //! is not currently honoured.
 //!
+//! Caller timeouts must fit a monotonic deadline before any recording.
+//! Unrepresentable durations return `validation.config_invalid` for `timeout`.
+//! Authorized `maxTime` must fit milliseconds; overflow returns `DeadlineTooFar`.
+//!
 //! # RPC transport
 //!
 //! Submission uses `sendTransaction` / `getTransaction` RPC only (no Horizon).
@@ -70,7 +74,7 @@ use stellar_xdr::{
 
 use crate::client::{RpcEndpoint, StellarRpcClient, rpc_unreachable, unexpected_status};
 use crate::endpoint_identity::MainnetOracle;
-use crate::mainnet::authorization::MainnetTxSignAuthorization;
+use crate::mainnet::authorization::{Authorization, Transaction as TransactionUse};
 use crate::mainnet::consumed::AuthorizationConsumed;
 use crate::mainnet::refusal::AuthorizedPathError;
 use crate::mainnet::{AuthorizationDomain, MainnetConsumer, MainnetPrecondition};
@@ -83,6 +87,7 @@ use crate::signing::verify_binding::{
 };
 use crate::submission_record::{SubmissionIntent, SubmissionOutcome, SubmissionRecorder};
 use crate::transaction_record::TransactionRecord;
+use crate::{CheckedChain, Mainnet, Testnet};
 
 pub(crate) use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
@@ -228,7 +233,7 @@ pub async fn submit_transaction_and_wait(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: Option<&dyn SubmissionRecorder>,
 ) -> Result<SubmissionResult, WalletError> {
-    submit_unauthorized(
+    submission_workflow::<Testnet>(
         client,
         envelope_xdr,
         None,
@@ -237,9 +242,10 @@ pub async fn submit_transaction_and_wait(
         signer_kind,
         recorder,
         None,
+        Admission::Ordinary,
     )
     .await
-    .map_err(|error| error.into_wallet_error(client, timeout))
+    .map_err(|error| error.ordinary().into_wallet_error(client, timeout))
 }
 
 /// The step of a submission at which its send-by instant passed.
@@ -385,7 +391,7 @@ pub async fn submit_transaction_and_wait_sent_by(
     recorder: Option<&dyn SubmissionRecorder>,
     exposure: Option<&crate::ExposedIntent>,
 ) -> Result<SubmissionResult, SentByError> {
-    submit_unauthorized(
+    submission_workflow::<Testnet>(
         client,
         envelope_xdr,
         Some(send_by),
@@ -394,8 +400,10 @@ pub async fn submit_transaction_and_wait_sent_by(
         signer_kind,
         recorder,
         exposure,
+        Admission::Ordinary,
     )
     .await
+    .map_err(WorkflowError::ordinary)
 }
 
 /// The fixed name of the endpoint identity probe in a
@@ -521,6 +529,11 @@ impl PreSendBudget {
         Fut: std::future::Future<Output = Result<T, WalletError>>,
     {
         let (end, cut) = self.end();
+        #[cfg(test)]
+        let step = |deadline| async move {
+            shared_tests::pause_read(stage).await;
+            step(deadline).await
+        };
         match run_until(end, step).await {
             Ok(answer) => Ok(answer?),
             Err(ReadElapsed) => match cut {
@@ -592,14 +605,27 @@ async fn budgeted_submission<R, T, E, Reads, ReadsFut, SendPhase, SendFut>(
     send_phase: SendPhase,
 ) -> Result<T, E>
 where
+    E: From<WalletError>,
     Reads: FnOnce(PreSendBudget) -> ReadsFut,
     ReadsFut: std::future::Future<Output = Result<R, E>>,
     SendPhase: FnOnce(R, tokio::time::Instant) -> SendFut,
     SendFut: std::future::Future<Output = Result<T, E>>,
 {
     let prepared = pre_send(PreSendBudget::new(send_by)).await?;
-    let send_deadline = tokio::time::Instant::now() + timeout;
+    let send_deadline = checked_timeout_deadline(timeout)?;
     send_phase(prepared, send_deadline).await
+}
+
+/// Checks caller durations before effects and when the send budget is armed.
+fn checked_timeout_deadline(timeout: Duration) -> Result<tokio::time::Instant, WalletError> {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
+                component: "timeout",
+                reason: "the timeout is too large to represent as a deadline".to_owned(),
+            })
+        })
 }
 
 /// A send-by instant, and the same instant in Unix milliseconds on the clock
@@ -662,7 +688,7 @@ impl SubmissionRecorder for BoundIntentRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         self.0.pre_send_authorized(intent, grant).await
     }
@@ -772,13 +798,73 @@ impl ExposedReadContext<'_> {
     }
 }
 
-/// The unauthorized submission, with the pre-send steps bounded by
-/// `send_by` when there is one.
+/// Admission retains authority separately from the recorder's object-safe seam.
+enum Admission<'a, C: CheckedChain> {
+    Ordinary,
+    Authorized {
+        grant: Box<SubmitGrant<C>>,
+        consumer: MainnetConsumer,
+        oracle: Option<&'a StellarRpcClient>,
+    },
+}
+
+enum WorkflowError {
+    Send(SentByError),
+    Authorized(AuthorizedPathError),
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static WORKFLOW_ENTRIES: std::cell::Cell<usize>;
+}
+
+impl From<WalletError> for WorkflowError {
+    fn from(error: WalletError) -> Self {
+        Self::Send(error.into())
+    }
+}
+
+impl From<SentByError> for WorkflowError {
+    fn from(error: SentByError) -> Self {
+        Self::Send(error)
+    }
+}
+
+impl From<AuthorizedPathError> for WorkflowError {
+    fn from(error: AuthorizedPathError) -> Self {
+        Self::Authorized(error)
+    }
+}
+
+impl From<crate::mainnet::MainnetAuthorizationError> for WorkflowError {
+    fn from(error: crate::mainnet::MainnetAuthorizationError) -> Self {
+        Self::Authorized(error.into())
+    }
+}
+
+impl WorkflowError {
+    fn ordinary(self) -> SentByError {
+        match self {
+            Self::Send(error) => error,
+            Self::Authorized(error) => error.report("submission_workflow").into(),
+        }
+    }
+
+    fn authorized(self, client: &StellarRpcClient, timeout: Duration) -> AuthorizedPathError {
+        match self {
+            Self::Send(error) => authorized_send_by_error(error, client, timeout),
+            Self::Authorized(error) => error,
+        }
+    }
+}
+
+/// Decodes, checks, records, sends and polls one signed envelope.
+/// The detached restriction stays here until the awaited outcome completes.
 #[allow(
     clippy::too_many_arguments,
     reason = "the submission seam carries its exposure and recorder together"
 )]
-async fn submit_unauthorized(
+async fn submission_workflow<C: CheckedChain>(
     client: &StellarRpcClient,
     envelope_xdr: &str,
     send_by: Option<tokio::time::Instant>,
@@ -787,14 +873,47 @@ async fn submit_unauthorized(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: Option<&dyn SubmissionRecorder>,
     exposure: Option<&crate::ExposedIntent>,
-) -> Result<SubmissionResult, SentByError> {
+    admission: Admission<'_, C>,
+) -> Result<SubmissionResult, WorkflowError>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
+    #[cfg(test)]
+    let _ = WORKFLOW_ENTRIES.try_with(|count| count.set(count.get() + 1));
     if exposure.is_some() && recorder.is_none() {
         return Err(crate::signed_intent::unavailable("missing_recorder").into());
     }
-    // Mainnet write is structurally forbidden at the submit layer: the
-    // passphrase comparison is the primary check and the URL heuristic the
-    // defence-in-depth layer, both before any decode or RPC call.
-    refuse_mainnet_write(network_passphrase, client.url.as_str()).map_err(WalletError::Network)?;
+    let (grant, _restriction, oracle, now_ms) = match admission {
+        Admission::Ordinary => {
+            refuse_mainnet_write(network_passphrase, client.url.as_str())
+                .map_err(WalletError::Network)?;
+            (None, None, None, None)
+        }
+        Admission::Authorized {
+            grant,
+            consumer,
+            oracle,
+        } => {
+            let (grant, restriction) = (*grant).detach_restriction();
+            let SubmitGrant::Tx(authorization) = &grant;
+            let now_ms = crate::clock::now_ms()?;
+            mainnet_submit_gate(
+                network_passphrase,
+                &client.url.authority(),
+                client.id(),
+                consumer,
+                authorization,
+                now_ms,
+            )?;
+            (Some(grant), restriction, oracle, Some(now_ms))
+        }
+    };
+    checked_timeout_deadline(timeout)?;
+    let network_passphrase = if grant.is_some() {
+        C::CHAIN.network_passphrase()
+    } else {
+        network_passphrase
+    };
 
     // Decode the base64 XDR envelope. The envelope is caller-supplied and
     // untrusted; bounded limits prevent a deeply nested auth-invocation tree
@@ -813,12 +932,35 @@ async fn submit_unauthorized(
     })?;
 
     crate::signing::envelope_signing::refuse_muxed_contract(&envelope)?;
+    let authorized_send_by = if let Some(now_ms) = now_ms {
+        let unix_ms = authorized_send_by_ms(&envelope)?;
+        let ahead_ms = unix_ms.checked_sub(now_ms).filter(|ms| *ms > 0).ok_or(
+            AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
+        )?;
+        Some(SendBy {
+            at: checked_timeout_deadline(Duration::from_millis(ahead_ms))?,
+            unix_ms,
+        })
+    } else {
+        None
+    };
+    let send_by = authorized_send_by.map(|bound| bound.at).or(send_by);
 
     // A legacy V0 envelope has no SEP-23 tagged-transaction form, so neither
     // the signing path nor binding verification can construct a payload for
     // it. Refused here so it costs no round trip.
     reject_v0_envelope(&envelope)?;
+    if grant.is_some() && !matches!(envelope, TransactionEnvelope::Tx(_)) {
+        return Err(AuthorizedPathError::Refused(MainnetPrecondition::BindingMismatch).into());
+    }
     let envelope = &envelope;
+    let witness = if grant.is_none() {
+        FailureWitness::Primary
+    } else if C::CHAIN.is_mainnet() {
+        FailureWitness::Oracle(oracle)
+    } else {
+        FailureWitness::Conservative
+    };
 
     // Wrap any exposed intent, with or without durable identity.
     let bound = exposed_recorder(recorder, exposure);
@@ -842,6 +984,7 @@ async fn submit_unauthorized(
         send_by,
         timeout,
         |budget| async move {
+            let authorized = grant.is_some();
             // Ask the endpoint which network it serves and which protocol it
             // runs, on the client instance that will send. The target network
             // is a property of the endpoint; the caller's declaration is only
@@ -851,12 +994,28 @@ async fn submit_unauthorized(
                 .read(
                     PreSendStage::EndpointIdentity,
                     IDENTITY_PROBE_READ,
-                    |deadline| client.endpoint_identity(network_passphrase, deadline),
+                    |deadline| async move {
+                        if authorized {
+                            use stellar_agent_core::profile::{
+                                ProtectionRequirements, ProtectionSetting,
+                            };
+                            let requirements = ProtectionRequirements::derive(
+                                C::CHAIN,
+                                Some(ProtectionSetting::MainnetEquivalent),
+                            )
+                            .map_err(|_| {
+                                WalletError::Network(NetworkError::MainnetWriteForbidden)
+                            })?;
+                            client.probe_endpoint(requirements, deadline).await
+                        } else {
+                            client.endpoint_identity(network_passphrase, deadline).await
+                        }
+                    },
                 )
                 .await
             {
                 read_context.retain_failure(&error).await;
-                return Err(error);
+                return Err(error.into());
             }
 
             // With the endpoint's network established, verify that the
@@ -883,7 +1042,7 @@ async fn submit_unauthorized(
                 Ok(ledger) => ledger,
                 Err(error) => {
                     read_context.retain_failure(&error).await;
-                    return Err(error);
+                    return Err(error.into());
                 }
             };
 
@@ -895,8 +1054,27 @@ async fn submit_unauthorized(
             let tx_hash_hex = compute_local_tx_hash_hex(envelope, network_passphrase)?;
             let local_hash_bytes = tx_hash_bytes(&tx_hash_hex)?;
 
+            if let Some(SubmitGrant::Tx(authorization)) = &grant {
+                if !grant_signer_signed(
+                    envelope,
+                    &authorization.signer_public_key(),
+                    network_passphrase,
+                )? {
+                    return Err(AuthorizedPathError::Refused(
+                        MainnetPrecondition::SignerKeyMismatch,
+                    )
+                    .into());
+                }
+                authorization.check_tx_hash(&local_hash_bytes)?;
+            }
             let (source, sequence) = replay_identity(envelope)?;
-            let send_by = send_by.map(SendBy::from_instant).transpose()?;
+            let send_by = match authorized_send_by {
+                Some(bound) => Some(bound),
+                None => send_by.map(SendBy::from_instant).transpose()?,
+            };
+            let submission_anchor = grant.as_ref().and_then(|SubmitGrant::Tx(authorization)| {
+                authorization.header.submission_anchor.clone()
+            });
             let intent = SubmissionIntent {
                 chain_scope: crate::policy_state::ChainScope::from_passphrase(network_passphrase)
                     .map_err(WalletError::from)?,
@@ -906,14 +1084,37 @@ async fn submit_unauthorized(
                 sequence,
                 max_time: crate::idempotent_submit::extract_max_time(envelope),
                 submission_ledger,
-                submission_anchor: None,
+                submission_anchor,
                 send_by_ms: send_by.map(|send_by| send_by.unix_ms),
                 destinations: payment_destinations(envelope),
             };
 
             // The record is written before the send, so a submission whose
             // outcome never comes back is still one the wallet remembers.
-            if let Some(rec) = recorder {
+            if let Some(grant) = grant {
+                let SubmitGrant::Tx(authorization) = &grant;
+                let authorization_id = authorization.id();
+                let rec = recorder.ok_or(AuthorizedPathError::Refused(
+                    MainnetPrecondition::BindingMismatch,
+                ))?;
+                let proof = rec.pre_send_authorized(&intent, grant.into()).await?;
+                if let Err(precondition) = proof_matches(&proof, &intent, authorization_id) {
+                    rec.outcome(
+                        &intent,
+                        &SubmissionOutcome::Rejected {
+                            code: WalletError::Network(NetworkError::MainnetAuthorizationRefused)
+                                .code()
+                                .to_owned(),
+                            error: format!(
+                                "the consumption proof does not name this submission ({})",
+                                precondition.label()
+                            ),
+                        },
+                    )
+                    .await;
+                    return Err(AuthorizedPathError::Refused(precondition).into());
+                }
+            } else if let Some(rec) = recorder {
                 if let Some(exposure) = exposure {
                     rec.pre_send_bound(&intent, &crate::IntentBinding::new(exposure, envelope))
                         .await?;
@@ -936,28 +1137,36 @@ async fn submit_unauthorized(
                 timeout,
                 send_recorder,
                 signer_kind,
-                FailureWitness::Primary,
+                witness,
             )
             .await
+            .map_err(WorkflowError::from)
         },
     )
     .await
 }
 
-/// The authority a mainnet submission is sent under.
+/// The authority a checked-chain submission is sent under.
 ///
 /// Consumed by [`submit_authorized_transaction_and_wait`]: the submit hands
 /// it to the recorder, whose consumption of the authorization in the ledger is
 /// what the send depends on.
 #[non_exhaustive]
-#[derive(Debug)]
-pub enum MainnetSubmitGrant {
+pub enum SubmitGrant<C: CheckedChain = Mainnet> {
     /// A classic transaction signed under its transaction authorization.
-    Tx(MainnetTxSignAuthorization),
+    Tx(Authorization<C, TransactionUse>),
 }
 
-#[cfg(feature = "mainnet-write")]
-impl MainnetSubmitGrant {
+impl<C: CheckedChain> std::fmt::Debug for SubmitGrant<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self::Tx(authorization) = self;
+        f.debug_tuple("SubmitGrant::Tx")
+            .field(authorization)
+            .finish()
+    }
+}
+
+impl<C: CheckedChain> SubmitGrant<C> {
     /// Splits the toolset restriction from the authorization, so the caller
     /// owns it, and the grant's lease, apart from the consumption.
     fn detach_restriction(
@@ -972,15 +1181,41 @@ impl MainnetSubmitGrant {
     }
 }
 
-/// Submits a signed mainnet `Tx` envelope under a grant and polls until
+/// Mainnet compatibility name; its authority is uninhabited without mainnet writes.
+pub type MainnetSubmitGrant = SubmitGrant<Mainnet>;
+
+/// A sealed checked-chain capability accepted by the object-safe recorder.
+/// Each variant retains its chain's genuine authorization.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum RecorderSubmitGrant {
+    /// Mainnet authority, uninhabited without mainnet writes.
+    Mainnet(SubmitGrant<Mainnet>),
+    /// Protected Testnet authority, available in both builds.
+    Testnet(SubmitGrant<Testnet>),
+}
+
+impl From<SubmitGrant<Mainnet>> for RecorderSubmitGrant {
+    fn from(grant: SubmitGrant<Mainnet>) -> Self {
+        Self::Mainnet(grant)
+    }
+}
+
+impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
+    fn from(grant: SubmitGrant<Testnet>) -> Self {
+        Self::Testnet(grant)
+    }
+}
+
+/// Submits signed `Tx` bytes under checked-chain authority and polls until
 /// confirmed.
 ///
-/// The mainnet counterpart of [`submit_transaction_and_wait`], with the
+/// Shares one workflow with [`submit_transaction_and_wait`], with the
 /// reads under [`PRE_SEND_BUDGET`] and `timeout` bounding the send and the
 /// confirmation poll in the same way. In order:
 ///
 /// 1. The local gate, before any request: `network_passphrase` and the bound
-///    chain must be mainnet's, `consumer` the bound consuming verb, the grant
+///    chain must match the grant, `consumer` the bound consuming verb, the grant
 ///    unexpired on the clock of [`crate::clock::now_ms`], and the
 ///    client's authority and identity the bound endpoint. The endpoint
 ///    binding is the authority on the endpoint, so the URL heuristic of
@@ -991,11 +1226,11 @@ impl MainnetSubmitGrant {
 ///    gate's clock reading has reached, are refused before any request. A
 ///    legacy `TxV0` envelope is refused, and only a `Tx` envelope is sent
 ///    under a transaction grant.
-/// 3. The endpoint must report the mainnet passphrase.
-/// 4. Every signature must verify under the mainnet network id, as
+/// 3. The endpoint must report the checked chain's canonical passphrase and protected protocol.
+/// 4. Every signature must verify under the checked chain's network id, as
 ///    [`submit_transaction_and_wait`] requires for its network, and one of
 ///    them must be the bound signer's.
-/// 5. The transaction hash recomputed under the mainnet passphrase must be
+/// 5. The transaction hash recomputed under that canonical passphrase must be
 ///    the bound one.
 /// 6. The recorder consumes the grant
 ///    ([`SubmissionRecorder::pre_send_authorized`]); the proof it returns must
@@ -1007,9 +1242,14 @@ impl MainnetSubmitGrant {
 ///    which also ends the reads of steps 3 and 4 when it comes before the
 ///    budget's end.
 ///
-/// # Negative answers need the oracle
+/// The grant's witness anchor transfers into consumption in both builds.
+/// Its detached restriction remains owned until outcome reporting completes.
 ///
-/// A negative answer of `client` alone settles nothing, because a primary
+/// # Negative answers
+///
+/// Protected Testnet reports negative answers as `TransportAfterSend`, returns
+/// `TxTimeout`, and never requests Mainnet oracle confirmation.
+/// On Mainnet, a negative answer of `client` alone settles nothing, because a primary
 /// endpoint that reports a failure for a transaction that applies would
 /// erase a real debit from the operator's spending window:
 ///
@@ -1043,8 +1283,8 @@ impl MainnetSubmitGrant {
 /// converted windowed records, closes the pending row and removes the receipt.
 /// Total-budget debits remain, and the used authorization stays used.
 ///
-/// Compiled in every build; without mainnet writes no grant exists, so the
-/// function cannot be called.
+/// Checked Testnet authority is available in both builds. Mainnet authority
+/// is uninhabited without `mainnet-write`. Public protected-Testnet writes stay latched.
 ///
 /// # Errors
 ///
@@ -1056,7 +1296,7 @@ impl MainnetSubmitGrant {
 ///   broken precondition is logged.
 /// - [`WalletError::Network`] wrapping
 ///   [`NetworkError::EndpointNetworkMismatch`] if the endpoint does not serve
-///   mainnet, and the other errors of [`submit_transaction_and_wait`] for the
+///   the authorized chain, and the other errors of [`submit_transaction_and_wait`] for the
 ///   identity probe, the signature binding, the send, and the poll, except
 ///   that a send refusal and an unconfirmed `FAILED` confirmation return
 ///   [`SubmissionError::TxTimeout`] as described above.
@@ -1071,7 +1311,7 @@ impl MainnetSubmitGrant {
     reason = "the inputs of submit_transaction_and_wait plus the oracle, the consuming verb and \
               the grant"
 )]
-pub async fn submit_authorized_transaction_and_wait(
+pub async fn submit_authorized_transaction_and_wait<C: CheckedChain>(
     client: &StellarRpcClient,
     oracle: Option<&StellarRpcClient>,
     envelope_xdr: &str,
@@ -1080,8 +1320,11 @@ pub async fn submit_authorized_transaction_and_wait(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
     consumer: MainnetConsumer,
-    grant: MainnetSubmitGrant,
-) -> Result<SubmissionResult, WalletError> {
+    grant: SubmitGrant<C>,
+) -> Result<SubmissionResult, WalletError>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
     authorized_submission(
         client,
         oracle,
@@ -1103,7 +1346,7 @@ pub async fn submit_authorized_transaction_and_wait(
     clippy::too_many_arguments,
     reason = "the inputs of submit_authorized_transaction_and_wait"
 )]
-pub(crate) async fn authorized_submission(
+pub(crate) async fn authorized_submission<C: CheckedChain>(
     client: &StellarRpcClient,
     oracle: Option<&StellarRpcClient>,
     envelope_xdr: &str,
@@ -1112,165 +1355,31 @@ pub(crate) async fn authorized_submission(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: &dyn SubmissionRecorder,
     consumer: MainnetConsumer,
-    grant: MainnetSubmitGrant,
-) -> Result<SubmissionResult, AuthorizedPathError> {
-    // This scope owns the toolset restriction, and with it the grant's lease,
-    // until it returns after the outcome is reported. The recorder consumes
-    // the authorization without it.
-    #[cfg(feature = "mainnet-write")]
-    let (grant, _restriction) = grant.detach_restriction();
-    let MainnetSubmitGrant::Tx(authorization) = &grant;
-    let authority = client.url.authority();
-    let now_ms = crate::clock::now_ms()?;
-    mainnet_submit_gate(
-        network_passphrase,
-        &authority,
-        client.id(),
-        consumer,
-        authorization,
-        now_ms,
-    )?;
-
-    let envelope = TransactionEnvelope::from_xdr_base64(
+    grant: SubmitGrant<C>,
+) -> Result<SubmissionResult, AuthorizedPathError>
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
+    submission_workflow(
+        client,
         envelope_xdr,
-        stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
-    )
-    .map_err(|_| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "failed to decode TransactionEnvelope from base64 XDR: \
-                 {TRANSACTION_ENVELOPE_XDR_FORM}"
-            ),
-        })
-    })?;
-    crate::signing::envelope_signing::refuse_muxed_contract(&envelope)?;
-    // No send attempt starts within the send margin of the envelope's
-    // deadline. A deadline the margin already reaches refuses here, before
-    // anything is read, recorded or consumed.
-    let send_by_ms = authorized_send_by_ms(&envelope)?;
-    let Some(ahead_ms) = send_by_ms.checked_sub(now_ms).filter(|ms| *ms > 0) else {
-        return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::DeadlineWithinMargin,
-        ));
-    };
-    let send_by = SendBy {
-        at: tokio::time::Instant::now() + Duration::from_millis(ahead_ms),
-        unix_ms: send_by_ms,
-    };
-    reject_v0_envelope(&envelope)?;
-    if !matches!(envelope, TransactionEnvelope::Tx(_)) {
-        return Err(AuthorizedPathError::Refused(
-            MainnetPrecondition::BindingMismatch,
-        ));
-    }
-    let envelope = &envelope;
-    let send_by_at = Some(send_by.at);
-
-    budgeted_submission(
-        send_by_at,
+        None,
         timeout,
-        |budget| async move {
-            let MainnetSubmitGrant::Tx(authorization) = &grant;
-            // The probe's contribution is the passphrase: the endpoint
-            // binding was compared against this client's authority and
-            // identity above.
-            budget
-                .read(
-                    PreSendStage::EndpointIdentity,
-                    IDENTITY_PROBE_READ,
-                    |deadline| client.mainnet_endpoint_identity(deadline),
-                )
-                .await
-                .map_err(|error| authorized_send_by_error(error, client, timeout))?;
-            let submission_ledger = budget
-                .read(
-                    PreSendStage::SignatureBinding,
-                    SIGNER_SET_READ,
-                    |deadline| {
-                        verify_signature_network_binding(
-                            client,
-                            envelope,
-                            MAINNET_PASSPHRASE,
-                            deadline,
-                        )
-                    },
-                )
-                .await
-                .map_err(|error| authorized_send_by_error(error, client, timeout))?;
-            if !grant_signer_signed(envelope, &authorization.signer_public_key())? {
-                return Err(AuthorizedPathError::Refused(
-                    MainnetPrecondition::SignerKeyMismatch,
-                ));
-            }
-
-            let tx_hash_hex = compute_local_tx_hash_hex(envelope, MAINNET_PASSPHRASE)?;
-            let local_hash_bytes = tx_hash_bytes(&tx_hash_hex)?;
-            authorization.check_tx_hash(&local_hash_bytes)?;
-
-            let (source, sequence) = replay_identity(envelope)?;
-            #[cfg(feature = "mainnet-write")]
-            let submission_anchor = authorization.header.submission_anchor.clone();
-            #[cfg(not(feature = "mainnet-write"))]
-            let submission_anchor = None;
-            let intent = SubmissionIntent {
-                chain_scope: crate::policy_state::ChainScope::for_chain(
-                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
-                ),
-                envelope_hash: envelope_hash_hex(envelope_xdr),
-                tx_hash: tx_hash_hex,
-                source,
-                sequence,
-                max_time: crate::idempotent_submit::extract_max_time(envelope),
-                submission_ledger,
-                submission_anchor,
-                send_by_ms: Some(send_by.unix_ms),
-                destinations: payment_destinations(envelope),
-            };
-            let authorization_id = authorization.id();
-
-            // The consumption is the record: it runs once, before the send
-            // and its retries.
-            let proof = recorder.pre_send_authorized(&intent, grant).await?;
-            if let Err(precondition) = proof_matches(&proof, &intent, authorization_id) {
-                recorder
-                    .outcome(
-                        &intent,
-                        &SubmissionOutcome::Rejected {
-                            code: WalletError::Network(NetworkError::MainnetAuthorizationRefused)
-                                .code()
-                                .to_owned(),
-                            error: format!(
-                                "the consumption proof does not name this submission ({})",
-                                precondition.label()
-                            ),
-                        },
-                    )
-                    .await;
-                return Err(AuthorizedPathError::Refused(precondition));
-            }
-            Ok((intent, local_hash_bytes))
-        },
-        |(intent, local_hash_bytes), send_deadline| async move {
-            send_and_confirm(
-                client,
-                envelope,
-                &intent,
-                local_hash_bytes,
-                send_by_at,
-                send_deadline,
-                timeout,
-                Some(recorder),
-                signer_kind,
-                FailureWitness::Oracle(oracle),
-            )
-            .await
-            .map_err(|error| authorized_send_by_error(error, client, timeout))
+        network_passphrase,
+        signer_kind,
+        Some(recorder),
+        None,
+        Admission::Authorized {
+            grant: Box::new(grant),
+            consumer,
+            oracle,
         },
     )
     .await
+    .map_err(|error| error.authorized(client, timeout))
 }
 
-/// The instant after which no send attempt of the mainnet `envelope`
+/// The instant after which no send attempt of the authorized `envelope`
 /// starts, in Unix milliseconds: its `maxTime` less
 /// [`MAINNET_SEND_MARGIN_SECONDS`](crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS),
 /// saturating at zero.
@@ -1278,7 +1387,7 @@ pub(crate) async fn authorized_submission(
 /// # Errors
 ///
 /// [`MainnetPrecondition::DeadlineMissing`] for an envelope without a
-/// deadline.
+/// deadline; [`MainnetPrecondition::DeadlineTooFar`] if milliseconds overflow.
 fn authorized_send_by_ms(envelope: &TransactionEnvelope) -> Result<u64, AuthorizedPathError> {
     let max_time = crate::idempotent_submit::extract_max_time(envelope);
     if max_time == 0 {
@@ -1287,7 +1396,10 @@ fn authorized_send_by_ms(envelope: &TransactionEnvelope) -> Result<u64, Authoriz
         ));
     }
     Ok(max_time
-        .saturating_mul(1000)
+        .checked_mul(1000)
+        .ok_or(AuthorizedPathError::Refused(
+            MainnetPrecondition::DeadlineTooFar,
+        ))?
         .saturating_sub(crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS.saturating_mul(1000)))
 }
 
@@ -1325,17 +1437,19 @@ enum FailureWitness<'a> {
     /// without an oracle, whose negative answers are therefore reported as
     /// unknown outcomes.
     Oracle(Option<&'a StellarRpcClient>),
+    /// Protected Testnet retains uncertainty without consulting a Mainnet oracle.
+    Conservative,
 }
 
-/// The local gate of a mainnet submission, before any request: the chain,
+/// The local gate of a checked submission, before any request: the chain,
 /// the consuming verb, the expiry at `now_ms`, and the endpoint, in that
 /// order.
-pub(crate) fn mainnet_submit_gate(
+pub(crate) fn mainnet_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,
     consumer: MainnetConsumer,
-    authorization: &MainnetTxSignAuthorization,
+    authorization: &Authorization<C, TransactionUse>,
     now_ms: u64,
 ) -> Result<(), AuthorizedPathError> {
     let chain = stellar_agent_core::profile::caip2::Caip2::from_passphrase(network_passphrase)
@@ -1559,7 +1673,7 @@ where
 /// Before exposure and before any send, the wallet recorder attempts to release
 /// windowed reservation entries, close the pending row and remove the receipt.
 /// Total-budget debits stay charged; approval remains unspent.
-/// A used mainnet authorization stays used.
+/// A used checked-chain authorization stays used.
 ///
 /// When an [`crate::ExposedIntent`] exists, the submit wrapper converts this
 /// report to [`SubmissionOutcome::Rejected`], with or without durable identity.
@@ -1586,7 +1700,7 @@ async fn refuse_past_send_by(
     let (outcome, sent_tx_hash) = if attempts == 0 {
         let code = match witness {
             FailureWitness::Primary => send_by_elapsed(url, timeout).code(),
-            FailureWitness::Oracle(_) => {
+            FailureWitness::Oracle(_) | FailureWitness::Conservative => {
                 WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
             }
         };
@@ -1947,7 +2061,9 @@ where
 /// about. Only the oracle's own `FAILED` for the same hash is reported as
 /// failed on chain, under the code mapped from the oracle's record. Anything
 /// else is reported as an unknown outcome, as for a lost answer, and the
-/// caller gets the timeout shape. The wallet's
+/// caller gets the timeout shape.
+/// Conservative protected-Testnet handling always reports an unknown outcome
+/// without requesting oracle confirmation. The wallet's
 /// [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
 /// retains the reservation, the receipt and the pending audit row for every
 /// one of these reports.
@@ -1962,6 +2078,9 @@ async fn settle_failed_answer(
     let redacted = redact_tx_hash(&intent.tx_hash);
     let confirmed = match witness {
         FailureWitness::Primary => Ok(map_failed_record(record)),
+        FailureWitness::Conservative => {
+            Err("protected Testnet failure has no independent confirmation".to_owned())
+        }
         FailureWitness::Oracle(oracle) => oracle_failed_answer(oracle, intent, send_deadline)
             .await
             .map(|oracle_record| map_failed_record(&oracle_record)),
@@ -2134,6 +2253,8 @@ async fn record_timeout(
 /// the endpoint's word alone, and no oracle can confirm it because a refused
 /// transaction has no record. It is recorded as an unknown outcome naming
 /// the refusal, and the caller gets the timeout shape.
+/// [`FailureWitness::Conservative`] applies the same uncertain outcome to
+/// protected Testnet without consulting an oracle.
 async fn handle_send_failure(
     recorder: Option<&dyn SubmissionRecorder>,
     intent: &SubmissionIntent,
@@ -2149,7 +2270,12 @@ async fn handle_send_failure(
         return mapped;
     };
 
-    if definitive && matches!(witness, FailureWitness::Oracle(_)) {
+    if definitive
+        && matches!(
+            witness,
+            FailureWitness::Oracle(_) | FailureWitness::Conservative
+        )
+    {
         tracing::warn!(
             tx_hash = %redact_tx_hash(&intent.tx_hash),
             code = mapped.code(),
@@ -2778,6 +2904,10 @@ fn map_operation_result(op: &OperationResult) -> WalletError {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[path = "submit_shared_tests.rs"]
+mod shared_tests;
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -2792,6 +2922,80 @@ mod tests {
         ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_client_error,
         call_error, xdr_error,
     };
+
+    #[tokio::test]
+    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial]
+    async fn entry_refuses_unrepresentable_timeout_before_recording() {
+        super::shared_tests::authorized_timeout_refuses_before_recording().await;
+    }
+
+    #[tokio::test]
+    async fn ordinary_timeout_overflow_refuses_before_decode() {
+        let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+        let error = submit_transaction_and_wait(
+            &client,
+            "~",
+            Duration::from_secs(u64::MAX),
+            "Test SDF Network ; September 2015",
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, WalletError::Validation(stellar_agent_core::error::ValidationError::ConfigInvalid {
+            component: "timeout", ref reason,
+        }) if reason == "the timeout is too large to represent as a deadline")
+        );
+    }
+
+    #[test]
+    fn authorized_deadline_milliseconds_do_not_saturate() {
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        let margin = crate::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
+        for seconds in [u64::MAX, u64::MAX / 1000 + 1] {
+            let signed = SignedTestEnvelope::builder([7; 32])
+                .time_bounds(0, seconds)
+                .build();
+            let envelope = TransactionEnvelope::from_xdr_base64(
+                signed.envelope_xdr(),
+                stellar_agent_xdr_limits::untrusted_decode_limits(signed.envelope_xdr().len()),
+            )
+            .unwrap();
+            assert!(matches!(
+                authorized_send_by_ms(&envelope),
+                Err(AuthorizedPathError::Refused(
+                    MainnetPrecondition::DeadlineTooFar
+                ))
+            ));
+        }
+        for (seconds, expected) in [
+            (0, None),
+            (1, Some(0)),
+            (margin, Some(0)),
+            (margin + 1, Some(1000)),
+            (u64::MAX / 1000, Some((u64::MAX / 1000 - margin) * 1000)),
+        ] {
+            let signed = SignedTestEnvelope::builder([7; 32])
+                .time_bounds(0, seconds)
+                .build();
+            let envelope = TransactionEnvelope::from_xdr_base64(
+                signed.envelope_xdr(),
+                stellar_agent_xdr_limits::untrusted_decode_limits(signed.envelope_xdr().len()),
+            )
+            .unwrap();
+            match expected {
+                Some(ms) => assert_eq!(authorized_send_by_ms(&envelope).unwrap(), ms),
+                None => assert!(matches!(
+                    authorized_send_by_ms(&envelope),
+                    Err(AuthorizedPathError::Refused(
+                        MainnetPrecondition::DeadlineMissing
+                    ))
+                )),
+            }
+        }
+    }
 
     /// An envelope that fails to decode is refused by its accepted form, with
     /// no decoder diagnostic, for malformed base64 and for malformed XDR.
@@ -3302,6 +3506,70 @@ mod tests {
             send_by_ms: None,
             destinations: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn conservative_failed_answer_reports_uncertainty() {
+        let recorder = Outcomes::default();
+        let intent = poll_intent();
+        let error = settle_failed_answer(
+            &answer("FAILED"),
+            FailureWitness::Conservative,
+            tokio::time::Instant::now() + Duration::from_secs(2),
+            2,
+            &intent,
+            Some(&recorder),
+        )
+        .await;
+        assert_eq!(error.code(), "submission.tx_timeout");
+        assert!(
+            matches!(recorder.0.lock().unwrap().as_slice(), [SubmissionOutcome::TransportAfterSend { error }]
+            if error.contains("protected Testnet failure has no independent confirmation"))
+        );
+    }
+
+    #[tokio::test]
+    async fn conservative_send_refusal_reports_uncertainty() {
+        let recorder = Outcomes::default();
+        let error = handle_send_failure(
+            Some(&recorder),
+            &poll_intent(),
+            &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadSeq".into()),
+            &RpcEndpoint::plain("https://rpc.example.invalid"),
+            2,
+            FailureWitness::Conservative,
+        )
+        .await;
+        assert_eq!(error.code(), "submission.tx_timeout");
+        assert!(matches!(
+            recorder.0.lock().unwrap().as_slice(),
+            [SubmissionOutcome::TransportAfterSend { .. }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn conservative_unsent_expiry_remains_authorization_refusal() {
+        let recorder = Outcomes::default();
+        let result = refuse_past_send_by(
+            &RpcEndpoint::plain("https://rpc.example.invalid"),
+            &poll_intent(),
+            0,
+            Duration::from_secs(2),
+            Some(&recorder),
+            FailureWitness::Conservative,
+        )
+        .await;
+        assert!(matches!(
+            result,
+            SentByError::Elapsed {
+                stage: PreSendStage::Send,
+                sent_tx_hash: None
+            }
+        ));
+        assert!(
+            matches!(recorder.0.lock().unwrap().as_slice(), [SubmissionOutcome::NotSent { code, .. }]
+            if code == "network.mainnet_authorization_refused")
+        );
     }
 
     /// An answer that becomes ready only at the deadline is not accepted: the
@@ -4535,7 +4803,7 @@ mod tests {
             async fn pre_send_authorized(
                 &self,
                 intent: &SubmissionIntent,
-                grant: MainnetSubmitGrant,
+                grant: crate::RecorderSubmitGrant,
             ) -> Result<AuthorizationConsumed, WalletError> {
                 self.consumes.fetch_add(1, Ordering::SeqCst);
                 self.send_bys.lock().unwrap().push(intent.send_by_ms);

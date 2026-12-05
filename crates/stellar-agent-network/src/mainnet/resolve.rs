@@ -3019,7 +3019,7 @@ mod enabled {
 
 #[cfg(test)]
 #[path = "resolve_accounting_tests.rs"]
-mod accounting_tests;
+pub(crate) mod accounting_tests;
 
 #[cfg(test)]
 #[path = "resolve_identity_tests.rs"]
@@ -3031,7 +3031,7 @@ mod admission_tests;
 
 #[cfg(test)]
 #[path = "resolve_final_tests.rs"]
-mod final_tests;
+pub(crate) mod final_tests;
 
 #[cfg(all(test, feature = "mainnet-write"))]
 mod tests {

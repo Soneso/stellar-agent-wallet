@@ -47,6 +47,7 @@ landed = [
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
   "strict-funding-entries",
+  "submission-engine-core",
   "toolset-grant-evidence",
   "typed-authorization-header",
   "witness-readiness-fee-caps",
@@ -102,7 +103,7 @@ change = [
   {key = "keyring-payload-signing", depends = ["envelope-device-signing"], change = "Route keyring signing through the sealed payloads with the same bindings and intervals."},
   {key = "sep43-checked-soroban-signing", depends = ["keyring-payload-signing"], change = "Make the SEP-43 authorized Soroban entry signing path available under checked authority in both builds."},
   {key = "sep10-checked-sessions", depends = ["message-authorization-receipts", "keyring-payload-signing"], change = "Make SEP-10 preparation and completion use the checked message authorization; the test transport stays test-only."},
-  {key = "submission-engine-core", depends = ["pre-send-recorder-core", "keyring-payload-signing"], change = "Merge the authorized and unauthorized submit engines into one decode, pre-send, send and poll function with restriction detachment and lease lifetime in both builds."},
+  {key = "submission-engine-core", depends = ["pre-send-recorder-core", "classic-authorization-mint"], change = "Merge the authorized and unauthorized submit engines into one decode, pre-send, send and poll function with restriction detachment and lease lifetime in both builds."},
   {key = "oracle-outcome-verification", depends = ["submission-engine-core", "chain-aware-endpoint-probes", "witness-readiness-fee-caps"], change = "Verify negative outcomes against the actual-chain oracle; a primary failure alone does not release protected exposure."},
   {key = "status-receipt-selection", depends = ["chain-aware-endpoint-probes", "integrity-notices-reset", "oracle-outcome-verification"], change = "Share status, scheduling and receipt selection: the target is selected first and retained provenance decides."},
   {key = "recovery-settlement-core", depends = ["exposure-accounting", "status-receipt-selection"], change = "Share recovery and settlement with paired evidence and one authorization-bound read deadline in both builds."},
@@ -216,6 +217,7 @@ scanner = [
   {suite = "crates/stellar-agent-network/src/friendbot.rs", reads = ["friendbot.rs"], allowlists = {ALLOWED_FRIENDBOT_HOSTS = 2}},
   {suite = "crates/stellar-agent-network/src/policy_state/approvals.rs", reads = ["approvals/mint_tests.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/classic_resolve_context.rs", reads = ["tests/resolve-context/checked.rs", "tests/resolve-context/raw_canonical.rs", "tests/resolve-context/raw_ordinary.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-network/tests/submit_capability.rs", reads = ["tests/submit-capability/checked.rs", "tests/submit-capability/cross_chain.rs", "tests/submit-capability/mainnet_off.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/network/audit_acquisition_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/common.rs", "crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-cli/src/commands/tx/receipt.rs", "crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-cli/src/main.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs", "crates/stellar-agent-mpp/src/store.rs", "crates/stellar-agent-network/src/policy_state/approvals.rs", "self-test/value_audit.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/network/submission_recorder_discipline.rs", reads = ["crates/stellar-agent-network/src/submission_record.rs", "crates/stellar-agent-network/src/submit.rs", "crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/execute.rs", "crates/stellar-agent-cli/src/commands/smart_account/timelock/schedule.rs", "crates/stellar-agent-cli/src/commands/trade.rs", "crates/stellar-agent-cli/src/commands/trustline.rs", "crates/stellar-agent-cli/src/commands/vault.rs", "crates/stellar-agent-defi/src/adapter.rs", "crates/stellar-agent-defindex/src/adapter.rs", "crates/stellar-agent-dex/src/adapter.rs", "crates/stellar-agent-mcp/src/tools/claim.rs", "crates/stellar-agent-mcp/src/tools/create_account.rs", "crates/stellar-agent-mcp/src/tools/dex_trade.rs", "crates/stellar-agent-mcp/src/tools/pay.rs", "crates/stellar-agent-mcp/src/tools/sep43_sign_and_submit_transaction.rs", "crates/stellar-agent-mcp/src/tools/submission_record.rs", "crates/stellar-agent-mcp/src/tools/trustline.rs", "crates/stellar-agent-mcp/src/tools/vault.rs", "crates/stellar-agent-pool/src/init.rs", "crates/stellar-agent-pool/src/submit.rs", "crates/stellar-agent-smart-account/src/deployment/deploy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_ed25519_verifier.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_policy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_spending_limit_policy.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_timelock_controller.rs", "crates/stellar-agent-smart-account/src/deployment/deploy_webauthn_verifier.rs", "crates/stellar-agent-smart-account/src/managers/rules.rs", "crates/stellar-agent-smart-account/src/managers/signers.rs", "crates/stellar-agent-smart-account/src/multicall.rs", "crates/stellar-agent-smart-account/src/submit.rs", "crates/stellar-agent-smart-account/src/timelock.rs", "crates/stellar-agent-smart-account/src/timelock_submit.rs"], allowlists = {ALLOWED_NONE = 10}},
   {suite = "crates/stellar-agent-smart-account/tests/acceptance/mod.rs", reads = ["../smart_account_caps_testnet_acceptance.rs", "../smart_account_list_rules_testnet_acceptance.rs", "../smart_account_session_rule_horizon_testnet_acceptance.rs"], allowlists = {}},
@@ -427,7 +429,7 @@ absent = ["canonical_commit::", "mod canonical_commit"]
 
 [[donor]]
 key = "submit-engines"
-summary = "The authorized and unauthorized submit engines."
+summary = "The shared signed-byte submission workflow."
 owner = "submission-engine-core"
 deletes = "oracle-outcome-verification"
 kind = "remove"
@@ -435,6 +437,10 @@ spans = ["crates/stellar-agent-network/src/submit.rs:682-826", "crates/stellar-a
 symbols = ["submit_unauthorized", "submit_authorized_transaction_and_wait"]
 scope = ["crates/stellar-agent-network/src/submit.rs"]
 absent = ["fn submit_unauthorized"]
+single = "submission_workflow"
+retain = ["fn submit_transaction_and_wait", "fn submit_transaction_and_wait_sent_by", "fn authorized_submission"]
+delegates_to = "submission_workflow"
+sequences = [["from_xdr_base64", "pre_send_authorized", "send_and_confirm"]]
 reason = "submit_authorized_transaction_and_wait stays only as a checked delegating wrapper when API compatibility needs it."
 
 [[donor]]
