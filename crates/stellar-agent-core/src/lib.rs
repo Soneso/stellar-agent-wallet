@@ -90,6 +90,10 @@ pub mod error;
 /// Exclusive advisory file locks released when their guards drop.
 pub mod file_lock;
 
+/// Reads an HTTP response body up to a byte limit
+/// ([`http_body::read_capped`]) over a chunk source the caller supplies.
+pub mod http_body;
+
 /// Classifies platform-keyring failures with fixed labels.
 /// Exports `classify_keyring_operation_error`, `KeyringOperation`, and
 /// `map_keyring_operation_error` for core's callers.

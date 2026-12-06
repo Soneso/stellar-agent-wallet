@@ -5,8 +5,11 @@
 //! 1. **Happy path** — wiremock returns a valid `stellar.toml` (200, text/toml).
 //! 2. **404** — resolver returns `FetchFailed` with HTTP status detail.
 //! 3. **Redirect** — wiremock returns 301; resolver returns `FetchFailed`.
-//! 4. **Oversized body** (1 MiB): the production response validation returns
-//!    a non-transient `FetchFailed` with the body-too-large detail.
+//! 4. **Oversized body** (1 MiB, or a body without a length that never ends):
+//!    the production response validation returns a non-transient
+//!    `FetchFailed` with the over-the-limit detail. A streamed body of exactly
+//!    the limit is accepted; one that breaks off mid-stream is a transient
+//!    read failure.
 //! 5. **Non-text content-type**: the production response validation returns
 //!    a non-transient `FetchFailed` (content-type is not `text/*`).
 //! 6. **Malformed TOML** — `TomlInvalid` after a successful fetch.
@@ -44,6 +47,11 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::raw_http_server::{
+    AfterResponse, STREAM_GUARD, serve_raw_response, text_response_broken_mid_body,
+    unsized_text_response,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -278,7 +286,7 @@ async fn fetch_redirect_returns_fetch_failed() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A response body exceeding 64 KiB makes the production response validation
-/// return a non-transient `FetchFailed` that names the size and the cap.
+/// return a non-transient `FetchFailed` that names the cap.
 #[tokio::test]
 async fn fetch_oversized_body_returns_fetch_failed() {
     let mock_server = MockServer::start().await;
@@ -290,7 +298,7 @@ async fn fetch_oversized_body_returns_fetch_failed() {
         .and(path("/.well-known/stellar.toml"))
         .respond_with(
             ResponseTemplate::new(200)
-                .set_body_string(big_body.clone())
+                .set_body_string(big_body)
                 .insert_header("content-type", "text/plain"),
         )
         .expect(1)
@@ -302,21 +310,118 @@ async fn fetch_oversized_body_returns_fetch_failed() {
         .await
         .expect_err("an oversized body must be refused");
 
-    let expected = format!(
-        "response body too large ({} bytes, limit is {MAX_BODY_BYTES})",
-        big_body.len()
-    );
     match err {
         CounterpartyError::FetchFailed {
             transient,
             ref detail,
         } => {
             assert!(!transient, "an oversized body must not be transient");
-            assert_eq!(*detail, expected);
+            assert_eq!(detail, "response body exceeds the limit of 65536 bytes");
         }
         other => panic!("an oversized body must map to FetchFailed; got: {other:?}"),
     }
 
+    mock_server.verify().await;
+}
+
+/// A body without a length that passes 64 KiB and never ends is refused once
+/// it passes the limit, with a non-transient `FetchFailed` that names the
+/// limit, instead of waiting for an end that never comes.
+#[tokio::test]
+async fn fetch_refuses_an_unended_body_over_the_limit() {
+    let (base_url, server) = serve_raw_response(
+        unsized_text_response(MAX_BODY_BYTES + 1),
+        AfterResponse::HoldOpen,
+    )
+    .await;
+
+    let url = format!("{base_url}/.well-known/stellar.toml");
+    let err = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
+        .await
+        .expect("the refusal must not wait for the end of the body")
+        .expect_err("a body over the limit must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(!transient, "a body over the limit must not be transient");
+            assert_eq!(detail, "response body exceeds the limit of 65536 bytes");
+        }
+        other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// A body without a length of exactly 64 KiB that ends when the connection
+/// closes is accepted whole.
+#[tokio::test]
+async fn fetch_accepts_a_streamed_body_of_exactly_the_limit() {
+    let (base_url, server) =
+        serve_raw_response(unsized_text_response(MAX_BODY_BYTES), AfterResponse::Close).await;
+
+    let url = format!("{base_url}/.well-known/stellar.toml");
+    let body = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
+        .await
+        .expect("a body that ends must be read within the bound")
+        .expect("a body of exactly the limit must be accepted");
+
+    assert_eq!(body, "x".repeat(MAX_BODY_BYTES));
+    server.abort();
+}
+
+/// A body that breaks off before its declared length is a read failure: a
+/// transient `FetchFailed`, which permits the bounded stale-cache fallback.
+#[tokio::test]
+async fn fetch_maps_a_body_broken_mid_stream_to_a_transient_read_failure() {
+    let (base_url, server) =
+        serve_raw_response(text_response_broken_mid_body(), AfterResponse::Close).await;
+
+    let url = format!("{base_url}/.well-known/stellar.toml");
+    let err = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
+        .await
+        .expect("a broken body must fail within the bound")
+        .expect_err("a broken body must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(transient, "a broken body must be transient");
+            assert_eq!(detail, "body read error: error decoding response body");
+        }
+        other => panic!("a broken body must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// Invalid UTF-8 is a permanent fetch failure, even in a TOML comment.
+#[tokio::test]
+async fn fetch_invalid_utf8_returns_non_transient_fetch_failed() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/plain")
+                .set_body_bytes(b"# \xff".to_vec()),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let url = format!("{}/.well-known/stellar.toml", mock_server.uri());
+    let err = fetch_url_with_client(&test_client(), &url)
+        .await
+        .expect_err("invalid UTF-8 must be refused");
+    match err {
+        CounterpartyError::FetchFailed { transient, detail } => {
+            assert!(!transient, "invalid UTF-8 must not be transient");
+            assert_eq!(detail, "response body is not valid UTF-8");
+        }
+        other => panic!("invalid UTF-8 must map to FetchFailed; got: {other:?}"),
+    }
     mock_server.verify().await;
 }
 

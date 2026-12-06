@@ -659,9 +659,11 @@ impl StellarTomlResolver {
 
 /// Fetches `stellar.toml` from a custom base URL (test/test-helpers only).
 ///
-/// Builds the URL as `<base_url>/.well-known/stellar.toml` and performs the
-/// same body-cap check as `fetch_stellar_toml`, but skips the HTTPS enforcement
-/// and the domain validation since the caller already validated the domain.
+/// Builds the URL as `<base_url>/.well-known/stellar.toml` and reads the body
+/// through `stellar_agent_core::http_body::read_capped` with `MAX_BODY_BYTES`,
+/// as `fetch_stellar_toml` does. It skips the HTTPS enforcement, the domain
+/// validation and the content-type check; the caller already validated the
+/// domain.
 ///
 /// # Errors
 ///
@@ -676,7 +678,11 @@ async fn fetch_with_base_url(
     base_url: &str,
     http: &reqwest::Client,
 ) -> Result<String, CounterpartyError> {
-    use crate::counterparty::fetch::{MAX_BODY_BYTES, transient_send_error, transient_status};
+    use stellar_agent_core::http_body::CappedBodyError;
+
+    use crate::counterparty::fetch::{
+        MAX_BODY_BYTES, read_capped_response, transient_send_error, transient_status,
+    };
 
     let url = format!(
         "{}/.well-known/stellar.toml",
@@ -702,22 +708,18 @@ async fn fetch_with_base_url(
         });
     }
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| CounterpartyError::FetchFailed {
+    let bytes = read_capped_response(response).await.map_err(|e| match e {
+        CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
+            transient: false,
+            detail: format!("body too large (limit is {MAX_BODY_BYTES} bytes)"),
+        },
+        CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
             transient: true,
             detail: format!("body read error: {}", e.without_url()),
-        })?;
+        },
+    })?;
 
-    if bytes.len() > MAX_BODY_BYTES {
-        return Err(CounterpartyError::FetchFailed {
-            transient: false,
-            detail: format!("body too large ({} bytes)", bytes.len()),
-        });
-    }
-
-    String::from_utf8(bytes.into()).map_err(|_| CounterpartyError::FetchFailed {
+    String::from_utf8(bytes).map_err(|_| CounterpartyError::FetchFailed {
         transient: false,
         detail: "body is not valid UTF-8".to_owned(),
     })

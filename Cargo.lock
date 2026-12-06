@@ -4555,6 +4555,7 @@ dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "stellar-agent-core",
  "stellar-agent-network",
  "stellar-agent-sep10",
  "stellar-agent-test-support",
