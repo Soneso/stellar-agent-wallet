@@ -35,6 +35,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Side: Client side (obtains a JWT session from an anchor or server).
 - Refusals and constraints:
   - Challenge validation is fail-closed on every check.
+  - Successful challenge and token answers are capped at 64 KiB (65,536 bytes); larger answers are refused.
   - The server-issued JWT signature is not verified by the client; the JWT is trusted via TLS.
   - Ephemeral keys are generated fresh per call from the OS RNG and zeroized on drop.
   - Ordinary ephemeral authentication refuses a mainnet passphrase before key generation. Mainnet challenge signing requires the authorized completion used by bound x402 identity authentication.
@@ -90,6 +91,7 @@ The scope table defines mainnet admission for each build configuration. Public S
 - Side: Client side (obtains a SEP-45 JWT session).
 - Refusals and constraints:
   - Fail-closed on any validation step. Steps 1 through 12 of the 13-point validation are enforced; step 13 (footprint `read_write` keys) is deferred because it requires simulation results unavailable at challenge-fetch time.
+  - Successful challenge and token answers are capped at 64 KiB (65,536 bytes); larger answers are refused. A refused answer's error page is read under the same cap and shows `<unreadable>` over it.
   - The JWT signature is not verified; the JWT is trusted via TLS.
   - HTTPS-only floor enforced at the transport layer.
   - Does not access the keyring or wallet seed (pure decode and validate). The ephemeral path suits only contracts that accept the ephemeral public key or need no client signature.

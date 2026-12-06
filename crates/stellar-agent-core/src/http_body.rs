@@ -10,6 +10,13 @@
 use std::fmt;
 use std::future::Future;
 
+/// The answer byte limit the SEP-10 and SEP-45 clients share.
+///
+/// A successful answer above this limit is refused before the chunk that
+/// crosses it is buffered. The 64 KiB cap matches the anchor client's body
+/// cap and the SEP-53 message cap.
+pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
+
 /// A body source that lends itself to one chunk read at a time.
 ///
 /// Each call yields the next chunk. `Ok(None)` ends the body, and an error
