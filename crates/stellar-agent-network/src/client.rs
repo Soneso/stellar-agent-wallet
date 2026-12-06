@@ -826,9 +826,60 @@ impl StellarRpcClient {
     }
 
     pub(crate) async fn recovery_identity(&self) -> Result<EndpointIdentity, RecoveryReadError> {
+        self.recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
+            .await
+    }
+
+    /// One `getNetwork` request, checked under `requirements` as
+    /// [`Self::read_identity`] checks it.
+    pub(crate) async fn recovery_identity_for(
+        &self,
+        requirements: ProtectionRequirements,
+    ) -> Result<EndpointIdentity, RecoveryReadError> {
         let network = self.inner.get_network().await?;
-        self.validate_mainnet_identity(&network)
+        self.validate_read_identity(&network, requirements)
             .map_err(RecoveryReadError::Validation)
+    }
+
+    /// Checks that the endpoint serves the actual chain of `requirements`,
+    /// for a read that grants no write authority.
+    ///
+    /// The `getNetwork` request, retries and `deadline` of
+    /// [`Self::endpoint_identity`]. Mainnet requires the mainnet passphrase and
+    /// a supported protocol in both builds. Testnet refuses an endpoint that
+    /// reports mainnet, then any other passphrase, then applies the protocol
+    /// rule of its protection setting: strict when protected, a warning
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::endpoint_identity`], and
+    /// [`NetworkError::UnsupportedProtocolVersion`] on mainnet or protected
+    /// testnet.
+    pub(crate) async fn read_identity(
+        &self,
+        requirements: ProtectionRequirements,
+        deadline: Instant,
+    ) -> Result<EndpointIdentity, WalletError> {
+        let network = self
+            .reported_network(&RetryPolicy::default(), deadline)
+            .await?;
+        self.validate_read_identity(&network, requirements)
+    }
+
+    fn validate_read_identity(
+        &self,
+        network: &stellar_rpc_client::GetNetworkResponse,
+        requirements: ProtectionRequirements,
+    ) -> Result<EndpointIdentity, WalletError> {
+        // Mainnet requirements are always protected.
+        let chain = requirements.chain();
+        self.validate_identity(
+            network,
+            chain.network_passphrase(),
+            !chain.is_mainnet(),
+            requirements.is_protected(),
+        )
     }
 
     /// Issues `sendTransaction` for `envelope` through the RPC client's
@@ -1033,50 +1084,6 @@ impl StellarRpcClient {
             client: self,
             deadline,
         })
-    }
-
-    /// Asks the endpoint which network it serves for a submission under a
-    /// mainnet grant, and returns that identity once the endpoint reports the
-    /// mainnet passphrase and passes the protocol rule.
-    ///
-    /// The same `getNetwork` request, retry classification, `deadline`, and
-    /// identity construction as [`Self::endpoint_identity`]. Mainnet is required,
-    /// every other passphrase is refused, and unsupported protocols are refused.
-    /// This internal probe remains available for recovery reads in both builds.
-    ///
-    /// # Errors
-    ///
-    /// - [`NetworkError::RpcCredentialRejected`] and
-    ///   [`NetworkError::EndpointIdentityUnavailable`] as for
-    ///   [`Self::endpoint_identity`].
-    /// - [`NetworkError::EndpointNetworkMismatch`] if the endpoint reports a
-    ///   passphrase other than mainnet's.
-    /// - [`NetworkError::UnsupportedProtocolVersion`] if
-    ///   [`crate::check_protocol_version`] refuses the reported version.
-    pub(crate) async fn mainnet_endpoint_identity(
-        &self,
-        deadline: Instant,
-    ) -> Result<EndpointIdentity, WalletError> {
-        self.mainnet_identity_under(&RetryPolicy::default(), deadline)
-            .await
-    }
-
-    /// The mainnet identity check, its `getNetwork` request issued under
-    /// `policy`.
-    async fn mainnet_identity_under(
-        &self,
-        policy: &RetryPolicy,
-        deadline: Instant,
-    ) -> Result<EndpointIdentity, WalletError> {
-        let network = self.reported_network(policy, deadline).await?;
-        self.validate_mainnet_identity(&network)
-    }
-
-    fn validate_mainnet_identity(
-        &self,
-        network: &stellar_rpc_client::GetNetworkResponse,
-    ) -> Result<EndpointIdentity, WalletError> {
-        self.validate_identity(network, MAINNET_PASSPHRASE, false, true)
     }
 
     /// Checks that the endpoint reports mainnet and a supported protocol.

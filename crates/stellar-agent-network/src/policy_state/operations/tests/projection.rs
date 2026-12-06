@@ -516,6 +516,41 @@ fn status_selects_retained_provenance() {
     let tomb_proj = status.projection(&compacted.id()).unwrap().unwrap();
     assert!(tomb_proj.compacted);
     assert_eq!(tomb_proj.provenance, protected_prov);
+
+    // The status facade selects the same retained targets on testnet, and
+    // the requirements its readiness reads stay the stored protected ones
+    // under the standard profile; an unowned hash takes standard testnet.
+    let protected_requirements = protected.protection_requirements();
+    for (hash, id) in [
+        (None, Some("prot-exposed")),
+        (Some(exposed_hash), None),
+        (Some(tomb_hash), Some("prot-tomb")),
+    ] {
+        let hex_hash = hash.map(|h| stellar_agent_core::hex::encode(&h));
+        let selectors = StatusSelectors::parse(hex_hash.as_deref(), id).unwrap();
+        let target =
+            crate::submission_flow::select_status(&standard, &fx.store, &selectors).unwrap();
+        assert_eq!(Ok(target.clone()), sel(hash, id), "{id:?}");
+        assert_eq!(
+            crate::submission_flow::status_requirements(&standard, &fx.store, &target).unwrap(),
+            protected_requirements,
+            "{id:?}"
+        );
+    }
+    let unowned = sel(Some(unowned_hash), None).unwrap();
+    assert_eq!(
+        crate::submission_flow::status_requirements(&standard, &fx.store, &unowned).unwrap(),
+        standard.protection_requirements()
+    );
+    assert!(matches!(
+        crate::submission_flow::select_status(
+            &standard,
+            &fx.store,
+            &StatusSelectors::parse(None, Some("prot-missing")).unwrap()
+        ),
+        Err(crate::submission_flow::StatusFailure::SelectorRefused(error))
+            if error.code() == "operation.unknown"
+    ));
     let _ = other;
 
     assert_eq!(fs::read(fx.store.path()).unwrap(), bytes_before);

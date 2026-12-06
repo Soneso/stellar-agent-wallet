@@ -323,6 +323,7 @@ suite_storage() {
     stellar-agent-mcp/claim_commit_testnet_acceptance) echo fixture ;;
     stellar-agent-mcp/approve_serve_testnet_acceptance) echo fixture ;;
     stellar-agent-mcp/dex_quote_wire_testnet_acceptance) echo fixture ;;
+    stellar-agent-mcp/transaction_status_testnet_acceptance) echo fixture ;;
     stellar-agent-cli/claim_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/pay_policy_v1_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/pay_timeout_reconcile_testnet_acceptance) echo native-capable ;;
@@ -331,6 +332,7 @@ suite_storage() {
     stellar-agent-cli/smart_account_execute_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/smart_account_multicall_cli_testnet_acceptance) echo fixture ;;
     stellar-agent-cli/cap85_external_ref_cli_testnet_acceptance) echo native-capable ;;
+    stellar-agent-cli/status_receipt_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account/deploy_c_testnet_acceptance) echo no-keyring ;;
     stellar-agent-smart-account/quorum_authorization_info_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account/smart_account_caps_testnet_acceptance) echo fixture ;;
@@ -449,6 +451,8 @@ SUITES=(
   "stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance"
   "stellar-agent-network testnet-acceptance,test-hooks oracle_outcome_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance status_receipt_testnet_acceptance"
+  "stellar-agent-mcp testnet-acceptance transaction_status_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.

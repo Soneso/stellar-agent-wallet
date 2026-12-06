@@ -650,9 +650,10 @@ Committed appends, rotations, and prunes of the holding writer update the
 index. Any other listing or tip change, a quarantine row, or a pending row
 that fails to read back discards it. An obligation in the oldest retained
 archive keeps answering until the writer prunes that archive. Content edits
-under unchanged names are refused by the next keyed acquisition. On testnet, `tx status` and `stellar_transaction_status` acquire the writer
+under unchanged names are refused by the next keyed acquisition. For an ordinary testnet target, `tx status` and `stellar_transaction_status` acquire the writer
 only to deliver an unacknowledged accounting event. On mainnet the recovery
-decision and the receipt repair take it as well. A receipt projection that
+decision and the receipt repair take it as well, and for a protected testnet
+target the receipt repair does. A receipt projection that
 is owed alone completes without the writer. When the writer cannot be acquired
 or the retained history does not verify, both still render their answer. The
 refusal is logged at WARN, and the obligation stays owed. On mainnet no
@@ -1870,16 +1871,20 @@ host refuses before client or credential access with
 `witness_oracle_unbound`. After this binding check, the write-evidence constructor
 checks protected provider records before credential reads or client construction.
 Provider, URL and credential failures retain their runtime error codes.
-On mainnet the reconcile pass, `tx status`,
-`tx receipt clear`, and the recovery endpoint pair get their clients only
-after the enablement verifies, as the settlement paragraph below states.
+On mainnet the reconcile pass, `tx receipt clear`, and the recovery endpoint
+pair get their clients only after enablement verifies. `tx receipt clear`
+does the same for a protected testnet target. For `tx status`, enablement
+gates settlement, recovery, and the settlement oracle client, as the
+settlement paragraph below states. Unsettled hash lookup still constructs the
+primary client, while a selected protected target consumes cached state
+without sending a primary transaction request.
 Identity and reads
 share a 15-second attempt deadline. Transport read failures retry up to three
 attempts, seven seconds apart. Disagreements, identity or credential refusals,
 invalid answers, and elapsed deadlines never retry.
 The MCP dispatch gate reconciles reservations on a client of its own.
-On the CLI, testnet reservation reconciliation uses the primary client. Mainnet outcome recovery uses the primary client and the settlement oracle.
-The legacy reconciliation pass sends no chain request on mainnet; it can expire accounting locally and otherwise keeps reservations pending.
+On the CLI, testnet reservation reconciliation uses the primary client for ordinary exposures only. Mainnet outcome recovery uses the primary client and the settlement oracle.
+The legacy reconciliation pass sends no chain request on mainnet, and none for a testnet hold that `settle_reservation` classifies through `PersistedWindowStore::classify_exposure` as protected or ambiguous; it can expire accounting locally and otherwise keeps those reservations pending.
 
 On mainnet a settlement step, meaning the reconcile pass, the recovery stage,
 a release, an operator clear or any terminal decision, runs only after
@@ -1890,16 +1895,22 @@ host themselves. The CLI value verbs verify in `load_mainnet_policy_engine`
 before their primary client and their reconcile pass. After the pass,
 `reload_mainnet_policy_engine` rehydrates the engine without a second
 verification and refuses a signed policy whose fact digest changed. `tx status`
-and `tx receipt clear` verify through `settlement_enablement`, which loads the
+and `tx receipt clear` select their target from the authenticated window first,
+then verify through `settlement_enablement` for a target with protected
+opening requirements, mainnet or protected testnet. It loads the
 signed policy compare-only over an empty window image. It answers "no record"
 only for a verified policy without a `[mainnet]` table, or for an owner-key
 or policy load failure on an installation that holds no enablement nonce.
 Every other load failure refuses with the load's own code before any client
-is built. The MCP status tool and
-the dispatch-gate pass call `settlement_allowed`, which needs the startup
-enablement record and `verify_mainnet_freshness`, and use the startup
-snapshot clients. A mainnet profile without an enablement record runs no
-settlement step: `tx status` and the status tool call
+is built. `tx status` skips the check for a protected testnet target whose
+profile's current requirements are standard and runs the unsettled lookup. The
+dispatch-gate pass calls `settlement_allowed`, which needs the startup
+enablement record and `verify_mainnet_freshness` on mainnet and answers true
+on testnet, and uses the startup snapshot clients. The MCP status tool calls
+`settlement_allowed_for` with the selected target's requirements: false for a
+protected testnet target, whose settlement through MCP is deferred, and the
+`settlement_allowed` answer otherwise. A target without verified protected
+readiness runs no settlement step: `tx status` and the status tool call
 `transaction_status_unsettled`, the gate skips its pass, and `tx receipt
 clear` refuses with `profile.mainnet_enablement_invalid`.
 `CheckedWriteContext<C>` retains one full validated disk snapshot over a sealed
@@ -2011,7 +2022,7 @@ provider attestation, and context bindings before credential reads, client creat
 Without `mainnet-write`, mainnet write-evidence entries refuse before any effect;
 `OracleEndpoint::from_context` stays available for internal read-only outcome recovery.
 On protected profiles, bound Soroban checks also require an oracle ledger bound below threshold.
-Testnet reservation reconciliation reads the primary alone. The legacy reconciliation pass sends no chain request for a mainnet reservation. Mainnet outcome recovery uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver. Accounting expiry remains a separate step.
+Reconciliation of an ordinary testnet reservation reads the primary alone. The legacy reconciliation pass sends no chain request for a mainnet reservation or for a testnet one whose exposure is protected or ambiguous. Mainnet outcome recovery uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver. Accounting expiry remains a separate step.
 
 ### Classic fee cap
 
@@ -2893,7 +2904,10 @@ Public CLI and MCP execution routing still retains records only on mainnet
 and echoes supplied standard-testnet business ids until later workflow
 deliveries migrate those routes. Protected testnet writes remain refused at
 CLI and MCP entry by the runtime write latch described above in the
-`ensure_not_halted_in` and `halt_refusal_for_tool` rules.
+`ensure_not_halted_in` and `halt_refusal_for_tool` rules. Status inspection
+of records already retained is separate: `tx status`,
+`stellar_transaction_status` and `tx receipt clear` select retained records
+and tombstones on both chains, whichever producer wrote them.
 
 The record stores the intent slot: an envelope hash, a canonical intent or an
 x402 intent, each with the caller's intent digest. The store compares the slot
@@ -3052,10 +3066,10 @@ once on a mainnet profile whose enablement verified, before any work reads a rec
 
 The operator uses `tx receipt clear --acknowledge` for an eligible bounded
 receipt after its execution bound. An untimed hold on every network also
-requires `--acknowledge-unbounded`. On mainnet, so do a sent untimed receipt and
-an untimed unknown operation without a hold, whatever time bound the receipt
-records. Reconciliation refusals still apply.
-On mainnet, an authenticated transaction lookup identifies the operation and attempt.
+requires `--acknowledge-unbounded`. So does an untimed unknown operation
+without a hold on either network, whatever time bound the receipt records, and
+a sent untimed receipt of a protected exposure. Reconciliation refusals still apply.
+On either network, an authenticated transaction lookup identifies the operation and attempt.
 The attempt's authenticated classic exposure must name the cleared receipt's
 envelope; the receipt's unauthenticated transaction hash alone selects no
 operation, and another envelope's operation stays untouched.
@@ -3065,6 +3079,17 @@ last exposed attempt's release row of class `unknown` in the same commit: an
 `max_time` in milliseconds for one with it.
 A timed native release needs an observation at or past that close-time bound
 before its reserved stroops stop counting.
+`OperationStatus::check_transition` accepts the chains and provenance its
+transition owner accepts, so the preflight runs on testnet too; it grants no
+mint, sign or send authority.
+The clear selects its receipt, hold and linked operation before any
+enablement check, then takes the exposure's requirements from
+`clear_requirements`. A protected exposure requires a verified enablement and
+an oracle `ReadOracle::verify` checks on the exposure's actual chain; an
+ambiguous unlinked testnet exposure refuses with `submission.not_clearable`
+before any request unless the audit history already holds its clear row. An
+unrepresentable `submit_timeout_seconds` refuses with
+`validation.config_invalid` before any request.
 
 Cancellation preflight precedes audit writer acquisition, including on resumes.
 A refused preflight leaves the audit log, queued rows, receipt and window unchanged.
@@ -3205,6 +3230,24 @@ a tombstone. A hash with it must match one of that record's retained classic
 exposures or the tombstone's result hash. A business id alone targets the latest
 exposure, so a retried operation reconciles its current attempt. The projection
 carries stored facts only: no amount, no next action and no recovery outcome.
+`submission_flow::select_status` calls `select` on both chains before any
+settlement readiness check or client. One crate-private owner,
+`submission_flow::selection::settlement_selection`, then decides from the
+selected target's normalized stored provenance, never from the current
+setting: `status_requirements` gives the readiness the CLI and MCP adapters
+check, `status_lookup` and `reconcile_stages` take their steps from it, and
+`clear_requirements` classifies a clear's exposure. A testnet target with
+protected provenance reads `RecoveryReport::read` only: the facade calls no
+`recover_outcomes_committed` for it, consumes no recovery run and never falls
+back to the primary. A selected tombstone without a checked decision answers
+`UNKNOWN` with no subject added. The paired testnet engine belongs to
+`recovery-settlement-core`. `PersistedWindowStore::classify_exposure` is the
+one classifier of an unlinked testnet hold or receipt. `settle_reservation`
+and `reconcile_due` call it directly on the verified window image they hold;
+`reconcile_due` does so before applying its budget. The clear reaches it through
+`settlement_selection` and `exposure_origin`.
+`reconcile_dispatch` runs the dispatch pass; a failed
+stored-id read selects the legacy stage alone and is logged once.
 A pass that fails its witness health read persists neither `last_pass_at_ms`
 nor the outcome class.
 

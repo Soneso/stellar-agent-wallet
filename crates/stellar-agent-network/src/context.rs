@@ -2451,7 +2451,8 @@ mod tests {
         assert_eq!(client.url(), "https://rpc.example.invalid");
         assert_eq!(client.transport_base_url(), format!("{}/", server.uri()));
         let identity = client
-            .mainnet_endpoint_identity(
+            .read_identity(
+                crate::endpoint_identity::MAINNET_REQUIREMENTS,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(2),
             )
             .await

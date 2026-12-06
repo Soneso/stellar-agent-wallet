@@ -3508,9 +3508,64 @@ impl SubmissionProgress {
     /// hash alone does not bind an operation to a receipt.
     #[must_use]
     pub fn names_envelope(&self, envelope_hash: &str) -> bool {
-        self.receipt == envelope_hash
-            || stellar_agent_core::hex::encode(&self.envelope_sha256) == envelope_hash
+        classic_names_envelope(&self.receipt, &self.envelope_sha256, envelope_hash)
     }
+}
+
+/// Whether a classic exposure's receipt key or envelope digest names
+/// `envelope_hash`, 64 lowercase hex characters.
+fn classic_names_envelope(receipt: &str, envelope_sha256: &[u8; 32], envelope_hash: &str) -> bool {
+    receipt == envelope_hash || stellar_agent_core::hex::encode(envelope_sha256) == envelope_hash
+}
+
+/// The normalized stored provenance of the retained operation one of whose
+/// attempts exposed `tx_hash` and names `envelope_hash`; `None` when no
+/// attempt does. A tombstone keeps no exposure, so it links nothing.
+pub(super) fn linked_provenance(
+    wire: &WireFile,
+    tx_hash: &[u8; 32],
+    envelope_hash: &str,
+) -> Option<OperationProvenance> {
+    records(wire)
+        .iter()
+        .find(|record| {
+            record.attempts.iter().any(|attempt| {
+                matches!(
+                    attempt.exposure.as_ref().map(|exposure| &exposure.identity),
+                    Some(ExposureIdentity::Classic {
+                        tx_hash: stored,
+                        envelope_sha256,
+                        receipt,
+                        ..
+                    }) if stored == tx_hash
+                        && classic_names_envelope(receipt, envelope_sha256, envelope_hash)
+                )
+            })
+        })
+        .map(|record| provenance::normalized(record.provenance))
+}
+
+/// Whether the image retains protection evidence an unlinked exposure
+/// cannot rule out: an operation record, tombstone or approval whose
+/// normalized provenance is protected or invalid.
+pub(super) fn retains_protected_provenance(wire: &WireFile) -> bool {
+    let protected = |stored: Option<OperationProvenance>| {
+        provenance::normalized(stored)
+            .requirements()
+            .map_or(true, |requirements| requirements.is_protected())
+    };
+    records(wire)
+        .iter()
+        .any(|record| protected(record.provenance))
+        || tombstones(wire)
+            .iter()
+            .any(|tombstone| protected(tombstone.provenance))
+        || wire.approvals.as_ref().is_some_and(|section| {
+            section
+                .records
+                .iter()
+                .any(|approval| protected(approval.provenance))
+        })
 }
 
 /// The destinations of a pay record, from its validated canonical intent or
@@ -7249,6 +7304,9 @@ impl<'a> OperationStatus<'a> {
 
     /// Checks whether [`OperationRecorder::transition`] would accept this edge without writing anything.
     ///
+    /// It accepts the chains and provenance the transition owner accepts, and
+    /// grants no mint, sign or send authority.
+    ///
     /// # Errors
     ///
     /// Returns the read, validation, and transition refusals of [`OperationRecorder::transition`].
@@ -7259,11 +7317,6 @@ impl<'a> OperationStatus<'a> {
         to: OperationState,
         evidence: &TransitionEvidence,
     ) -> Result<(), WindowStoreError> {
-        if !self.profile.chain_id.is_mainnet() {
-            return Err(WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ChainNotMainnet,
-            });
-        }
         let now = now_ms()?;
         let original = self.read_raw()?.unwrap_or_default();
         let mut session = Session::for_step(
@@ -8431,7 +8484,7 @@ pub(crate) mod tests {
             Self::with_profile(dir, profile, Some(consent))
         }
 
-        fn with_profile(
+        pub(crate) fn with_profile(
             dir: TempDir,
             profile: Profile,
             consent: Option<stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture>,
@@ -13302,6 +13355,78 @@ pub(crate) mod tests {
         assert!(status.submission_progress(&[0x99; 32]).unwrap().is_none());
     }
 
+    /// The window evidence an unlinked testnet exposure cannot rule out reads
+    /// each retained source on its own: an operation record, a tombstone or
+    /// an approval whose provenance is protected shows protection alone in
+    /// the image, and standard records and tombstones show none.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn protection_evidence_reads_records_tombstones_and_approvals() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let mut fx = Fx::with_approvals();
+        let handle = fx.open_new(&request("evidence-1", linkable(1)));
+        fx.approve(handle.id());
+        let mut image = None;
+        fx.rewrite(|wire| image = Some(wire.clone()));
+        let full = image.unwrap();
+        let standard = Some(OperationProvenance::for_requirements(
+            stellar_agent_core::profile::ProtectionRequirements::derive(Caip2::Testnet, None)
+                .unwrap(),
+        ));
+        let protected = Some(OperationProvenance::for_requirements(
+            fx.profile.protection_requirements(),
+        ));
+        let only =
+            |records: Vec<WireOperation>, tombstones: Vec<WireTombstone>, approvals: bool| {
+                let mut wire = full.clone();
+                wire.operations = Some(OperationsSection {
+                    records,
+                    tombstones,
+                });
+                if !approvals {
+                    wire.approvals = None;
+                }
+                retains_protected_provenance(&wire)
+            };
+        let record = |provenance| {
+            let mut record = records(&full)[0].clone();
+            record.provenance = provenance;
+            record
+        };
+        let tombstone = |provenance| {
+            let mut tombstone = tombstone(1, T0);
+            tombstone.provenance = provenance;
+            tombstone
+        };
+        assert!(!retains_protected_provenance(&WireFile::default()));
+        assert!(!only(vec![], vec![], false), "nothing retained");
+        assert!(
+            !only(vec![record(standard)], vec![], false),
+            "standard record"
+        );
+        assert!(
+            only(vec![record(protected)], vec![], false),
+            "protected record"
+        );
+        assert!(
+            !only(vec![], vec![tombstone(standard)], false),
+            "standard tombstone"
+        );
+        assert!(
+            only(vec![], vec![tombstone(protected)], false),
+            "protected tombstone"
+        );
+        assert!(
+            full.approvals
+                .as_ref()
+                .is_some_and(|section| !section.records.is_empty())
+        );
+        assert!(only(vec![], vec![], true), "a retained approval");
+    }
+
     /// `OperationStatus::check_transition` validates edges, clear forms, capacity, and pruning without modifying disk or audit state.
     #[test]
     #[serial(mainnet_clock)]
@@ -13326,25 +13451,26 @@ pub(crate) mod tests {
         assert_eq!(code(&missing_err), "internal.unexpected_state");
         assert!(!fx.store.path().exists());
 
-        // Non-mainnet profile refuses with ChainNotMainnet.
+        // A testnet profile gets the answer its transition owner gives for
+        // the same input, and nothing is written.
         let testnet = Profile::builder_testnet_named("tn", "s", "tn", "n", "tn").build();
-        let testnet_err = OperationStatus::new(&fx.store, &testnet)
-            .check_transition(
-                OperationId::random(),
-                Some(1),
-                OperationState::Cancelled,
-                &TransitionEvidence {
-                    clear: Some(ClearForm::Untimed),
-                    ..TransitionEvidence::default()
-                },
-            )
+        let unknown = OperationId::random();
+        let evidence = TransitionEvidence {
+            clear: Some(ClearForm::Untimed),
+            ..TransitionEvidence::default()
+        };
+        let checked = OperationStatus::new(&fx.store, &testnet)
+            .check_transition(unknown, Some(1), OperationState::Cancelled, &evidence)
             .unwrap_err();
-        assert!(matches!(
-            testnet_err,
-            WindowStoreError::AuthorizationRefused {
-                precondition: MainnetPrecondition::ChainNotMainnet
-            }
-        ));
+        let entries = fx.sink.entries.len();
+        let transitioned = OperationRecorder::new(&fx.store, &testnet, &mut fx.sink, REQUEST_ID)
+            .transition(unknown, Some(1), OperationState::Cancelled, &evidence)
+            .unwrap_err();
+        assert_eq!(checked.to_string(), transitioned.to_string());
+        assert_eq!(code(&checked), code(&transitioned));
+        assert_eq!(code(&checked), "internal.unexpected_state");
+        assert!(!fx.store.path().exists());
+        assert_eq!(fx.sink.entries.len(), entries);
 
         let handle = unknown_outcome(&mut fx);
         let gen_before = fx.generation();
@@ -20852,6 +20978,120 @@ pub(crate) mod tests {
             wire.pair_releases.is_empty(),
             "non-mainnet pruning must not backfill pair_releases: {:?}",
             wire.pair_releases
+        );
+    }
+
+    /// Linked provenance requires both the transaction hash and the envelope
+    /// identity to match: a matching transaction hash with an unrelated
+    /// envelope cannot borrow the linked standard operation's provenance and
+    /// falls back to unlinked protection evidence (`Ambiguous`).
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn linked_provenance_requires_matching_envelope() {
+        use super::super::exposure_origin::ExposureOrigin;
+        use stellar_agent_core::profile::ProtectionSetting;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        keyring_mock::install().unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let build = |setting: ProtectionSetting| {
+            let mut profile = Profile::builder_testnet_named(
+                "linked-env",
+                "s-linked-env",
+                "acct",
+                "n-svc",
+                "n-acct",
+            )
+            .protections(setting)
+            .build();
+            profile.audit_log_path = audit_path.clone();
+            profile
+        };
+
+        let mut fx = Fx::with_profile(dir, build(ProtectionSetting::Standard), None);
+        let window_key = fx.profile.policy_window_state_key_id.clone();
+
+        // Seed one standard-origin exposed operation with (tx_hash, envelope_a).
+        let tx_hash = [0x41; 32];
+        let envelope_a = [0xa1; 32];
+        let envelope_b = [0xb2; 32];
+        let tx_hex = stellar_agent_core::hex::encode(&tx_hash);
+        let env_a_hex = stellar_agent_core::hex::encode(&envelope_a);
+        let env_b_hex = stellar_agent_core::hex::encode(&envelope_b);
+
+        let std_handle = fx.open_new(&request("std-linked", canonical(1)));
+        let std_mint = fx.operation_mint_request(
+            &std_handle,
+            DomainBinding::Transaction {
+                unsigned_envelope_sha256: envelope_a,
+                tx_hash,
+                source: SOURCE.to_owned(),
+                sequence: 101,
+                max_time: None,
+            },
+            fx.policy(),
+            vec![],
+        );
+        let std_started = fx.begin_mint(&std_handle, &std_mint).unwrap();
+        fx.claim(&std_mint, std_started.minted.as_ref().unwrap());
+        fx.recorder()
+            .expose(
+                std_handle.id(),
+                std_started.attempt_index,
+                &ExposureIdentity::Classic {
+                    envelope_sha256: envelope_a,
+                    tx_hash,
+                    sequence: 101,
+                    max_time: 0,
+                    receipt: env_a_hex.clone(),
+                },
+                Some(10),
+            )
+            .unwrap();
+        fx.recorder()
+            .transition(
+                std_handle.id(),
+                Some(std_started.attempt_index),
+                OperationState::SentOutcomeUnknown,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+
+        // Switch to protected and seed a protected operation so the window
+        // retains protection evidence, then switch back to standard.
+        fx.profile = build(ProtectionSetting::MainnetEquivalent);
+        fx.profile.policy_window_state_key_id = window_key.clone();
+        let _prot_handle = fx.open_new(&request("prot-evidence", canonical(2)));
+        fx.profile = build(ProtectionSetting::Standard);
+        fx.profile.policy_window_state_key_id = window_key;
+
+        let wire = fx.wire();
+        let matched = linked_provenance(&wire, &tx_hash, &env_a_hex);
+        assert!(
+            matched.is_some_and(|p| p.requirements().is_ok_and(|r| !r.is_protected())),
+            "matching hash and envelope resolves linked standard provenance: {matched:?}"
+        );
+        assert_eq!(
+            linked_provenance(&wire, &tx_hash, &env_b_hex),
+            None,
+            "matching hash with unrelated envelope links nothing"
+        );
+        assert_eq!(
+            fx.store
+                .exposure_origin(&fx.profile, &tx_hex, &env_a_hex)
+                .unwrap(),
+            ExposureOrigin::Established(fx.profile.protection_requirements()),
+            "matching hash and envelope keeps standard provenance"
+        );
+        assert_eq!(
+            fx.store
+                .exposure_origin(&fx.profile, &tx_hex, &env_b_hex)
+                .unwrap(),
+            ExposureOrigin::Ambiguous,
+            "a matching hash cannot borrow an unrelated envelope's provenance"
         );
     }
 

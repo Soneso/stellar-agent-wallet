@@ -2953,16 +2953,19 @@ impl WalletServer {
     /// that was skipped or refused, so obligations of earlier passes are
     /// delivered too.
     ///
-    /// A call whose `business_id` is already stored replays or conflicts
-    /// before it builds anything, so its pass runs no recovery stage. The
-    /// stored-id read is local and sends no request.
+    /// [`submission_flow::reconcile_dispatch`] selects the stages: a call
+    /// whose `business_id` is already stored replays or conflicts before it
+    /// builds anything, so its pass runs no recovery stage, and neither does
+    /// a call whose stored-id read fails, which is logged once. The stored-id
+    /// read is local and sends no request. On testnet the pass keeps pending
+    /// every hold whose exposure classification is protected or ambiguous.
+    ///
+    /// [`submission_flow::reconcile_dispatch`]: stellar_agent_network::submission_flow::reconcile_dispatch
     async fn reconcile_open_reservations(&self, business_id: Option<&str>) {
         use stellar_agent_network::submission_flow::{self, ReconcilePass};
         let profile_name = self.profile_name_for_approval();
         let receipts = submission_flow::open_receipts(&profile_name).ok();
         let window = self.window_store.clone();
-        let stored =
-            submission_flow::business_id_is_stored(self.security_profile(), &window, business_id);
         let pass = match (
             stellar_agent_core::timefmt::now_unix_ms(),
             self.context.primary_client(),
@@ -2971,36 +2974,23 @@ impl WalletServer {
             (Ok(_), Err(_)) => ReconcilePass::ClientUnavailable,
             (Ok(now_ms), Ok(client)) => {
                 let oracle = self.settlement_oracle();
-                let writer = || {
-                    crate::tools::value_audit::require_value_audit_writer(
-                        self.security_profile(),
-                        &profile_name,
-                        self.audit_binding,
-                    )
-                };
-                if stored {
-                    submission_flow::reconcile_legacy_pass(
-                        self.security_profile(),
-                        &window,
-                        &client,
-                        oracle.as_ref(),
-                        receipts.as_ref(),
-                        now_ms,
-                        writer,
-                    )
-                    .await
-                } else {
-                    submission_flow::reconcile_pass(
-                        self.security_profile(),
-                        &window,
-                        &client,
-                        oracle.as_ref(),
-                        receipts.as_ref(),
-                        now_ms,
-                        writer,
-                    )
-                    .await
-                }
+                submission_flow::reconcile_dispatch(
+                    self.security_profile(),
+                    &window,
+                    &client,
+                    oracle.as_ref(),
+                    receipts.as_ref(),
+                    now_ms,
+                    business_id,
+                    || {
+                        crate::tools::value_audit::require_value_audit_writer(
+                            self.security_profile(),
+                            &profile_name,
+                            self.audit_binding,
+                        )
+                    },
+                )
+                .await
             }
         };
         let _ = submission_flow::finish_reconciliation(
@@ -16951,6 +16941,142 @@ pub(crate) mod tests {
                 serde_json::to_value(stored_approval(&run.f, &run.entry.approval_nonce).unwrap())
                     .unwrap(),
                 serde_json::to_value(approval).unwrap()
+            );
+        }
+
+        /// A delayed MCP commit replay whose `business_id` is already stored
+        /// hands that id through `dispatch_gate` to `reconcile_dispatch`,
+        /// skipping the recovery stage even while an unrelated mainnet attempt
+        /// is due for recovery: zero oracle requests and the unrelated
+        /// attempt's recovery run stays unchanged. A fresh (unstored)
+        /// `business_id` at the same clock runs the recovery stage and
+        /// consults the oracle.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn delayed_replay_skips_unrelated_due_recovery() {
+            use stellar_xdr::{
+                AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, PublicKey,
+                Uint256, WriteXdr as _,
+            };
+
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+            let wall = Arc::new(std::sync::atomic::AtomicU64::new(now));
+            let wall_read = Arc::clone(&wall);
+            let _wall_clock =
+                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                    move || Ok(wall_read.load(Ordering::SeqCst)),
+                )));
+            let mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+
+            let run = ClassicRun::allowed(Tool::Pay).await;
+            let sent_a = run.commit().await;
+            assert_eq!(sent_a["ok"], true, "{sent_a}");
+
+            // Advance the source account's sequence so a second unrelated
+            // payment commits cleanly under checked pair exclusion.
+            let source_key = LedgerKey::Account(LedgerKeyAccount {
+                account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    stellar_strkey::ed25519::PublicKey::from_string(run.f.envelope.source())
+                        .unwrap()
+                        .0,
+                ))),
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+            let next_entries = entries_changing(&run, &source_key, |data| {
+                let LedgerEntryData::Account(account) = data else {
+                    panic!("source account entry expected");
+                };
+                account.seq_num.0 += 1;
+            });
+            *run.control.entries.lock().unwrap() = Some(next_entries.clone());
+            *run.oracle_control.entries.lock().unwrap() = Some(next_entries);
+
+            let mut args_b = Tool::Pay.prepare_args(&run.f);
+            let prepared_b = wire(&Tool::Pay.prepare(&run.f.server, &args_b).await);
+            assert_eq!(prepared_b["ok"], true, "{prepared_b}");
+            for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                args_b[field] = prepared_b["data"][field].clone();
+            }
+            let sent_b = run.commit_with(args_b.clone()).await;
+            assert_eq!(sent_b["ok"], true, "{sent_b}");
+            assert_ne!(sent_b["data"]["tx_hash"], sent_a["data"]["tx_hash"]);
+
+            // Advance past Operation A's on-chain deadline so its recovery is due.
+            let later = now + 180_000;
+            wall.store(later, Ordering::SeqCst);
+            mainnet_clock.set(later);
+            run.control.clear();
+            run.oracle_control.clear();
+
+            let window_before = std::fs::read(run.f.server.window_store.path()).unwrap();
+
+            // 1. Public delayed commit replay of stored `args_b` skips
+            // recovery even though Operation A is due.
+            let replay = wire(
+                &Tool::Pay
+                    .commit(&run.f.server, args_b.clone())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(replay["ok"], true, "{replay}");
+            assert_eq!(replay["data"]["status"], "replayed", "{replay}");
+            assert_eq!(
+                replay["data"]["operation"]["tx_hash"], sent_b["data"]["tx_hash"],
+                "{replay}"
+            );
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "stored-id replay must not run recovery on the oracle: {:?}",
+                run.oracle_control.methods()
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before,
+                "unrelated due attempt's recovery state stays untouched on stored-id replay"
+            );
+
+            // 2. Direct `dispatch_gate` hand-off with stored `business_id`
+            // forwards that id to `reconcile_open_reservations` ->
+            // `reconcile_dispatch`, skipping recovery while Operation A is due.
+            let _ = run
+                .f
+                .server
+                .dispatch_gate("stellar_pay", &args_b, "stellar:mainnet")
+                .await;
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "dispatch_gate must forward stored business_id so recovery is skipped: {:?}",
+                run.oracle_control.methods()
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before,
+                "unrelated due attempt's recovery state stays untouched across stored-id dispatch_gate"
+            );
+
+            // 3. Control: at the same clock, a fresh (unstored) business_id
+            // through `dispatch_gate` runs the recovery stage and consults the
+            // oracle for due Operation A.
+            let mut fresh_args = args_b;
+            fresh_args["business_id"] =
+                serde_json::json!(crate::tools::common::tests::fresh_business_id());
+            let _ = run
+                .f
+                .server
+                .dispatch_gate("stellar_pay", &fresh_args, "stellar:mainnet")
+                .await;
+            assert!(
+                run.oracle_control.count("getNetwork") > 0,
+                "unstored business_id control must run recovery and query the oracle: {:?}",
+                run.oracle_control.methods()
+            );
+            assert!(
+                run.oracle_control.count("getTransaction") > 0,
+                "unstored business_id control must inspect the due attempt on the oracle: {:?}",
+                run.oracle_control.methods()
             );
         }
 

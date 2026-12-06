@@ -114,7 +114,7 @@ pub use context::{
 };
 pub use endpoint_identity::{
     EndpointIdentity, MUXED_CONTRACT_MIN_PROTOCOL, MainnetOracle, MuxedContractAdmission,
-    SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
+    ReadOracle, SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
 };
 pub use fee_bump::{FeeBumpError, build_and_sign_fee_bump};
 pub use fee_bump_retry::submit_fee_bump_idempotent;

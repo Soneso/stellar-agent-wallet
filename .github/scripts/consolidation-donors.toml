@@ -50,6 +50,7 @@ landed = [
   "signed-policy-chain-binding",
   "smart-account-definition-validation",
   "soroban-authorization-use",
+  "status-receipt-selection",
   "strict-funding-entries",
   "submission-engine-core",
   "toolset-grant-evidence",
@@ -240,11 +241,11 @@ module_form = [
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1268, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
   {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1270, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
   {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8188, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8189, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8190, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8191, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8194, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8241, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8242, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8243, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8244, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8247, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 321, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
 ]
 
@@ -492,11 +493,11 @@ deletes = "recorder-execution-binding"
 kind = "retain"
 spans = ["crates/stellar-agent-network/src/submission_flow.rs:1-212", "crates/stellar-agent-network/src/submission_flow.rs:221-1373", "crates/stellar-agent-network/src/submission_flow/recovery.rs:1-236"]
 symbols = []
-scope = ["crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-network/src/submission_flow/recovery.rs"]
-retain = []
-delegates_to = "pending"
-reason = "The public status and reconciliation facade."
-pending_expansion = "Unresolved: the duplicate transition and recovery bodies, with no symbol named; the owner names the facade adapters and their delegate."
+scope = ["crates/stellar-agent-network/src/submission_flow.rs", "crates/stellar-agent-network/src/submission_flow/recovery.rs", "crates/stellar-agent-network/src/submission_flow/selection.rs"]
+single = "settlement_selection"
+retain = ["fn status_lookup", "fn reconcile_stages", "fn status_requirements", "fn clear_requirements"]
+delegates_to = "settlement_selection"
+reason = "The public status and reconciliation facade. transaction_status, transaction_status_unsettled and transaction_status_committed call status_lookup; reconcile_pass, reconcile_legacy_pass and the dispatch-mode entry reconcile_dispatch call reconcile_stages. The recovery driver and its deadline move to D23 recovery-settlement-core, the recorder transition wrappers to D24 recorder-execution-binding."
 
 [[donor]]
 key = "mcp-x402-create-flow"
@@ -710,8 +711,10 @@ kind = "remove"
 spans = ["crates/stellar-agent-cli/src/commands/tx/status.rs:1-528", "crates/stellar-agent-mcp/src/tools/transaction_status.rs:1-424"]
 symbols = []
 scope = ["crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
-reason = "The operator clear remains distinct."
-pending_expansion = "Unresolved: the local settlement-selection and receipt-projection bodies, with no symbol named; the owner names the symbols and fixes their sequences when it lands."
+absent = ["testnet_business_view"]
+retain = ["fn run", "fn stellar_transaction_status"]
+delegates_to = "select_status"
+reason = "The operator clear remains distinct. The receipt and status projection bodies, status_data, record_view, status_view, receipt_view and selected_view, stay for D01 receipt-status-projection and D47c intent-status-read-adapters."
 
 [[donor]]
 key = "toolset-plumbing"

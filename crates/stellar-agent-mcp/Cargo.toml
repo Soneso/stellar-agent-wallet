@@ -312,6 +312,10 @@ name = "toolset_sign_payment_gated_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 
 [[test]]
+name = "transaction_status_testnet_acceptance"
+required-features = ["testnet-acceptance"]
+
+[[test]]
 name = "trustline_classic_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 

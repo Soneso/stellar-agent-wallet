@@ -34,7 +34,7 @@ use stellar_agent_core::profile::schema::{
 use stellar_agent_core::redact::describe_json_error;
 use subtle::ConstantTimeEq as _;
 
-use crate::endpoint_identity::MainnetOracle;
+use crate::endpoint_identity::ReadOracle;
 use crate::mainnet::AuthorizationId;
 use crate::policy_state::budget::{BudgetError, Share, SnapshotUnavailable};
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
@@ -2073,6 +2073,18 @@ impl PersistedWindowStore {
         }
     }
 
+    /// Binds the directory holding this profile's file for on-disk endpoint
+    /// and protection-evidence checks.
+    ///
+    /// A caller that loaded the profile from a selected directory passes that
+    /// directory here so on-disk reads inspect the selected profile file
+    /// rather than the default profile directory.
+    #[must_use]
+    pub fn with_profile_dir(mut self, dir: PathBuf) -> Self {
+        self.profile_dir = Some(dir);
+        self
+    }
+
     /// Constructs a store handle at an explicit path.
     ///
     /// Test fixtures only; production code uses [`Self::for_profile`].
@@ -2202,6 +2214,29 @@ impl PersistedWindowStore {
             .clone()
             .or_else(|| stellar_agent_core::profile::loader::default_profile_dir().ok())?;
         stellar_agent_core::profile::loader::read_rpc_endpoints_on_disk(name, &directory).ok()
+    }
+
+    /// Whether the stored profile file shows protection: it selects protected
+    /// requirements or cannot be read. A profile without a stored file, or
+    /// whose name or profile directory cannot be determined, shows none.
+    pub(super) fn stored_protection_evidence(&self, profile: &Profile) -> bool {
+        let Some(name) = self.profile_name.as_deref().or_else(|| {
+            stellar_agent_core::profile::name::derive_profile_name_from_owner_key(profile)
+        }) else {
+            return false;
+        };
+        let Some(directory) = self
+            .profile_dir
+            .clone()
+            .or_else(|| stellar_agent_core::profile::loader::default_profile_dir().ok())
+        else {
+            return false;
+        };
+        match stellar_agent_core::profile::loader::read_protections_on_disk(name, &directory) {
+            Ok(requirements) => requirements.is_protected(),
+            Err(stellar_agent_core::profile::loader::ProfileLoadError::NotFound) => false,
+            Err(_) => true,
+        }
     }
 
     fn capability_is_current(
@@ -3647,7 +3682,10 @@ impl PersistedWindowStore {
     /// The authenticated chain scope must match the profile before any endpoint
     /// read or accounting transition. A mainnet reservation sends no chain
     /// request here and stands until a committed recovery decision or its
-    /// accounting expiry settles it.
+    /// accounting expiry settles it. So does a testnet reservation that
+    /// [`ExposureOrigin`](super::ExposureOrigin) classifies as protected or
+    /// ambiguous; such a hold is selected only once its accounting horizon has
+    /// passed, so it never takes an ordinary hold's place in `budget`.
     ///
     /// # Errors
     /// See [`WindowStoreError`]. Endpoint failures leave reservations standing.
@@ -3700,6 +3738,9 @@ impl PersistedWindowStore {
                 None => HashMap::new(),
             };
 
+        // A testnet hold the exposure classification keeps pending is
+        // dropped here unless its accounting horizon has passed, so held
+        // protected or ambiguous exposures never take an ordinary hold's slot.
         let due: Vec<SubmissionHold> = collect_pending(&wire)?
             .into_iter()
             .filter(|r| now_ms.saturating_sub(r.pending_since_ms) >= RECONCILE_MIN_AGE_MS)
@@ -3712,7 +3753,17 @@ impl PersistedWindowStore {
                                 |record| {
                                     record.id == r.id && record.status == RecordStatus::Pending
                                 },
-                            ));
+                            )
+                            && (r.chain_scope.chain().is_mainnet()
+                                || self
+                                    .classify_exposure(
+                                        Some(&wire),
+                                        profile,
+                                        &r.tx_hash,
+                                        &r.id,
+                                        r.submission_anchor.is_some(),
+                                    )
+                                    .is_ordinary()));
                 Ok(eligible.then_some(r))
             })
             .filter_map(|result: Result<Option<_>, WindowStoreError>| result.transpose())
@@ -3725,7 +3776,15 @@ impl PersistedWindowStore {
         for reservation in due {
             report.examined += 1;
             let settlement = self
-                .settle_reservation(profile, client, receipts, &reservation, &mut pass, now_ms)
+                .settle_reservation(
+                    profile,
+                    client,
+                    receipts,
+                    Some(&wire),
+                    &reservation,
+                    &mut pass,
+                    now_ms,
+                )
                 .await?;
             record_settlement(&mut report, &reservation, settlement);
         }
@@ -3748,8 +3807,10 @@ impl PersistedWindowStore {
     /// receipt when the window file holds no record for it. Settling the
     /// window is then a no-op.
     ///
-    /// A mainnet reservation settles no chain answer here, so `oracle` is
-    /// not read; see [`Self::reconcile_due`].
+    /// A mainnet reservation, and a testnet one the exposure classification
+    /// keeps, settles no chain answer here, so `oracle` is not read; see
+    /// [`Self::reconcile_due`]. A hold rebuilt from a receipt is classified
+    /// the same way: the receipt never establishes a lower protection.
     ///
     /// # Errors
     ///
@@ -3772,9 +3833,10 @@ impl PersistedWindowStore {
     /// caller that already checked the oracle and holds a resource across the
     /// pass.
     ///
-    /// A mainnet reservation settles no chain answer here, so neither
-    /// `oracle` nor `oracle_deadline` bounds a read: the pass sends none on
-    /// mainnet. Reads of a testnet primary keep their own bounds.
+    /// A mainnet reservation, and a testnet one the exposure classification
+    /// keeps, settles no chain answer here, so neither `oracle` nor
+    /// `oracle_deadline` bounds a read: the pass sends none for them. Reads of
+    /// an ordinary testnet primary keep their own bounds.
     ///
     /// # Errors
     ///
@@ -3787,7 +3849,7 @@ impl PersistedWindowStore {
         &self,
         profile: &Profile,
         client: &crate::client::StellarRpcClient,
-        oracle: Option<MainnetOracle<'_>>,
+        oracle: Option<ReadOracle<'_>>,
         receipts: Option<&ReceiptStore>,
         id: &str,
         now_ms: u64,
@@ -3812,8 +3874,9 @@ impl PersistedWindowStore {
     ) -> Result<ReconcileReport, WindowStoreError> {
         let scope = ChainScope::for_chain(profile.chain_id);
         self.require_chain_scope(profile, &scope)?;
-        let open = match self.read_for_inspection(profile)? {
-            Some(wire) => collect_pending(&wire)?.into_iter().find(|r| r.id == id),
+        let wire = self.read_for_inspection(profile)?;
+        let open = match &wire {
+            Some(wire) => collect_pending(wire)?.into_iter().find(|r| r.id == id),
             None => None,
         };
         let reservation =
@@ -3827,7 +3890,15 @@ impl PersistedWindowStore {
             ..ReconcileReport::default()
         };
         let settlement = self
-            .settle_reservation(profile, client, receipts, &reservation, &mut pass, now_ms)
+            .settle_reservation(
+                profile,
+                client,
+                receipts,
+                wire.as_ref(),
+                &reservation,
+                &mut pass,
+                now_ms,
+            )
             .await?;
         record_settlement(&mut report, &reservation, settlement);
         report.rpc_calls = pass.spent;
@@ -4431,16 +4502,19 @@ impl PersistedWindowStore {
     /// for the rule this implements.
     ///
     /// Accounting expiry is judged at the caller's `now_ms`, the same clock
-    /// the caller's due filter used.
+    /// the caller's due filter used. `wire` is the verified window image the
+    /// caller selected the reservation from, which the exposure
+    /// classification reads.
     #[allow(
         clippy::too_many_arguments,
-        reason = "the pass state plus the caller's clock for the expiry check"
+        reason = "the pass state, the caller's image and the caller's clock for the expiry check"
     )]
     async fn settle_reservation(
         &self,
         profile: &Profile,
         client: &crate::client::StellarRpcClient,
         receipts: Option<&ReceiptStore>,
+        wire: Option<&WireFile>,
         reservation: &SubmissionHold,
         pass: &mut ReconcilePass,
         now_ms: u64,
@@ -4469,6 +4543,21 @@ impl PersistedWindowStore {
         // recovery decision, so this pass sends no chain request for it and
         // the reservation stands.
         if reservation.chain_scope.chain().is_mainnet() {
+            return Ok(Settlement::KeptPending);
+        }
+        // A testnet exposure whose authenticated origin is protected, or that
+        // no operation links and whose profile or window shows protection, is
+        // never settled on a primary-only answer either.
+        if !self
+            .classify_exposure(
+                wire,
+                profile,
+                &reservation.tx_hash,
+                &reservation.id,
+                reservation.submission_anchor.is_some(),
+            )
+            .is_ordinary()
+        {
             return Ok(Settlement::KeptPending);
         }
 
@@ -7189,7 +7278,7 @@ pub(super) fn reservation_destinations(wire: &WireFile, id: &str) -> PaymentDest
 
 /// Collects one [`SubmissionHold`] per distinct pending reservation id,
 /// oldest first by the time the reservation was taken.
-fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, WindowStoreError> {
+pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, WindowStoreError> {
     let mut seen: Vec<SubmissionHold> = Vec::new();
     for bucket in &wire.entries {
         for record in &bucket.records {

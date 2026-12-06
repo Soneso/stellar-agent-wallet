@@ -2403,6 +2403,8 @@ stellar-agent-cli provider_preflight_testnet_acceptance no-keyring
 stellar-agent-cli platform_provisioning_testnet_acceptance native-capable
 stellar-agent-cli browser_origin_testnet_acceptance native-capable
 stellar-agent-network oracle_outcome_testnet_acceptance no-keyring
+stellar-agent-cli status_receipt_testnet_acceptance fixture
+stellar-agent-mcp transaction_status_testnet_acceptance fixture
 MATRIX
 )
 while read -r crate target expected; do
@@ -2473,8 +2475,17 @@ for mainnet_write in off on; do
         PACE=0 RETRY_COOLDOWN=0 BROWSER_RETRY_COOLDOWN=0 bash "$DRIVER" --delegate-provider-preflight 2>&1)
     fi
     rc=$?
-    expected=61
-    case "$share" in 1/2) expected=31 ;; 2/2) expected=30 ;; esac
+    expected=0
+    # Count the parent's registry, split before excluding delegated suites.
+    # shellcheck disable=SC2031
+    for index in "${!SUITES[@]}"; do
+      if [ -n "$share" ] && [ "$((index % ${share#*/}))" -ne "$((${share%/*} - 1))" ]; then continue; fi
+      read -r _ _ target <<< "${SUITES[$index]}"
+      case "$target" in
+        provider_preflight_testnet_acceptance|platform_provisioning_testnet_acceptance|browser_origin_testnet_acceptance|oracle_outcome_testnet_acceptance) continue ;;
+      esac
+      expected=$((expected + 1))
+    done
     labels=$(printf '%s\n' "$out" | grep -c '^::group::.* \[storage=')
     if [ "$rc" -eq 0 ] && [ "$labels" -eq "$expected" ]; then
       pass "(j) every suite receives labelled storage and the selected permit/features: $mainnet_write $keyring ${share:-all}"

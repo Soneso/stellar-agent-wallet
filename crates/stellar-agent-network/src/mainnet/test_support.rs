@@ -171,18 +171,7 @@ pub fn claim_minted(
     request: &crate::policy_state::MintRequest,
     minted: &crate::policy_state::MintedRecord,
 ) -> Result<u64, crate::policy_state::WindowStoreError> {
-    let expect = crate::policy_state::ClaimExpect {
-        operation: request.operation,
-        intent_digest: request.intent_digest,
-        predecessor: request.predecessor,
-        domain: request.binding.domain(),
-        consumer: request.consumer,
-        bindings_digest: minted.bindings_digest,
-        policy_sequence: request.policy_sequence,
-        policy_digest: request.policy_digest,
-        authority: request.authority.clone(),
-    };
-    store.claim_authorization(profile, minted.id, &expect)
+    store.claim_minted_for_test(profile, request, minted)
 }
 
 /// The signed envelope a test submits and the unsigned envelope a grant

@@ -607,8 +607,9 @@ recovery driver. The legacy reservation reconciliation pass sends no chain
 request on mainnet and keeps unexpired reservations pending. For a wallet-owned
 mainnet record without a checked decision, transaction status returns `UNKNOWN`
 without querying the primary; only an unrecorded hash queries the primary.
-Testnet reservation reconciliation reads the primary
-alone. Mainnet reconciliation and recovery run
+Reconciliation of an ordinary testnet reservation reads the primary
+alone; a testnet hold whose exposure is protected or ambiguous stays pending
+without a request. Mainnet reconciliation and recovery run
 only after the enablement verifies the profile's primary and oracle hosts against the signed policy.
 A profile whose `rpc_url` or `oracle_provider_url` was removed
 or moved to another host runs no reconciliation. `tx status`, `tx receipt

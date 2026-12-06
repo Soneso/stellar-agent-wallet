@@ -783,9 +783,9 @@ A receipt records `destination` when all payments share one M address.
 Differing destinations with at least one M address appear in `destinations`, with each payment's zero-based operation index and complete G or M address.
 Other receipts omit both fields. Authenticated recovery preserves this display provenance, which authorizes no retry or release.
 
-Asks the endpoint what became of `<HASH>`. On testnet it records a reported
+Asks the endpoint what became of `<HASH>`. For an ordinary testnet exposure it records a reported
 success on the receipt, unless the receipt of an untimed hold already records
-another network answer. The remaining reporting-only rules in this paragraph apply to testnet; mainnet follows the recovery rule below. A reported success
+another network answer. The remaining reporting-only rules in this paragraph apply to ordinary testnet; mainnet and protected testnet targets follow the recovery rule below. A reported success
 writes no submitted row. A reported failure
 preserves the existing receipt status. So does a missing transaction while the
 endpoint retains the submission's ledger; beyond that retention it marks a
@@ -806,25 +806,24 @@ A submission that reserved no spending holds nothing and answers
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
 | `<HASH>` (positional) | Transaction hash, 64 lowercase hex characters: the `error.details.tx_hash` a timed-out submission reports | one of `<HASH>` and `--business-id` | none |
-| `--business-id <ID>` | Business id of the mainnet operation to report; with `<HASH>`, both must name the same operation | one of `<HASH>` and `--business-id` | none |
+| `--business-id <ID>` | Business id of the retained operation to report, on either network; with `<HASH>`, both must name the same operation | one of `<HASH>` and `--business-id` | none |
 | `--profile <NAME>` | Profile whose submission records and spending window are reconciled | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
-| `--retry-recovery` | Start one new bounded evidence run for a stopped mainnet recovery attempt | optional | off |
+| `--retry-recovery` | Start one new bounded evidence run for a stopped mainnet recovery attempt; no effect on testnet | optional | off |
 
 Neither selector refuses with `validation.usage_error`, a malformed hash with
 `validation.address_invalid`, and a malformed business id with
 `validation.business_id_required` or `validation.business_id_invalid`. On
-mainnet the selectors resolve from the authenticated window before recovery.
+either network the selectors resolve from the authenticated window before
+settlement readiness, any client and recovery.
 An unknown business id refuses with `operation.unknown`, and a hash of another
 operation with `validation.usage_error`. A business id alone targets the
 operation's latest exposed classic hash, including after a retry. An operation
 with no exposed classic hash, or a compacted one, is reported without the hash
-keys (MCP reports them as null) and reads no network. On testnet a business id is checked and echoed as
-`business_id`, `operation`, `chain`, `receipt` and `reservation`, the last four
-null, because testnet status routing does not query operation records.
+keys (MCP reports them as null) and reads no network.
 
-Every success payload adds `operation`. It is `null` on testnet and for a hash
-that no retained mainnet operation exposed. Otherwise it projects the stored
+Every success payload adds `operation`. It is `null` for a hash that no
+retained operation exposed. Otherwise it projects the stored
 record from one authenticated read after reconciliation: `business_id`,
 `state`, `compacted`, `attempts[]` with `index`, `state`, `tx_hash`, `sequence`,
 `max_time` and `auth_entry_sha256`, `last_transition` with `kind`, `at_ms`,
@@ -836,7 +835,7 @@ attempt has a null `tx_hash`. A compacted record has empty `attempts` and null
 `next` action and no recovery outcome; the payload's `recovery` field reports
 recovery results.
 
-What legacy testnet reconciliation changes:
+What legacy reconciliation of an ordinary testnet exposure changes:
 
 - `SUCCESS` reports inclusion. The receipt records the report while conservative accounting continues.
 - `FAILED` reports failure and releases no possible spending.
@@ -871,19 +870,47 @@ seconds past the envelope's maxTime. It needs the oracle the enablement binds
 and identical answers from the primary endpoint and the oracle. It also takes
 the profile's audit writer.
 
-On mainnet the verb reconciles, recovers and releases only after the
-profile's enablement verifies, with the primary and oracle clients built from
-the profile whose hosts the signed policy binds. When the signed policy has a
+A testnet target whose retained operation or compacted tombstone opened with
+`mainnet-equivalent` protections follows the same no-primary rule from its
+cached results. The stored provenance decides, not the profile's current
+setting. Its paired recovery does not run in this release: an attempt without
+a checked decision reports `chain_status: UNKNOWN` and `NeedsEvidence` with
+its stored reason, and a committed decision shows `Included` or
+`NeverApplicable` as stored. A selected tombstone without a checked decision
+reports `UNKNOWN` with no `recovery` object. Every protected target sends no
+primary lookup. A tombstone with stored standard provenance and any other
+testnet hash keep the primary lookup.
+
+The legacy pass keeps a testnet hold pending without asking the primary when
+its exposure is protected or ambiguous. A hold is protected when an operation
+whose attempt exposed its transaction and names its envelope opened protected.
+An unlinked hold or receipt is ordinary only when nothing shows protection:
+the profile's current requirements and its stored profile file are standard,
+the window holds no operation record, tombstone or approval with protected
+provenance and no authorization record without an operation link, and the
+hold carries no witness anchor. A hash-only status of an ambiguous hold still
+reports the primary's answer as display data; that answer settles nothing. A
+timed hold still ends at its accounting horizon.
+
+The selectors resolve before settlement readiness, so an unknown or
+mismatched selector and a selection without an exposed hash refuse or answer
+before any enablement check. A target with protected opening requirements,
+every mainnet target and a protected testnet target, then reconciles,
+recovers and releases only after the profile's enablement verifies, with the
+primary and oracle clients built from the profile whose hosts the signed
+policy binds. When the signed policy has a
 `[mainnet]` table and the enablement does not verify, for example because the
 stored `rpc_url` or `oracle_provider_url` names another host, the verb refuses
 with `profile.mainnet_enablement_invalid` before any endpoint is asked. When
 the owner key or the signed policy does not load and the installation holds
 an enablement nonce, the verb refuses with that load's code, for example
 `policy.engine_unavailable` or `policy.owner_signature_invalid`, before any
-endpoint is asked. A mainnet profile without an enablement record, because
+endpoint is asked. A profile without an enablement record, because
 its verified policy has no `[mainnet]` table or its installation holds no
 enablement nonce, runs none of these steps: the reservation stays as stored,
-and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. Without
+and the answer uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject or protected testnet target; any other hash uses the primary lookup. A
+protected testnet target under a profile whose current requirements are
+standard runs none of these steps either, without the enablement check. Without
 an enablement record the verb runs no recovery stage, so `--retry-recovery`
 has no effect. A testnet profile accepts `--retry-recovery`, and it has no
 effect there either: the verb runs its recovery stage only on mainnet.
@@ -987,9 +1014,10 @@ No step of the verb sends the transaction again.
 
 Accounting audit delivery holds the writer's exclusive lock while verifying history, checking the decision identifier, appending and acknowledging. V1 payment simulations can reconcile reservations and deliver owed accounting events.
 
-On testnet the verb acquires the profile's audit writer only to deliver an
-unacknowledged accounting event. On mainnet the recovery decision and the
-receipt repair take it as well. While the MCP server holds that writer, the
+For an ordinary testnet target the verb acquires the profile's audit writer
+only to deliver an unacknowledged accounting event. On mainnet the recovery
+decision and the receipt repair take it as well, and for a protected testnet
+target the receipt repair does. While the MCP server holds that writer, the
 verb still reconciles and reports. An owed event stays owed and the refusal is
 logged at WARN. On mainnet no recovery decision runs then: an attempt without
 a checked decision answers `chain_status: UNKNOWN`,
@@ -1014,16 +1042,32 @@ decides on the chain's latest answer, not on the record as it was left.
 outcome. A reported failure or missing transaction does not release possible
 spending.
 
-On mainnet, an authenticated lookup can tie the receipt to an operation in
-`sent_outcome_unknown` whose authenticated exposure names that receipt's
-envelope. An operation found by the receipt's transaction hash alone whose
-exposure names another envelope stays untouched. With `--acknowledge`, cancellation preflight runs before
+The verb first selects its target from local state on either network: the
+receipt, the authenticated hold, and an operation in `sent_outcome_unknown`
+that an authenticated lookup ties to the receipt because its authenticated
+exposure names that receipt's envelope. An operation found by the receipt's
+transaction hash alone whose exposure names another envelope stays untouched.
+A window that cannot be read refuses with its submission code. With `--acknowledge`, cancellation preflight runs before
 audit writer acquisition, including on interrupted-clear resumes.
 A refused preflight leaves the audit log, queued rows, receipt and window unchanged.
 State-transition refusals report `submission.record_unavailable`.
 Other window failures keep their submission codes.
 A `cleared_by_operator` receipt with a retained clear row resumes cancellation
 without reconciliation and reports `reservation_released: false`.
+
+The selected exposure's opening protection decides the rest, from the same
+selection `tx status` uses. A linked operation gives its stored provenance;
+any other mainnet exposure is protected. Any other testnet exposure is
+standard only when nothing shows protection: the profile's current
+requirements and its stored profile file are standard, the window holds no
+operation record, tombstone or approval with protected provenance and no
+authorization record without an operation link, and the hold carries no
+witness anchor. Otherwise the exposure is ambiguous and refused with
+`submission.not_clearable` before the enablement check, any client and any
+request, whatever acknowledgement flags the call carries; nothing changes. A
+re-run under `--acknowledge` whose authenticated audit history holds this
+envelope's clear row finishes that clear. The profile's current setting and
+the receipt never lower the selected protection.
 
 An authenticated hold without a time bound can apply for as long as its
 sequence stays unconsumed, so no endpoint or oracle report settles it. Such a
@@ -1057,17 +1101,20 @@ to the endpoint check. Then the verb asks the endpoint what became of the transa
 A `FAILED` answer without a held reservation is an unauthenticated report, so
 the clear proceeds on the acknowledgement. An endpoint that cannot answer is
 refused under the same code: a transaction still in flight is exactly the case
-in which an operator's decision can be wrong. On mainnet, the verb first
-requires the profile's enablement to verify. Without it, for example when the
-signed policy has no `[mainnet]` table or the stored `rpc_url` or
+in which an operator's decision can be wrong. For a protected exposure, every
+mainnet one and a protected testnet one, the verb first requires the
+profile's enablement to verify once the target is selected. Without it, for
+example when the signed policy has no `[mainnet]` table or the stored `rpc_url` or
 `oracle_provider_url` names a host the policy does not bind, the verb refuses
 with `profile.mainnet_enablement_invalid` before any endpoint is asked, and
-nothing is reconciled, released or written. The verb then asks the oracle the
+nothing is reconciled, released or written. A profile whose current
+requirements are standard cannot pass that check, so a protected exposure
+stays uncleared after its profile is switched to standard. The verb then asks the oracle the
 enablement binds, first for its network identity and then about the
 transaction. An oracle that cannot be reached, or does not answer by the
 verb's deadline, refuses with `network.rpc_unreachable`, and the message names
-the cause. An oracle that answers with another network or an unsupported
-protocol refuses with `submission.not_clearable`. The verb also refuses an
+the cause. An oracle that answers with a network other than the exposure's
+chain, or an unsupported protocol, refuses with `submission.not_clearable`. The verb also refuses an
 oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A reservation with
 a time bound whose receipt is missing is cleared only when the endpoint reports
@@ -1080,15 +1127,15 @@ Without `--acknowledge` nothing is reconciled or written, and the verb exits 1
 with `submission.acknowledgement_required`. The message names the next step,
 computed from the record. An authenticated hold without a time bound requires
 `--acknowledge-unbounded` beside `--acknowledge` on every network, and so does,
-on mainnet, a sent `pending`, `ambiguous` or `failed` receipt without a time
+for a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time
 bound when no hold exists. This states that the transaction can still apply and
 its unlinked untimed window entries stop counting. The clear row records
 `unbounded_exposure: true`. Otherwise, while a sent `pending` receipt's time
 bound is still open, wait for it to pass or run `tx status`. Every other record
 takes `--acknowledge`.
 
-An authenticated untimed mainnet `sent_outcome_unknown` operation also requires
-`--acknowledge-unbounded`, with or without a hold. The prompt names that flag
+An authenticated untimed `sent_outcome_unknown` operation also requires
+`--acknowledge-unbounded` on either network, with or without a hold. The prompt names that flag
 for it, and the receipt's time bound never returns `submission.still_pending`
 for it. Its clear row records `unbounded_exposure: true`.
 
@@ -1100,26 +1147,30 @@ does, and decides:
 |---|---|
 | The reconciled outcome could not be recorded on its receipt | Refused with `submission.record_unavailable`, naming the receipt-store error. Run `stellar-agent tx status` again. |
 | The receipt disagrees with its reconciliation or with the verified accounting decision | Refused with `submission.record_unavailable`. Run `stellar-agent tx status` again. |
-| On testnet, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`. Nothing changes. |
+| For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`. Nothing changes. |
 | An authenticated hold without a time bound, whatever its receipt records, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. Pass both acknowledgement flags to clear and record the exposure. |
 | An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records a network answer keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
 | Authenticated accounting expiry, identified by its decision identifier. | Accounting expiry leaves the chain outcome unknown. Its audit event uses the authenticated decision identifier. The expiry commits the accounting disposition before the clear, and the clear row records the acknowledgement. |
-| On mainnet, a sent `pending`, `ambiguous` or `failed` receipt without a time bound and with no held reservation, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. |
-| On mainnet, an otherwise clearable receipt links to an untimed `sent_outcome_unknown` operation, without `--acknowledge-unbounded`, even without a hold | Refused with `submission.unbounded_exposure`, whatever time bound the receipt records. |
+| For a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time bound and with no held reservation, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. |
+| On either network, an otherwise clearable receipt links to an untimed `sent_outcome_unknown` operation, without `--acknowledge-unbounded`, even without a hold | Refused with `submission.unbounded_exposure`, whatever time bound the receipt records. |
 | `pending` or `ambiguous` with a held reservation or a sent receipt, or a sent `failed` receipt with no held reservation, and a time bound that has not passed on this host's clock | Refused with `submission.still_pending`, naming the time bound. Nothing changes. |
 | `ambiguous` without evidence (retention window closed), `ambiguous` with a `release_code` the spending window does not bear out, `failed` with no held reservation and either never sent or with a passed time bound or none, `pending` with a passed time bound or none, or `pending`, never sent and with no held reservation, each with the required acknowledgement flags | The receipt is cleared. A bounded hold keeps counting through its accounting horizon, so the output and the row carry `reservation_released: false`. |
 
 Every oracle read of the verb ends by one deadline: the profile's
-`submit_timeout_seconds`, counted from the oracle's identity read. On mainnet
-the pre-check sends three kinds of request. It sends `getTransaction` to the
-primary endpoint, then `getNetwork` to the oracle, retried until the deadline,
-then `getTransaction` to the oracle. Reconciliation sends no chain request on
-mainnet, so every oracle failure refuses before the acknowledgement. An
+`submit_timeout_seconds`, counted from before the verb's first endpoint
+request. A timeout no deadline can represent refuses with
+`validation.config_invalid` naming `submit_timeout_seconds` before any
+request. For a protected exposure the pre-check sends three kinds of request.
+It sends `getTransaction` to the primary endpoint, then `getNetwork` to the
+oracle, retried until the deadline, then `getTransaction` to the oracle. The
+oracle must report the exposure's chain: mainnet, or testnet under the
+protected protocol rule. Reconciliation sends no chain request for a protected
+exposure, so every oracle failure refuses before the acknowledgement. An
 identity read that fails or times out reports `network.rpc_unreachable`, and
 so does an oracle `getTransaction` past the deadline. An identity the oracle
 reports but the wallet refuses reports `submission.not_clearable`.
 
-On mainnet, reconciliation settles no chain answer, so the clear row carries
+For a protected exposure, reconciliation settles no chain answer, so the clear row carries
 no `evidence`. Before the accounting horizon a `pending` receipt stays
 `pending`. A `failed` receipt keeps its failure when the endpoint now reports
 `SUCCESS`.
@@ -1145,7 +1196,7 @@ Intents without an authenticated purpose or execution bound never close and coun
 An untimed clear records acknowledgement that execution remains possible.
 Clearing establishes no chain outcome and does not revoke signed bytes.
 
-On mainnet, a linked `sent_outcome_unknown` operation becomes `cancelled` after
+On either network, a linked `sent_outcome_unknown` operation becomes `cancelled` after
 the receipt mark. The same operation commit records the last exposed attempt's
 native release of class `unknown`. Cancellation ends that business operation
 permanently and grants no retry under its business id. Clearing proves no
@@ -1178,17 +1229,28 @@ re-run, with both acknowledgement flags, finds the latest clear row with
 the `reservation_released` value that row records. It needs no window entry, so
 it also completes after pruning removed the entries the clear marked.
 A `success`, `failed` or `reorged` receipt resumes before reconciliation.
-A `pending` or `ambiguous` receipt, recovered or not, still passes the
-applicable endpoint, oracle and orphan-retention checks first, and one of them
-can refuse the re-run. A recovered receipt that records `success` resumes its
-interrupted clear without them.
+For an exposure with established opening protection (a linked operation,
+Mainnet, or ordinary Testnet), a `pending` or `ambiguous` receipt re-run first
+passes endpoint and orphan-retention checks. Protected exposures also require
+the oracle check; any of these checks can refuse the re-run.
+A recovered receipt that records `success` resumes its interrupted clear
+without them.
+
+An unlinked Testnet exposure whose origin is ambiguous follows a separate
+resume path under `--acknowledge`.
+After target selection, it finishes a clear whose row the authenticated
+audit history holds for this envelope, before the enablement check, client
+construction, or any endpoint or oracle request.
+The operation preflight and audit-history read precede completion and can
+refuse it. A recorded unbounded clear also requires `--acknowledge-unbounded`;
+without a matching clear row, the call refuses with `submission.not_clearable`.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
 | `<ENVELOPE_HASH>` (positional) | Envelope hash of the submission, 64 lowercase hex characters: `tx status` reports it as `record.envelope_hash` | yes | none |
 | `--profile <NAME>` | Profile whose record and spending window are cleared | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--acknowledge` | Record the operator's decision to clear, and reconcile before clearing; clearing establishes no chain outcome | yes | `false` |
-| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply after its unlinked untimed window entries stop counting against windowed limits. Bound signed-intent legs and total-budget debits stay charged | For untimed holds on every network. On mainnet, also for an untimed exposed unknown operation, or an unheld sent `pending`, `ambiguous` or `failed` receipt without a time bound. Also required to resume an untimed clear | `false` |
+| `--acknowledge-unbounded` | Accept that this untimed transaction can still apply after its unlinked untimed window entries stop counting against windowed limits. Bound signed-intent legs and total-budget debits stay charged | For untimed holds and untimed exposed unknown operations on every network. For a protected exposure, also for an unheld sent `pending`, `ambiguous` or `failed` receipt without a time bound. Also required to resume an untimed clear | `false` |
 | `--output <FORMAT>` | Accepts `json` or `table`; both print the JSON envelope | optional | `json` |
 
 `--acknowledge` is required because the wallet cannot establish what became of
