@@ -925,53 +925,95 @@ await_tty() {
   ' "$BASE/tty-ready" || fail "the terminal fixture did not start"
 }
 
-# Measures a wait with no extra tolerance beyond the base elapsed bounds.
-# The Perl timer excludes its single interpreter startup. Commands without
-# that timer use their full elapsed time. Every signal writer is joined.
+# Runs the wait's Perl clock and sleeps on exact virtual time. A 3 ms
+# setup cost exercises the final partial pause. The late signal arrives
+# while that pause is descheduled; readiness must still lose to expiry.
+# Real interpreter startup and scheduling do not advance this clock.
 check_wait_deadline() {
   "$PYTHON" -I - "$WORK" "$@" <<'PY'
+from fractions import Fraction
 import os
 from pathlib import Path
 import subprocess
 import sys
-import threading
-import time
 
-work, bound, expected, signal, delay, *command = sys.argv[1:]
-timer = Path(work) / "wait-timer"
-timer.mkdir(exist_ok=True)
-(timer / "DeployWaitTimer.pm").write_text('''package DeployWaitTimer;
-use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
-my $started;
-INIT { $started = clock_gettime(CLOCK_MONOTONIC) }
+work, seconds, expected, signal, delay, *command = sys.argv[1:]
+clock = Path(work) / "wait-clock"
+clock.mkdir(exist_ok=True)
+(clock / "DeployWaitClock.pm").write_text(r'''package DeployWaitClock;
+use Time::HiRes ();
+use Math::BigRat;
+
+my $start = Math::BigRat->new(42);
+my $now = $start->copy;
+my $deadline = $start + $ENV{DEPLOY_WAIT_SECONDS};
+my $delay = Math::BigRat->new($ENV{DEPLOY_WAIT_DELAY});
+my ($reads, $sent, $error) = (0, 0, "");
+my @sleeps;
+sub reject {
+    $error = shift;
+    die "$error\n";
+}
+INIT {
+    no warnings 'redefine';
+    # Command-line -M imports have finished before these replacements run.
+    *main::clock_gettime = sub {
+        reject("not a monotonic clock") if $_[0] != Time::HiRes::CLOCK_MONOTONIC();
+        # A call budget ends a spinning mutant without a wall-clock timeout.
+        reject("wait exhausted its clock reads") if ++$reads > 2000;
+        $now += Math::BigRat->new("0.003") if $reads == 2;
+        return $now->copy;
+    };
+    *main::sleep = sub {
+        my $pause = Math::BigRat->new(shift);
+        my $wake = $now + $pause;
+        push @sleeps, "$pause $wake";
+        reject("sleep must be positive and at most 10 ms") if $pause <= 0 || $pause > Math::BigRat->new("0.01");
+        reject("sleep crosses deadline: $wake > $deadline") if $wake > $deadline;
+        $now = $wake;
+        $now = $start + $delay if $delay > $ENV{DEPLOY_WAIT_SECONDS} && $now == $deadline;
+        if (!$sent && $delay >= 0 && $now >= $start + $delay) {
+            open my $signal, ">", $ENV{DEPLOY_WAIT_SIGNAL} or die $!;
+            print {$signal} "ready\n";
+            close $signal;
+            $sent = 1;
+        }
+        return $pause;
+    };
+}
 END {
-    my $elapsed = clock_gettime(CLOCK_MONOTONIC) - $started;
-    open my $out, ">", $ENV{DEPLOY_WAIT_TIME} or die $!;
-    print {$out} $elapsed;
+    open my $out, ">", $ENV{DEPLOY_WAIT_TRACE} or die $!;
+    print {$out} "end $now\nerror $error\n";
+    print {$out} "sleep $_\n" for @sleeps;
     close $out;
 }
 1;
 ''')
-sample = timer / (Path(signal).name + ".elapsed")
-env = dict(os.environ, PERL5OPT=f"-I{timer} -MDeployWaitTimer", DEPLOY_WAIT_TIME=str(sample))
-def send_signal():
-    time.sleep(float(delay))
-    Path(signal).write_text("ready\n")
-writer = None
-if float(delay) >= 0:
-    writer = threading.Thread(target=send_signal)
-    writer.start()
-started = time.monotonic()
-try:
-    result = subprocess.run(command, env=env, capture_output=True, text=True)
-    elapsed = time.monotonic() - started
-finally:
-    if writer is not None:
-        writer.join()
-if sample.exists():
-    elapsed = float(sample.read_text())
+sample = Path(signal + ".trace")
+env = dict(os.environ, PERL5OPT=f"-I{clock} -MDeployWaitClock",
+           DEPLOY_WAIT_SECONDS=seconds, DEPLOY_WAIT_DELAY=delay,
+           DEPLOY_WAIT_SIGNAL=signal, DEPLOY_WAIT_TRACE=str(sample))
+result = subprocess.run(command, env=env, capture_output=True, text=True)
+assert sample.exists(), f"{signal}: wait did not use the controlled clock"
+lines = sample.read_text().splitlines()
+elapsed = Fraction(lines[0].split()[1]) - 42
+error = lines[1].removeprefix("error ")
+assert not error, f"{signal}: {error}"
 assert result.returncode == int(expected), (signal, result.returncode, result.stderr)
-assert elapsed <= float(bound), f"{signal}: wait took {elapsed:.6f}s, base bound {bound}s"
+budget, delay = Fraction(seconds), Fraction(delay)
+expected_elapsed = budget
+if 0 <= delay < budget:
+    expected_elapsed = Fraction("0.003")
+    while expected_elapsed < delay:
+        expected_elapsed += Fraction("0.01")
+elif delay > budget:
+    expected_elapsed = delay
+assert elapsed == expected_elapsed, f"{signal}: virtual wait ended at {elapsed}s, expected {expected_elapsed}s"
+sleeps = [tuple(map(Fraction, line.split()[1:])) for line in lines[2:]]
+assert sleeps, f"{signal}: wait never slept"
+if delay < 0 or delay >= budget:
+    assert sleeps[-1] == (Fraction("0.007"), 42 + budget), (signal, sleeps[-1])
+assert Path(signal).exists() == (delay >= 0), f"{signal}: signal delivery differs"
 PY
 }
 
@@ -986,7 +1028,7 @@ case_terminal_ready_deadline() {
     delay=-1 expected=1
     [ "$variant" != late ] || delay=5.05
     [ "$variant" != prompt ] || { delay=0.1; expected=0; }
-    check_wait_deadline 5.131 "$expected" "$BASE/tty-ready" "$delay" bash -c await_tty
+    check_wait_deadline 5 "$expected" "$BASE/tty-ready" "$delay" bash -c await_tty
   done
 }
 
@@ -4557,7 +4599,7 @@ case_validation_settle_deadline() {
   mkdir -p "$root/stubs" "$root/state"
   write_validation_probes "$root/stubs"
   chmod 755 "$root/stubs/sleep"
-  check_wait_deadline 1.002 0 "$root/state/procs" -1 "$root/stubs/sleep" "$VALIDATION_SETTLE_SECONDS"
+  check_wait_deadline "$VALIDATION_SETTLE_SECONDS" 0 "$root/state/procs" -1 "$root/stubs/sleep" "$VALIDATION_SETTLE_SECONDS"
 }
 
 # A stellar_pay_commit success result as the MCP client shows it.
