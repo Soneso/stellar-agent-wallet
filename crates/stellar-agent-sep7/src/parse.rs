@@ -405,7 +405,11 @@ fn parse_pay_params(
     }
 
     // amount — optional; validate as numeric if present.
-    let amount = params.remove("amount").map(validate_amount).transpose()?;
+    let amount = params
+        .remove("amount")
+        .as_deref()
+        .map(validate_amount)
+        .transpose()?;
 
     // asset_code — optional; 1-12 alphanumeric chars.
     let asset_code = params
@@ -768,7 +772,7 @@ fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
 /// Validates an `amount` string as a positive decimal number with at most
 /// seven fractional digits and at most `i64::MAX` stroops, returning the
 /// trimmed spelling.
-fn validate_amount(amount: String) -> Result<String, Sep7Error> {
+fn validate_amount(amount: &str) -> Result<String, Sep7Error> {
     const MAX_FRACTIONAL_DIGITS: usize = 7;
     const STROOPS_PER_UNIT: i64 = 10_000_000;
 
