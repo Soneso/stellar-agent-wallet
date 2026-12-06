@@ -70,11 +70,9 @@ use rmcp::{
 };
 use serde_json::json;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
 use stellar_agent_mcp_macros::mcp_tool_router;
-use stellar_agent_network::policy_state::{
-    OperationProjection, PersistedWindowStore, StatusSelectors,
-};
+use stellar_agent_network::policy_state::{PersistedWindowStore, StatusSelectors};
+use stellar_agent_network::submission_flow::presentation::present_status;
 use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
 
 use crate::server::WalletServer;
@@ -136,7 +134,8 @@ impl WalletServer {
                        ambiguous record, keeps any other status and code, and writes no failed \
                        value-action row. record is display data: settlement_evidence is \
                        unavailable, and settlement_decision_id only locates an accounting \
-                       decision. A hold that remains is returned as \
+                       decision. record carries stored destination or ordered destinations when \
+                       provenance is present, omitting both otherwise. A hold that remains is returned as \
                        reservation {envelope_hash, operator_required}; operator_required means no \
                        endpoint answer resolves it. A time-bounded hold still ends at its \
                        accounting horizon; otherwise only the operator's tx receipt clear \
@@ -199,9 +198,11 @@ impl WalletServer {
         let Some(tx_hash) = target.tx_hash.as_deref() else {
             return Ok(
                 match submission_flow::operation_projection(&self.profile, window, &target) {
-                    Ok(operation) => {
-                        success_result(selected_view(&selectors, None, operation.as_ref()))
-                    }
+                    Ok(operation) => success_result(present_status::<true>(
+                        None,
+                        selectors.business_id,
+                        operation,
+                    )),
                     Err(error) => status_error_result(error),
                 },
             );
@@ -273,10 +274,10 @@ impl WalletServer {
         };
         Ok(
             match submission_flow::operation_projection(&self.profile, window, &target) {
-                Ok(operation) => success_result(selected_view(
-                    &selectors,
-                    Some(status_view(tx_hash, &outcome)),
-                    operation.as_ref(),
+                Ok(operation) => success_result(present_status::<true>(
+                    Some((tx_hash, &outcome)),
+                    selectors.business_id,
+                    operation,
                 )),
                 Err(error) => status_error_result(error),
             },
@@ -284,34 +285,11 @@ impl WalletServer {
     }
 }
 
-fn success_result(view: serde_json::Value) -> CallToolResult {
-    let json_out = Envelope::ok(view)
+fn success_result(view: impl serde::Serialize) -> CallToolResult {
+    let json_out = Envelope::ok(json!(view))
         .to_json_pretty()
         .unwrap_or_else(|_| String::from("{}"));
     CallToolResult::success(vec![Content::text(json_out)])
-}
-
-/// The hash view, or null hash keys when no exposed hash was targeted, with
-/// the operation projection and any supplied business id.
-fn selected_view(
-    selectors: &StatusSelectors,
-    hash_view: Option<serde_json::Value>,
-    operation: Option<&OperationProjection>,
-) -> serde_json::Value {
-    let mut view = hash_view.unwrap_or_else(|| {
-        json!({
-            "tx_hash": null,
-            "chain_status": null,
-            "ledger": null,
-            "record": null,
-            "reservation": null,
-        })
-    });
-    view["operation"] = json!(operation);
-    if let Some(business_id) = &selectors.business_id {
-        view["business_id"] = json!(business_id);
-    }
-    view
 }
 
 fn status_request<'a>(
@@ -334,24 +312,6 @@ fn status_request<'a>(
     }
 }
 
-/// The success payload; `recovery` appears only with managed results or a refusal.
-fn status_view(tx_hash: &str, outcome: &submission_flow::StatusOutcome) -> serde_json::Value {
-    let mut view = json!({
-        "tx_hash": tx_hash,
-        "chain_status": outcome.chain_status,
-        "ledger": outcome.ledger,
-        "record": outcome.record.as_ref().map(|record| receipt_view(record, outcome.reservation_open)),
-        "reservation": outcome.reservation.as_ref().map(|held| json!({
-            "envelope_hash": held.id,
-            "operator_required": held.operator_required,
-        })),
-    });
-    if let Some(recovery) = outcome.recovery.status_json() {
-        view["recovery"] = recovery;
-    }
-    view
-}
-
 #[cfg(any(test, feature = "test-helpers"))]
 impl WalletServer {
     /// Calls `stellar_transaction_status` directly for integration tests.
@@ -362,38 +322,6 @@ impl WalletServer {
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         self.stellar_transaction_status(Parameters(args)).await
     }
-}
-
-/// Renders the wallet's record of a submission.
-///
-/// The record is display data. `settlement_evidence` is always
-/// `"unavailable"`: no receipt field authenticates a settlement.
-/// `release_code` names a display observation or the accounting disposition
-/// of a submission whose outcome is unknown, such as
-/// `submission.accounting_expired` once its accounting horizon passed; it is
-/// not a chain outcome. `settlement_decision_id` locates the authenticated
-/// accounting decision a projection recorded; a copied identifier proves
-/// nothing. A reported failure or missing transaction does not release
-/// possible spending.
-fn receipt_view(receipt: &SubmissionReceipt, reservation_open: bool) -> serde_json::Value {
-    json!({
-        "settlement_evidence": "unavailable",
-        "settlement_decision_id": receipt.settlement_decision_id,
-        "reservation_open": reservation_open,
-        "envelope_hash": receipt.envelope_hash,
-        "status": receipt.status.label(),
-        "failure_code": match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        "release_code": receipt.release_code.map(ReleaseEvidence::code),
-        "ledger": receipt.ledger,
-        "source_redacted": stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        "sequence": receipt.sequence,
-        "submitted": receipt.submitted,
-    })
 }
 
 fn status_error_result(error: StatusFailure) -> CallToolResult {
@@ -430,6 +358,34 @@ fn status_error_result(error: StatusFailure) -> CallToolResult {
 #[cfg(test)]
 mod tests {
     #![allow(clippy::expect_used, reason = "test assertions")]
+
+    #[test]
+    fn status_success_keeps_sorted_wire_fields() {
+        let result = super::success_result(super::present_status::<true>(None, None, None));
+        let text = &result.content[0].as_text().expect("text response").text;
+        let fields = [
+            "chain_status",
+            "ledger",
+            "operation",
+            "record",
+            "reservation",
+            "tx_hash",
+        ];
+        let positions: Vec<_> = fields
+            .iter()
+            .map(|field| text.find(&format!("\"{field}\"")).expect("wire field"))
+            .collect();
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]), "{text}");
+        let value: serde_json::Value = serde_json::from_str(text).expect("JSON response");
+        assert_eq!(
+            value["data"],
+            serde_json::json!({
+                "chain_status": null, "ledger": null, "operation": null,
+                "record": null, "reservation": null, "tx_hash": null
+            })
+        );
+    }
+
     use super::StellarTransactionStatusArgs as Args;
     use serde_json::json;
 
@@ -514,13 +470,21 @@ mod tests {
             reservation: None,
             reservation_open: false,
         };
-        let view = super::status_view(HASH, &outcome(recovery.clone()));
+        let view = serde_json::json!(super::present_status::<true>(
+            Some((HASH, &outcome(recovery.clone()))),
+            None,
+            None
+        ));
         assert!(view.get("recovery").is_none(), "unmanaged: {view}");
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
         });
-        let view = super::status_view(HASH, &outcome(recovery.clone()));
+        let view = serde_json::json!(super::present_status::<true>(
+            Some((HASH, &outcome(recovery.clone()))),
+            None,
+            None
+        ));
         assert_eq!(view["chain_status"], "UNKNOWN");
         assert_eq!(view["recovery"], recovery.status_json().expect("refusal"));
         assert_eq!(

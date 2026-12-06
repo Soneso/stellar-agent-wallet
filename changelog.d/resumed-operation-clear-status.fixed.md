@@ -1,0 +1,1 @@
+- Preserve the replaced receipt status from the audit row when an interrupted operation clear resumes.

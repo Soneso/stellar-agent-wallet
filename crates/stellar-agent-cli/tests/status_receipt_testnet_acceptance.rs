@@ -9,12 +9,14 @@
 //!    under a signed V1 policy with a `per_period_cap` rule) records a receipt
 //!    and an untimed spending-window hold, then submits. `tx status <HASH>`
 //!    reports the chain's `SUCCESS` for the actual submitted hash, with
-//!    `operation: null` and `record.reservation_open: true`. An unknown
-//!    business id refuses with `operation.unknown` without changing the
-//!    window. `tx receipt clear --acknowledge` refuses the open untimed hold
-//!    with `submission.unbounded_exposure`, `--acknowledge --acknowledge-unbounded`
-//!    clears it and releases the hold, and a repeat clear refuses with
-//!    `submission.not_clearable`.
+//!    `operation: null`, `record.reservation_open: true`, and the full muxed
+//!    destination. An unknown business id refuses with `operation.unknown`
+//!    without changing the window. `tx receipt clear --acknowledge` refuses
+//!    the open untimed hold with `submission.unbounded_exposure`,
+//!    `--acknowledge --acknowledge-unbounded` clears it and releases the hold,
+//!    and a repeat clear refuses with `submission.not_clearable`. MCP then
+//!    inspects that same receipt and preserves the full muxed destination and
+//!    shared facts.
 //! 2. A serial shared-wallet case (`shared_wallet_cli_clear_is_visible_to_mcp_status`)
 //!    clears an ordinary untimed exposure through CLI `tx receipt clear` on a
 //!    disposable shared wallet. The profile is standard and the operation opens
@@ -152,8 +154,9 @@ fn window_bytes(home: &IsolatedHome, profile: &str) -> Vec<u8> {
 /// `operation.unknown` for an unknown business id with no window change,
 /// `submission.unbounded_exposure` on `--acknowledge` alone, release on
 /// `--acknowledge --acknowledge-unbounded`, and `submission.not_clearable`
-/// on a repeat clear.
+/// on a repeat clear. MCP inspects the same submitted receipt.
 #[tokio::test]
+#[serial_test::serial]
 async fn status_and_clear_select_a_real_testnet_payment() {
     let source = Keypair::generate();
     let destination = Keypair::generate();
@@ -185,10 +188,19 @@ async fn status_and_clear_select_a_real_testnet_payment() {
     home.sign_policy(LIVE_PROFILE, &owner);
 
     // ── The payment ─────────────────────────────────────────────────────────
+    let muxed_destination = format!(
+        "{}",
+        stellar_strkey::ed25519::MuxedAccount {
+            ed25519: stellar_strkey::ed25519::PublicKey::from_string(destination.public())
+                .expect("destination account")
+                .0,
+            id: u64::MAX,
+        }
+    );
     let paid = home.run(
         &[
             "pay",
-            destination.public(),
+            &muxed_destination,
             "1 XLM",
             "--source",
             source.public(),
@@ -239,6 +251,9 @@ async fn status_and_clear_select_a_real_testnet_payment() {
         "an ordinary testnet payment retains no operation: {settled}"
     );
     assert_eq!(data["record"]["status"], "success", "{settled}");
+    assert_eq!(data["record"]["reservation_open"], true, "{settled}");
+    assert_eq!(data["record"]["destination"], muxed_destination);
+    assert!(data["record"].get("destinations").is_none());
     let envelope_hash = data["record"]["envelope_hash"]
         .as_str()
         .unwrap_or_else(|| panic!("the receipt names its envelope: {settled}"))
@@ -257,7 +272,7 @@ async fn status_and_clear_select_a_real_testnet_payment() {
     assert_eq!(data["reservation"]["operator_required"], false, "{settled}");
     assert!(
         data.get("pending_reservations").is_none(),
-        "CLI StatusData has no pending_reservations member: {settled}"
+        "CLI present_status::<false> has no pending_reservations member: {settled}"
     );
 
     // ── Unknown business ids refuse before any settlement step ──────────────
@@ -325,6 +340,10 @@ async fn status_and_clear_select_a_real_testnet_payment() {
     );
     let still_open = home.run_ok(&["tx", "status", &tx_hash, "--profile", LIVE_PROFILE], &[]);
     assert_eq!(
+        still_open["data"]["record"]["destination"],
+        muxed_destination
+    );
+    assert_eq!(
         still_open["data"]["record"]["status"], "success",
         "the refused clear leaves the receipt: {still_open}"
     );
@@ -358,6 +377,11 @@ async fn status_and_clear_select_a_real_testnet_payment() {
     );
     assert_eq!(cleared["data"]["cleared_from"], "success", "{cleared}");
     assert_eq!(cleared["data"]["reservation_released"], true, "{cleared}");
+    assert_eq!(
+        cleared["data"]["destination"], muxed_destination,
+        "{cleared}"
+    );
+    assert!(cleared["data"].get("destinations").is_none(), "{cleared}");
     let clear_rows = home.audit_rows(LIVE_PROFILE, "submission_receipt_cleared");
     assert_eq!(clear_rows.len(), 1, "{clear_rows:?}");
     assert_eq!(clear_rows[0]["envelope_hash"], envelope_hash.as_str());
@@ -374,13 +398,25 @@ async fn status_and_clear_select_a_real_testnet_payment() {
         after["data"]["record"]["reservation_open"], false,
         "clearing the untimed hold releases it: {after}"
     );
+    assert_eq!(
+        after["data"]["record"]["destination"], muxed_destination,
+        "{after}"
+    );
+    assert!(
+        after["data"]["record"].get("destinations").is_none(),
+        "{after}"
+    );
+    assert!(
+        after["data"]["record"].get("ledger").is_none(),
+        "CLI present_status::<false> omits absent record.ledger: {after}"
+    );
     assert!(
         after["data"].get("reservation").is_none(),
-        "CLI StatusData omits absent reservation: {after}"
+        "CLI present_status::<false> omits absent reservation: {after}"
     );
     assert!(
         after["data"].get("pending_reservations").is_none(),
-        "CLI StatusData has no pending_reservations member: {after}"
+        "CLI present_status::<false> has no pending_reservations member: {after}"
     );
 
     let repeat = home.run(
@@ -418,6 +454,78 @@ async fn status_and_clear_select_a_real_testnet_payment() {
         after_repeat["data"]["record"]["reservation_open"], false,
         "{after_repeat}"
     );
+
+    // Inspect the actual submitted receipt from the same isolated wallet.
+    let _storage_home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    keyring_core::set_default_store(Arc::new(
+        stellar_agent_headless_keyring::store::HeadlessStore::new(
+            home.keyring_path(),
+            stellar_agent_headless_keyring::crypto::ProtectionMode::EnvKey(Arc::new(
+                zeroize::Zeroizing::new(home.headless_key()),
+            )),
+        ),
+    ));
+    let profile = stellar_agent_core::profile::loader::load_from_dir(
+        LIVE_PROFILE,
+        &home.path().join("profiles"),
+        None,
+    )
+    .expect("load the submitted wallet");
+    let server = stellar_agent_mcp::server::WalletServer::new(profile).expect("MCP wallet");
+    let result = server
+        .call_stellar_transaction_status(stellar_agent_mcp::server::StellarTransactionStatusArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            tx_hash: Some(tx_hash),
+            business_id: None,
+            retry_recovery: false,
+        })
+        .await
+        .expect("MCP status");
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    let mcp: Value = serde_json::from_str(&result.content[0].as_text().expect("text").text)
+        .expect("MCP envelope");
+    for field in [
+        "tx_hash",
+        "chain_status",
+        "ledger",
+        "reservation",
+        "operation",
+    ] {
+        assert_eq!(mcp["data"][field], after["data"][field], "{field}: {mcp}");
+    }
+    assert_eq!(mcp["data"].get("reservation"), Some(&Value::Null), "{mcp}");
+    assert!(mcp["data"].get("pending_reservations").is_none(), "{mcp}");
+    for field in [
+        "envelope_hash",
+        "status",
+        "ledger",
+        "source_redacted",
+        "sequence",
+        "submitted",
+        "reservation_open",
+        "settlement_evidence",
+        "destination",
+    ] {
+        assert_eq!(
+            mcp["data"]["record"][field], after["data"]["record"][field],
+            "{field}: {mcp}"
+        );
+    }
+    assert!(mcp["data"]["record"].get("destinations").is_none());
+    assert!(mcp["data"].get("business_id").is_none());
+    assert!(mcp["data"].get("recovery").is_none());
+    for field in [
+        "failure_code",
+        "ledger",
+        "release_code",
+        "settlement_decision_id",
+    ] {
+        assert_eq!(
+            mcp["data"]["record"].get(field),
+            Some(&Value::Null),
+            "{field}: {mcp}"
+        );
+    }
 }
 
 /// The stored fixture profile, protected when `protected`.
@@ -610,7 +718,40 @@ fn seed_retained(profile: &Profile) -> String {
         .expect("pin entry")
         .delete_credential()
         .expect("remove pin");
-    stellar_agent_core::hex::encode(&tx_hash)
+    let tx_hash = stellar_agent_core::hex::encode(&tx_hash);
+    stellar_agent_core::profile::receipt::ReceiptStore::open(RETAINED_PROFILE)
+        .expect("receipts")
+        .try_begin_to(
+            &stellar_agent_core::hex::encode(&envelope),
+            &tx_hash,
+            SEEDED_SOURCE,
+            7,
+            0,
+            1000,
+            &retained_destinations(),
+        )
+        .expect("stored destination fixture");
+    tx_hash
+}
+
+fn retained_destinations() -> stellar_agent_core::profile::receipt::PaymentDestinations {
+    use stellar_agent_core::profile::receipt::{OperationDestination, PaymentDestinations};
+    PaymentDestinations::PerOperation(vec![
+        OperationDestination {
+            operation: 1,
+            destination: SEEDED_SOURCE.to_owned(),
+        },
+        OperationDestination {
+            operation: 7,
+            destination: format!(
+                "{}",
+                stellar_strkey::ed25519::MuxedAccount {
+                    ed25519: [7; 32],
+                    id: u64::MAX
+                }
+            ),
+        },
+    ])
 }
 
 /// A retained Testnet operation that opened protected keeps its selection
@@ -650,6 +791,12 @@ async fn retained_testnet_record_keeps_its_selection_across_a_protection_switch(
         );
         let data = &status["data"];
         assert_eq!(data["tx_hash"], tx_hash.as_str(), "{status}");
+        assert_eq!(data["business_id"], EXPOSED_BUSINESS_ID, "{status}");
+        assert_eq!(
+            data["record"]["destinations"],
+            retained_destinations().to_stored().expect("destinations")
+        );
+        assert!(data["record"].get("destination").is_none());
         assert_eq!(
             data["chain_status"], "UNKNOWN",
             "protected={current}: {status}"
@@ -675,10 +822,20 @@ async fn retained_testnet_record_keeps_its_selection_across_a_protection_switch(
             ],
             &[],
         );
-        assert!(
-            unexposed["data"].get("tx_hash").is_none(),
-            "no exposed hash: {unexposed}"
-        );
+        for field in [
+            "tx_hash",
+            "chain_status",
+            "ledger",
+            "record",
+            "reservation",
+            "recovery",
+        ] {
+            assert!(
+                unexposed["data"].get(field).is_none(),
+                "{field}: {unexposed}"
+            );
+        }
+        assert_eq!(unexposed["data"]["business_id"], UNEXPOSED_BUSINESS_ID);
         assert_eq!(
             unexposed["data"]["operation"]["business_id"],
             UNEXPOSED_BUSINESS_ID
@@ -899,7 +1056,15 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
 
     let receipts = ReceiptStore::open(SHARED_PROFILE).expect("receipt store");
     receipts
-        .try_begin(&envelope_hex, &tx_hash_hex, SEEDED_SOURCE, 11, 0, 1_000)
+        .try_begin_to(
+            &envelope_hex,
+            &tx_hash_hex,
+            SEEDED_SOURCE,
+            11,
+            0,
+            1_000,
+            &retained_destinations(),
+        )
         .expect("receipt begin");
     receipts
         .mark_submitted(&envelope_hex)
@@ -918,7 +1083,7 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
                 },
             )],
             &SubmissionHold {
-                destinations: Default::default(),
+                destinations: retained_destinations(),
                 chain_scope: ChainScope::for_chain(shared_profile.chain_id),
                 id: envelope_hex.clone(),
                 tx_hash: tx_hash_hex.clone(),
@@ -1009,8 +1174,16 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
         "{cli_after}"
     );
     assert_eq!(cli_data["record"]["reservation_open"], false, "{cli_after}");
-    // CLI `StatusData` omits absent optional fields and carries no
-    // `pending_reservations` member.
+    assert_eq!(
+        cli_data["record"]["destinations"],
+        retained_destinations().to_stored().expect("destinations")
+    );
+    assert!(
+        cli_data["record"].get("destination").is_none(),
+        "{cli_after}"
+    );
+    // CLI `present_status::<false>` omits absent optional fields and carries
+    // no `pending_reservations` member.
     assert!(cli_data.get("reservation").is_none(), "{cli_after}");
     assert!(
         cli_data.get("pending_reservations").is_none(),
@@ -1055,8 +1228,13 @@ async fn shared_wallet_cli_clear_is_visible_to_mcp_status() {
         assert_eq!(data["record"]["envelope_hash"], envelope_hex, "{mcp}");
         assert_eq!(data["record"]["status"], "cleared_by_operator", "{mcp}");
         assert_eq!(data["record"]["reservation_open"], false, "{mcp}");
-        // MCP `status_view` renders an absent `reservation` as `null` and
-        // carries no `pending_reservations` member.
+        assert_eq!(
+            data["record"]["destinations"],
+            cli_data["record"]["destinations"]
+        );
+        assert!(data["record"].get("destination").is_none());
+        // MCP `present_status::<true>` renders an absent `reservation` as
+        // `null` and carries no `pending_reservations` member.
         assert_eq!(data.get("reservation"), Some(&Value::Null), "{mcp}");
         assert!(data.get("pending_reservations").is_none(), "{mcp}");
         assert_eq!(

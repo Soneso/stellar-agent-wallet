@@ -496,6 +496,13 @@ Reconciles one submitted transaction against the chain; for an ordinary testnet 
 
 The tool reconciles a submission by its receipt, or by its reservation when the receipt is missing, and sends nothing.
 
+The record also carries mutually exclusive `destination` or `destinations`
+fields when its stored provenance supplies them, matching CLI status and clear.
+`destination` is the full M address, including its muxed ID, or a valid stored C address.
+`destinations` preserves every indexed G or M payment in stored order.
+Absent or unusable provenance emits neither key. Other absent receipt optionals
+remain null. These display fields add no payment intake support.
+
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`. The call moves no value and can change the wallet's record. Legacy testnet reconciliation records success reports and accounting expiry; a failure report leaves the receipt and reservation unchanged. Managed mainnet recovery appends the `operation_transition` audit row before committing the decision and aborts on an append failure. Only the receipt projection can remain pending after the commit. Receipt display data alone selects no audit row.
 
 **Error codes:** `validation.address_invalid`, `validation.usage_error`, `operation.unknown`, `network.mainnet_write_forbidden`, `submission.record_unavailable`, `network.rpc_unreachable`, `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch`.

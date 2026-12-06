@@ -702,7 +702,8 @@ that cannot be reached, or does not answer by
 the verb's deadline, refuses with `network.rpc_unreachable`, and the message
 names the cause: wait, or ask the operator to check the oracle. An oracle
 that reports another network or an unsupported protocol refuses with
-`submission.not_clearable`: its answer does not count. The verb also refuses
+`submission.not_clearable`: its answer does not count. Outside the untimed hold
+case below, the verb also refuses
 the oracle's `SUCCESS`, and its `FAILED` for a held reservation, with
 `submission.not_clearable`. A failed ledger-time read
 refuses sent, timed

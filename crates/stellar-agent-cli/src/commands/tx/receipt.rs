@@ -67,7 +67,8 @@
 //! state and every endpoint or oracle report go on to reconciliation, and the
 //! clear needs `--acknowledge-unbounded` as well.
 //!
-//! Outside that resume, the record's own state comes first: a receipt recorded as
+//! Outside that resume and the untimed hold case above, the record's own state
+//! comes first: a receipt recorded as
 //! `success`, `reorged` or `cleared_by_operator`, or as `failed` under a held
 //! reservation, is refused with `submission.not_clearable`. With
 //! `--acknowledge`, an unheld terminal receipt passes any operation preflight
@@ -1549,6 +1550,7 @@ fn apply_operation_clear(
 /// Finishes cancelling a `SentOutcomeUnknown` operation whose receipt clear row and mark already committed.
 /// Cancellation permanently ends the business operation. Its authenticated unknown exposure
 /// remains eligible for checked status recovery, and clear alone never releases its pair.
+/// The response takes the replaced receipt status from the verified clear row.
 fn finish_recorded_operation_clear(
     args: &ClearArgs,
     profile_name: &str,
@@ -1559,14 +1561,24 @@ fn finish_recorded_operation_clear(
     op_clear: OperationClearContext<'_>,
 ) -> Option<i32> {
     let writer = audit_writer?;
-    match clear_row_recorded(profile_name, writer, &args.envelope_hash) {
-        Ok(true) => {}
-        Ok(false) => return None,
+    let cleared_from = match with_guarded_clear_history(
+        profile_name,
+        writer,
+        |writer| {
+            stellar_agent_core::audit_log::reader::try_submission_receipt_cleared_from(
+                writer,
+                &args.envelope_hash,
+            )
+        },
+        |_, recorded| Ok(recorded),
+    ) {
+        Ok(Some(cleared_from)) => cleared_from,
+        Ok(None) => return None,
         Err(envelope) => {
             render_json(&envelope);
             return Some(1);
         }
-    }
+    };
     if op_clear.clear.form == ClearForm::Untimed && !args.acknowledge_unbounded {
         render_json(&Envelope::<()>::err_raw(
             "submission.unbounded_exposure",
@@ -1585,7 +1597,7 @@ fn finish_recorded_operation_clear(
     render_json(&Envelope::ok(ClearData {
         envelope_hash: record.envelope_hash.clone(),
         tx_hash_redacted: stellar_agent_network::redact_tx_hash(&record.tx_hash),
-        cleared_from: record.status.label().to_owned(),
+        cleared_from,
         reservation_released: false,
         destinations: stellar_agent_core::profile::receipt::DestinationFields(
             record.destinations.clone(),
@@ -2243,6 +2255,183 @@ mod tests {
 
     use super::*;
     use crate::common::profile_access::ProfileOrigin;
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn clear_presentation_preserves_completed_and_resumed_results() {
+        use crate::common::selection_fixture::{SEQUENCE, SOURCE, TestnetFixture};
+        use stellar_agent_core::profile::receipt::DestinationFields;
+        for resumed in [false, true] {
+            for released in [false, true] {
+                for (index, destinations) in super::super::status::destination_shapes()
+                    .into_iter()
+                    .enumerate()
+                {
+                    let mut fixture = TestnetFixture::new(
+                        &format!("clear-presentation-{resumed}-{released}-{index}"),
+                        resumed,
+                    )
+                    .await;
+                    fixture.answer_transaction("NOT_FOUND").await;
+                    if resumed {
+                        fixture.seed_exposed("retained-protection", 0x77, 0);
+                        fixture.set_protected(false);
+                    }
+                    let seeded = TestnetFixture::unlinked(0x78, 0);
+                    let receipts = fixture.receipts();
+                    receipts
+                        .try_begin_to(
+                            &seeded.envelope_hash,
+                            &seeded.tx_hash,
+                            SOURCE,
+                            SEQUENCE,
+                            0,
+                            1000,
+                            &destinations,
+                        )
+                        .expect("receipt");
+                    receipts
+                        .finalize(&seeded.envelope_hash, ReceiptStatus::Ambiguous, None)
+                        .expect("ambiguous");
+                    if resumed {
+                        let writer = crate::commands::value_audit::require_value_audit_writer(
+                            &fixture.profile,
+                            &fixture.name,
+                        )
+                        .expect("writer");
+                        let stored = receipts
+                            .get(&seeded.envelope_hash)
+                            .expect("store")
+                            .expect("receipt");
+                        record_and_mark_clear_with(
+                            &fixture.name,
+                            Some(&writer),
+                            &receipts,
+                            &stored,
+                            None,
+                            released,
+                            true,
+                            ClearMark::UntimedHold,
+                            "stellar:testnet",
+                            || Err(Envelope::<()>::err_raw("test.interrupted", "interrupted")),
+                        )
+                        .expect_err("interrupted mark");
+                    } else if released {
+                        fixture.seed_hold(&seeded, 0);
+                    }
+                    let (code, output) = fixture.clear(&seeded.envelope_hash, true, true).await;
+                    assert_eq!(code, 0, "{output}");
+                    let data = &output["data"];
+                    assert_eq!(data["envelope_hash"], seeded.envelope_hash);
+                    assert_eq!(data["tx_hash_redacted"], "78787878...78787878");
+                    assert_eq!(data["cleared_from"], "ambiguous");
+                    assert_eq!(data["reservation_released"], released);
+                    let expected = serde_json::json!(DestinationFields(destinations));
+                    for key in ["destination", "destinations"] {
+                        assert_eq!(data.get(key), expected.get(key));
+                    }
+                    assert_eq!(
+                        fixture.rows_of("submission_receipt_cleared", &seeded.envelope_hash),
+                        1
+                    );
+                    let (code, repeated) = fixture.clear(&seeded.envelope_hash, true, true).await;
+                    assert_eq!(code, 1, "{repeated}");
+                    assert_eq!(repeated["error"]["code"], "submission.not_clearable");
+                    assert_eq!(
+                        fixture.rows_of("submission_receipt_cleared", &seeded.envelope_hash),
+                        1
+                    );
+                    assert_eq!(receipts.all().expect("receipts").len(), 1);
+                    let server = fixture.mcp_server().expect("server");
+                    let (failed, after) = fixture
+                        .mcp_status(&server, Some(&seeded.tx_hash), None, false)
+                        .await;
+                    assert!(!failed, "{after}");
+                    assert_eq!(after["data"]["record"]["status"], "cleared_by_operator");
+                    for key in ["destination", "destinations"] {
+                        assert_eq!(after["data"]["record"].get(key), expected.get(key));
+                    }
+                    assert!(
+                        !fixture
+                            .requests()
+                            .await
+                            .iter()
+                            .any(|method| method == "sendTransaction")
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn operation_clear_resume_preserves_replaced_status_and_destinations() {
+        use crate::common::selection_fixture::{SEQUENCE, SOURCE, TestnetFixture};
+        use stellar_agent_core::profile::receipt::DestinationFields;
+        for (index, destinations) in super::super::status::destination_shapes()
+            .into_iter()
+            .enumerate()
+        {
+            let fixture =
+                TestnetFixture::new(&format!("operation-clear-presentation-{index}"), false).await;
+            fixture.answer_transaction("NOT_FOUND").await;
+            let seeded = fixture.seed_exposed("resume-presentation", 0x79, 0);
+            fixture
+                .receipts()
+                .try_begin_to(
+                    &seeded.envelope_hash,
+                    &seeded.tx_hash,
+                    SOURCE,
+                    SEQUENCE,
+                    0,
+                    1000,
+                    &destinations,
+                )
+                .expect("receipt");
+            let path = fixture.window().path().to_path_buf();
+            let key_id = fixture.profile.policy_window_state_key_id.clone();
+            BEFORE_OPERATION_TRANSITION.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let lock =
+                        stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                            &path, &key_id,
+                        )
+                        .expect("test window lock");
+                    Some(Box::new(lock) as TransitionHookGuard)
+                }));
+            });
+            let (code, interrupted) = fixture.clear(&seeded.envelope_hash, true, true).await;
+            assert_eq!(code, 1, "{interrupted}");
+            assert_eq!(
+                interrupted["error"]["code"],
+                "submission.record_unavailable"
+            );
+            assert_eq!(
+                fixture.receipt_of(&seeded.envelope_hash),
+                Some(ReceiptStatus::ClearedByOperator)
+            );
+            assert_eq!(
+                fixture.state_of(&seeded),
+                OperationState::SentOutcomeUnknown
+            );
+            let (code, output) = fixture.clear(&seeded.envelope_hash, true, true).await;
+            assert_eq!(code, 0, "{output}");
+            let data = &output["data"];
+            assert_eq!(data["envelope_hash"], seeded.envelope_hash);
+            assert_eq!(data["tx_hash_redacted"], "79797979...79797979");
+            assert_eq!(data["cleared_from"], "pending");
+            assert_eq!(data["reservation_released"], false);
+            let expected = serde_json::json!(DestinationFields(destinations));
+            for key in ["destination", "destinations"] {
+                assert_eq!(data.get(key), expected.get(key), "{key}: {output}");
+            }
+            assert_eq!(fixture.state_of(&seeded), OperationState::Cancelled);
+            assert_eq!(
+                fixture.rows_of("submission_receipt_cleared", &seeded.envelope_hash),
+                1
+            );
+        }
+    }
 
     #[test]
     fn receipt_views_show_every_destination() {
@@ -6776,7 +6965,7 @@ mod tests {
                 rendered[0]["data"]["tx_hash_redacted"],
                 stellar_agent_network::redact_tx_hash(&record.tx_hash)
             );
-            assert_eq!(rendered[0]["data"]["cleared_from"], "cleared_by_operator");
+            assert_eq!(rendered[0]["data"]["cleared_from"], "pending");
             assert_eq!(rendered[0]["data"]["reservation_released"], false);
             assert_eq!(rendered[0]["data"]["destination"], dest);
             assert_eq!(

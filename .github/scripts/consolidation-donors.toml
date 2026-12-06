@@ -38,6 +38,7 @@ landed = [
   "pre-send-recorder-core",
   "protection-provisioning-ceremonies",
   "protection-requirements",
+  "receipt-status-projection",
   "refusal-classification-core",
   "remote-consent-origin",
   "requirement-selected-bounds",
@@ -715,6 +716,82 @@ absent = ["testnet_business_view"]
 retain = ["fn run", "fn stellar_transaction_status"]
 delegates_to = "select_status"
 reason = "The operator clear remains distinct. The receipt and status projection bodies, status_data, record_view, status_view, receipt_view and selected_view, stay for D01 receipt-status-projection and D47c intent-status-read-adapters."
+
+[[donor]]
+key = "receipt-presentation-owner"
+summary = "One receipt display mapper for both status surfaces."
+owner = "receipt-status-projection"
+deletes = "receipt-status-projection"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/submission_flow/presentation.rs", "crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
+single = "present_receipt"
+sequences = [["redact_strkey_first5_last5"], ["ReleaseEvidence", "code"]]
+reason = "The receipt mappings reserved by transaction-status-receipts share this owner; content checks reject renamed copies."
+
+[[donor]]
+key = "status-presentation-owner"
+summary = "One status assembler with direct CLI and MCP callers."
+owner = "receipt-status-projection"
+deletes = "intent-status-read-adapters"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/submission_flow/presentation.rs", "crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
+single = "present_status"
+retain = ["fn run", "fn stellar_transaction_status"]
+delegates_to = "present_status"
+reason = "The transaction-status-receipts entry points keep acquisition, selection, errors and transport until intent-status-read-adapters."
+
+[[donor]]
+key = "receipt-presentation-closure"
+summary = "Surface receipt mapping bodies are removed."
+owner = "receipt-status-projection"
+deletes = "receipt-status-projection"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
+absent = ["RecordView", "record_view", "receipt_view"]
+reason = "Closes the receipt presentation bodies reserved by transaction-status-receipts; operator ClearData remains distinct."
+
+[[donor]]
+key = "status-presentation-closure"
+summary = "Surface status mapping bodies are removed."
+owner = "receipt-status-projection"
+deletes = "receipt-status-projection"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-cli/src/commands/tx/status.rs", "crates/stellar-agent-mcp/src/tools/transaction_status.rs"]
+absent = ["StatusData", "ReservationView", "status_data", "status_view", "selected_view"]
+reason = "Closes presentation reserved by transaction-status-receipts while retaining contextual errors, acquisition and transport."
+
+[[donor]]
+key = "status-receipt-presentation-edge"
+summary = "Status assembly delegates receipt display to its owner."
+owner = "receipt-status-projection"
+deletes = "receipt-status-projection"
+kind = "retain"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/submission_flow/presentation.rs"]
+retain = ["fn present_status"]
+delegates_to = "present_receipt"
+reason = "Closes the receipt assembly edge from transaction-status-receipts."
+
+[[donor]]
+key = "presentation-runtime-services"
+summary = "Presentation consumes supplied facts without runtime services."
+owner = "receipt-status-projection"
+deletes = "receipt-status-projection"
+kind = "remove"
+spans = []
+symbols = []
+scope = ["crates/stellar-agent-network/src/submission_flow/presentation.rs"]
+absent = ["Profile", "PersistedWindowStore", "StellarRpcClient", "ReceiptStore", "AuditWriter"]
+reason = "The transaction-status-receipts workflow remains with the adapters and the status facade."
 
 [[donor]]
 key = "toolset-plumbing"

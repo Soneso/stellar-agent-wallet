@@ -2613,6 +2613,26 @@ pub fn try_submission_receipt_cleared_exists(
     .is_some())
 }
 
+/// Returns the replaced receipt status from the latest operator-clear row
+/// for `envelope_hash`, or `None` when no retained row records a clear.
+///
+/// Reads the writer's verified bounded history as
+/// [`try_submission_receipt_cleared_exists`] does.
+///
+/// # Errors
+///
+/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
+/// integrity error.
+pub fn try_submission_receipt_cleared_from(
+    writer: &AuditWriter,
+    envelope_hash: &str,
+) -> Result<Option<String>, AuditLogIntegrityError> {
+    find_latest_value_row(writer, envelope_hash, |entry| match &entry.event_kind {
+        EventKind::SubmissionReceiptCleared { cleared_from, .. } => Some(cleared_from.clone()),
+        _ => None,
+    })
+}
+
 /// Reports whether the retained history carries an operator-clear row for
 /// `envelope_hash` that records the unbounded acknowledgement and the release
 /// of the hold.
@@ -3285,6 +3305,46 @@ mod tests {
             ValueActionSettlement::Settled
         );
         assert!(!try_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE).unwrap());
+    }
+
+    #[test]
+    fn the_clear_lookup_answers_the_replaced_status() {
+        let dir = TempDir::new().unwrap();
+        let writer = open_writer(tmp_log(&dir));
+        let mut guard = writer.lock().unwrap();
+        assert_eq!(
+            try_submission_receipt_cleared_from(&guard, SETTLE_ENVELOPE).unwrap(),
+            None
+        );
+        guard.write_entry(pending_row(SETTLE_ENVELOPE)).unwrap();
+        assert_eq!(
+            try_submission_receipt_cleared_from(&guard, SETTLE_ENVELOPE).unwrap(),
+            None
+        );
+        for (envelope, status) in [
+            (SETTLE_ENVELOPE, "pending"),
+            (SETTLE_ENVELOPE, "ambiguous"),
+            (OTHER_ENVELOPE, "success"),
+        ] {
+            guard
+                .write_entry(AuditEntry::new_submission_receipt_cleared(
+                    "tx receipt clear",
+                    "stellar:testnet",
+                    "hash...tail",
+                    status,
+                    false,
+                    true,
+                    None,
+                    Some(envelope.to_owned()),
+                    "clear",
+                ))
+                .unwrap();
+            guard.force_rotate_for_test().unwrap();
+        }
+        assert_eq!(
+            try_submission_receipt_cleared_from(&guard, SETTLE_ENVELOPE).unwrap(),
+            Some("ambiguous".to_owned())
+        );
     }
 
     /// The unbounded clear lookup answers the `reservation_released` value of

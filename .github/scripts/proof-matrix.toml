@@ -419,6 +419,25 @@
 # Offline evidence for the public oracle branch, both builds:
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::public_protected_testnet_clear_enforces_oracle_rules
 
+# Shared receipt/status presentation: both explicit feature states.
+# Public Testnet fixtures cover standard, protected and disable/re-enable;
+# they require loopback sockets. Pure tests cover normalized-away values.
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::receipt_presentation_preserves_public_fields
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::receipt_destinations_match_cli_and_mcp
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::status_summary_preserves_selected_facts
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::status_wire_absence_is_surface_specific
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::status_presentation_preserves_shared_projections
+# stellar-agent-cli / bin:stellar-agent / commands::tx::status::tests::presentation_preserves_status_and_clear_effect_traces
+# stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::clear_presentation_preserves_completed_and_resumed_results
+# stellar-agent-network / lib / submission_flow::presentation::tests::receipt_presentation_value_matrix
+# stellar-agent-network / lib / submission_flow::presentation::tests::receipt_destinations_preserve_stored_shapes
+# stellar-agent-network / lib / submission_flow::presentation::tests::status_summary_value_matrix
+# stellar-agent-network / lib / submission_flow::presentation::tests::status_wire_preserves_order_and_nested_nulls
+# stellar-agent-network / lib / submission_flow::presentation::tests::status_preserves_detached_recovery_results
+# stellar-agent-mcp / lib / tools::transaction_status::tests::status_success_keeps_sorted_wire_fields
+# CLI test:cli tx_status_wire_guard and MCP test:mcp transaction_status_wire_guard
+# keep their existing no-destination golden bytes unchanged.
+
 # D19b1 library evidence
 # Both feature states; these references do not activate public protected writes.
 # stellar-agent-network / lib / builder::tests::protected_classic_default_bounds_matrix

@@ -14,10 +14,11 @@
 //! `sent_outcome_unknown`) under a profile that opened with
 //! mainnet-equivalent protections. The server's endpoint names a host that
 //! does not resolve, so any request would fail the call. A server started
-//! on the protected profile, then one started on the same profile switched to
-//! standard, both report the same projection with `UNKNOWN` for its business
+//! on the protected profile, then on the same profile switched to standard
+//! and back, reports the same projection with `UNKNOWN` for its business
 //! id: the tool answers from cached results and asks no endpoint, and its
 //! protected settlement through MCP stays deferred.
+//! An unexposed operation projects locally with explicit null hash facts.
 //!
 //! # What this does not prove
 //!
@@ -75,6 +76,9 @@ const UNKNOWN_BUSINESS_ID: &str = "transaction-status-unknown";
 
 /// The retained operation with an exposed classic hash.
 const EXPOSED_BUSINESS_ID: &str = "retained-exposed";
+
+/// A retained operation without an exposed hash.
+const UNEXPOSED_BUSINESS_ID: &str = "retained-unexposed";
 
 /// The source account of the seeded exposure.
 const SEEDED_SOURCE: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
@@ -348,12 +352,32 @@ fn seed_retained(root: &std::path::Path, profile: &Profile) -> String {
             )
             .expect("unknown");
     }
+    open(&window, profile, &writer, UNEXPOSED_BUSINESS_ID, [0x6d; 32]);
     let entry = scope.pin_entry_ref();
     keyring_core::Entry::new(&entry.service, &entry.account)
         .expect("pin entry")
         .delete_credential()
         .expect("remove pin");
-    stellar_agent_core::hex::encode(&tx_hash)
+    let tx_hash = stellar_agent_core::hex::encode(&tx_hash);
+    stellar_agent_core::profile::receipt::ReceiptStore::open(RETAINED_PROFILE)
+        .expect("receipts")
+        .try_begin_to(
+            &stellar_agent_core::hex::encode(&envelope),
+            &tx_hash,
+            SEEDED_SOURCE,
+            7,
+            0,
+            1000,
+            &stellar_agent_core::profile::receipt::PaymentDestinations::Single(format!(
+                "{}",
+                stellar_strkey::ed25519::MuxedAccount {
+                    ed25519: [7; 32],
+                    id: u64::MAX
+                }
+            )),
+        )
+        .expect("stored destination fixture");
+    tx_hash
 }
 
 /// A retained Testnet operation that opened protected keeps its selection
@@ -373,7 +397,7 @@ async fn status_tool_keeps_a_retained_selection_across_a_protection_switch() {
     );
 
     let mut first: Option<Value> = None;
-    for protected in [true, false] {
+    for protected in [true, false, true] {
         let server = WalletServer::new(retained_profile(storage_sandbox.path(), protected))
             .expect("WalletServer::new");
         for (hash, business_id) in [
@@ -385,13 +409,49 @@ async fn status_tool_keeps_a_retained_selection_across_a_protection_switch() {
             assert_eq!(answer["ok"], true, "protected={protected}: {answer}");
             let data = &answer["data"];
             assert_eq!(data["tx_hash"], tx_hash.as_str(), "{answer}");
+            assert_eq!(
+                data.get("business_id"),
+                business_id.map(Value::from).as_ref(),
+                "{answer}"
+            );
             assert_eq!(data["chain_status"], "UNKNOWN", "{answer}");
+            assert_eq!(
+                data["operation"]["state"], "sent_outcome_unknown",
+                "{answer}"
+            );
+            assert_eq!(
+                data["record"]["destination"],
+                format!(
+                    "{}",
+                    stellar_strkey::ed25519::MuxedAccount {
+                        ed25519: [7; 32],
+                        id: u64::MAX
+                    }
+                )
+            );
+            assert!(data["record"].get("destinations").is_none());
+            assert_eq!(data["record"].get("failure_code"), Some(&Value::Null));
             assert!(data["operation"].get("provenance").is_none(), "{answer}");
             match &first {
                 Some(operation) => assert_eq!(&data["operation"], operation, "{answer}"),
                 None => first = Some(data["operation"].clone()),
             }
         }
+        let unexposed = status(&server, None, Some(UNEXPOSED_BUSINESS_ID)).await;
+        assert_eq!(unexposed["ok"], true, "{unexposed}");
+        for field in ["tx_hash", "chain_status", "ledger", "record", "reservation"] {
+            assert_eq!(
+                unexposed["data"].get(field),
+                Some(&Value::Null),
+                "{field}: {unexposed}"
+            );
+        }
+        assert_eq!(unexposed["data"]["business_id"], UNEXPOSED_BUSINESS_ID);
+        assert_eq!(
+            unexposed["data"]["operation"]["business_id"],
+            UNEXPOSED_BUSINESS_ID
+        );
+        assert!(unexposed["data"].get("recovery").is_none());
         let refused = status(&server, None, Some(UNKNOWN_BUSINESS_ID)).await;
         assert_eq!(refused["error"]["code"], "operation.unknown", "{refused}");
     }

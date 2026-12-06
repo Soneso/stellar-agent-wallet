@@ -137,13 +137,10 @@
 //! - 1 when the profile, the record, or the endpoint could not be reached.
 
 use clap::Args;
-use serde::Serialize;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::receipt::{ReceiptStatus, ReleaseEvidence, SubmissionReceipt};
-use stellar_agent_network::policy_state::{
-    BusinessId, OperationProjection, PersistedWindowStore, StatusSelectors,
-};
+use stellar_agent_network::policy_state::{PersistedWindowStore, StatusSelectors};
+use stellar_agent_network::submission_flow::presentation::present_status;
 use stellar_agent_network::submission_flow::{self, StatusFailure, StatusRequest, is_tx_hash};
 
 use crate::common::profile_access::load_profile_or_synthesize_testnet;
@@ -181,84 +178,6 @@ pub struct StatusArgs {
     /// no effect on testnet.
     #[arg(long)]
     pub retry_recovery: bool,
-}
-
-/// The wallet's record of one submission, as reported to the operator.
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-struct RecordView {
-    /// The envelope hash the record is stored under. `tx receipt clear` takes
-    /// this value.
-    envelope_hash: String,
-    /// The receipt's settled status.
-    status: String,
-    /// Stable wire code for a failed submission.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    failure_code: Option<String>,
-    /// The ledger the transaction confirmed in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<u32>,
-    /// The source account, redacted first-5-last-5.
-    source_redacted: String,
-    /// The sequence number the transaction consumes.
-    sequence: i64,
-    /// Whether the transaction was sent.
-    submitted: bool,
-    /// Whether a spending-window reservation is still open for it.
-    reservation_open: bool,
-    /// A display observation or the accounting disposition, such as
-    /// `submission.accounting_expired`. Absent when the receipt records none.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_code: Option<&'static str>,
-    /// Always `"unavailable"`: no receipt field authenticates a settlement.
-    settlement_evidence: &'static str,
-    /// The authenticated accounting decision a projection recorded. A copied
-    /// identifier proves nothing.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    settlement_decision_id: Option<String>,
-    /// Complete payment provenance carried by the receipt.
-    #[serde(flatten)]
-    destinations: stellar_agent_core::profile::receipt::DestinationFields,
-}
-
-/// Authenticated hold identity, available even when its receipt is absent.
-#[derive(Debug, Serialize)]
-struct ReservationView {
-    envelope_hash: String,
-    operator_required: bool,
-}
-
-/// Success payload for the `tx status` envelope.
-#[derive(Debug, Default, Serialize)]
-#[serde(rename_all = "snake_case")]
-struct StatusData {
-    /// The transaction hash that was reconciled; absent when a business id
-    /// names an operation with no exposed hash.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tx_hash: Option<String>,
-    /// The business id the call named.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    business_id: Option<BusinessId>,
-    /// What the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`); for a
-    /// wallet-owned mainnet subject and a protected testnet target, the
-    /// checked recovery result or `UNKNOWN`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chain_status: Option<String>,
-    /// The ledger the endpoint reports the transaction in.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ledger: Option<u32>,
-    /// The wallet's record of the submission, when it holds one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    record: Option<RecordView>,
-    /// A held debit, including an orphan requiring operator recovery.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reservation: Option<ReservationView>,
-    /// Typed recovery results and any refusal for managed mainnet attempts
-    /// and protected testnet targets.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    recovery: Option<serde_json::Value>,
-    /// The stored operation the selectors name; null otherwise.
-    operation: Option<OperationProjection>,
 }
 
 /// Runs `tx status`.
@@ -334,19 +253,19 @@ pub async fn run(args: &StatusArgs) -> i32 {
             )
             .await
             {
-                Ok(data) => data,
+                Ok(data) => Some(data),
                 Err(code) => return code,
             }
         }
-        None => StatusData::default(),
+        None => None,
     };
     match submission_flow::operation_projection(&profile, &window, &target) {
         Ok(operation) => {
-            render_json(&Envelope::ok(StatusData {
-                business_id: selectors.business_id,
+            render_json(&Envelope::ok(present_status::<false>(
+                target.tx_hash.as_deref().zip(data.as_ref()),
+                selectors.business_id,
                 operation,
-                ..data
-            }));
+            )));
             0
         }
         Err(error) => {
@@ -393,7 +312,7 @@ fn settlement_readiness(
     .map(|record| record.is_some())
 }
 
-/// Reconciles `tx_hash` into its hash view, or renders the refusal and
+/// Reconciles `tx_hash` into the shared outcome, or renders the refusal and
 /// returns its exit code. Without `settle` the lookup runs no
 /// reconciliation, recovery stage, or release.
 async fn hash_status(
@@ -404,7 +323,7 @@ async fn hash_status(
     origin: stellar_agent_core::profile::loader::ProfileOrigin,
     window: &PersistedWindowStore,
     settle: bool,
-) -> Result<StatusData, i32> {
+) -> Result<submission_flow::StatusOutcome, i32> {
     let context = crate::common::network::profile_network_context(profile);
     let client = match context.primary_client() {
         Ok(c) => c,
@@ -446,7 +365,7 @@ async fn hash_status(
         render_json(&status_error_envelope(error));
         1
     })?;
-    Ok(status_data(tx_hash, outcome))
+    Ok(outcome)
 }
 
 fn status_request<'a>(
@@ -469,48 +388,6 @@ fn status_request<'a>(
     }
 }
 
-fn status_data(tx_hash: &str, outcome: submission_flow::StatusOutcome) -> StatusData {
-    StatusData {
-        tx_hash: Some(tx_hash.to_owned()),
-        record: outcome
-            .record
-            .as_ref()
-            .map(|settled| record_view(settled, outcome.reservation_open)),
-        recovery: outcome.recovery.status_json(),
-        chain_status: Some(outcome.chain_status),
-        ledger: outcome.ledger,
-        reservation: outcome.reservation.map(|r| ReservationView {
-            envelope_hash: r.id,
-            operator_required: r.operator_required,
-        }),
-        ..StatusData::default()
-    }
-}
-
-fn record_view(receipt: &SubmissionReceipt, reservation_open: bool) -> RecordView {
-    RecordView {
-        envelope_hash: receipt.envelope_hash.clone(),
-        status: receipt.status.label().to_owned(),
-        failure_code: match &receipt.status {
-            ReceiptStatus::Failed { code } => Some(code.clone()),
-            _ => None,
-        },
-        ledger: receipt.ledger,
-        source_redacted: stellar_agent_core::observability::redact_strkey_first5_last5(
-            &receipt.source,
-        ),
-        sequence: receipt.sequence,
-        submitted: receipt.submitted,
-        reservation_open,
-        release_code: receipt.release_code.map(ReleaseEvidence::code),
-        settlement_evidence: "unavailable",
-        settlement_decision_id: receipt.settlement_decision_id.clone(),
-        destinations: stellar_agent_core::profile::receipt::DestinationFields(
-            receipt.destinations.clone(),
-        ),
-    }
-}
-
 #[cfg(test)]
 pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::PaymentDestinations>
 {
@@ -525,7 +402,15 @@ pub(super) fn destination_shapes() -> Vec<stellar_agent_core::profile::receipt::
     );
     vec![
         PaymentDestinations::None,
+        PaymentDestinations::Single(format!(
+            "{}",
+            stellar_strkey::ed25519::MuxedAccount {
+                ed25519: [7; 32],
+                id: 0
+            }
+        )),
         PaymentDestinations::Single(m.clone()),
+        PaymentDestinations::Single(format!("{}", stellar_strkey::Contract([8; 32]))),
         PaymentDestinations::PerOperation(vec![
             OperationDestination {
                 operation: 0,
@@ -569,7 +454,471 @@ fn status_error_envelope(error: StatusFailure) -> Envelope<()> {
 mod tests {
     #![allow(clippy::expect_used, clippy::panic, reason = "test assertions")]
 
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn receipt_presentation_preserves_public_fields() {
+        use crate::common::selection_fixture::{SEQUENCE, SOURCE, TestnetFixture};
+        use stellar_agent_core::profile::receipt::{CheckedReceiptProjection, ReceiptStatus};
+        for (status, label, failure) in [
+            (ReceiptStatus::Pending, "pending", None),
+            (ReceiptStatus::Success, "success", None),
+            (
+                ReceiptStatus::Failed {
+                    code: "ledger.op_failed".to_owned(),
+                },
+                "failed",
+                Some("ledger.op_failed"),
+            ),
+            (ReceiptStatus::Ambiguous, "ambiguous", None),
+            (ReceiptStatus::Reorged, "reorged", None),
+            (
+                ReceiptStatus::ClearedByOperator,
+                "cleared_by_operator",
+                None,
+            ),
+        ] {
+            let mut fixture = TestnetFixture::new("receipt-public-fields", true).await;
+            let seeded = fixture.seed_exposed("receipt-facts", 0x71, 0);
+            fixture
+                .receipts()
+                .replace_checked(&CheckedReceiptProjection::new(
+                    seeded.envelope_hash.clone(),
+                    seeded.tx_hash.clone(),
+                    SOURCE.to_owned(),
+                    SEQUENCE,
+                    0,
+                    1000,
+                    status,
+                    Some(99),
+                    None,
+                    "display-locator".to_owned(),
+                ))
+                .expect("stored display fixture");
+            for protected in [true, false, true] {
+                fixture.set_protected(protected);
+                let server = fixture.mcp_server().expect("server");
+                let (code, cli) = fixture
+                    .cli_status(Some(&seeded.tx_hash), Some("receipt-facts"), false)
+                    .await;
+                let (failed, mcp) = fixture
+                    .mcp_status(&server, Some(&seeded.tx_hash), Some("receipt-facts"), false)
+                    .await;
+                assert_eq!(code, 0, "{cli}");
+                assert!(!failed, "{mcp}");
+                for value in [&cli["data"]["record"], &mcp["data"]["record"]] {
+                    assert_eq!(value["envelope_hash"], seeded.envelope_hash);
+                    assert_eq!(value["status"], label);
+                    assert_eq!(value["failure_code"], serde_json::json!(failure));
+                    assert_eq!(value["ledger"], 99);
+                    assert_eq!(value["source_redacted"], "GAQAA...QSTVY");
+                    assert_eq!(value["sequence"], SEQUENCE);
+                    assert_eq!(value["submitted"], true);
+                    assert_eq!(value["reservation_open"], false);
+                    assert_eq!(value["settlement_evidence"], "unavailable");
+                    assert_eq!(value["settlement_decision_id"], "display-locator");
+                    assert_eq!(
+                        value["release_code"],
+                        if label == "ambiguous" {
+                            serde_json::json!("accounting.released_on_evidence")
+                        } else {
+                            serde_json::Value::Null
+                        }
+                    );
+                }
+            }
+            assert!(fixture.requests().await.is_empty());
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn receipt_destinations_match_cli_and_mcp() {
+        use crate::common::selection_fixture::{SEQUENCE, SOURCE, TestnetFixture};
+        use stellar_agent_core::profile::receipt::DestinationFields;
+        for protected in [false, true] {
+            for (index, destinations) in super::destination_shapes().into_iter().enumerate() {
+                let mut fixture = TestnetFixture::new(
+                    &format!("destination-parity-{protected}-{index}"),
+                    protected,
+                )
+                .await;
+                let seeded = fixture.seed_exposed("destination-facts", 0x72, 0);
+                fixture
+                    .receipts()
+                    .try_begin_to(
+                        &seeded.envelope_hash,
+                        &seeded.tx_hash,
+                        SOURCE,
+                        SEQUENCE,
+                        0,
+                        1000,
+                        &destinations,
+                    )
+                    .expect("receipt");
+                let expected = serde_json::json!(DestinationFields(destinations));
+                for current in if protected {
+                    vec![true, false, true]
+                } else {
+                    vec![false]
+                } {
+                    fixture.set_protected(current);
+                    let server = fixture.mcp_server().expect("server");
+                    let (code, cli) = fixture.cli_status(Some(&seeded.tx_hash), None, false).await;
+                    let (failed, mcp) = fixture
+                        .mcp_status(&server, Some(&seeded.tx_hash), None, false)
+                        .await;
+                    assert_eq!(code, 0, "{cli}");
+                    assert!(!failed, "{mcp}");
+                    for value in [&cli["data"]["record"], &mcp["data"]["record"]] {
+                        for key in ["destination", "destinations"] {
+                            assert_eq!(value.get(key), expected.get(key), "{key}: {value}");
+                        }
+                    }
+                }
+                if !protected {
+                    fixture.seed_hold(&seeded, 0);
+                    let (code, cleared) = fixture.clear(&seeded.envelope_hash, true, true).await;
+                    assert_eq!(code, 0, "{cleared}");
+                    for key in ["destination", "destinations"] {
+                        assert_eq!(cleared["data"].get(key), expected.get(key));
+                    }
+                    let server = fixture.mcp_server().expect("server");
+                    let (failed, after) = fixture
+                        .mcp_status(&server, Some(&seeded.tx_hash), None, false)
+                        .await;
+                    assert!(!failed, "{after}");
+                    assert_eq!(after["data"]["record"]["status"], "cleared_by_operator");
+                    for key in ["destination", "destinations"] {
+                        assert_eq!(after["data"]["record"].get(key), expected.get(key));
+                    }
+                }
+                assert!(
+                    !fixture
+                        .requests()
+                        .await
+                        .iter()
+                        .any(|method| method == "sendTransaction")
+                );
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn status_summary_preserves_selected_facts() {
+        use crate::common::selection_fixture::TestnetFixture;
+        let fixture = TestnetFixture::new("summary-facts", true).await;
+        let seeded = fixture.seed_exposed("selected", 0x73, 0);
+        fixture.seed_receipt(&seeded);
+        fixture.seed_hold(&seeded, 0);
+        fixture.open_unexposed("unexposed");
+        let server = fixture.mcp_server().expect("server");
+        for (hash, id) in [
+            (Some(seeded.tx_hash.as_str()), None),
+            (None, Some("selected")),
+            (Some(seeded.tx_hash.as_str()), Some("selected")),
+        ] {
+            let (code, cli) = fixture.cli_status(hash, id, false).await;
+            let (failed, mcp) = fixture.mcp_status(&server, hash, id, false).await;
+            assert_eq!(code, 0, "{cli}");
+            assert!(!failed, "{mcp}");
+            for value in [&cli["data"], &mcp["data"]] {
+                assert_eq!(value["tx_hash"], seeded.tx_hash);
+                assert_eq!(value["chain_status"], "UNKNOWN");
+                assert_eq!(value["record"]["reservation_open"], true);
+                assert_eq!(
+                    value["reservation"],
+                    serde_json::json!({"envelope_hash": seeded.envelope_hash, "operator_required": false})
+                );
+                assert_eq!(
+                    value.get("business_id"),
+                    id.map(|_| serde_json::json!("selected")).as_ref()
+                );
+            }
+        }
+        let (code, cli) = fixture.cli_status(None, Some("unexposed"), false).await;
+        let (failed, mcp) = fixture
+            .mcp_status(&server, None, Some("unexposed"), false)
+            .await;
+        assert_eq!(code, 0, "{cli}");
+        assert!(!failed, "{mcp}");
+        for key in ["tx_hash", "chain_status", "ledger", "record", "reservation"] {
+            assert!(cli["data"].get(key).is_none(), "CLI {key}: {cli}");
+            assert_eq!(
+                mcp["data"].get(key),
+                Some(&serde_json::Value::Null),
+                "MCP {key}: {mcp}"
+            );
+        }
+        assert_eq!(cli["data"]["operation"], mcp["data"]["operation"]);
+        assert!(fixture.requests().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn status_wire_absence_is_surface_specific() {
+        use crate::common::selection_fixture::TestnetFixture;
+        let fixture = TestnetFixture::new("wire-absence", true).await;
+        let seeded = fixture.seed_exposed("wire", 0x74, 0);
+        fixture.seed_receipt(&seeded);
+        let server = fixture.mcp_server().expect("server");
+        let (code, cli) = fixture.cli_status(Some(&seeded.tx_hash), None, false).await;
+        let (failed, mcp) = fixture
+            .mcp_status(&server, Some(&seeded.tx_hash), None, false)
+            .await;
+        assert_eq!(code, 0, "{cli}");
+        assert!(!failed, "{mcp}");
+        for key in [
+            "failure_code",
+            "ledger",
+            "release_code",
+            "settlement_decision_id",
+        ] {
+            assert!(cli["data"]["record"].get(key).is_none(), "CLI {key}: {cli}");
+            assert_eq!(
+                mcp["data"]["record"].get(key),
+                Some(&serde_json::Value::Null),
+                "MCP {key}: {mcp}"
+            );
+        }
+        for value in [&cli["data"], &mcp["data"]] {
+            assert!(value.get("business_id").is_none());
+            assert!(value.get("progress").is_none());
+            assert!(value["operation"].get("provenance").is_none());
+            assert_eq!(
+                value["operation"].get("approval"),
+                Some(&serde_json::Value::Null)
+            );
+            assert_eq!(
+                value["operation"].get("result"),
+                Some(&serde_json::Value::Null)
+            );
+            for key in ["destination", "destinations"] {
+                assert!(value["record"].get(key).is_none());
+            }
+        }
+    }
+
     const HASH: &str = "abababababababababababababababababababababababababababababababab";
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn status_presentation_preserves_shared_projections() {
+        use crate::common::selection_fixture::TestnetFixture;
+        use stellar_agent_network::policy_state::OperationStatus;
+        let fixture = TestnetFixture::new("presentation-projections", true).await;
+        let seeded = fixture.seed_tombstone("compacted", 0x75);
+        let expected = OperationStatus::new(&fixture.window(), &fixture.profile)
+            .projection(&seeded.operation_id.expect("operation"))
+            .expect("projection")
+            .expect("stored projection");
+        let server = fixture.mcp_server().expect("server");
+        for id in [None, Some("compacted")] {
+            let (code, cli) = fixture.cli_status(Some(&seeded.tx_hash), id, true).await;
+            let (failed, mcp) = fixture
+                .mcp_status(&server, Some(&seeded.tx_hash), id, true)
+                .await;
+            assert_eq!(code, 0, "{cli}");
+            assert!(!failed, "{mcp}");
+            assert!(cli["data"].get("ledger").is_none());
+            assert_eq!(mcp["data"].get("ledger"), Some(&serde_json::Value::Null));
+            for value in [&cli["data"], &mcp["data"]] {
+                assert_eq!(value["operation"], serde_json::json!(expected));
+                assert_eq!(value["operation"]["compacted"], true);
+                assert_eq!(value["operation"]["state"], "cancelled");
+                assert_eq!(value["chain_status"], "UNKNOWN");
+                assert!(value.get("recovery").is_none());
+                assert!(value.get("progress").is_none());
+                assert!(value["operation"].get("provenance").is_none());
+                assert_eq!(
+                    value["operation"].get("last_transition"),
+                    Some(&serde_json::Value::Null)
+                );
+            }
+        }
+        assert!(fixture.requests().await.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn presentation_preserves_status_and_clear_effect_traces() {
+        use crate::common::selection_fixture::TestnetFixture;
+        use stellar_agent_network::submission_flow::settlement_selections_for_test as selections;
+        for protected in [false, true] {
+            let fixture =
+                TestnetFixture::new(&format!("presentation-effects-{protected}"), protected).await;
+            let seeded = fixture.seed_exposed("effects", 0x76, 0);
+            fixture.open_unexposed("unexposed-effects");
+            let server = fixture.mcp_server().expect("server");
+            let window = fixture.window_bytes();
+            drop(
+                crate::commands::value_audit::require_value_audit_writer(
+                    &fixture.profile,
+                    &fixture.name,
+                )
+                .expect("writer"),
+            );
+            let rows = fixture.audit_rows();
+            for retry in [false, true] {
+                let before = selections();
+                let (code, cli) = fixture.cli_status(Some(&seeded.tx_hash), None, retry).await;
+                assert_eq!((code, selections() - before), (0, 2), "{cli}");
+                let before = selections();
+                let (failed, mcp) = fixture
+                    .mcp_status(&server, Some(&seeded.tx_hash), None, retry)
+                    .await;
+                assert_eq!((failed, selections() - before), (false, 2), "{mcp}");
+            }
+            let before = selections();
+            for id in [Some("unexposed-effects"), Some("unknown"), None] {
+                let (code, cli) = fixture.cli_status(None, id, false).await;
+                let (failed, mcp) = fixture.mcp_status(&server, None, id, false).await;
+                assert_eq!(code == 0, id == Some("unexposed-effects"), "{cli}");
+                assert_eq!(failed, id != Some("unexposed-effects"), "{mcp}");
+            }
+            assert_eq!(
+                selections(),
+                before,
+                "no-hash and refused selectors never select settlement"
+            );
+            assert_eq!(
+                fixture.requests().await,
+                if protected {
+                    vec![]
+                } else {
+                    vec!["getTransaction"; 4]
+                }
+            );
+            assert_eq!(fixture.window_bytes(), window);
+            assert_eq!(fixture.audit_rows(), rows);
+            assert!(fixture.receipts().all().expect("receipts").is_empty());
+        }
+
+        let fixture = TestnetFixture::new("presentation-readiness", true).await;
+        let seeded = fixture.seed_exposed("readiness-effects", 0x7a, 0);
+        fixture.seed_receipt(&seeded);
+        fixture.break_enablement();
+        drop(
+            crate::commands::value_audit::require_value_audit_writer(
+                &fixture.profile,
+                &fixture.name,
+            )
+            .expect("writer"),
+        );
+        let window = fixture.window_bytes();
+        let receipts = serde_json::to_value(fixture.receipts().all().expect("receipts"))
+            .expect("receipt values");
+        let rows = fixture.audit_rows();
+        let before = selections();
+        let ((code, refused), built) = crate::test_rpc::clients_built_by(fixture.cli_status(
+            Some(&seeded.tx_hash),
+            None,
+            true,
+        ))
+        .await;
+        assert_eq!((code, built, selections() - before), (1, 0, 1), "{refused}");
+        assert_eq!(refused["error"]["code"], "policy.engine_unavailable");
+        assert!(fixture.requests().await.is_empty());
+        assert_eq!(fixture.window_bytes(), window);
+        assert_eq!(
+            serde_json::to_value(fixture.receipts().all().expect("receipts")).expect("values"),
+            receipts
+        );
+        assert_eq!(fixture.audit_rows(), rows);
+        drop(fixture);
+
+        let fixture = TestnetFixture::new("presentation-clear-effects", false).await;
+        let seeded = fixture.seed_exposed("clear-effects", 0x7b, 0);
+        fixture.seed_receipt(&seeded);
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .and(wiremock::matchers::body_partial_json(
+                serde_json::json!({"method": "getTransaction"}),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({"status": "NOT_FOUND", "latestLedger": 1006, "oldestLedger": 1}),
+            ))
+            .with_priority(1)
+            .mount(&fixture.server)
+            .await;
+        drop(
+            crate::commands::value_audit::require_value_audit_writer(
+                &fixture.profile,
+                &fixture.name,
+            )
+            .expect("writer"),
+        );
+        let rows = fixture.audit_rows();
+        let (code, cleared) = fixture.clear(&seeded.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{cleared}");
+        assert_eq!(
+            fixture.requests().await,
+            [
+                "getTransaction",
+                "getTransaction",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries",
+                "getTransaction",
+            ]
+        );
+        let kinds = std::fs::read_to_string(&fixture.profile.audit_log_path)
+            .expect("audit")
+            .lines()
+            .skip(rows)
+            .map(|line| {
+                serde_json::from_str::<Value>(line).expect("row")["kind"]
+                    .as_str()
+                    .expect("kind")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kinds,
+            ["submission_receipt_cleared", "operation_transition"]
+        );
+        assert_eq!(fixture.receipts().all().expect("receipts").len(), 1);
+        assert_eq!(
+            fixture
+                .receipts()
+                .get(&seeded.envelope_hash)
+                .expect("store")
+                .expect("receipt")
+                .status,
+            stellar_agent_core::profile::receipt::ReceiptStatus::ClearedByOperator
+        );
+        let window = fixture.window_bytes();
+        let receipts = serde_json::to_value(fixture.receipts().all().expect("receipts"))
+            .expect("receipt values");
+        let rows = fixture.audit_rows();
+        let (code, repeated) = fixture.clear(&seeded.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{repeated}");
+        assert_eq!(repeated["error"]["code"], "submission.not_clearable");
+        let server = fixture.mcp_server().expect("server");
+        let (failed, after) = fixture
+            .mcp_status(&server, Some(&seeded.tx_hash), None, false)
+            .await;
+        assert!(!failed, "{after}");
+        assert_eq!(after["data"]["record"]["status"], "cleared_by_operator");
+        assert_eq!(after["data"]["operation"]["state"], "cancelled");
+        assert_eq!(
+            fixture.requests().await,
+            [
+                "getTransaction",
+                "getTransaction",
+                "getHealth",
+                "getLedgers",
+                "getLedgerEntries",
+                "getTransaction",
+                "getTransaction",
+            ]
+        );
+        assert_eq!(fixture.window_bytes(), window);
+        assert_eq!(
+            serde_json::to_value(fixture.receipts().all().expect("receipts")).expect("values"),
+            receipts
+        );
+        assert_eq!(fixture.audit_rows(), rows);
+    }
 
     #[test]
     fn status_progress_refusal_contract() {
@@ -641,15 +990,23 @@ mod tests {
             reservation: None,
             reservation_open: false,
         };
-        let value = serde_json::to_value(super::status_data(HASH, outcome(recovery.clone())))
-            .expect("payload");
+        let value = serde_json::to_value(super::present_status::<false>(
+            Some((HASH, &outcome(recovery.clone()))),
+            None,
+            None,
+        ))
+        .expect("payload");
         assert!(value.get("recovery").is_none(), "unmanaged: {value}");
         recovery.refusal = Some(RecoveryRefusal {
             code: "submission.record_unavailable",
             state_unavailable: true,
         });
-        let value = serde_json::to_value(super::status_data(HASH, outcome(recovery.clone())))
-            .expect("payload");
+        let value = serde_json::to_value(super::present_status::<false>(
+            Some((HASH, &outcome(recovery.clone()))),
+            None,
+            None,
+        ))
+        .expect("payload");
         assert_eq!(value["chain_status"], "UNKNOWN");
         assert_eq!(value["recovery"], recovery.status_json().expect("refusal"));
         assert_eq!(
@@ -2447,7 +2804,12 @@ mod tests {
                 .try_begin_to("a", "b", "", 1, 0, 1, &destinations)
                 .expect("claim");
             let receipt = store.get("a").expect("read").expect("receipt");
-            let value = serde_json::to_value(super::record_view(&receipt, false)).expect("view");
+            let value = serde_json::to_value(
+                stellar_agent_network::submission_flow::presentation::present_receipt::<false>(
+                    &receipt, false,
+                ),
+            )
+            .expect("view");
             match destinations {
                 PaymentDestinations::None => {
                     assert!(value.get("destination").is_none());
@@ -3357,7 +3719,8 @@ mod tests {
                 let signed_hex = stellar_agent_core::hex::encode(&signed_sha);
 
                 // 1. Seed a legacy orphan receipt WITHOUT WireRecord; primary answers SUCCESS,
-                //    oracle answers NOT_FOUND -> BOTH CLI & MCP must report UNKNOWN, ledger null!
+                //    oracle answers NOT_FOUND -> both report UNKNOWN with no ledger
+                //    (omitted by CLI, null by MCP).
                 let receipts = ReceiptStore::open(fixture.name).expect("rs");
                 receipts
                     .begin_submission(

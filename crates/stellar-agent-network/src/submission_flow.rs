@@ -1,6 +1,7 @@
 //! The submission flow after the policy gate shared by the CLI and MCP server.
-//! Each binary renders the results in its own wire form.
+//! Shared presentation preserves each surface's status wire form.
 
+pub mod presentation;
 pub(crate) mod recovery;
 mod selection;
 

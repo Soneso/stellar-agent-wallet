@@ -780,6 +780,7 @@ On standard testnet a pending receipt holds the duplicate check. On mainnet ever
 ### `stellar-agent tx status [<HASH>] [flags]`
 
 A receipt records `destination` when all payments share one M address.
+A verified single SAC payment records its complete C address in that field.
 Differing destinations with at least one M address appear in `destinations`, with each payment's zero-based operation index and complete G or M address.
 Other receipts omit both fields. Authenticated recovery preserves this display provenance, which authorizes no retry or release.
 
@@ -996,16 +997,20 @@ Classified bound signed-intent window legs retain their ledger-witness horizon a
 Intents without an authenticated purpose or execution bound count indefinitely. This rule
 also covers immediate send refusals, malformed failure results, and timeouts.
 
-The JSON output carries `tx_hash`, `chain_status`, `ledger`, `record` and
-`reservation`. `record` is the wallet's receipt: `envelope_hash`, `status`,
+The JSON output carries `tx_hash`, `business_id`, `chain_status`, `ledger`,
+`record`, `reservation`, `recovery` and `operation`.
+`record` is the wallet's receipt: `envelope_hash`, `status`,
 `failure_code`, `release_code`, `ledger`, `source_redacted`, `sequence`,
 `submitted`, `reservation_open`, `settlement_evidence`,
 `settlement_decision_id`, and `destination`, or `destinations` with one entry
-per payment operation, when the receipt holds them. The MCP
-`stellar_transaction_status` record carries no destination. `reservation`
+per payment operation, when the receipt holds them. MCP
+`stellar_transaction_status` presents the same stored destination fields. `reservation`
 names a hold that remains after
-reconciliation, `{envelope_hash, operator_required}`. Absent fields are
-omitted.
+reconciliation, `{envelope_hash, operator_required}`. CLI omits absent optional
+fields except `operation`, which remains null. MCP keeps absent hash fields
+and receipt optionals as null, but omits unsupplied `business_id` and absent
+`recovery`. Both surfaces omit destination keys when stored provenance is
+absent or unusable. Nested operation and recovery objects keep their nulls.
 
 Receipt output includes `settlement_evidence: unavailable` and an optional
 `settlement_decision_id`. These display fields do not authenticate settlement.
@@ -1088,7 +1093,7 @@ records another answer, or `NOT_FOUND` below its retention floor, the clear
 row's `evidence` records that answer: `submission.reported_success` or
 `submission.retention_expired`.
 
-Outside that resume, the record state is evaluated first: a record
+Outside that resume and the untimed hold case above, the record state is evaluated first: a record
 recorded as `success`, `reorged` or `cleared_by_operator`, or as `failed`
 under a held reservation, is refused with `submission.not_clearable`. With `--acknowledge`, a terminal receipt
 without a hold passes any operation preflight before acquiring the audit writer

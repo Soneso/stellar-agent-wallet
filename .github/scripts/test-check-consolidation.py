@@ -1213,6 +1213,32 @@ def case_donor_adapter(m, tmp):
     clean(donor_errors(fixture, [donor(**RETAIN)], 'gh'), 'donor-adapter delegates')
 
 
+@unit('receipt-presentation-copy')
+def case_receipt_presentation_copy(m, tmp):
+    fixture = Fixture(m, tmp)
+    mapper = ('pub fn present_receipt() {\n'
+              '    redact_strkey_first5_last5(source);\n'
+              '    receipt.release_code.map(ReleaseEvidence::code);\n}\n')
+    row = donor(spans=[], symbols=[], absent=None, single='present_receipt',
+                sequences=[['redact_strkey_first5_last5'], ['ReleaseEvidence', 'code']])
+    fixture.commit({LIB: SOURCE + mapper})
+    clean(donor_errors(fixture, [row], 'gh'), 'receipt-presentation-copy owner')
+    fixture.commit({LIB: SOURCE + mapper + mapper.replace('present_receipt', 'renamed_copy')})
+    errors = donor_errors(fixture, [row], 'gh')
+    for sequence in ('redact_strkey_first5_last5', 'ReleaseEvidence -> code'):
+        expect(errors, f'fn renamed_copy holds the sequence {sequence}', 'receipt-presentation-copy')
+
+
+@unit('presentation-runtime-services')
+def case_presentation_runtime_services(m, tmp):
+    fixture = Fixture(m, tmp)
+    row = donor(spans=[], symbols=[], absent=['Profile', 'PersistedWindowStore',
+                                             'StellarRpcClient', 'ReceiptStore', 'AuditWriter'])
+    clean(donor_errors(fixture, [row], 'ghk'), 'presentation-runtime-services pure')
+    fixture.commit({LIB: SOURCE + 'pub struct Profile;\n'})
+    expect(donor_errors(fixture, [row], 'ghk'), 'Profile remains', 'presentation-runtime-services')
+
+
 @unit('donor-pair')
 def case_donor_pair(m, tmp):
     fixture = Fixture(m, tmp)
@@ -1831,6 +1857,8 @@ MUTATIONS = {
                          'files = [(path, tree.read(path)) for path in', 'donor-absent-tokens kept:'),
     'donor-single': ('donor-single', 'if count != 1:', 'if count > 1:', 'donor-single nothing:'),
     'donor-sequence': ('donor-sequence', 'if holds_sequence(sequence, body):', 'if False:', 'donor-sequence:'),
+    'receipt-presentation-copy': ('receipt-presentation-copy', 'if holds_sequence(sequence, body):', 'if False:', 'receipt-presentation-copy:'),
+    'presentation-runtime-services': ('presentation-runtime-services', '    if removal:\n', '    if False:\n', 'presentation-runtime-services:'),
     'donor-sequence-single': ('donor-sequence', "if fn['name'] != row.get('single') else []", 'if True else []',
                               'donor-sequence single:'),
     'donor-delegates': ('donor-adapter', "if not find(row['delegates_to'], body):", 'if False:',

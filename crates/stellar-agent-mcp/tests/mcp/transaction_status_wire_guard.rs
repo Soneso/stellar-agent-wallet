@@ -28,6 +28,10 @@ enum Case {
     Failure,
     /// A receipt whose reservation reconciliation releases.
     Released,
+    /// Full single muxed destination on a stored failed receipt.
+    Destination,
+    /// Ordered indexed destinations on a stored failed receipt.
+    Indexed,
 }
 
 impl Case {
@@ -37,6 +41,11 @@ impl Case {
             Self::Orphan => include_str!("transaction_status_wire_guard/orphan.json"),
             Self::Failure => include_str!("transaction_status_wire_guard/failure.json"),
             Self::Released => include_str!("transaction_status_wire_guard/released.json"),
+            Self::Destination => include_str!("transaction_status_wire_guard/destination.json")
+                .trim_end_matches('\n'),
+            Self::Indexed => {
+                include_str!("transaction_status_wire_guard/indexed.json").trim_end_matches('\n')
+            }
         }
     }
 }
@@ -109,8 +118,43 @@ async fn check(case: Case) {
     let name = server.profile_name_for_approval();
     let max_time = if case == Case::Released { 1 } else { 0 };
     let receipts = ReceiptStore::open(&name).unwrap();
-    if matches!(case, Case::Settled | Case::Released) {
-        seed_receipt(&name, 7, max_time);
+    if matches!(
+        case,
+        Case::Settled | Case::Released | Case::Destination | Case::Indexed
+    ) {
+        if matches!(case, Case::Destination | Case::Indexed) {
+            use stellar_agent_core::profile::receipt::{OperationDestination, PaymentDestinations};
+            let muxed =
+                "MCTKNJVGU2TKNJVGU2TKNJVGU2TKNJVGU2TKNJVGU2TKNJVGU2TKN7777777777776QHC".to_owned();
+            let destinations = if case == Case::Destination {
+                PaymentDestinations::Single(muxed)
+            } else {
+                PaymentDestinations::PerOperation(vec![
+                    OperationDestination {
+                        operation: 1,
+                        destination: SOURCE.to_owned(),
+                    },
+                    OperationDestination {
+                        operation: 7,
+                        destination: muxed,
+                    },
+                ])
+            };
+            receipts
+                .try_begin_to(
+                    ENVELOPE_HASH,
+                    TX_HASH,
+                    SOURCE,
+                    7,
+                    max_time,
+                    1000,
+                    &destinations,
+                )
+                .unwrap();
+            receipts.mark_submitted(ENVELOPE_HASH).unwrap();
+        } else {
+            seed_receipt(&name, 7, max_time);
+        }
         receipts
             .finalize(
                 ENVELOPE_HASH,
@@ -196,4 +240,16 @@ async fn chain_query_failure() {
 #[serial_test::serial]
 async fn reconciliation_releases_the_hold() {
     check(Case::Released).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn full_muxed_destination() {
+    check(Case::Destination).await;
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn ordered_indexed_destinations() {
+    check(Case::Indexed).await;
 }
