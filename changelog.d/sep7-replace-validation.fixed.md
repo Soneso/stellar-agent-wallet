@@ -1,0 +1,1 @@
+- Reject malformed SEP-11 `replace` entries, extra semicolons, and empty parts before comparing replacement identifier sets.
