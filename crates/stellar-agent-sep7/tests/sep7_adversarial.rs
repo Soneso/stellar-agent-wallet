@@ -271,6 +271,161 @@ fn a7_unbalanced_replace_identifiers_in_tx_uri_rejected() {
     );
 }
 
+fn minimal_tx_xdr_urlenc() -> String {
+    use stellar_xdr::{
+        Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
+        TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
+    };
+
+    let tx = Transaction {
+        source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
+        fee: 100,
+        seq_num: SequenceNumber(1),
+        cond: Preconditions::None,
+        memo: Memo::None,
+        operations: vec![].try_into().unwrap(),
+        ext: TransactionExt::V0,
+    };
+    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx,
+        signatures: vec![].try_into().unwrap(),
+    });
+    env.to_xdr_base64(Limits::none())
+        .unwrap()
+        .replace('+', "%2B")
+        .replace('/', "%2F")
+        .replace('=', "%3D")
+}
+
+fn encode_replace_query_value(raw: &str) -> String {
+    raw.replace('%', "%25")
+        .replace('&', "%26")
+        .replace('=', "%3D")
+        .replace('+', "%2B")
+        .replace(';', "%3B")
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+        .replace(' ', "%20")
+}
+
+#[test]
+fn replace_rejects_malformed_pairs() {
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "",
+        "junk;junk",
+        ";junk",
+        "junk;",
+        "sourceAccount:X;",
+        ";X:hint",
+        "sourceAccount:X,junk;X:hint",
+        "junk,sourceAccount:X;X:hint",
+        "sourceAccount:X;X:hint,junk",
+        "sourceAccount:X;junk,X:hint",
+        "sourceAccount:X,;X:hint",
+        ",sourceAccount:X;X:hint",
+        "sourceAccount:X;X:hint,",
+        "sourceAccount:X;,X:hint",
+        ":X;X:hint",
+        "sourceAccount:;:hint",
+        "sourceAccount:;X:hint",
+        "sourceAccount:X;:hint",
+    ];
+
+    for raw in cases {
+        let replace = encode_replace_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "malformed replace '{raw}' must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("junk"),
+            "diagnostic must not echo rejected replace text for '{raw}': {err}"
+        );
+    }
+}
+
+#[test]
+fn replace_rejects_extra_separator() {
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "sourceAccount:X;X:hint;tail",
+        "sourceAccount:X;X:hint;",
+        ";;",
+    ];
+
+    for raw in cases {
+        let replace = encode_replace_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "extra separator in replace '{raw}' must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("tail"),
+            "diagnostic must not echo rejected replace text for '{raw}': {err}"
+        );
+    }
+}
+
+#[test]
+fn replace_preserves_balanced_pairs() {
+    use stellar_agent_sep7::Sep7Request;
+
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let valid_cases = [
+        "sourceAccount:X;X:The account",
+        "sourceAccount:X,operations[0].destination:Y;X:Source account,Y:Destination account",
+        "sourceAccount:X;X:Account: primary",
+    ];
+
+    for raw in valid_cases {
+        let replace = encode_replace_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let req = parse_sep7_uri(&uri)
+            .unwrap_or_else(|e| panic!("valid replace '{raw}' must parse, got: {e:?}"));
+        match req {
+            Sep7Request::Tx(tx) => {
+                assert_eq!(
+                    tx.replace.as_deref(),
+                    Some(raw),
+                    "accepted replace must preserve original string"
+                );
+            }
+            other => panic!("expected Sep7Request::Tx, got: {other:?}"),
+        }
+    }
+
+    let unbalanced = encode_replace_query_value("sourceAccount:X;Y:The account");
+    let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={unbalanced}");
+    let err = parse_sep7_uri(&uri).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Sep7Error::InvalidParamValue {
+                param: "replace",
+                ..
+            }
+        ),
+        "unbalanced replace must still fail with InvalidParamValue{{replace}}, got: {err:?}"
+    );
+}
+
 #[test]
 fn a8_duplicate_params_rejected() {
     let uri = "web+stellar:pay?\
