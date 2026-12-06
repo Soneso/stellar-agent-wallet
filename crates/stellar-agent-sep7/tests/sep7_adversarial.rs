@@ -48,7 +48,7 @@ use stellar_agent_sep7::{
     preview::{build_preview, inspect_callback},
     verify::SignatureStatus,
 };
-use stellar_agent_test_support::rejected_value::assert_no_marker;
+use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker};
 
 #[cfg(feature = "test-helpers")]
 use ed25519_dalek::{Signer, SigningKey};
@@ -228,47 +228,28 @@ fn a6_missing_xdr_for_tx_fails() {
 /// return `InvalidParamValue { param: "replace" }`.
 #[test]
 fn a7_unbalanced_replace_identifiers_in_tx_uri_rejected() {
-    use stellar_xdr::{
-        Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
-        TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
-    };
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "sourceAccount:X;Y:The account",
+        &format!("sourceAccount:X;Y:{CREDENTIAL_MARKER}"),
+    ];
 
-    // Build a minimal valid TransactionEnvelope at runtime so we do not depend
-    // on a precomputed base64 literal that may not round-trip correctly.
-    let tx = Transaction {
-        source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
-        fee: 100,
-        seq_num: SequenceNumber(1),
-        cond: Preconditions::None,
-        memo: Memo::None,
-        operations: vec![].try_into().unwrap(),
-        ext: TransactionExt::V0,
-    };
-    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: vec![].try_into().unwrap(),
-    });
-    let xdr_b64 = env.to_xdr_base64(Limits::none()).unwrap();
-    // URL-encode the standard-base64 form ('+' → %2B, '/' → %2F, '=' → %3D).
-    let xdr_urlenc = xdr_b64
-        .replace('+', "%2B")
-        .replace('/', "%2F")
-        .replace('=', "%3D");
-
-    // Unbalanced replace: left has identifier X, right references Y (not X).
-    let replace = "sourceAccount%3AX%3BY%3AThe%20account";
-    let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
-    let err = parse_sep7_uri(&uri).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Sep7Error::InvalidParamValue {
-                param: "replace",
-                ..
-            }
-        ),
-        "unbalanced replace in tx URI must return InvalidParamValue{{replace}}, got: {err:?}"
-    );
+    for raw in cases {
+        let replace = encode_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "unbalanced replace in tx URI must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert_no_marker(&err, CREDENTIAL_MARKER);
+    }
 }
 
 fn minimal_tx_xdr_urlenc() -> String {
@@ -297,7 +278,8 @@ fn minimal_tx_xdr_urlenc() -> String {
         .replace('=', "%3D")
 }
 
-fn encode_replace_query_value(raw: &str) -> String {
+/// Percent-encodes a query value, encoding `%` before other substitutions.
+fn encode_query_value(raw: &str) -> String {
     raw.replace('%', "%25")
         .replace('&', "%26")
         .replace('=', "%3D")
@@ -306,6 +288,8 @@ fn encode_replace_query_value(raw: &str) -> String {
         .replace(':', "%3A")
         .replace(',', "%2C")
         .replace(' ', "%20")
+        .replace('?', "%3F")
+        .replace('/', "%2F")
 }
 
 #[test]
@@ -313,6 +297,7 @@ fn replace_rejects_malformed_pairs() {
     let xdr_urlenc = minimal_tx_xdr_urlenc();
     let cases = [
         "",
+        ";",
         "junk;junk",
         ";junk",
         "junk;",
@@ -330,10 +315,25 @@ fn replace_rejects_malformed_pairs() {
         "sourceAccount:;:hint",
         "sourceAccount:;X:hint",
         "sourceAccount:X;:hint",
+        "sourceAccount:X,,operations[0].destination:Y;X:a,Y:b",
+        // Missing separator and empty sections.
+        CREDENTIAL_MARKER,
+        &format!(";X:{CREDENTIAL_MARKER}"),
+        &format!("sourceAccount:{CREDENTIAL_MARKER};"),
+        // Empty entries in either section.
+        &format!("sourceAccount:{CREDENTIAL_MARKER},;{CREDENTIAL_MARKER}:hint"),
+        &format!("sourceAccount:X;X:{CREDENTIAL_MARKER},"),
+        // Missing colons in either section.
+        &format!("{CREDENTIAL_MARKER};X:hint"),
+        &format!("sourceAccount:X;{CREDENTIAL_MARKER}"),
+        // Empty field reference, field-side identifier, and hint-side identifier.
+        &format!(":{CREDENTIAL_MARKER};{CREDENTIAL_MARKER}:hint"),
+        &format!("{CREDENTIAL_MARKER}:;:hint"),
+        &format!("sourceAccount:X;:{CREDENTIAL_MARKER}"),
     ];
 
     for raw in cases {
-        let replace = encode_replace_query_value(raw);
+        let replace = encode_query_value(raw);
         let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(
@@ -346,10 +346,8 @@ fn replace_rejects_malformed_pairs() {
             ),
             "malformed replace '{raw}' must return InvalidParamValue{{replace}}, got: {err:?}"
         );
-        assert!(
-            !err.to_string().contains("junk"),
-            "diagnostic must not echo rejected replace text for '{raw}': {err}"
-        );
+        assert_no_marker(&err, "junk");
+        assert_no_marker(&err, CREDENTIAL_MARKER);
     }
 }
 
@@ -360,10 +358,11 @@ fn replace_rejects_extra_separator() {
         "sourceAccount:X;X:hint;tail",
         "sourceAccount:X;X:hint;",
         ";;",
+        &format!("sourceAccount:X;X:hint;{CREDENTIAL_MARKER}"),
     ];
 
     for raw in cases {
-        let replace = encode_replace_query_value(raw);
+        let replace = encode_query_value(raw);
         let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(
@@ -380,6 +379,7 @@ fn replace_rejects_extra_separator() {
             !err.to_string().contains("tail"),
             "diagnostic must not echo rejected replace text for '{raw}': {err}"
         );
+        assert_no_marker(&err, CREDENTIAL_MARKER);
     }
 }
 
@@ -392,10 +392,11 @@ fn replace_preserves_balanced_pairs() {
         "sourceAccount:X;X:The account",
         "sourceAccount:X,operations[0].destination:Y;X:Source account,Y:Destination account",
         "sourceAccount:X;X:Account: primary",
+        "sourceAccount:X,operations[0].sourceAccount:X;X:The account",
     ];
 
     for raw in valid_cases {
-        let replace = encode_replace_query_value(raw);
+        let replace = encode_query_value(raw);
         let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
         let req = parse_sep7_uri(&uri)
             .unwrap_or_else(|e| panic!("valid replace '{raw}' must parse, got: {e:?}"));
@@ -410,20 +411,6 @@ fn replace_preserves_balanced_pairs() {
             other => panic!("expected Sep7Request::Tx, got: {other:?}"),
         }
     }
-
-    let unbalanced = encode_replace_query_value("sourceAccount:X;Y:The account");
-    let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={unbalanced}");
-    let err = parse_sep7_uri(&uri).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Sep7Error::InvalidParamValue {
-                param: "replace",
-                ..
-            }
-        ),
-        "unbalanced replace must still fail with InvalidParamValue{{replace}}, got: {err:?}"
-    );
 }
 
 #[test]
@@ -504,30 +491,7 @@ fn a11_single_label_origin_domain_rejected_before_fetch() {
 ///
 /// Used by `a12_chain_nesting_boundary_and_overflow`.
 fn build_chained_tx_uri(depth: usize) -> String {
-    use stellar_xdr::{
-        Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
-        TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
-    };
-
-    // Build a minimal valid TransactionEnvelope for the outermost (only `tx`) level.
-    let tx = Transaction {
-        source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
-        fee: 100,
-        seq_num: SequenceNumber(1),
-        cond: Preconditions::None,
-        memo: Memo::None,
-        operations: vec![].try_into().unwrap(),
-        ext: TransactionExt::V0,
-    };
-    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: vec![].try_into().unwrap(),
-    });
-    let xdr_b64 = env.to_xdr_base64(Limits::none()).unwrap();
-    let xdr_urlenc = xdr_b64
-        .replace('+', "%2B")
-        .replace('/', "%2F")
-        .replace('=', "%3D");
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
 
     // Innermost level (depth 0): simple pay URI — no percent-encoded chars.
     const INNER: &str =
@@ -544,7 +508,7 @@ fn build_chained_tx_uri(depth: usize) -> String {
         // Encode the current URI as the chain= value.
         // Since pay URIs contain only LDH chars + colon/question/equals/ampersand,
         // there are no pre-existing `%` chars to double-encode.
-        let encoded = percent_encode_uri(current.as_str());
+        let encoded = encode_query_value(current.as_str());
         current = format!(
             "web+stellar:pay?\
              destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
@@ -554,23 +518,8 @@ fn build_chained_tx_uri(depth: usize) -> String {
     }
 
     // Outermost: a tx URI wrapping the deepest pay URI as its chain= value.
-    let encoded = percent_encode_uri(current.as_str());
+    let encoded = encode_query_value(current.as_str());
     format!("web+stellar:tx?xdr={xdr_urlenc}&chain={encoded}")
-}
-
-/// Percent-encodes a URI string for embedding as a query parameter value.
-///
-/// Encodes `:`, `?`, `=`, `&`, `+`, `/` and `%` (the last one first to avoid
-/// double-encoding).  Does NOT encode alphanumeric chars or `-`, `_`, `.`.
-fn percent_encode_uri(uri: &str) -> String {
-    // Order matters: `%` must be encoded before any other substitution.
-    uri.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('?', "%3F")
-        .replace('=', "%3D")
-        .replace('&', "%26")
-        .replace('+', "%2B")
-        .replace('/', "%2F")
 }
 
 /// Chain nesting at depth 7 (the maximum) must be accepted; depth 8 must be

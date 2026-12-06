@@ -58,8 +58,10 @@ pub struct Sep7TxParams {
     /// explicit operator approval step.
     pub xdr_canonical: String,
 
-    /// SEP-11 replacement field references, validated for identifier balance
-    /// (i.e. the identifiers on the left of `;` equal those on the right).
+    /// SEP-11 replacement field references with exactly one `;` separating two
+    /// nonempty sections of nonempty comma-separated entries. Each entry contains
+    /// `:`; field references and identifiers are nonempty. Both sections contain
+    /// the same identifier set.
     pub replace: Option<String>,
 
     /// Callback destination — parsed and surface the `url:` prefix stripped.
@@ -532,12 +534,18 @@ fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
     Ok(canonical)
 }
 
+#[derive(Clone, Copy)]
+enum ReplaceSection {
+    FieldRefs,
+    Hints,
+}
+
 /// Parses one comma-separated section of a SEP-11 `replace` value into its
 /// identifier set, rejecting empty sections, empty entries, missing colons, and
 /// empty field-reference or identifier parts.
 fn parse_replace_section(
     section: &str,
-    require_non_empty_rhs: bool,
+    kind: ReplaceSection,
 ) -> Result<std::collections::HashSet<&str>, Sep7Error> {
     if section.is_empty() {
         return Err(Sep7Error::InvalidParamValue {
@@ -560,19 +568,25 @@ fn parse_replace_section(
                 param: "replace",
                 detail: "each replace entry must contain ':'".to_owned(),
             })?;
-        if lhs.is_empty() || (require_non_empty_rhs && rhs.is_empty()) {
+        let id = match kind {
+            ReplaceSection::FieldRefs => rhs,
+            ReplaceSection::Hints => lhs,
+        };
+        if lhs.is_empty() || id.is_empty() {
             return Err(Sep7Error::InvalidParamValue {
                 param: "replace",
                 detail: "replace field references and identifiers must not be empty".to_owned(),
             });
         }
-        ids.insert(if require_non_empty_rhs { rhs } else { lhs });
+        ids.insert(id);
     }
     Ok(ids)
 }
 
-/// Validates the SEP-11 `replace` field: identifiers on both sides of `;`
-/// must be balanced (the same set must appear on each side).
+/// Validates the SEP-11 `replace` field: exactly one `;` separates two nonempty
+/// sections of nonempty comma-separated entries. Each entry contains `:`;
+/// field references and identifiers are nonempty. Both sections contain the
+/// same identifier set.
 ///
 /// Per `sep-0007.md`.
 fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
@@ -588,8 +602,8 @@ fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
         }
     };
 
-    let left_ids = parse_replace_section(fields_section, true)?;
-    let right_ids = parse_replace_section(hints_section, false)?;
+    let left_ids = parse_replace_section(fields_section, ReplaceSection::FieldRefs)?;
+    let right_ids = parse_replace_section(hints_section, ReplaceSection::Hints)?;
 
     if left_ids != right_ids {
         return Err(Sep7Error::InvalidParamValue {
