@@ -6993,6 +6993,8 @@ pub(crate) mod tests {
         }
 
         /// A Ledger key mismatch names the flag that supplies the account.
+        /// Under lazy Ledger acquisition after the claim, the record stays
+        /// Claimed with its rate-limit hold kept.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn signer_key_mismatch_names_source() {
@@ -7011,6 +7013,14 @@ pub(crate) mod tests {
                      The signature was withheld and nothing was sent.",
                     fixture.agent.g
                 )
+            );
+            let body = fixture.window_body();
+            let auths = body["authorizations"].as_array().unwrap();
+            assert_eq!(auths.len(), 1, "{body}");
+            assert_eq!(auths[0]["state"], "claimed", "{body}");
+            assert!(
+                !body["holds"].as_array().unwrap().is_empty(),
+                "post-claim mismatch must keep holds: {body}"
             );
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -7072,6 +7082,10 @@ pub(crate) mod tests {
             assert_eq!(*fee_stroops, 100);
             assert_eq!(open.len(), 1, "{open:?}");
             assert_eq!(open[0].consumer, MainnetConsumer::CliClaim);
+            assert!(
+                open[0].claimed_at_ms.is_some(),
+                "Ledger must open after the authorization is durably claimed: {open:?}"
+            );
             let summaries = fixture.summaries();
             assert_eq!(summaries.len(), 1);
             assert_eq!(fixture.ceremonies().len(), 1);
@@ -7092,10 +7106,7 @@ pub(crate) mod tests {
                 !prompt.contains("not known to the wallet before the claim"),
                 "{prompt}"
             );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
             crate::common::mainnet_authority_tests::assert_consumption_owed(&fixture);
         }
 
@@ -7310,7 +7321,8 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "simulation.divergence").await;
         }
 
-        /// Ledger order: the device is opened after the mint.
+        /// The authorization is minted and durably claimed before the Ledger
+        /// constructor and signature call.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn the_ledger_is_opened_after_the_mint() {
@@ -7332,12 +7344,15 @@ pub(crate) mod tests {
 
             assert_eq!(run.code, 0, "{}", run.envelope);
             let open = open.borrow();
+            assert_eq!(open.len(), 1);
             assert_eq!(open[0].len(), 1);
             assert_eq!(open[0][0].consumer, MainnetConsumer::CliClaim);
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
+            assert!(
+                open[0][0].claimed_at_ms.is_some(),
+                "the claim must commit before the Ledger opens: {:?}",
+                open[0][0]
             );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
 
         /// Sizing: a claim rule whose one window criterion is a rate limit

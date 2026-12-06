@@ -2568,31 +2568,27 @@ pub(super) async fn authorized_timeout_refuses_before_recording() {
 
 #[test]
 fn bound_signer_verifies_only_the_actual_network_payload() {
-    for passphrase in [TESTNET_PASSPHRASE, MAINNET_PASSPHRASE] {
+    let key = stellar_agent_test_support::signed_envelope::public_key_for_seed([7; 32]);
+    let decode = |passphrase: &str| {
         let signed = SignedTestEnvelope::builder([7; 32])
             .network_passphrase(passphrase)
             .build();
-        let envelope = TransactionEnvelope::from_xdr_base64(
+        TransactionEnvelope::from_xdr_base64(
             signed.envelope_xdr(),
             stellar_agent_xdr_limits::untrusted_decode_limits(signed.envelope_xdr().len()),
         )
-        .unwrap();
-        let key = stellar_agent_test_support::signed_envelope::public_key_for_seed([7; 32]);
-        assert!(grant_signer_signed(&envelope, &key, passphrase).unwrap());
-        assert!(
-            !grant_signer_signed(
-                &envelope,
-                &key,
-                if passphrase == TESTNET_PASSPHRASE {
-                    MAINNET_PASSPHRASE
-                } else {
-                    TESTNET_PASSPHRASE
-                }
-            )
-            .unwrap()
-        );
-        assert!(!grant_signer_signed(&envelope, &[8; 32], passphrase).unwrap());
-    }
+        .unwrap()
+    };
+
+    let testnet_env = decode(TESTNET_PASSPHRASE);
+    assert!(grant_signer_signed::<crate::Testnet>(&testnet_env, &key).unwrap());
+    assert!(!grant_signer_signed::<crate::Mainnet>(&testnet_env, &key).unwrap());
+    assert!(!grant_signer_signed::<crate::Testnet>(&testnet_env, &[8; 32]).unwrap());
+
+    let mainnet_env = decode(MAINNET_PASSPHRASE);
+    assert!(grant_signer_signed::<crate::Mainnet>(&mainnet_env, &key).unwrap());
+    assert!(!grant_signer_signed::<crate::Testnet>(&mainnet_env, &key).unwrap());
+    assert!(!grant_signer_signed::<crate::Mainnet>(&mainnet_env, &[8; 32]).unwrap());
 }
 
 // ── Actual-chain oracle outcomes ─────────────────────────────────────────────

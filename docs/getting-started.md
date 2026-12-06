@@ -992,6 +992,8 @@ Without a display, mainnet consent needs `--open-by-operator`, which prints the 
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
+On CLI mainnet writes, `--sign-with-ledger` opens the Ledger only after the authorization is durably claimed.
+An unavailable or mismatched Ledger after the claim refuses without signing and keeps the spend window reserved until the claimed record expires.
 
 See [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior),
 [Mainnet policy body](profiles.md#mainnet-policy-body), and

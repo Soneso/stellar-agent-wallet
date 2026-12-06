@@ -280,6 +280,26 @@
 # stellar-agent-network / lib / signing::payload::tests::authorized::mainnet_payload_alias_debug_and_fixed_bytes (feature-on)
 # stellar-agent-network / lib / signing::payload::tests::authorized::mainnet_soroban_chain_refusal_precedes_clock (feature-on)
 #
+# Checked envelope and software/hardware signing library evidence, separate from public execution cells.
+# Public protected-Testnet signing and execution routes remain latched.
+# Keyring Soroban signing checks the bound key; software and hardware signing also check the authorization interval.
+# stellar-agent-network / lib / signing::payload::tests::checked_signing_uses_the_owned_chain (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::envelope_signing::tests::checked_envelope_admission_precedes_claim (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::envelope_signing::tests::checked_claim_precedes_all_signer_calls (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_soroban_claim_precedes_all_signer_calls (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::envelope_signing::tests::checked_attempt_is_single_use_after_refusal (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_soroban_attempt_is_single_use_after_refusal (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::envelope_signing::tests::checked_results_require_fresh_valid_signatures (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_soroban_results_require_fresh_valid_signatures (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::verify_binding::tests::signing_and_verification_share_exact_domain_bytes (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::software::tests::checked_payload_bindings_reach_terminal_signing (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::hardware::tests::checked_payload_bindings_reach_terminal_signing (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_signing_preserves_predecessor_boundaries (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::software::tests::soroban_signing_rechecks_the_terminal_interval (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::hardware::tests::soroban_signing_rechecks_the_terminal_interval (both; fixture requires loopback)
+# stellar-agent-cli / bin:stellar-agent / common::signer_ceremony::tests::runtime_ledger_acquisition_is_lazy (both)
+# stellar-agent-cli / bin:stellar-agent / common::mainnet_write::tests::claim_failure_never_opens_the_ledger (both; fixture requires loopback)
+#
 # Mainnet resolver evidence with mainnet-write enabled:
 # stellar-agent-network / lib / mainnet::resolve::tests::resolver_mainnet_compatibility_and_order_are_preserved (feature-on)
 # stellar-agent-network / lib / mainnet::resolve::tests::message_consumers_precede_policy_and_network (feature-on)
@@ -355,7 +375,7 @@
 # CLI/MCP runtime latches, feature-off mainnet and read-only startup retain their
 # existing applicability and references; provisioning grants no execution authority.
 #
-# D11b library evidence, separate from the public-route cells below:
+# Checked-chain accounting library evidence:
 # Rule 1: policy_state::ledger::tests::chain_tests::ledger_accounting_uses_actual_chain (both builds).
 # Rule 2: policy_state::ledger::tests::chain_tests::each_chain_claims_and_consumes_holds_once (both builds).
 # Rule 3: policy_state::ledger::tests::chain_tests::each_chain_releases_only_the_proved_obligation (both builds).
@@ -419,7 +439,7 @@
 # Offline evidence for the public oracle branch, both builds:
 # stellar-agent-cli / bin:stellar-agent / commands::tx::receipt::tests::public_protected_testnet_clear_enforces_oracle_rules
 
-# D19b1 library evidence
+# Protected transaction-bound library evidence
 # Both feature states; these references do not activate public protected writes.
 # stellar-agent-network / lib / builder::tests::protected_classic_default_bounds_matrix
 # stellar-agent-network / lib / builder::tests::protected_default_clock_failure_is_atomic

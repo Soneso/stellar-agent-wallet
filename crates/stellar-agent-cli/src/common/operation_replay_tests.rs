@@ -2047,15 +2047,16 @@ async fn classic_public_attempt_send_by_matrix() {
             }
             .with_close_clock(move || readiness_close_secs)
             .with_script(move |method, _, _| {
-                // Fires during submission_observation right after mint_authorization and before
-                // bind_authorized + attach_signature_authorized + submit_authorized_transaction_and_wait.
+                // The oracle hook runs during submission_observation after authorized signature
+                // attachment and before recorder binding and submission.
                 // `canonical_max_time_s` truncates `base_ms` to whole seconds and caps it at the
                 // last whole second before `authority_end_ms`:
                 // `(base_ms / 1_000 + 120).min(authority_end_ms.saturating_sub(1) / 1_000)`.
                 // Under the 300s approval rule that yields `max_time_s = base_ms / 1_000 + 120`, so
                 // with auth TTL=120s `send_by_ms = min(max_time_s * 1_000 - 30_000, base_ms + 120_000)
-                // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps auth valid
-                // for signing while crossing `send_by_ms` and forbidding the first `sendTransaction`.
+                // = (base_ms / 1_000 + 90) * 1_000`. Advancing to `base_ms + 95_000` keeps the
+                // authorization valid for the submission checks while crossing `send_by_ms`
+                // and forbidding the first `sendTransaction`.
                 if method == "getLatestLedger"
                     && let Some((weak, target_ms)) = clock_slot_hook.lock().unwrap().as_ref()
                     && let Some(clock) = weak.upgrade()

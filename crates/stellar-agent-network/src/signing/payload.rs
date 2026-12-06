@@ -30,7 +30,8 @@
 //!   [`Authorization<C, Transaction>`](crate::mainnet::authorization::Authorization).
 //!   It hashes under `C::CHAIN.network_passphrase()` and checks the bound
 //!   transaction hash. Public authorized transaction signing
-//!   (`attach_signature_authorized`) remains specialized to mainnet here.
+//!   ([`crate::signing::envelope_signing::attach_signature_authorized`])
+//!   executes on either checked chain.
 //! - A checked Soroban payload is built by [`SorobanAuthPayload::authorized`],
 //!   which takes an
 //!   [`Authorization<C, SorobanIntent>`](crate::mainnet::authorization::Authorization)
@@ -38,12 +39,13 @@
 //!   ([`MainnetSorobanAuthPayload`] is its mainnet type alias). The wrapper is
 //!   neither `Copy` nor `Clone`, retains the authorization by value, and
 //!   exposes no inner payload, digest, or authorization accessor.
-//! - [`MainnetSorobanAuthPayload::sign`] consumes the mainnet wrapper once and
-//!   signs the one preimage its authorization binds. Testnet wrapper
-//!   construction works in both builds, while signing remains specialized to
-//!   [`MainnetSorobanAuthPayload`]. Without `mainnet-write`, the `Mainnet`
-//!   marker is empty, so no mainnet authorization or
-//!   [`MainnetSorobanAuthPayload`] value can exist.
+//! - [`AuthorizedSorobanAuthPayload::sign`] consumes the wrapper once on
+//!   either checked chain, durably claims the authorization before any signer
+//!   call, signs the one preimage its authorization binds, and returns a
+//!   same-chain signed intent. Checked testnet construction and signing work
+//!   in both builds; public protected-testnet product routes remain latched.
+//!   Without `mainnet-write`, the `Mainnet` marker is empty, so no mainnet
+//!   authorization or [`MainnetSorobanAuthPayload`] value can exist.
 //!
 //! A smart-account digest has no checked-chain constructor: the smart-account
 //! manager refuses mainnet before it signs. A SEP-53 message digest carries no
@@ -97,7 +99,7 @@
 //!
 //! ```compile_fail,E0451
 //! use stellar_agent_network::signing::payload::SorobanAuthPayload;
-//! let _ = SorobanAuthPayload { bytes: [0u8; 32], authorized_signer: None };
+//! let _ = SorobanAuthPayload { bytes: [0u8; 32], binding: None };
 //! ```
 //!
 //! ```compile_fail,E0423
@@ -401,15 +403,31 @@
 //! }
 //! ```
 //!
-//! ```compile_fail,E0599
+//! ```compile_fail,E0382
 //! use stellar_agent_network::Testnet;
 //! use stellar_agent_network::signing::Signer;
 //! use stellar_agent_network::signing::payload::AuthorizedSorobanAuthPayload;
-//! fn testnet_cannot_sign(
+//! fn testnet_sign_twice(
 //!     payload: AuthorizedSorobanAuthPayload<Testnet>,
 //!     signer: &(dyn Signer + Send + Sync),
 //! ) {
 //!     let _ = payload.sign(signer);
+//!     let _ = payload.sign(signer);
+//! }
+//! ```
+//!
+//! ```compile_fail,E0308
+//! use stellar_agent_network::Testnet;
+//! use stellar_agent_network::mainnet::authorization::MainnetSignedSorobanIntent;
+//! use stellar_agent_network::signing::Signer;
+//! use stellar_agent_network::signing::payload::{
+//!     AuthorizedPayloadError, AuthorizedSorobanAuthPayload,
+//! };
+//! async fn testnet_sign_cannot_return_mainnet_intent(
+//!     payload: AuthorizedSorobanAuthPayload<Testnet>,
+//!     signer: &(dyn Signer + Send + Sync),
+//! ) -> Result<([u8; 64], MainnetSignedSorobanIntent), AuthorizedPayloadError> {
+//!     payload.sign(signer).await
 //! }
 //! ```
 //!
@@ -454,13 +472,19 @@
 //!     _tx_t: Option<&Authorization<Testnet, TxUse>>,
 //!     _signed_t: Option<&Authorization<Testnet, SignedSorobanIntent>>,
 //! ) {
-//!     let _: Result<AuthorizedSorobanAuthPayload<Testnet>, AuthorizedPayloadError> =
+//!     let testnet_payload: Result<AuthorizedSorobanAuthPayload<Testnet>, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
 //!             MainnetConsumer::X402Create,
 //!             &[0; 32],
 //!             testnet_auth,
 //!         );
+//!     if let Ok(payload) = testnet_payload {
+//!         let _ = async move {
+//!             let _: Result<([u8; 64], Authorization<Testnet, SignedSorobanIntent>), _> =
+//!                 payload.sign(signer).await;
+//!         };
+//!     }
 //!     let mainnet_payload: Result<MainnetSorobanAuthPayload, AuthorizedPayloadError> =
 //!         SorobanAuthPayload::authorized(
 //!             preimage,
@@ -515,7 +539,7 @@ use stellar_xdr::{
 };
 
 use crate::mainnet::authorization::{
-    Authorization, MainnetSignedSorobanIntent, SorobanIntent, Transaction, check_validity,
+    Authorization, SignedSorobanIntent, SorobanIntent, Transaction, check_validity,
 };
 use crate::mainnet::refusal::{AuthorizedPathError, require};
 use crate::mainnet::soroban::{
@@ -579,13 +603,14 @@ pub struct TxSigningPayload {
     /// The digest computed from the domain preimage.
     bytes: [u8; 32],
     /// The authorized agent key and validity interval for an authorized payload.
-    binding: Option<AuthorizedTxBinding>,
+    binding: Option<AuthorizedBinding>,
 }
 
-/// What an authorized transaction payload keeps from its authorization: the
-/// agent key and the interval in which a signature may be produced.
+/// What an authorized transaction or Soroban payload keeps from its
+/// authorization: the agent key and the interval in which a signature may be
+/// produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AuthorizedTxBinding {
+struct AuthorizedBinding {
     signer: [u8; 32],
     issued_at_ms: u64,
     expires_at_ms: u64,
@@ -652,7 +677,7 @@ impl TxSigningPayload {
         authorization.check_tx_hash(&hash)?;
         Ok(Self {
             bytes: hash,
-            binding: Some(AuthorizedTxBinding {
+            binding: Some(AuthorizedBinding {
                 signer: authorization.signer_public_key(),
                 issued_at_ms: authorization.issued_at_ms(),
                 expires_at_ms: authorization.expires_at_ms(),
@@ -693,15 +718,7 @@ impl TxSigningPayload {
     /// `network.mainnet_authorization_refused` with the `not_yet_valid` or
     /// `expired` precondition logged, or the clock's error.
     pub(crate) fn check_mainnet_interval(&self) -> Result<(), WalletError> {
-        let Some(binding) = self.binding else {
-            return Ok(());
-        };
-        check_validity(
-            binding.issued_at_ms,
-            binding.expires_at_ms,
-            crate::clock::now_ms()?,
-        )
-        .map_err(|error| error.report("sign_tx_payload"))
+        check_authorized_interval(self.binding, "sign_tx_payload")
     }
 
     /// A payload bound to `signer` and valid at every instant, for this
@@ -722,7 +739,7 @@ impl TxSigningPayload {
     ) -> Self {
         Self {
             bytes,
-            binding: Some(AuthorizedTxBinding {
+            binding: Some(AuthorizedBinding {
                 signer,
                 issued_at_ms,
                 expires_at_ms,
@@ -745,10 +762,11 @@ impl TxSigningPayload {
 ///
 /// Built by [`SorobanAuthPayload::from_preimage`], which refuses mainnet. An
 /// authorized payload lives inside [`AuthorizedSorobanAuthPayload`] and binds
-/// the authorization's agent signer public key on either checked chain. A
-/// mainnet payload is borrowed only during [`MainnetSorobanAuthPayload::sign`].
-/// The keyring, software, and hardware signers refuse a binding to another
-/// key. The payload is neither `Copy` nor `Clone`.
+/// the authorization's agent signer public key and validity interval on either
+/// checked chain. It is borrowed only during
+/// [`AuthorizedSorobanAuthPayload::sign`]. The software and hardware signers
+/// refuse a binding to another key or outside that interval; the keyring handle
+/// refuses a binding to another key. The payload is neither `Copy` nor `Clone`.
 ///
 /// A signer callback cannot retain an owned copy of the borrowed payload:
 ///
@@ -785,8 +803,8 @@ impl TxSigningPayload {
 pub struct SorobanAuthPayload {
     /// The digest computed from the domain preimage.
     bytes: [u8; 32],
-    /// The authorized agent key for an authorized payload.
-    authorized_signer: Option<[u8; 32]>,
+    /// The authorized agent key and validity interval for an authorized payload.
+    binding: Option<AuthorizedBinding>,
 }
 
 impl SorobanAuthPayload {
@@ -805,7 +823,7 @@ impl SorobanAuthPayload {
         refuse_mainnet_preimage(preimage)?;
         Ok(Self {
             bytes: preimage_hash(preimage)?,
-            authorized_signer: None,
+            binding: None,
         })
     }
 
@@ -884,7 +902,11 @@ impl SorobanAuthPayload {
         Ok(AuthorizedSorobanAuthPayload {
             payload: Self {
                 bytes: preimage_hash(preimage)?,
-                authorized_signer: Some(bound_key),
+                binding: Some(AuthorizedBinding {
+                    signer: bound_key,
+                    issued_at_ms: authorization.issued_at_ms(),
+                    expires_at_ms: authorization.expires_at_ms(),
+                }),
             },
             authorization,
         })
@@ -902,11 +924,26 @@ impl SorobanAuthPayload {
         signer: &dyn Signer,
     ) -> Result<(), WalletError> {
         check_mainnet_binding(
-            self.authorized_signer,
+            self.binding.map(|binding| binding.signer),
             signer,
             "sign_soroban_address_auth_payload",
         )
         .await
+    }
+
+    /// Requires an authorized Soroban payload's interval to be valid on a
+    /// fresh trusted clock: issued at or before now and not yet expired.
+    ///
+    /// Software and hardware signers call it once their key or device is ready
+    /// and immediately before signing. An unbound payload passes without
+    /// reading the clock.
+    ///
+    /// # Errors
+    ///
+    /// `network.mainnet_authorization_refused` with the `not_yet_valid` or
+    /// `expired` precondition logged, or the clock's error.
+    pub(crate) fn check_mainnet_interval(&self) -> Result<(), WalletError> {
+        check_authorized_interval(self.binding, "sign_soroban_address_auth_payload")
     }
 
     /// A payload over `bytes`, for this crate's tests of the signers.
@@ -914,16 +951,33 @@ impl SorobanAuthPayload {
     pub(crate) fn from_bytes_for_test(bytes: [u8; 32]) -> Self {
         Self {
             bytes,
-            authorized_signer: None,
+            binding: None,
         }
     }
 
-    /// A payload bound to `signer`, for this crate's trusted-signer tests.
+    /// A payload bound to `signer` and valid at every instant, for this
+    /// crate's trusted-signer tests.
     #[cfg(test)]
     pub(crate) fn bound_for_test(bytes: [u8; 32], signer: [u8; 32]) -> Self {
+        Self::bound_between_for_test(bytes, signer, 0, u64::MAX)
+    }
+
+    /// A payload bound to `signer` and valid from `issued_at_ms` until
+    /// `expires_at_ms`, for this crate's signer-boundary tests.
+    #[cfg(test)]
+    pub(crate) fn bound_between_for_test(
+        bytes: [u8; 32],
+        signer: [u8; 32],
+        issued_at_ms: u64,
+        expires_at_ms: u64,
+    ) -> Self {
         Self {
             bytes,
-            authorized_signer: Some(signer),
+            binding: Some(AuthorizedBinding {
+                signer,
+                issued_at_ms,
+                expires_at_ms,
+            }),
         }
     }
 }
@@ -933,10 +987,10 @@ impl SorobanAuthPayload {
 ///
 /// Built only by [`SorobanAuthPayload::authorized`]. It is neither `Copy` nor
 /// `Clone`, exposes no inner payload, digest, or authorization accessor, and
-/// retains the checked chain `C`.
+/// retains the checked chain `C`. [`AuthorizedSorobanAuthPayload::sign`]
+/// consumes the wrapper once on either checked chain.
 ///
-/// [`MainnetSorobanAuthPayload`] is its mainnet specialization and exposes the
-/// consuming [`MainnetSorobanAuthPayload::sign`] method.
+/// [`MainnetSorobanAuthPayload`] is its mainnet specialization.
 pub struct AuthorizedSorobanAuthPayload<C: CheckedChain> {
     payload: SorobanAuthPayload,
     authorization: Authorization<C, SorobanIntent>,
@@ -953,20 +1007,34 @@ impl<C: CheckedChain> AuthorizedSorobanAuthPayload<C> {
     pub(crate) fn into_authorization_for_test(self) -> Authorization<C, SorobanIntent> {
         self.authorization
     }
-}
 
-impl MainnetSorobanAuthPayload {
+    /// Borrows the sealed inner Soroban payload, for this crate's terminal
+    /// backend tests.
+    #[cfg(test)]
+    pub(crate) fn payload_for_test(&self) -> &SorobanAuthPayload {
+        &self.payload
+    }
+
+    /// The bound expiry instant in Unix milliseconds, for this crate's
+    /// terminal backend tests.
+    #[cfg(test)]
+    pub(crate) fn expires_at_ms_for_test(&self) -> u64 {
+        self.authorization.expires_at_ms()
+    }
+
     /// Signs the payload once with `signer` and returns the signature with
-    /// the [`MainnetSignedSorobanIntent`] that takes the authorization's
-    /// place.
+    /// the same-chain signed intent that takes the authorization's place.
     ///
-    /// The signer's reported public key must be the authorization's agent
-    /// signer before it is asked to sign; that is the first call on `signer`,
-    /// and the signature is the second. The signature must verify under that
-    /// key over the payload before it is returned. The authorization must
-    /// also be fresh on the trusted clock immediately before signing. The store
-    /// durably claims it after these checks and before the signing call. A signature
-    /// returned after its lifetime is discarded; the claim keeps its spend counted.
+    /// Before any call on `signer`, this checks that the authorization binds
+    /// an agent signer role, verifies freshness on the trusted clock
+    /// [`crate::clock::now_ms`], and durably claims the authorization in the
+    /// window store. It then makes the single signing call
+    /// [`Signer::sign_soroban_address_auth_payload`] with no separate
+    /// `public_key` read on `signer`. After signing, it rechecks freshness on
+    /// the trusted clock and verifies the returned signature against the
+    /// authorization's bound signer key over the payload before returning.
+    /// A late, invalid, or refused signing result yields no signed intent and
+    /// leaves the claimed spend counted.
     ///
     /// # Errors
     ///
@@ -986,10 +1054,10 @@ impl MainnetSorobanAuthPayload {
     pub async fn sign(
         self,
         signer: &(dyn Signer + Send + Sync),
-    ) -> Result<([u8; 64], MainnetSignedSorobanIntent), AuthorizedPayloadError> {
-        let public_key = signer.public_key().await?;
+    ) -> Result<([u8; 64], Authorization<C, SignedSorobanIntent>), AuthorizedPayloadError> {
+        let bound_key = self.authorization.signer_public_key();
         self.authorization
-            .check_signer(&public_key.0, SignerRole::AgentSigner)?;
+            .check_signer(&bound_key, SignerRole::AgentSigner)?;
         self.authorization
             .check_not_expired(crate::clock::now_ms()?)?;
         self.authorization.claim()?;
@@ -999,7 +1067,7 @@ impl MainnetSorobanAuthPayload {
         self.authorization
             .check_not_expired(crate::clock::now_ms()?)?;
         require(
-            signature_verifies(&public_key.0, self.payload.as_bytes(), &signature),
+            signature_verifies(&bound_key, self.payload.as_bytes(), &signature),
             P::SignatureInvalid,
         )?;
         Ok((signature, self.authorization.into_signed()))
@@ -1021,8 +1089,7 @@ impl<C: CheckedChain> std::fmt::Debug for AuthorizedSorobanAuthPayload<C> {
     }
 }
 
-/// The failure of building an [`AuthorizedSorobanAuthPayload`] or signing a
-/// [`MainnetSorobanAuthPayload`].
+/// The failure of building or signing an [`AuthorizedSorobanAuthPayload`].
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum AuthorizedPayloadError {
@@ -1137,6 +1204,23 @@ async fn check_mainnet_binding(
     Ok(())
 }
 
+/// Checks a bound payload's authorization validity interval against the trusted
+/// clock. Unbound payloads pass without reading the clock.
+fn check_authorized_interval(
+    binding: Option<AuthorizedBinding>,
+    path: &'static str,
+) -> Result<(), WalletError> {
+    let Some(binding) = binding else {
+        return Ok(());
+    };
+    check_validity(
+        binding.issued_at_ms,
+        binding.expires_at_ms,
+        crate::clock::now_ms()?,
+    )
+    .map_err(|error| error.report(path))
+}
+
 /// Refuses the mainnet passphrase.
 fn refuse_mainnet_passphrase(network_passphrase: &str) -> Result<(), WalletError> {
     if network_passphrase == MAINNET_PASSPHRASE {
@@ -1200,7 +1284,7 @@ fn envelope_hash(
 
 /// The SEP-23 hash of `tagged` under `network_passphrase`:
 /// `SHA-256(TransactionSignaturePayload)`.
-fn tagged_hash(
+pub(crate) fn tagged_hash(
     tagged: &TransactionSignaturePayloadTaggedTransaction,
     network_passphrase: &str,
 ) -> Result<[u8; 32], WalletError> {
@@ -1218,4 +1302,4 @@ fn tagged_hash(
 
 // The fixtures and refusal cases live separately to keep the signing boundary readable.
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

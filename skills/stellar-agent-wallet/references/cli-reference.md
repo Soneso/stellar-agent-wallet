@@ -227,7 +227,10 @@ CLI messages distinguish the withheld result:
 
 Other signature-stage errors append `The signature was withheld and nothing was sent.`
 Other post-signing errors retain their own outcome semantics. A signer can run
-before signature verification rejects its result. Submission refusal can follow
+before signature verification rejects its result. On CLI mainnet writes,
+`--sign-with-ledger` opens the Ledger only after the authorization is durably
+claimed; an unavailable or mismatched Ledger after the claim keeps the spend
+window reserved until the claimed record expires. Submission refusal can follow
 signing. Classic MCP renders the core message without these stage replacements.
 
 Read-only inspection remains available. `tx` signs nothing. Smart-account writes,

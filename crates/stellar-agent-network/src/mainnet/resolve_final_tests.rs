@@ -2080,6 +2080,212 @@ impl From<bool> for ClassicCaseMatrix {
 }
 
 impl<C: CheckedChain> ClassicCase<C> {
+    /// Mints matching ordinary or canonical authority, optionally backed by delivered consent.
+    pub(crate) async fn signing_authorization(
+        &self,
+        canonical: bool,
+        approved: bool,
+    ) -> Authorization<C, Transaction> {
+        use crate::operation_entry::{begin_canonical_attempt, next_attempt_link};
+        use crate::policy_state::*;
+        use stellar_agent_core::approval::{
+            PendingApproval, process_uid_for_attestation, subject::SubjectKind,
+            witness::verify_intent_approval,
+        };
+
+        let envelope = &self.rebuilt.unsigned_envelope_b64;
+        let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new({
+                let now = self.now;
+                move || Ok(now)
+            }),
+        ));
+        let decision = self.f.decision(600_000);
+        let handle = (canonical || approved).then(|| {
+            let OpenOutcome::New(handle) =
+                OperationRecorder::new(&self.store, self.f.profile(), &mut Rows, "signing")
+                    .open(&OpenRequest {
+                        business_id: Some(BusinessId::parse("signing").unwrap()),
+                        tool: self.operation_tool,
+                        kind: self.kind,
+                        intent: if canonical {
+                            self.slot.clone()
+                        } else {
+                            crate::operation_entry::envelope_slot(
+                                &approval_subject_classic(envelope),
+                                envelope,
+                                self.rebuilt.max_time_s,
+                            )
+                        },
+                        envelope_xdr: Some(envelope.clone()),
+                        prepared_decision: None,
+                        rule_ttl_ms: Some(600_000),
+                    })
+                    .unwrap()
+            else {
+                panic!("new signing operation")
+            };
+            handle
+        });
+        let proof = approved.then(|| {
+            let uid = process_uid_for_attestation().unwrap();
+            let mut entry = match self.tools.approved_kind {
+                ApprovedKind::Payment => PendingApproval::new_payment_pending(
+                    envelope.clone(),
+                    envelope.as_bytes(),
+                    self.source.destination().into(),
+                    10,
+                    "XLM".into(),
+                    None,
+                    100,
+                    2,
+                    uid,
+                    600_000,
+                ),
+                ApprovedKind::Trustline => PendingApproval::new_trustline_pending(
+                    envelope.clone(),
+                    envelope.as_bytes(),
+                    self.source.source().into(),
+                    "USD".into(),
+                    self.source.destination().into(),
+                    Some(100),
+                    100,
+                    2,
+                    uid,
+                    600_000,
+                ),
+                ApprovedKind::Claim => {
+                    let (hex, strkey) =
+                        stellar_agent_core::approval::fixtures::balance_ids([7; 32]);
+                    PendingApproval::new_claim_pending(
+                        envelope.clone(),
+                        envelope.as_bytes(),
+                        hex,
+                        strkey,
+                        "XLM".into(),
+                        10,
+                        self.source.source().into(),
+                        100,
+                        2,
+                        uid,
+                        600_000,
+                    )
+                }
+                _ => unreachable!(),
+            }
+            .unwrap();
+            let (inbox, blob) = if canonical {
+                entry.subject_kind = SubjectKind::IntentDigest;
+                self.f.intent_consent(&entry, &self.intent)
+            } else {
+                self.f.consent(&entry)
+            };
+            let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(blob.unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let proof = if canonical {
+                verify_intent_approval(
+                    &inbox,
+                    self.f.profile(),
+                    self.f.name(),
+                    &entry.approval_nonce,
+                    &blob,
+                    &self.intent,
+                    &decision,
+                    &self.policy,
+                    self.now,
+                )
+            } else {
+                verify_approval(
+                    &inbox,
+                    self.f.profile(),
+                    self.f.name(),
+                    &entry.approval_nonce,
+                    &blob,
+                    &ApprovalExpectation {
+                        kind: self.tools.approved_kind,
+                        subject: approval_subject_classic(envelope),
+                    },
+                    &self.policy,
+                    self.now,
+                )
+            }
+            .unwrap();
+            let consented = inbox.get(&entry.approval_nonce).unwrap();
+            let payload = ConsentPayload::new(
+                blob,
+                consented.mainnet_presence.clone().unwrap(),
+                consented.process_uid.clone(),
+                ConsentRow::Written,
+            );
+            let facts = PendingApprovalFacts {
+                nonce: proof.nonce().into(),
+                kind: proof.kind(),
+                subject_kind: proof.subject_kind(),
+                subject: proof.subject(),
+                intent_digest: if canonical {
+                    *self.intent.digest().as_bytes()
+                } else {
+                    approval_subject_classic(envelope)
+                },
+                created_at_ms: proof.created_at_ms(),
+                waiting_expires_at_ms: proof.expires_at_ms(),
+                rule_ttl_ms: 600_000,
+            };
+            let handle = handle.as_ref().unwrap();
+            let mut rows = Rows;
+            let mut recorder =
+                ApprovalRecorder::new(&self.store, self.f.profile(), &mut rows, "delivered");
+            let id = recorder
+                .open_pending(
+                    handle.id(),
+                    &facts,
+                    stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+                )
+                .unwrap()
+                .record
+                .id;
+            crate::policy_state::approvals::record_consent_with_row_for_test(
+                &mut recorder,
+                handle.id(),
+                &facts,
+                &proof,
+                &payload,
+                None,
+                crate::policy_state::approvals::ConsentDeliveryV1::direct_anchored(id),
+            )
+            .unwrap();
+            proof
+        });
+        let _enforced = crate::policy_state::approvals::ConsentEvidenceEnforcementGuard::new(
+            self.f.name(),
+            self.tools.approved_kind,
+        );
+        let authority = proof
+            .as_ref()
+            .map(|proof| MainnetAuthority::from_decision(&decision, Some(proof)).unwrap());
+        let mut request = self.request(handle.as_ref().map(next_attempt_link));
+        if let Some(authority) = &authority {
+            request.authority = authority;
+        }
+        if canonical {
+            let pending = resolve_canonical_tx_sign(request).await.unwrap();
+            begin_canonical_attempt(
+                audit(&self.f).writer(),
+                "signing",
+                handle.as_ref().unwrap(),
+                envelope,
+                pending,
+            )
+            .unwrap()
+            .1
+        } else {
+            resolve_tx_sign(request).await.unwrap()
+        }
+    }
+
     /// The checked oracle client of the case, as the surfaces build it: the
     /// enablement's signed oracle host, routed to the case's oracle mock.
     pub(crate) fn checked_oracle(&self) -> crate::StellarRpcClient {

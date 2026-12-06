@@ -8001,6 +8001,23 @@ pub(crate) mod tests {
                 .with(|recorded| std::mem::take(&mut *recorded.borrow_mut()))
         }
 
+        /// Clears the before-attach hook on this thread when dropped.
+        struct BeforeAttachGuard;
+
+        impl Drop for BeforeAttachGuard {
+            fn drop(&mut self) {
+                crate::common::mainnet_write::before_attach_test::HOOK
+                    .with_borrow_mut(|hook| *hook = None);
+            }
+        }
+
+        /// Arms a one-shot hook that runs before signature attachment for `name`.
+        fn on_before_attach(name: &str, hook: impl FnOnce() + 'static) -> BeforeAttachGuard {
+            crate::common::mainnet_write::before_attach_test::HOOK
+                .with_borrow_mut(|slot| *slot = Some((name.to_owned(), Box::new(hook))));
+            BeforeAttachGuard
+        }
+
         /// Helper asserting that a pair-conflict refusal carries only the blocking
         /// owner's transaction hash and recovery guidance, with no losing hash,
         /// envelope hash, or losing-operation retry bound.
@@ -9479,10 +9496,16 @@ pub(crate) mod tests {
         }
 
         /// A Ledger key mismatch names the flag that supplies the account.
+        /// Under lazy Ledger acquisition after the claim, the mismatch leaves
+        /// the authorization Claimed with holds kept and invalidation reports
+        /// `signer_unavailable` / `NotOpen`.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn signer_key_mismatch_names_source() {
-            let fixture = Spec::new("mainnet-pay-signer-mismatch").build().await;
+            let fixture = Spec::new("mainnet-pay-signer-mismatch")
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .build()
+                .await;
             let _ledger = crate::common::mainnet_write_fixture::install_mismatched_ledger();
             let args = ledger_args(&fixture);
 
@@ -9497,6 +9520,13 @@ pub(crate) mod tests {
                     fixture.agent.g
                 )
             );
+            assert_invalidated(
+                "signer_unavailable",
+                Err(MainnetAuthorizationError::Refused(
+                    MainnetPrecondition::NotOpen,
+                )),
+            );
+            assert_claim_keeps_spend(&fixture, "claimed");
             assert!(fixture.sent_envelopes().await.is_empty());
         }
 
@@ -10225,8 +10255,8 @@ pub(crate) mod tests {
             args
         }
 
-        /// Ledger order: the device is opened after the mint, and its calls
-        /// run constructor, public key, signature.
+        /// The authorization is minted and durably claimed before the Ledger
+        /// constructor and signature call.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn the_ledger_is_opened_after_the_mint() {
@@ -10249,22 +10279,28 @@ pub(crate) mod tests {
             assert_eq!(open.len(), 1);
             assert_eq!(open[0].len(), 1, "{:?}", open[0]);
             assert_eq!(open[0][0].consumer, MainnetConsumer::CliPay);
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
+            assert!(
+                open[0][0].claimed_at_ms.is_some(),
+                "the claim must commit before the Ledger opens: {:?}",
+                open[0][0]
             );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
 
         fn device_error() -> WalletError {
             WalletError::WalletState(WalletStateError::HardwareNotFound)
         }
 
-        /// Ledger refusals: a constructor failure means the signer was
-        /// unavailable.
+        /// Ledger refusals: a lazy device-open failure after the claim means
+        /// the signer was unavailable; the record stays Claimed with holds
+        /// kept and invalidation refuses with `NotOpen`.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_ledger_constructor_failure_is_signer_unavailable() {
-            let fixture = Spec::new("mainnet-pay-ledger-construct").build().await;
+            let fixture = Spec::new("mainnet-pay-ledger-construct")
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .build()
+                .await;
             let (_ledger, _calls) = install_ledger_double(|| Err(device_error()), || Ok(()));
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
@@ -10274,7 +10310,13 @@ pub(crate) mod tests {
                 run.message()
                     .ends_with(" The signature was withheld and nothing was sent.")
             );
-            assert_invalidated("signer_unavailable", Ok(()));
+            assert_invalidated(
+                "signer_unavailable",
+                Err(MainnetAuthorizationError::Refused(
+                    MainnetPrecondition::NotOpen,
+                )),
+            );
+            assert_claim_keeps_spend(&fixture, "claimed");
         }
 
         /// Ledger refusals: a refusal on the device means signing was
@@ -10305,30 +10347,29 @@ pub(crate) mod tests {
         }
 
         /// Expiry at the attach: an authorization that expired before the
-        /// signature refuses before the device signs. The invalidation finds
-        /// the record already swept to expired, and the store releases its
-        /// holds.
+        /// claim refuses at attach before the Ledger is opened. The
+        /// invalidation finds the record already swept to expired, and the
+        /// store releases its holds.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn an_expired_authorization_refuses_at_the_attach() {
-            let fixture = Spec::new("mainnet-pay-expired-attach").build().await;
+            let name = "mainnet-pay-expired-attach";
+            let fixture = Spec::new(name).build().await;
             let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             let advance = Rc::clone(&clock);
             let minted = Rc::new(std::cell::Cell::new(0_u64));
             let minted_at = Rc::clone(&minted);
-            let name = fixture.name;
-            let (_ledger, calls) = install_ledger_double(
-                move || {
-                    let open = open_authorizations_of(name, mainnet_now());
-                    minted_at.set(open[0].minted_at_ms);
-                    advance.set(open[0].expires_at_ms + 1);
-                    Ok(())
-                },
-                || Ok(()),
-            );
+            let _before_attach = on_before_attach(name, move || {
+                let open = open_authorizations_of(name, mainnet_now());
+                if let Some(first) = open.first() {
+                    minted_at.set(first.minted_at_ms);
+                    advance.set(first.expires_at_ms + 1);
+                }
+            });
+            let (_ledger, calls) = install_ledger_double(|| Ok(()), || Ok(()));
 
             let run = run(&fixture, &ledger_args(&fixture)).await;
 
@@ -10342,14 +10383,23 @@ pub(crate) mod tests {
                 run.message(),
                 "the mainnet write was refused; the signature was withheld and nothing was sent"
             );
-            assert!(!calls.lock().unwrap().contains(&"sign_tx_payload"));
+            assert!(
+                calls.lock().unwrap().is_empty(),
+                "expired attach must not open or call the Ledger: {:?}",
+                *calls.lock().unwrap()
+            );
             assert_invalidated(
                 "sign_refused",
                 Err(MainnetAuthorizationError::Refused(
                     MainnetPrecondition::NotOpen,
                 )),
             );
-            assert!(fixture.open_authorizations(minted.get()).is_empty());
+            let minted_ms = minted.get();
+            assert!(
+                minted_ms > 0,
+                "before-attach hook must have observed the minted authorization"
+            );
+            assert!(fixture.open_authorizations(minted_ms).is_empty());
             let body = fixture.window_body();
             let mut snapshots = vec![body.clone()];
             if let Some(prepared) = body.get("prepared") {
@@ -10859,10 +10909,9 @@ pub(crate) mod tests {
                 "failed admission commit must add no submission tool_invocation audit row"
             );
 
-            // 2a. Pre-claim cleanup failure: admission commits an open
-            //     authorization and hold, signer construction fails, and
-            //     invalidation cleanup fails on the read-only window directory.
-            //     The obligation stays visible and held rather than dropped.
+            // 2a. Ledger acquisition fails after the durable claim.
+            //     Invalidation cleanup refuses with NotOpen because the record
+            //     is Claimed, retaining its obligation and hold.
             let fixture_cleanup = Spec::new("mainnet-pay-preclaim-cleanup-fault")
                 .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
                 .build()
@@ -10889,7 +10938,7 @@ pub(crate) mod tests {
             assert!(fixture_cleanup.sent_envelopes().await.is_empty());
             let cleanup_auths = records(&fixture_cleanup);
             assert_eq!(cleanup_auths.len(), 1);
-            assert_eq!(cleanup_auths[0]["state"], "open");
+            assert_eq!(cleanup_auths[0]["state"], "claimed");
             let cleanup_holds = fixture_cleanup.window_body()["holds"]
                 .as_array()
                 .unwrap()
@@ -10904,7 +10953,7 @@ pub(crate) mod tests {
                     .audit_rows("operation_transition")
                     .iter()
                     .any(|row| row["from_state"] == "authorized" && row["step"] == "sending"),
-                "pre-claim cleanup failure must retain committed Sending transition audit"
+                "post-claim Ledger acquisition failure and NotOpen cleanup retain the committed Sending transition audit"
             );
 
             // 2b. Post-claim handoff + cleanup failure: signer succeeds (claim
@@ -10937,10 +10986,7 @@ pub(crate) mod tests {
             }
             drop(_ledger_h);
             assert_eq!(handoff_run.code, 1, "{}", handoff_run.envelope);
-            assert_eq!(
-                *calls_h.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
-            );
+            assert_eq!(*calls_h.lock().unwrap(), ["construct", "sign_tx_payload"]);
             assert!(fixture_handoff.sent_envelopes().await.is_empty());
             assert_claim_keeps_spend(&fixture_handoff, "claimed");
 
@@ -10964,15 +11010,19 @@ pub(crate) mod tests {
             assert!(fixture_handoff.sent_envelopes().await.is_empty());
         }
 
-        /// Invalidation failure: a store the invalidation cannot write is
-        /// logged once by the helper, and the device's refusal is what the
-        /// operator sees.
+        /// Invalidation after post-claim Ledger failure: the claim already
+        /// moved the record to Claimed before the device opened, so
+        /// invalidation logs `not_open` and keeps holds while the operator
+        /// still sees the device's refusal.
         #[cfg(unix)]
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_failed_invalidation_keeps_the_original_refusal() {
             use std::os::unix::fs::PermissionsExt as _;
-            let fixture = Spec::new("mainnet-pay-invalidation-failure").build().await;
+            let fixture = Spec::new("mainnet-pay-invalidation-failure")
+                .rules(vec![pay_rule_capped("require_approval", AMOUNT, 100)])
+                .build()
+                .await;
             let dir = fixture.window_path().parent().unwrap().to_path_buf();
             let locked = dir.clone();
             let (_ledger, _calls) = install_ledger_double(
@@ -10992,13 +11042,14 @@ pub(crate) mod tests {
             assert_invalidated(
                 "signer_unavailable",
                 Err(MainnetAuthorizationError::Refused(
-                    MainnetPrecondition::StoreUnavailable,
+                    MainnetPrecondition::NotOpen,
                 )),
             );
             assert_eq!(
                 refusal_warnings(&capture, "invalidate_unconsumed"),
-                vec!["\"store_unavailable\"".to_owned()]
+                vec!["\"not_open\"".to_owned()]
             );
+            assert_claim_keeps_spend(&fixture, "claimed");
         }
 
         /// The `sendTransaction` answer of a transaction the network refused

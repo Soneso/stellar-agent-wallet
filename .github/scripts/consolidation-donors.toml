@@ -24,6 +24,7 @@ landed = [
   "consolidation-donors",
   "consolidation-gates",
   "enrollment-signer-ceremony",
+  "envelope-device-signing",
   "exposure-accounting",
   "feature-independent-policy-verification",
   "generic-authorization-representation",

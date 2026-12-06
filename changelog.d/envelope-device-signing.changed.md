@@ -1,0 +1,4 @@
+- The shared library supports checked Testnet transaction and Soroban signing in both builds. Public protected-Testnet commands remain unavailable. Mainnet signing requires `mainnet-write`.
+- Checked signing reserves the authorization before calling the signer and rejects late or invalid signatures. Software and Ledger signing check the authorization's validity interval immediately before signing. Keyring Soroban signing checks the bound key.
+- Signing and verification use the same transaction and fee-bump signature hashes. Unsupported envelope network passphrases report `ChainMismatch` for checked Testnet and `ChainNotMainnet` for Mainnet.
+- The CLI opens the Ledger device after claiming signing authority. A claim failure never touches the device. An unavailable or mismatched Ledger refuses signing and keeps the spend window reserved until the claimed record expires.
