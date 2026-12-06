@@ -55,6 +55,7 @@ enum Row {
     Facade,
     Ceremony,
     Delayed,
+    DelayedDrift,
 }
 
 /// What a run asks for.
@@ -264,6 +265,10 @@ impl Verb {
             (Row::Delayed, Self::Claim) => "delayed-claim",
             (Row::Delayed, Self::CreateAccount) => "delayed-create",
             (Row::Delayed, Self::Trustline) => "delayed-trustline",
+            (Row::DelayedDrift, Self::Pay) => "delayed-drift-pay",
+            (Row::DelayedDrift, Self::Claim) => "delayed-drift-claim",
+            (Row::DelayedDrift, Self::CreateAccount) => "delayed-drift-create",
+            (Row::DelayedDrift, Self::Trustline) => "delayed-drift-trustline",
         }
     }
 
@@ -1003,27 +1008,63 @@ fn replay_exit_codes_follow_the_state() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_delayed_replay_runs_no_recovery_stage() {
-    for verb in Verb::ALL {
-        let fixture = verb.mainnet(Row::Delayed).await;
+    delayed_replay_runs_no_recovery_stage_case(Row::Delayed, &Verb::ALL, |_| {}).await;
+}
+
+/// Wall-clock drift between the start of the first run and the canonical
+/// rebuild does not move the stored deadline when the test pins its clock.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_delayed_replay_pins_the_clock_across_wall_drift() {
+    use std::sync::atomic::AtomicU64;
+    let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let wall_ms = Arc::new(AtomicU64::new(base_ms));
+    let read_ms = Arc::clone(&wall_ms);
+    let _outer_wall = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+        stellar_agent_core::timefmt::MockClock::new(move || Ok(read_ms.load(Ordering::SeqCst))),
+    ));
+    delayed_replay_runs_no_recovery_stage_case(Row::DelayedDrift, &Verb::ALL, |fixture| {
+        wall_ms.store(base_ms, Ordering::SeqCst);
+        let step = Arc::clone(&wall_ms);
+        let mut answer = crate::common::mainnet_presence::driver::fixture_credential();
+        fixture.present_with(move |ceremony| {
+            step.fetch_add(6_000, Ordering::SeqCst);
+            answer(ceremony)
+        });
+    })
+    .await;
+}
+
+async fn delayed_replay_runs_no_recovery_stage_case(
+    row: Row,
+    verbs: &[Verb],
+    configure: impl Fn(&mut MainnetFixture),
+) {
+    for &verb in verbs {
+        let mut fixture = verb.mainnet(row).await;
+        configure(&mut fixture);
         let id = fresh_business_id();
         let started_ms = stellar_agent_network::clock::now_ms().unwrap();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(started_ms);
+        let wall = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || Ok(started_ms)),
+        ));
         let first = verb.run(&fixture, Some(&id), Intent::Default, false).await;
+        drop(wall);
         assert_eq!(first.code, 0, "{verb:?}: {}", first.envelope);
         let stored = record(&fixture, &id);
         let max_time = stored["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
             .as_u64()
             .unwrap();
-        assert!(
-            max_time.abs_diff(started_ms / 1_000 + 120) <= 5,
-            "{verb:?}: {max_time}"
-        );
+        assert_eq!(max_time, started_ms / 1_000 + 120, "{verb:?}: {max_time}");
         // One replay inside the bound, then one past it.
         for delay_ms in [61_000, 200_000] {
             let requests = (
                 fixture.primary_methods().await.len(),
                 fixture.oracle_methods().await.len(),
             );
-            let _clock = stellar_agent_network::clock::set_now_ms_for_test(started_ms + delay_ms);
+            clock.set(started_ms + delay_ms);
             verb.run(&fixture, Some(&id), Intent::Default, false).await;
             assert_eq!(
                 fixture.primary_methods().await[requests.0..],
@@ -1036,6 +1077,7 @@ async fn a_delayed_replay_runs_no_recovery_stage() {
             );
             assert_eq!(record(&fixture, &id), stored, "{verb:?}: no recovery state");
         }
+        drop(clock);
     }
 }
 

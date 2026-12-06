@@ -5004,6 +5004,34 @@ pub(crate) mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn rebuild_reads_after_consent_and_rebinds_oracle() {
+        rebuild_reads_after_consent_and_rebinds_oracle_case().await;
+    }
+
+    /// Crossing a whole-second wall-clock boundary between the check time and
+    /// the second rebuild keeps `match_envelope` green when the test pins the
+    /// authorization clock.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn rebuild_reads_after_consent_survives_whole_second_boundary() {
+        let start_reads = crate::clock::test_reads::count();
+        let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                // Cross from 950 ms into the next whole second once `first`
+                // and the first bounded iteration finish, so `second` runs in
+                // the next second.
+                if crate::clock::test_reads::count().saturating_sub(start_reads) < 6 {
+                    Ok(1_800_000_000_950)
+                } else {
+                    Ok(1_800_000_001_000)
+                }
+            }),
+        ));
+        rebuild_reads_after_consent_and_rebinds_oracle_case().await;
+    }
+
+    async fn rebuild_reads_after_consent_and_rebinds_oracle_case() {
         use crate::cross_check::{
             AccountObservation, CrossCheckOutcome, DestinationObservation, MemoObservation,
             PayWitnessInputs,
@@ -5101,6 +5129,7 @@ pub(crate) mod tests {
             .unwrap()
         };
         let now_ms = crate::clock::now_ms().unwrap();
+        let clock = crate::clock::set_now_ms_for_test(now_ms);
         let check = CanonicalCheck {
             intent: &intent,
             fee_cap_stroops: 500,
@@ -5247,6 +5276,7 @@ pub(crate) mod tests {
         assert_eq!(exhausted.code(), "protocol.xdr_codec_failed");
         assert!(methods(&oracle).await.is_empty());
 
+        drop(clock);
         let clock = crate::clock::set_clock_error_for_test();
         serve_chain(&source, &primary, &oracle, 5, "healthy").await;
         let unread = rebuild(ClassicFeeChoice::ProfileDefault).await.unwrap_err();
