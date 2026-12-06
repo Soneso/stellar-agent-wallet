@@ -87,7 +87,7 @@ async fn text(page: &chromiumoxide::Page, expression: &str) -> String {
 }
 /// The page's refusal when the authenticator declines user verification: the
 /// browser rejects the assertion request and the page cancels the ceremony.
-const UV_OFF_REFUSAL: &str = "Mainnet consent is canceled; no approval is recorded.";
+const UV_OFF_REFUSAL: &str = "Protected consent is canceled; no approval is recorded.";
 
 /// Counts every WebAuthn assertion request and every POST the page sends.
 /// Installed before any navigation, so it wraps the page's own globals.
