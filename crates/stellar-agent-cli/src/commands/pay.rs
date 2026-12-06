@@ -8273,13 +8273,56 @@ pub(crate) mod tests {
             }
         }
 
-        #[tokio::test]
+        #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn cli_primary_success_sequence_counterexample() {
-            use std::sync::{Arc, Mutex};
+            use std::sync::{
+                Arc, Mutex,
+                atomic::{AtomicU64, Ordering},
+            };
             use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
             use stellar_agent_network::policy_state::PersistedWindowStore;
+            // Pin both the mainnet authorization clock and the thread-local wall
+            // clock together while holding Tokio time still, so slow hosts cannot
+            // let `policy_now_ms()` or `operational_check` drift past the fixed
+            // mainnet clock or expire runtime deadlines.
+            struct PinnedClock {
+                mainnet: stellar_agent_network::clock::TestClockGuard,
+                wall_ms: Arc<AtomicU64>,
+                _wall: stellar_agent_core::timefmt::test_clock::Guard,
+                tokio_hold: Option<stellar_agent_test_support::timing::ClockHold>,
+            }
+            impl PinnedClock {
+                fn new(now_ms: u64) -> Self {
+                    let mainnet = stellar_agent_network::clock::set_now_ms_for_test(now_ms);
+                    let wall_ms = Arc::new(AtomicU64::new(now_ms));
+                    let read_ms = Arc::clone(&wall_ms);
+                    let wall = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                        stellar_agent_core::timefmt::MockClock::new(move || {
+                            Ok(read_ms.load(Ordering::SeqCst))
+                        }),
+                    ));
+                    tokio::time::pause();
+                    let tokio_hold = Some(stellar_agent_test_support::timing::ClockHold::new());
+                    Self {
+                        mainnet,
+                        wall_ms,
+                        _wall: wall,
+                        tokio_hold,
+                    }
+                }
+                fn set(&self, now_ms: u64) {
+                    self.mainnet.set(now_ms);
+                    self.wall_ms.store(now_ms, Ordering::SeqCst);
+                }
+            }
+            impl Drop for PinnedClock {
+                fn drop(&mut self) {
+                    drop(self.tokio_hold.take());
+                    tokio::time::resume();
+                }
+            }
             let agent =
                 stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
 
@@ -8327,7 +8370,7 @@ pub(crate) mod tests {
                     .build()
                     .await;
                 let base_ms = now() + CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let clock = PinnedClock::new(base_ms);
 
                 // Step 2: submit A at S+1=101; primary reports SUCCESS, oracle nonconfirming.
                 let first = run(&fixture, &memo_args(&fixture)).await;
@@ -8421,7 +8464,7 @@ pub(crate) mod tests {
                     "succeeded"
                 );
                 // Fresh independent B now proceeds and signs cleanly.
-                clock.set(now() + CLOCK_LEAD_MS);
+                clock.set(due_ms + CLOCK_LEAD_MS);
                 *answers.lock().unwrap() = [None, None];
                 let mut b_ok_args = memo_args(&fixture);
                 b_ok_args.memo_text = Some("invoice-after-checked".into());
@@ -8509,7 +8552,7 @@ pub(crate) mod tests {
                     .build()
                     .await;
                 let base_ms = now() + CLOCK_LEAD_MS;
-                let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let clock = PinnedClock::new(base_ms);
                 let first = run(&fixture, &memo_args(&fixture)).await;
                 assert_eq!(first.code, 0, "{}", first.envelope);
                 let a_tx_hash = first.envelope["data"]["tx_hash"]
@@ -8523,7 +8566,8 @@ pub(crate) mod tests {
                 primary.advance_sequence(&agent, -1);
 
                 // Trigger real paired post-expiry sequence-only release via tx status.
-                clock.set((a_max_time + 20) * 1_000);
+                let recovery_ms = (a_max_time + 20) * 1_000;
+                clock.set(recovery_ms);
                 mode.store(1, std::sync::atomic::Ordering::SeqCst);
                 crate::common::render::take_rendered_for_test();
                 let status_rc =
@@ -8555,7 +8599,7 @@ pub(crate) mod tests {
                 );
 
                 // Restore normal endpoint mode at sequence S=100; fresh independent B at S+1=101 signs & sends!
-                clock.set(now() + CLOCK_LEAD_MS);
+                clock.set(recovery_ms + CLOCK_LEAD_MS);
                 mode.store(2, std::sync::atomic::Ordering::SeqCst);
                 let mut b_args = memo_args(&fixture);
                 b_args.memo_text = Some("invoice-seq-released".into());

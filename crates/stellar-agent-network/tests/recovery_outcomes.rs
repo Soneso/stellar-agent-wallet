@@ -374,6 +374,70 @@ async fn including(ledger: u32, delay: std::time::Duration) -> MockServer {
     server
 }
 
+/// Answers `getTransaction` with a valid success once its gate releases,
+/// recording each arrival before blocking so a held-clock driver can advance
+/// virtual time at exact request boundaries.
+struct GatedInclusion {
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl wiremock::Respond for GatedInclusion {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let gate = self.gates.lock().unwrap().pop_front();
+        self.arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(rx) = gate {
+            let _ = rx.recv();
+        }
+        Inclusion {
+            delay: std::time::Duration::ZERO,
+        }
+        .respond(request)
+    }
+}
+
+/// An endpoint at `ledger` whose `getTransaction` calls block in turn on
+/// `gates` before answering as included.
+async fn including_gated(
+    ledger: u32,
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    gates: Vec<std::sync::mpsc::Receiver<()>>,
+) -> MockServer {
+    let server = MockServer::start().await;
+    let close = (DUE / 1_000).to_string();
+    for (name, answer) in [
+        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
+        (
+            "getHealth",
+            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
+        ),
+        (
+            "getLedgers",
+            json!({
+                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
+                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
+                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
+            }),
+        ),
+    ] {
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method":name})))
+            .respond_with(EchoIdResponder::new(answer))
+            .mount(&server)
+            .await;
+    }
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getTransaction"})))
+        .respond_with(GatedInclusion {
+            arrived,
+            gates: Mutex::new(gates.into()),
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
 /// An endpoint at `ledger` whose transaction reads fail in transport.
 async fn transaction_unreachable(ledger: u32) -> MockServer {
     let server = including(ledger, std::time::Duration::ZERO).await;
@@ -582,33 +646,135 @@ async fn recovery_consumed_sequence_without_original_envelope_stays_unknown() {
 }
 
 /// Five eligible attempts take four slots; the pass stays within its
-/// separate 24 attempt and four shared requests and sends no transaction
-/// read twice.
-#[tokio::test]
+/// separate 24 attempt and four shared requests, sends no transaction
+/// read twice, and cuts off at its 20-second pass deadline.
+#[tokio::test(start_paused = true)]
 #[serial(mainnet_clock)]
 #[serial]
 async fn recovery_combined_pass_limits_attempts_requests_refresh_and_deadline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use stellar_agent_test_support::timing::{ClockHold, drive_call, let_io_run, wait_until};
+
+    // The recovery pass ages its shared observations (5 s) and pass deadline
+    // (20 s) on the Tokio clock. Hold a paused clock across loopback I/O and
+    // durable writes so host load cannot expire the prefix between attempts,
+    // then drive virtual time across the 20-second pass cutoff.
+    let _clock_hold = ClockHold::new();
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(5);
-    let absent = json!({"status":"NOT_FOUND","latestLedger":60,"oldestLedger":1});
-    let primary = endpoint(60, absent.clone()).await;
-    let oracle = endpoint(61, absent).await;
-    let started = std::time::Instant::now();
-    let report = fx.run(&primary, Some(&oracle)).await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    assert_eq!(report.evaluated, 4);
-    assert!(report.requests.attempt <= 24, "{report:?}");
-    assert!(report.requests.shared <= 4, "{report:?}");
-    assert!(report.requests.attempt + report.requests.shared <= 28);
-    for server in [&primary, &oracle] {
-        assert_eq!(rpc_request_count(server, "getTransaction").await, 4);
-        assert_eq!(rpc_request_count(server, "getNetwork").await, 1);
+    {
+        let fx = Fixture::new(5);
+        let absent = json!({"status":"NOT_FOUND","latestLedger":60,"oldestLedger":1});
+        let primary = endpoint(60, absent.clone()).await;
+        let oracle = endpoint(61, absent).await;
+        let started = tokio::time::Instant::now();
+        let report = fx.run(&primary, Some(&oracle)).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(report.evaluated, 4);
+        assert!(report.requests.attempt <= 24, "{report:?}");
+        assert!(report.requests.shared <= 4, "{report:?}");
+        assert!(report.requests.attempt + report.requests.shared <= 28);
+        for server in [&primary, &oracle] {
+            assert_eq!(rpc_request_count(server, "getTransaction").await, 4);
+            assert_eq!(rpc_request_count(server, "getNetwork").await, 1);
+        }
+        let sent = primary.received_requests().await.unwrap().len()
+            + oracle.received_requests().await.unwrap().len();
+        assert_eq!(sent, report.requests.attempt + report.requests.shared);
     }
-    let sent = primary.received_requests().await.unwrap().len()
-        + oracle.received_requests().await.unwrap().len();
-    assert_eq!(sent, report.requests.attempt + report.requests.shared);
+
+    // Exercise the 20-second pass cutoff directly: advance 4 s during attempt 1
+    // (inside the 5 s observation-freshness window) so attempt 2 starts with
+    // 16 s left on the pass deadline against its own 20 s lease deadline, then
+    // probe 1 ms before and exactly at the 20-second pass boundary.
+    let cutoff_fx = Fixture::new(5);
+    let cutoff_primary = including(60, Duration::ZERO).await;
+    let oracle_arrived = Arc::new(AtomicUsize::new(0));
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let cutoff_oracle = including_gated(61, Arc::clone(&oracle_arrived), vec![rx1, rx2]).await;
+    let pending_before_deadline = Arc::new(AtomicBool::new(false));
+    let ended_at_deadline = Arc::new(AtomicBool::new(false));
+    let pending_flag = Arc::clone(&pending_before_deadline);
+    let ended_flag = Arc::clone(&ended_at_deadline);
+    let cutoff_started = tokio::time::Instant::now();
+    let cutoff_report = drive_call(
+        cutoff_fx.run(&cutoff_primary, Some(&cutoff_oracle)),
+        move |probe| async move {
+            wait_until("attempt 1 reaches the oracle transaction read", || {
+                probe.finished() || (oracle_arrived.load(Ordering::SeqCst) == 1 && probe.parked())
+            })
+            .await;
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_secs(4)).await;
+            }
+            let _ = tx1.send(());
+            wait_until("attempt 2 reaches the oracle transaction read", || {
+                probe.finished() || (oracle_arrived.load(Ordering::SeqCst) == 2 && probe.parked())
+            })
+            .await;
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_millis(15_999)).await;
+                let_io_run(Duration::from_millis(20)).await;
+                wait_until("the pass settles 1 ms before its deadline", || {
+                    probe.finished() || probe.parked()
+                })
+                .await;
+                pending_flag.store(!probe.finished(), Ordering::SeqCst);
+            }
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let_io_run(Duration::from_millis(20)).await;
+                wait_until("the pass settles at its 20-second deadline", || {
+                    probe.finished() || probe.parked()
+                })
+                .await;
+                ended_flag.store(probe.finished(), Ordering::SeqCst);
+            }
+            let _ = tx2.send(());
+        },
+    )
+    .await;
+    let cutoff_elapsed = cutoff_started.elapsed();
+    assert!(
+        pending_before_deadline.load(Ordering::SeqCst),
+        "the pass must remain live 1 ms before its 20-second deadline"
+    );
+    assert!(
+        ended_at_deadline.load(Ordering::SeqCst),
+        "the pass must end at its 20-second pass deadline, before attempt 2's 24-second lease deadline"
+    );
+    assert_eq!(cutoff_elapsed, Duration::from_secs(20));
+    assert_eq!(cutoff_report.evaluated, 2, "{cutoff_report:?}");
+    assert_eq!(
+        cutoff_report.missing.unwrap().reason,
+        recovery::RecoveryReason::Deadline
+    );
+    let after = cutoff_fx.records();
+    assert_eq!(after[0]["state"], "succeeded", "{}", after[0]);
+    assert_eq!(after[1]["state"], "sent_outcome_unknown", "{}", after[1]);
+    assert_eq!(
+        after[1]["attempts"][0]["recovery_run"]["stop"]["reason"],
+        "deadline"
+    );
+    assert!(after[2]["attempts"][0]["recovery_run"].is_null());
+    let unreached = cutoff_report
+        .attempts
+        .iter()
+        .find(|entry| entry.tx_hash == tx_hash(3))
+        .unwrap();
+    assert_eq!(
+        unreached.stop.as_ref().unwrap().reason,
+        RecoveryStopReason::Deadline,
+        "unreached attempt 3 must record the pass deadline: {unreached:?}"
+    );
+    assert_eq!(
+        rpc_request_count(&cutoff_primary, "getTransaction").await,
+        2
+    );
+    assert_eq!(rpc_request_count(&cutoff_oracle, "getTransaction").await, 2);
 }
 
 /// The mainnet legacy stage settles nothing on a primary success or any
