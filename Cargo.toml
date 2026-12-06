@@ -169,7 +169,6 @@ webbrowser = { version = "=1.2.4", default-features = false }
 # rpassword: terminal input without echo for `profile enroll-rpc-credential`.
 rpassword = { version = "=7.5.4", default-features = false }
 stellar-agent-pool = { path = "crates/stellar-agent-pool", version = "0.2.0-alpha.1" }
-stellar-agent-cli = { path = "crates/stellar-agent-cli", version = "0.2.0-alpha.1" }
 stellar-agent-claimable = { path = "crates/stellar-agent-claimable", version = "0.2.0-alpha.1" }
 
 [workspace.lints.rust]
