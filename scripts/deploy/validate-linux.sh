@@ -1,31 +1,35 @@
 #!/bin/bash
-# Records the dedicated-account deployment on a Linux host.
+# Records the dedicated-account deployment on a Linux host, one provisioning
+# phase per invocation.
+# Requires Python 3 to parse JSON evidence.
 #
-# Usage: validate-linux.sh --record <dir> [--rpc-url <url>] [--providers <file>]
-#          [--policy <file>] [--cert <file>] [--key <file>] [--bind <addr>]
-#          [--rp-id <host>]
+# Usage: validate-linux.sh --record <dir> --phase local|signed-origin
+#          --rpc-url <url> --providers <file> --policy <file>
+#          [--bind <addr> --rp-id <host> --cert <file>]
 #
-# Runs as an unprivileged operator account after bootstrap.sh. It reaches
-# the wallet account only through "sudo -n -u stellar-agent <wrapper>" and
-# reads no secret itself: the wrappers prompt on the terminal. The record
-# directory must not exist; each measurement writes one entry file there.
+# --bind, --rp-id, and --cert are required in the signed-origin phase and
+# refused in the local phase. A missing or refused option exits 64 before
+# the record directory exists.
 #
-# Entries: account, ownership, binary-identity, refusal-64, refusal-65, keychain-unlock,
-# keychain-lock, keychain-unlock-again, provisioning-order,
-# platform-read-write, refusal-66, mcp-stdio, cross-user-file-denial,
-# cross-user-keyring-denial, approval-round-trip, and daemon-reuse.
+# Runs as an unprivileged operator account on a freshly bootstrapped host.
+# It reaches the wallet account only through "sudo -n -u stellar-agent
+# <wrapper>" and reads no secret itself: the wrappers prompt on the
+# terminal, also for the remote key of the signed-origin phase. Root
+# actions are printed for a separate root terminal; the evidence of each
+# is the wrapper's exit code and refusal reason afterwards. The record
+# directory must not exist; each observation writes one entry file there.
+# The two phases need two invocations with a host reset between them.
 #
-# Each entry holds the commands, their exit codes, their output, and a
-# status: ok, refused, failed, skipped, or "not available" when a command
-# or a native verb or option is missing. A read attempt on the wallet
-# account's keyring records failed when the read succeeds. It records
-# denied only on an access-denial error of D-Bus or the Secret Service on
-# the wallet account's bus, after this run enrolled the signer item. Any
+# The observations are those of validation-common.sh for Linux:
+# daemon-reuse is the Linux-only one. A read attempt on the wallet
+# account's keyring is denied only on an access-denial error of D-Bus or
+# the Secret Service on the wallet account's bus, after this run enrolled
+# the signer item; a read that succeeds fails the observation, and any
 # other failure, such as a missing socket, an authentication error, or a
-# D-Bus autolaunch failure, records inconclusive with its text.
+# D-Bus autolaunch failure, is inconclusive.
 #
-# After every entry, the script exits 1 when the binary-identity entry is
-# not ok, with a line that names both installed paths and the repair.
+# Exit codes: 1 when an observation or the binary identity failed, 2 when
+# one is incomplete, 0 when every observation is ok, 64 for a usage error.
 set -euo pipefail
 
 # Fixed values.
@@ -36,9 +40,13 @@ PROJECT_FILE=/usr/local/etc/stellar-agent/project
 SUDOERS_FILE=/etc/sudoers.d/stellar-agent
 SUDO=/usr/bin/sudo
 TTY_PATH=/dev/tty
+ROOT_UID=0
 SETTLE_SECONDS=3
 RESPONSE_SECONDS=5
+CLIENT_SECONDS=5
+MCP_RELEASE_SECONDS=60
 SIGNER_SERVICE=stellar-agent-signer-mainnet
+ADMIN_GROUPS="sudo wheel adm"
 # The texts with which the wallet account's bus or its Secret Service
 # refuses the asking account access.
 DENIAL_TEXT='Permission denied|org\.freedesktop\.DBus\.Error\.AccessDenied'
@@ -47,68 +55,137 @@ DENIAL_TEXT='Permission denied|org\.freedesktop\.DBus\.Error\.AccessDenied'
 # shows no access denial.
 AUTH_ERROR_TEXT='org\.freedesktop\.DBus\.Error\.AuthFailed|Exhausted all available authentication mechanisms|[Aa]uthentication'
 
+SCRIPT_NAME=validate-linux.sh
+PLATFORM=linux
 DATA_ROOT="$HOME_DIR/.local/share/stellar-agent"
 BUS_ARGUMENT="--address=unix:path=$HOME_DIR/run/bus"
-RECORD="" RPC_URL="" PROVIDERS="" POLICY="" CERT="" KEY="" BIND="" RP_ID=""
-ENTRY_INDEX=0
-ENTRY=""
+CONTROL_ARGUMENT="--control-directory=$HOME_DIR/run/keyring"
 SIGNER_PRESENT=no
-SIGNER_ENROLL_RC=""
 
-usage() {
-  echo "usage: validate-linux.sh --record <dir> [--rpc-url <url>] [--providers <file>] [--policy <file>] [--cert <file>] [--key <file>] [--bind <addr>] [--rp-id <host>]" >&2
-  exit 64
+# shellcheck source-path=SCRIPTDIR source=validation-common.sh
+. "$(dirname "${BASH_SOURCE[0]}")/validation-common.sh"
+
+platform_version() {
+  local pretty
+  pretty=$(grep '^PRETTY_NAME=' /etc/os-release 2>/dev/null) || pretty="PRETTY_NAME unavailable"
+  printf '%s; %s' "$(uname -sr)" "$pretty"
 }
 
-while [ "$#" -gt 0 ]; do
-  [ "$#" -ge 2 ] || usage
-  case "$1" in
-    --record) RECORD=$2 ;;
-    --rpc-url) RPC_URL=$2 ;;
-    --providers) PROVIDERS=$2 ;;
-    --policy) POLICY=$2 ;;
-    --cert) CERT=$2 ;;
-    --key) KEY=$2 ;;
-    --bind) BIND=$2 ;;
-    --rp-id) RP_ID=$2 ;;
-    *) usage ;;
-  esac
-  shift 2
-done
-[ -n "$RECORD" ] || usage
-if [ -e "$RECORD" ]; then
-  echo "validate-linux.sh: $RECORD exists; name a new record directory" >&2
-  exit 64
-fi
-mkdir -m 700 "$RECORD"
-
-# Starts entry $1: the next numbered file of the record directory.
-entry() {
-  ENTRY_INDEX=$((ENTRY_INDEX + 1))
-  ENTRY=$(printf '%s/%02d-%s.txt' "$RECORD" "$ENTRY_INDEX" "$1")
-  printf 'entry: %s\nhost: Linux\nstarted: %s\n' "$1" "$(date '+%Y-%m-%d %H:%M:%S')" >"$ENTRY"
-  printf '== %s\n' "$1"
+executable_sha() {
+  local sum
+  sum=$(sha256sum "$PREFIX/bin/stellar-agent" 2>/dev/null) || sum=unavailable
+  printf '%s' "${sum%% *}"
 }
 
-# Appends a line to the current entry.
-note() {
-  printf '%s\n' "$*" >>"$ENTRY"
+owner_mode() {
+  stat -c '%u %a' "$1"
 }
 
-# Prints the status of a finished step from its exit code $1 and output
-# file $2. "not available" needs a positive sign that a native piece is
-# missing: the shell found no command, or the wallet binary reported the
-# verb or option unknown. Any other failure is refused or failed, and the
-# record keeps its text.
-status_of() {
-  if [ "$1" -eq 0 ]; then
-    echo ok
-  elif [ "$1" -eq 127 ] || grep -qE 'command not found|unrecognized subcommand|unexpected argument' "$2"; then
-    echo "not available"
-  elif grep -q '^stellar-agent-wrapper: refused: ' "$2"; then
-    echo refused
+home_listing() {
+  ls -ld "$HOME_DIR"
+}
+
+acl_listing() {
+  getfacl --absolute-names --omit-header --numeric "$HOME_DIR"
+}
+
+acl_inject_command() {
+  printf 'setfacl -m u:%s:r-x,m::--- %s' "$(id -u)" "$(quoted "$HOME_DIR")"
+}
+
+# setfacl -b also removes the mask entry that -x would leave.
+acl_restore_command() {
+  printf 'setfacl -b %s' "$(quoted "$HOME_DIR")"
+}
+
+# Records whether the two installed names hold one executable: both exist
+# as regular files and cmp finds equal bytes. Sets IDENTITY to ok or
+# failed.
+binary_identity() {
+  local canonical="$PREFIX/bin/stellar-agent" alias="$PREFIX/bin/stellar-agent-mcp" output rc=0
+  IDENTITY=failed
+  note "command: cmp $canonical $alias"
+  if [ ! -f "$canonical" ] || [ ! -f "$alias" ]; then
+    note "status: failed (an installed name is missing)"
+    note "identity: failed"
+    return 0
+  fi
+  output=$(cmp -- "$canonical" "$alias" 2>&1) || rc=$?
+  note "exit: $rc"
+  note "output:"
+  printf '%s\n' "$output" | sed 's/^/  /' >>"$ENTRY"
+  if [ "$rc" -eq 0 ]; then
+    note "status: ok (equal bytes)"
+    IDENTITY=ok
   else
-    echo failed
+    note "status: failed (the installed names differ or cmp failed)"
+  fi
+  note "identity: $IDENTITY"
+}
+
+# account: a non-admin account with the fixed home, a non-login shell, and
+# a locked password, whose state root reads with passwd -S.
+observe_account() {
+  local record groups home shell group rc=0 result=ok reason=""
+  begin account
+  note "command: id $ACCOUNT"
+  note "id: $(id "$ACCOUNT" 2>&1 || true)"
+  groups=$(id -Gn "$ACCOUNT" 2>/dev/null) || groups=""
+  note "command: getent passwd $ACCOUNT"
+  record=$(getent passwd "$ACCOUNT" 2>&1) || rc=$?
+  note "exit: $rc"
+  note "passwd entry: $record"
+  if [ "$rc" -eq 127 ] || [[ "$record" == *"command not found"* ]]; then
+    note "not available: getent is missing"
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$groups" ]; then
+    assess incomplete "the user database did not answer"
+    return 0
+  fi
+  home=$(printf '%s' "$record" | cut -d: -f6)
+  shell=$(printf '%s' "$record" | cut -d: -f7)
+  for group in $groups; do
+    case " $ADMIN_GROUPS " in
+      *" $group "*) result=failed reason="the account belongs to the admin group $group" ;;
+    esac
+  done
+  if [ "$home" != "$HOME_DIR" ]; then
+    result=failed reason="the account's home is $home"
+  fi
+  case "$shell" in
+    /usr/sbin/nologin | /sbin/nologin | /usr/bin/false | /bin/false) ;;
+    *) result=failed reason="the account's shell is $shell" ;;
+  esac
+  printf 'As root, in a separate terminal, run:\n  passwd -S %s\n' "$ACCOUNT" >"$TTY_PATH"
+  note "root command: passwd -S $ACCOUNT"
+  ask "account: enter the second field of the passwd -S line, or type skip:"
+  note "password state: $ANSWER (operator-entered)"
+  if [ "$result" = failed ]; then
+    assess failed "$reason"
+    return 0
+  fi
+  case "$ANSWER" in
+    L | LK) assess ok ;;
+    skip | "") assess incomplete "the password state was not collected" ;;
+    *) assess failed "the password is not locked" ;;
+  esac
+}
+
+# platform-write: the trace's rotate-audit-key exited 0 and a
+# wallet-account keyring daemon with the control-directory argument runs.
+observe_platform_write() {
+  local daemon
+  begin platform-write
+  require_provisioned || return 0
+  note "step rotate-audit-key: $(step_result rotate-audit-key) (entry provisioning-$PHASE)"
+  daemon=$(account_processes "$CONTROL_ARGUMENT")
+  note "keyring daemon: ${daemon:-none}"
+  if [ "$(step_result rotate-audit-key)" != ok ]; then
+    assess failed "rotate-audit-key did not exit 0"
+  elif [ -z "$daemon" ]; then
+    assess incomplete "no wallet-account keyring daemon runs with the control directory"
+  else
+    assess ok
   fi
 }
 
@@ -119,7 +196,7 @@ status_of() {
 # succeeds prints the secret. A nonzero exit is a denial only with the
 # denial text in standard error and SIGNER_PRESENT set to yes; a missing
 # item, an unreachable bus, an authentication error, or any other error
-# leaves the result inconclusive.
+# leaves the result inconclusive. Sets READ_STATUS.
 read_attempt() {
   local keep=$1 errors output rc=0
   shift
@@ -133,18 +210,19 @@ read_attempt() {
   fi
   note "exit: $rc"
   if [ "$rc" -eq 0 ]; then
-    note "status: failed (the read succeeded)"
+    READ_STATUS="failed (the read succeeded)"
   elif [ "$rc" -eq 127 ] || grep -q 'command not found' "$errors"; then
-    note "status: not available"
+    READ_STATUS="not available"
   elif ! grep -qE "$DENIAL_TEXT" "$errors" && grep -qE "$AUTH_ERROR_TEXT" "$errors"; then
-    note "status: inconclusive (authentication error without an access denial)"
+    READ_STATUS="inconclusive (authentication error without an access denial)"
   elif ! grep -qE "$DENIAL_TEXT" "$errors"; then
-    note "status: inconclusive (no access-denial text in standard error)"
+    READ_STATUS="inconclusive (no access-denial text in standard error)"
   elif [ "$SIGNER_PRESENT" != yes ]; then
-    note "status: inconclusive (the signer item is not shown present)"
+    READ_STATUS="inconclusive (the signer item is not shown present)"
   else
-    note "status: denied"
+    READ_STATUS=denied
   fi
+  note "status: $READ_STATUS"
   note "standard error:"
   sed 's/^/  /' "$errors" >>"$ENTRY"
   if [ "$keep" = keep ]; then
@@ -152,240 +230,81 @@ read_attempt() {
     sed 's/^/  /' "$output" >>"$ENTRY"
   fi
   rm -f "$errors" "$output"
-  printf 'read attempt exit %s\n' "$rc"
 }
 
-# Runs one step, "$@", and records its command, exit code, status, and
-# output. The output also reaches the terminal, so prompts stay visible.
-# Sets STEP_RC.
-step() {
-  local output
-  output=$(mktemp "$RECORD/.step.XXXXXX")
-  note "command: $*"
-  set +e
-  "$@" 2>&1 | tee "$output"
-  STEP_RC=${PIPESTATUS[0]}
-  set -e
-  note "exit: $STEP_RC"
-  note "status: $(status_of "$STEP_RC" "$output")"
-  note "output:"
-  sed 's/^/  /' "$output" >>"$ENTRY"
-  rm -f "$output"
-}
-
-# Runs wrapper $1 with arguments $2... as the wallet account.
-wallet() {
-  local wrapper=$1
-  shift
-  "$SUDO" -n -u "$ACCOUNT" "$PREFIX/$wrapper" "$@"
-}
-
-# Runs wrapper $2... with standard input from file $1. The shell opens the
-# file for the wrapper; the script never reads its content.
-wallet_from() {
-  local input=$1
-  shift
-  wallet "$@" <"$input"
-}
-
-# Records a skipped step that needs option $1.
-skipped() {
-  note "command: $2"
-  note "status: skipped (no $1 given)"
-}
-
-# Records whether the two installed names hold one executable: both exist
-# as regular files and cmp finds equal bytes. A missing file or a failed or
-# unequal cmp records failed.
-binary_identity() {
-  local canonical="$PREFIX/bin/stellar-agent" alias="$PREFIX/bin/stellar-agent-mcp" output rc=0
-  note "command: cmp $canonical $alias"
-  if [ ! -f "$canonical" ] || [ ! -f "$alias" ]; then
-    note "status: failed (an installed name is missing)"
-    note "identity: failed"
-    return 0
-  fi
-  output=$(cmp -- "$canonical" "$alias" 2>&1) || rc=$?
-  note "exit: $rc"
-  note "output:"
-  printf '%s\n' "$output" | sed 's/^/  /' >>"$ENTRY"
-  if [ "$rc" -eq 0 ]; then
-    note "status: ok (equal bytes)"
-    note "identity: ok"
+# keyring-denial: the operator account asks the wallet account's session
+# bus for the signer item through secret-tool; the wallet account's
+# enroll-signer step of this run shows whether the item exists.
+observe_keyring_denial() {
+  begin keyring-denial
+  if [ "$(step_result enroll-signer)" = ok ]; then
+    SIGNER_PRESENT=yes
+    note "signer item: present (provision profile enroll-signer exited 0 in this run)"
   else
-    note "status: failed (the installed names differ or cmp failed)"
-    note "identity: failed"
+    note "signer item: not shown present (provision profile enroll-signer: $(step_result enroll-signer))"
+  fi
+  note "run directory: $(ls -ld "$HOME_DIR/run" 2>&1 || true)"
+  read_attempt discard env "DBUS_SESSION_BUS_ADDRESS=unix:path=$HOME_DIR/run/bus" \
+    secret-tool lookup service "$SIGNER_SERVICE"
+  case "$READ_STATUS" in
+    denied) assess ok ;;
+    failed*) assess failed "the read succeeded" ;;
+    *) assess incomplete "$READ_STATUS" ;;
+  esac
+}
+
+# daemon-reuse: a repeated unlock keeps the session bus and keyring
+# daemons, and the service answers afterwards.
+observe_daemon_reuse() {
+  local bus_before keyring_before bus_after keyring_after unlocked
+  begin daemon-reuse
+  require_provisioned || return 0
+  bus_before=$(account_processes "$BUS_ARGUMENT")
+  keyring_before=$(account_processes "$CONTROL_ARGUMENT")
+  run_wrapper cli-launch keychain-unlock
+  unlocked=$STEP_RC
+  bus_after=$(account_processes "$BUS_ARGUMENT")
+  keyring_after=$(account_processes "$CONTROL_ARGUMENT")
+  note "session bus: before ${bus_before:-none}, after ${bus_after:-none}"
+  note "keyring daemon: before ${keyring_before:-none}, after ${keyring_after:-none}"
+  run_wrapper cli-launch audit verify
+  if [ "$unlocked" -ne 0 ] || [ "$STEP_RC" -ne 0 ]; then
+    assess failed "the repeated unlock or audit verify did not exit 0"
+  elif [ -n "$bus_before" ] && [ "$bus_before" = "$bus_after" ] && [ -n "$keyring_before" ] &&
+    [ "$keyring_before" = "$keyring_after" ]; then
+    assess ok
+  else
+    assess failed "the repeated unlock replaced or lacked a daemon"
   fi
 }
 
-# Asks the operator a question on the terminal and sets ANSWER. The answer
-# is never a secret.
-ask() {
-  ANSWER=""
-  printf '%s ' "$1" >&2
-  IFS= read -r ANSWER <"$TTY_PATH" || true
-}
-
-# Prints the PIDs of the wallet account's session bus daemon.
-bus_daemons() {
-  pgrep -u "$ACCOUNT" -f -- "$BUS_ARGUMENT" || true
-}
-
-entry account
-step id "$ACCOUNT"
-step getent passwd "$ACCOUNT"
-
-entry ownership
-step ls -ld "$HOME_DIR"
-step ls -ld "$PREFIX" "$PREFIX/bin"
-step ls -l "$PREFIX" "$PREFIX/bin"
-step ls -l "$PROJECT_FILE" "$SUDOERS_FILE"
-
-entry binary-identity
+parse_options "$@"
+install_handlers
+observe_account
+observe_installed_ownership
+begin binary-identity
 binary_identity
-PAIR_IDENTITY=$(tail -n 1 "$ENTRY")
-
-entry refusal-64
-step wallet cli-launch profile show --profile other
-
-entry refusal-65
-step wallet cli-launch profile show
-
-entry keychain-unlock
-step wallet cli-launch keychain-unlock
-
-entry keychain-lock
-step wallet cli-launch keychain-lock
-
-entry keychain-unlock-again
-step wallet cli-launch keychain-unlock
-
-entry provisioning-order
-if [ -n "$RPC_URL" ]; then
-  step wallet provision profile init --network mainnet --rpc-url "$RPC_URL"
-else
-  skipped --rpc-url "provision profile init"
+if [ "$IDENTITY" = ok ]; then assess ok; else assess failed "the installed names are not one executable"; fi
+observe_argument_refusal
+observe_keychain_unlock
+observe_provisioning
+observe_keychain_lock
+observe_platform_read
+observe_platform_write
+observe_private_directories
+observe_profile_integrity
+observe_acl_refusal
+observe_ownership_eligibility
+observe_process_refusal
+observe_mcp_stdio
+observe_file_denial
+observe_keyring_denial
+if [ "$PROVISIONED" = yes ]; then
+  ask_approval_id
 fi
-step wallet provision profile rotate-audit-key
-step wallet provision profile enroll-owner-key
-step wallet provision profile enroll-signer
-SIGNER_ENROLL_RC=$STEP_RC
-step wallet provision profile bind-signer
-step wallet provision profile rotate-nonce-key
-step wallet provision profile rotate-attestation-key
-if [ -n "$PROVIDERS" ]; then
-  step wallet_from "$PROVIDERS" provision providers
-else
-  skipped --providers "provision providers"
-fi
-if [ -n "$BIND" ] && [ -n "$RP_ID" ]; then
-  step wallet provision remote-config --bind "$BIND" --rp-id "$RP_ID"
-else
-  skipped "--bind and --rp-id" "provision remote-config"
-fi
-if [ -n "$CERT" ]; then
-  step wallet_from "$CERT" provision remote-cert
-else
-  skipped --cert "provision remote-cert"
-fi
-if [ -n "$KEY" ]; then
-  step wallet_from "$KEY" provision remote-key
-else
-  skipped --key "provision remote-key"
-fi
-if [ -n "$POLICY" ]; then
-  step wallet_from "$POLICY" provision policy-install
-else
-  skipped --policy "provision policy-install"
-fi
-step wallet provision profile sign-policy
-step wallet cli-launch approve credential enroll --origin-from-installed
-step wallet provision profile enable-mainnet
-step wallet cli-launch profile enable-mainnet --state
-step wallet cli-launch profile enable-mainnet --check
-
-entry platform-read-write
-step wallet provision profile rotate-nonce-key
-step wallet cli-launch audit verify
-step wallet cli-launch profile show
-
-entry refusal-66
-# The MCP server runs while this script holds its standard input open.
-MCP_HOLD=$(mktemp "$RECORD/.mcp.XXXXXX")
-MCP_INPUT="$RECORD/.mcp-input"
-mkfifo -m 600 "$MCP_INPUT"
-wallet mcp-launch <"$MCP_INPUT" >"$MCP_HOLD" 2>&1 &
-MCP_JOB=$!
-exec 7>"$MCP_INPUT"
-sleep "$SETTLE_SECONDS"
-step wallet cli-launch approve serve --open-by-operator
-exec 7>&-
-wait "$MCP_JOB" 2>/dev/null || true
-note "mcp-launch output while held:"
-sed 's/^/  /' "$MCP_HOLD" >>"$ENTRY"
-rm -f "$MCP_HOLD" "$MCP_INPUT"
-
-entry mcp-stdio
-REQUEST='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"validate-linux","version":"1"}}}'
-MCP_OUT=$(mktemp "$RECORD/.mcp.XXXXXX")
-note "command: printf <initialize> | $SUDO -n -u $ACCOUNT $PREFIX/mcp-launch"
-set +e
-{ printf '%s\n' "$REQUEST"; sleep "$RESPONSE_SECONDS"; } | wallet mcp-launch >"$MCP_OUT" 2>/dev/null
-MCP_RC=$?
-set -e
-note "exit: $MCP_RC"
-if head -n 1 "$MCP_OUT" | grep -q '"jsonrpc"'; then
-  note "status: ok (the first standard output line is a JSON-RPC message)"
-else
-  note "status: failed (no JSON-RPC message on standard output)"
-fi
-note "first line: $(head -n 1 "$MCP_OUT")"
-rm -f "$MCP_OUT"
-
-entry cross-user-file-denial
-step cat "$DATA_ROOT/profiles/mainnet.toml"
-step ls "$HOME_DIR"
-
-entry cross-user-keyring-denial
-# The wallet account's enroll-signer step of this run shows whether the
-# signer item exists. The operator account then asks the wallet account's
-# session bus for it through secret-tool, which prints the secret when
-# the read succeeds; read_attempt discards that output.
-if [ "$SIGNER_ENROLL_RC" = 0 ]; then
-  SIGNER_PRESENT=yes
-  note "signer item: present (provision profile enroll-signer exited 0 in this run)"
-else
-  note "signer item: not shown present (provision profile enroll-signer exited $SIGNER_ENROLL_RC in this run)"
-fi
-step ls -ld "$HOME_DIR/run"
-read_attempt discard env "DBUS_SESSION_BUS_ADDRESS=unix:path=$HOME_DIR/run/bus" \
-  secret-tool lookup service "$SIGNER_SERVICE"
-
-entry approval-round-trip
-ask "Create a pending approval through the MCP client, then enter its approval id (empty skips):"
-if [ -n "$ANSWER" ]; then
-  step wallet cli-launch approve --id "$ANSWER" --open-by-operator
-  if [ "$STEP_RC" -ne 0 ]; then
-    step wallet cli-launch approve --id "$ANSWER"
-  fi
-else
-  skipped "approval id" "cli-launch approve --id <id> --open-by-operator"
-fi
-
-entry daemon-reuse
-step bus_daemons
-BEFORE=$(bus_daemons)
-step wallet cli-launch keychain-unlock
-AFTER=$(bus_daemons)
-if [ -n "$BEFORE" ] && [ "$BEFORE" = "$AFTER" ]; then
-  note "result: the repeated unlock kept the session bus daemon $BEFORE"
-else
-  note "result: the session bus daemons changed from '$BEFORE' to '$AFTER'"
-fi
-
-printf 'validate-linux.sh: %s entries in %s\n' "$ENTRY_INDEX" "$RECORD"
-# An unequal installed pair fails the run after every entry is recorded.
-if [ "$PAIR_IDENTITY" != "identity: ok" ]; then
-  echo "validate-linux.sh: $PREFIX/bin/stellar-agent and $PREFIX/bin/stellar-agent-mcp are not one executable; run bootstrap again with the same --cli source" >&2
-  exit 1
-fi
+observe_approval_uid
+observe_approval_commit
+observe_audit_writer_race
+observe_integrated_interfaces
+observe_daemon_reuse
+finish

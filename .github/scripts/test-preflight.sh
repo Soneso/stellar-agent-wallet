@@ -150,7 +150,7 @@ self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validat
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh
-deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh
+deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh
 deploy-harness	bash scripts/deploy/test-deploy.sh
 skill-source	bash .github/scripts/package-skill.sh --check-source
 package-skill	.github/scripts/package-skill.sh --check
@@ -187,6 +187,7 @@ EOF
 # workflow, job, step name, and the reason the preflight does not run them.
 NOT_CARRIED=$(
   cat <<'EOF'
+ci.yml	deploy-scripts	Install the Linux ACL tools	installs Linux ACL tools on the runner
 ci.yml	feature-on-clippy	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-doc	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-test	Free disk space	reclaims runner disk space
@@ -1407,11 +1408,11 @@ case_payment_evidence_script() {
     self-test:test-run-testnet-acceptance.sh
 }
 
-# A change below scripts/deploy/ selects the shellcheck of those scripts and
-# the deployment harness, in that order.
+# A change below scripts/deploy/, a wrapper or a sourced helper, selects
+# the deployment shellcheck and the deployment harness once, in that order.
 case_deploy_scripts() {
   start_case
-  edit scripts/deploy/cli-launch
+  edit scripts/deploy/cli-launch scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh
   expect_list "${ALWAYS[@]}" deploy-shellcheck deploy-harness
 }
 
