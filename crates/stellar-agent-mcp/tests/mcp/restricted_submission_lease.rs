@@ -1,10 +1,17 @@
-//! A restricted authorization's toolset lease through authorized submission.
+//! A Mainnet authorization's attached toolset lease through authorized
+//! submission.
 //!
-//! The authorization holds a real runtime lease. Grant insertion, grant
-//! revocation, and an install's exclusive root lock each meet their busy
-//! refusal, with the grant store and installation bytes unchanged, after the
-//! recorder consumes the authorization, during the send, and while the outcome
-//! is reported. Each succeeds once submission returns.
+//! The fixture attaches a real runtime lease to a minted Mainnet
+//! authorization, bypassing the resolver's restriction binding, so these
+//! tests cover detachment, lease lifetime and deferred approval completion in
+//! the submit workflow. Grant insertion, grant revocation, and an install's
+//! exclusive root lock each meet their busy refusal, with the grant store and
+//! installation bytes unchanged, after the recorder consumes the
+//! authorization, during the send, and at the outcome report's entry. Each
+//! succeeds once submission returns. The network crate's `submit::lease_tests`
+//! and `mainnet::restriction::tests` resolve the lease through the checked
+//! resolver on protected Testnet in both builds and on Mainnet, through the
+//! oracle reads and the end of the outcome report.
 
 #![cfg(feature = "mainnet-write")]
 #![allow(
@@ -291,7 +298,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
-async fn restricted_submission_holds_the_lease_until_it_returns() {
+async fn attached_restriction_holds_the_lease_until_submission_returns() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());

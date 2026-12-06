@@ -370,6 +370,13 @@ pub(crate) fn cleanup_authorization(
 /// committed as `Sending` after the mint and before the signature; a canonical
 /// record's attempt commits in the same write as its mint. Every refusal
 /// before any send ends it as `NotSent`.
+///
+/// A toolset `restriction` holds its grant lease through the outcome report.
+/// Under a mainnet guard it moves into the resolved authorization, and the
+/// submit workflow drops it after the awaited outcome report. Without a guard
+/// this function holds it through the signing and the awaited submission and
+/// drops it after the submission returns. Either way, the approval
+/// consumption a restricted outcome leaves owed completes after the drop.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
@@ -604,6 +611,8 @@ pub(crate) async fn sign_and_submit_classic(
             Some(&recorder),
         )
         .await;
+        // The caller's restriction held the lease through the awaited
+        // outcome report; the owed approval completes after it drops.
         drop(restriction);
         recorder.complete_owed_approval();
         result.map_err(|error| submission_error_result(&error, &signed))

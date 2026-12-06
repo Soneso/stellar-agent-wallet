@@ -1014,8 +1014,9 @@ impl<C: CheckedChain> Header<C> {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Transaction facts and the toolset
-/// restriction it was resolved under. It owns the restriction until submission
-/// starts; submission retains it and its locks until it returns.
+/// restriction it was resolved under. It owns the restriction until the
+/// submit workflow detaches it, which holds it and its locks until the
+/// awaited outcome report returns.
 #[doc(hidden)]
 pub struct TxSignInner {
     pub(crate) entries: Vec<stellar_agent_core::policy::v1::criteria::state_store::WindowEntry>,

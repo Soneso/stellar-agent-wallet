@@ -5018,6 +5018,8 @@ dependencies = [
  "stellar-agent-network",
  "stellar-agent-soroban-auth",
  "stellar-agent-test-support",
+ "stellar-agent-toolsets-install",
+ "stellar-agent-toolsets-runtime",
  "stellar-agent-xdr-limits",
  "stellar-baselib",
  "stellar-ledger",

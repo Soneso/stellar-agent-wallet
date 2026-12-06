@@ -4,6 +4,9 @@
 //! the outer gate's outcome composes with the routed rule, a composed
 //! approval requirement queues before any nonce or send, and the grant lease
 //! holds off every grant and installation writer until submission returns.
+//! Every submitting commit here runs on an unprotected Testnet profile in
+//! both builds, so it keeps the lease in its own scope through the awaited
+//! submission and its outcome report.
 
 #![allow(
     clippy::unwrap_used,
@@ -787,6 +790,49 @@ impl Harness {
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
     }
 
+    async fn protocol_prepare(&self, destination: &str, amount: i64) -> serde_json::Value {
+        let mut client = super::proof_rows::ProofClient::connect(self.server.clone()).await;
+        let response = client
+            .request(
+                "tools/call",
+                json!({
+                    "name": "stellar_toolset_invoke",
+                    "arguments": {
+                        "toolset": TOOLSET,
+                        "action": "stellar_pay",
+                        "chain_id": "stellar:testnet",
+                        "args": {
+                            "chain_id": "stellar:testnet",
+                            "source": self.source,
+                            "destination": destination,
+                            "asset": "native",
+                            "amount_in_stroops": amount.to_string(),
+                        },
+                    },
+                }),
+            )
+            .await;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("prepare response: {response}"));
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+        body["data"].clone()
+    }
+
+    async fn prepare_for_origin(
+        &self,
+        toolset_origin: bool,
+        destination: &str,
+        amount: i64,
+    ) -> serde_json::Value {
+        if toolset_origin {
+            self.protocol_prepare(destination, amount).await
+        } else {
+            self.prepare(destination, amount).await
+        }
+    }
+
     async fn protocol_commit(&self, args: &serde_json::Value) -> serde_json::Value {
         let mut client = super::proof_rows::ProofClient::connect(self.server.clone()).await;
         let response = client
@@ -1483,58 +1529,89 @@ async fn direct_approval_queues_only_under_a_verified_policy() {
     assert_eq!(pending[0].reason.as_deref(), Some("direct"));
 }
 
-/// An approved context commit leaves its approval unconsumed on disk while
-/// the restriction holds the grant lease, and consumes it after the lease
-/// drops, before the commit returns.
+/// An approved `stellar_toolset_invoke` commit from either preparation origin
+/// leaves its approval unconsumed on disk while the restriction holds the
+/// grant lease, and consumes it after the lease drops, before the commit
+/// returns.
 #[tokio::test]
 #[serial]
 async fn approved_context_commit_consumes_its_approval_after_the_lease_drops() {
-    let mut h = Harness::build("lease-then-consume", true).await;
-    let _clock = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
-        now_unix_ms().unwrap(),
-    );
-    let prepared = h.prepare(DEST_G, AMOUNT).await;
-    let mut args = h.commit_args(&prepared, DEST_G, AMOUNT);
-    h.engine
-        .decide("stellar_pay_commit", approval("routed", 300));
-    h.engine
-        .decide("stellar_toolset_invoke", approval("outer", 120));
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
-    assert_eq!(code(&body), "policy.approval_required", "{body}");
-    let nonce = h.pending()[0].approval_nonce.clone();
-    args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] =
-        json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
-    let store = h.approval.path().join(format!("{}.toml", h.name));
-    let consumed = move |nonce: &str| {
-        PendingApprovalStore::open(store.clone())
-            .unwrap()
-            .get(nonce)
-            .is_some_and(|entry| matches!(entry.kind, ApprovalKind::Consumed { .. }))
-    };
-    let at_release = Arc::new(Mutex::new(Vec::new()));
-    let probe = {
-        let at_release = Arc::clone(&at_release);
-        let consumed = consumed.clone();
-        let nonce = nonce.clone();
-        move || at_release.lock().unwrap().push(consumed(&nonce))
-    };
-    h.server
-        .set_toolset_lease_release_probe_for_test(Arc::new(probe));
+    for toolset_origin in [false, true] {
+        let origin = if toolset_origin { "toolset" } else { "direct" };
+        let mut h = Harness::build(
+            if toolset_origin {
+                "lease-then-consume-toolset"
+            } else {
+                "lease-then-consume-direct"
+            },
+            true,
+        )
+        .await;
+        let _clock = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+            now_unix_ms().unwrap(),
+        );
+        let prepared = h.prepare_for_origin(toolset_origin, DEST_G, AMOUNT).await;
+        let mut args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        h.engine
+            .decide("stellar_pay_commit", approval("routed", 300));
+        h.engine
+            .decide("stellar_toolset_invoke", approval("outer", 120));
+        let body = h.protocol_commit(&args).await;
+        assert_eq!(code(&body), "policy.approval_required", "{origin}: {body}");
+        let nonce = h.pending()[0].approval_nonce.clone();
+        args["approval_nonce"] = json!(nonce);
+        args["approval_attestation"] =
+            json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
+        let store = h.approval.path().join(format!("{}.toml", h.name));
+        let consumed = move |nonce: &str| {
+            PendingApprovalStore::open(store.clone())
+                .unwrap()
+                .get(nonce)
+                .is_some_and(|entry| matches!(entry.kind, ApprovalKind::Consumed { .. }))
+        };
+        let at_release = Arc::new(Mutex::new(Vec::new()));
+        let probe = {
+            let at_release = Arc::clone(&at_release);
+            let consumed = consumed.clone();
+            let nonce = nonce.clone();
+            let grants = h.grants.clone();
+            let root = h.toolsets.path().to_path_buf();
+            move || {
+                let revoke = ToolsetGrantStore::open(grants.clone(), now_unix_ms().unwrap())
+                    .and_then(|mut store| store.revoke_toolset(TOOLSET));
+                at_release.lock().unwrap().push((
+                    consumed(&nonce),
+                    matches!(revoke, Err(ApprovalError::WriterLocked)),
+                    matches!(lock_toolsets(&root), Err(ToolsetInstallError::Busy)),
+                ));
+            }
+        };
+        h.server
+            .set_toolset_lease_release_probe_for_test(Arc::new(probe));
 
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
+        let body = h.protocol_commit(&args).await;
 
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(h.sends().await, 1);
-    assert_eq!(
-        *at_release.lock().unwrap(),
-        [false],
-        "the approval is unconsumed while the restriction holds its lease"
-    );
-    assert!(
-        consumed(&nonce),
-        "the approval is consumed after the lease drops"
-    );
+        assert_eq!(body["ok"], true, "{origin}: {body}");
+        assert_eq!(h.sends().await, 1, "{origin}");
+        assert_eq!(
+            *at_release.lock().unwrap(),
+            [(false, true, true)],
+            "{origin}: the approval stays unconsumed while the restriction holds its lease"
+        );
+        assert!(
+            consumed(&nonce),
+            "{origin}: the approval is consumed after the lease drops"
+        );
+        assert_eq!(
+            ToolsetGrantStore::open(h.grants.clone(), now_unix_ms().unwrap())
+                .unwrap()
+                .revoke_toolset(TOOLSET)
+                .unwrap(),
+            1,
+            "{origin}: revocation succeeds after return"
+        );
+        drop(lock_toolsets(h.toolsets.path()).unwrap());
+    }
 }
 
 /// An attested legacy approval with no recovery binding remains usable
@@ -1586,9 +1663,12 @@ async fn legacy_unbound_approval_is_accepted_when_policy_requires_it() {
     assert_eq!(h.sends().await, 1);
 }
 
-/// The grant lease holds off grant insertion, revocation, and the install
-/// lock, with unchanged bytes, while the payment is sent; each succeeds once
-/// the commit returns.
+/// A `stellar_toolset_invoke` payment commit from either preparation origin
+/// holds off grant insertion, revocation, and the install lock, with
+/// unchanged bytes, while the payment is sent. The caller's restriction drops
+/// once, after the awaited outcome report finalized the receipt, with
+/// revocation and the install lock still refused at that moment; each writer
+/// succeeds once the commit returns.
 #[tokio::test]
 #[serial]
 async fn lease_holds_toolset_writers_off_until_submission_returns() {
@@ -1596,26 +1676,65 @@ async fn lease_holds_toolset_writers_off_until_submission_returns() {
         lock_child(&role);
         return;
     }
-    let h = Harness::new("lease-interval").await;
-    let prepared = h.prepare(DEST_G, AMOUNT).await;
-    let args = h.commit_args(&prepared, DEST_G, AMOUNT);
-    let writers = h.arm_writers();
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(
-        *h.nonce_lease_seen.lock().unwrap(),
-        vec![true],
-        "the successful recorder receives the lease held during nonce HMAC access"
-    );
-    assert_eq!(
-        *writers.seen.lock().unwrap(),
-        vec![[true, true]],
-        "the lease holds off every writer, with unchanged bytes, during the send"
-    );
-    *h.writers.lock().unwrap() = None;
-    let mut peer = writers.peer.lock().unwrap().take().unwrap();
-    peer.release();
-    peer.finish();
+    for toolset_origin in [false, true] {
+        let origin = if toolset_origin { "toolset" } else { "direct" };
+        let mut h = Harness::new(if toolset_origin {
+            "lease-interval-toolset"
+        } else {
+            "lease-interval-direct"
+        })
+        .await;
+        let prepared = h.prepare_for_origin(toolset_origin, DEST_G, AMOUNT).await;
+        let args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        let writers = h.arm_writers();
+        let at_release = Arc::new(Mutex::new(Vec::new()));
+        let probe = {
+            let at_release = Arc::clone(&at_release);
+            let (name, grants, root) = (h.name.clone(), h.grants.clone(), writers.root.clone());
+            move || {
+                let finalized = stellar_agent_core::profile::receipt::ReceiptStore::open(&name)
+                    .unwrap()
+                    .all()
+                    .unwrap()
+                    .iter()
+                    .any(|receipt| {
+                        receipt.submitted
+                            && receipt.status
+                                == stellar_agent_core::profile::receipt::ReceiptStatus::Success
+                    });
+                let revoke = ToolsetGrantStore::open(grants.clone(), now_unix_ms().unwrap())
+                    .and_then(|mut store| store.revoke_toolset(TOOLSET));
+                at_release.lock().unwrap().push([
+                    finalized,
+                    matches!(revoke, Err(ApprovalError::WriterLocked)),
+                    matches!(lock_toolsets(&root), Err(ToolsetInstallError::Busy)),
+                ]);
+            }
+        };
+        h.server
+            .set_toolset_lease_release_probe_for_test(Arc::new(probe));
+        let body = h.protocol_commit(&args).await;
+        assert_eq!(body["ok"], true, "{origin}: {body}");
+        assert_eq!(
+            *at_release.lock().unwrap(),
+            vec![[true, true, true]],
+            "{origin}: the restriction drops once, after the outcome finalized the receipt, while it still holds"
+        );
+        assert_eq!(
+            *h.nonce_lease_seen.lock().unwrap(),
+            vec![true],
+            "{origin}: the successful recorder receives the lease held during nonce HMAC access"
+        );
+        assert_eq!(
+            *writers.seen.lock().unwrap(),
+            vec![[true, true]],
+            "{origin}: the lease holds off every writer, with unchanged bytes, during the send"
+        );
+        *h.writers.lock().unwrap() = None;
+        let mut peer = writers.peer.lock().unwrap().take().unwrap();
+        peer.release();
+        peer.finish();
+    }
 
     let h = Harness::new("lease-process-exit").await;
     let writers = h.arm_writers();
@@ -1685,13 +1804,20 @@ async fn changed_or_expired_grant_refuses_before_the_nonce() {
 
 /// A grant whose end passes between lease acquisition and nonce recording
 /// refuses `toolset.grant_expired` under the replay mutex and records no
-/// nonce; the same commit then submits on a current clock.
+/// nonce; the same commit then submits on a current clock. Each commit
+/// acquires the lease once and drops it once.
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
 async fn grant_end_is_checked_again_at_the_nonce() {
     use stellar_agent_core::approval::TOOLSET_GRANT_DEFAULT_TTL_MS;
-    let h = Harness::new("lease-nonce-end").await;
+    let mut h = Harness::new("lease-nonce-end").await;
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&releases);
+    h.server
+        .set_toolset_lease_release_probe_for_test(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
     let prepared = h.prepare(DEST_G, AMOUNT).await;
     let args = h.commit_args(&prepared, DEST_G, AMOUNT);
     let later = now_unix_ms().unwrap() + TOOLSET_GRANT_DEFAULT_TTL_MS + 60_000;
@@ -1699,10 +1825,20 @@ async fn grant_end_is_checked_again_at_the_nonce() {
     let body = h.protocol_commit(&args).await;
     assert_eq!(code(&body), "toolset.grant_expired", "{body}");
     assert_eq!(h.sends().await, 0);
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused commit acquired and dropped one lease"
+    );
     drop(clock);
     let body = h.protocol_commit(&args).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the submitting commit acquired and dropped one more lease"
+    );
 }
 
 /// A composed consent's proof is used only inside its interval: at a policy

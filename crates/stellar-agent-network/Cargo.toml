@@ -148,6 +148,10 @@ stellar-agent-test-support = { path = "../stellar-agent-test-support", features 
 # STELLAR_AGENT_HOME override on headless_keyring_path, for the
 # headless-dispatch test and scoped DPAPI protect-result injection.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
+# The runtime's real toolset grant lease and the installation writers it
+# excludes, for the restricted submission tests of the checked resolver.
+stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
+stellar-agent-toolsets-runtime = { path = "../stellar-agent-toolsets-runtime", features = ["test-helpers"] }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util"] }
 # CaptureWriter-backed subscriber in tests/network/redaction_audit.rs.
