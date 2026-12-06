@@ -1,0 +1,1 @@
+- Cap SEP-10 and SEP-45 challenge and token answers at 64 KiB (65,536 bytes). Larger successful answers are refused with a fixed oversized detail, and SEP-45 error pages read under the same cap and show `<unreadable>` over it. Answer parse failures now report the JSON category, line, and column without the parser's message.
