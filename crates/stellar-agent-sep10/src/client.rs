@@ -906,16 +906,43 @@ mod tests {
         }
     }
 
-    /// A request to a closed loopback port reports the method and the
-    /// connection class; neither the endpoint's host, path, or query nor the
-    /// account parameter reaches the detail.
-    ///
-    /// The port is released before the request, so a server of a parallel
-    /// test can take it; an answer with an HTTP status then gets a fresh
-    /// port, at most three attempts in all.
+    const BROKEN_ANSWER: &[u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: 10000\r\n",
+        "\r\n",
+        r#"{"note":"BODYSECRET""#,
+    )
+    .as_bytes();
+
+    async fn serve_raw_response(response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0 && request.len() + count <= 4096);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        (base_url, server)
+    }
+
+    /// A transport failure during send or while reading a successful answer
+    /// body returns `HttpError` with the method and failure class, never
+    /// `JwtParseError`. Neither the endpoint path, the query, nor the answer
+    /// bytes reach the error's Display or Debug output.
     #[tokio::test]
     async fn transport_failure_detail_names_the_class_and_no_url() {
         const ATTEMPTS: usize = 3;
+        const GUARD: Duration = Duration::from_secs(5);
         let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
         let mut answered = Vec::new();
         let mut refused = None;
@@ -964,6 +991,45 @@ mod tests {
                 "127.0.0.1",
                 "/auth",
             ] {
+                assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+            }
+        }
+
+        let (get_base, get_server) = serve_raw_response(BROKEN_ANSWER).await;
+        let get_endpoint = format!("{get_base}/auth/QPATHSECRET?tok=QSECRET");
+        let get_err = tokio::time::timeout(
+            GUARD,
+            client.fetch_challenge(simple_request(&get_endpoint, Some("example.com"))),
+        )
+        .await
+        .expect("GET call timed out")
+        .unwrap_err();
+        get_server.abort();
+
+        let (post_base, post_server) = serve_raw_response(BROKEN_ANSWER).await;
+        let post_endpoint = format!("{post_base}/auth/QPATHSECRET?tok=QSECRET");
+        let post_err = tokio::time::timeout(
+            GUARD,
+            client.submit_signed_challenge(&post_endpoint, "FAKEXDR"),
+        )
+        .await
+        .expect("POST call timed out")
+        .unwrap_err();
+        post_server.abort();
+
+        for (err, expected) in [
+            (get_err, "GET request failed: error decoding response body"),
+            (
+                post_err,
+                "POST request failed: error decoding response body",
+            ),
+        ] {
+            let Sep10Error::HttpError { ref detail } = err else {
+                panic!("expected HttpError, got {err:?}");
+            };
+            assert_eq!(detail, expected);
+            let rendered = format!("{err} {err:?}");
+            for leaked in ["QPATHSECRET", "QSECRET", "BODYSECRET"] {
                 assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
             }
         }
