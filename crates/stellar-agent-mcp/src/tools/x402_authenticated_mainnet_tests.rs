@@ -4818,7 +4818,8 @@ async fn x402_slow_persistence_callback_refuses_before_signing() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
-    use std::time::Duration;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
 
     let (w_payee, _) = muxed_payee(true, 42);
     let build_policy = |raw: &str| {
@@ -4845,28 +4846,30 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
     };
 
     for authenticated in [false, true] {
-        // 1. Cumulative W + payer preparation overrun:
-        //    W getNetwork = 1200 ms, payer getLedgerEntries = 1200 ms (other RPCs 0 ms).
-        //    Each fits under 2200 ms with 1000 ms headroom; cumulative 2400 ms > 2200 ms.
+        // 1. W `getNetwork` (300 ms) and payer `getLedgerEntries` (at most 1950 ms) fit alone
+        //    under 2200 ms, while releasing at 2250 ms from W crosses the shared deadline.
         {
             let run = Run::build(|raw| build_policy(&raw)).await;
             run.control.protocol.store(30, Ordering::SeqCst);
             run.oracle_control.protocol.store(30, Ordering::SeqCst);
-            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-                Duration::from_millis(2_200),
-            );
+            let budget = Duration::from_millis(2_200);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(budget);
             let ctrl = Arc::clone(&run.control);
             let net_calls = Arc::new(AtomicUsize::new(0));
             run.control.on_request(move |method| {
                 if method == "getNetwork" {
                     let n = net_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    ctrl.network_delay_ms
-                        .store(if n == 1 { 1_200 } else { 0 }, Ordering::SeqCst);
+                    if n == 1 {
+                        ctrl.network_delay_ms.store(300, Ordering::SeqCst);
+                        *ctrl.hold_until.lock().unwrap() = Some((
+                            "getLedgerEntries",
+                            Instant::now() + budget + Duration::from_millis(50),
+                        ));
+                    } else {
+                        ctrl.network_delay_ms.store(0, Ordering::SeqCst);
+                    }
                 }
             });
-            run.control
-                .ledger_entries_delay_ms
-                .store(1_200, Ordering::SeqCst);
             let mut req = run.f.requirements();
             req.pay_to = w_payee.clone();
             let mut args = run.args(HOME, None);
@@ -4885,41 +4888,49 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
                 "auth={authenticated} W+payer methods={:?}: {res}",
                 run.control.methods()
             );
+            assert_eq!(run.control.count("getHealth"), 1);
             assert_eq!(run.control.count("getLedgerEntries"), 1);
             assert_eq!(run.control.count("simulateTransaction"), 0);
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
             assert!(run.double.control.served.lock().unwrap().is_empty());
         }
 
-        // 2. Cumulative W + payer + execution entry overrun:
-        //    W getNetwork = 800 ms, payer getLedgerEntries = 800 ms (W+payer = 1600 ms < 2500 ms),
-        //    entry getHealth (#2) = 1200 ms (entry alone < 2500 ms; cumulative 2800 ms > 2500 ms).
+        // 2. W `getNetwork` (250 ms), payer `getLedgerEntries` (250 ms), and entry `getHealth`
+        //    (at most 2050 ms) fit alone under 2500 ms, while releasing at 2550 ms from W crosses
+        //    the shared deadline.
         {
             let run = Run::build(|raw| build_policy(&raw)).await;
             run.control.protocol.store(30, Ordering::SeqCst);
             run.oracle_control.protocol.store(30, Ordering::SeqCst);
-            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
-                Duration::from_millis(2_500),
-            );
+            let budget = Duration::from_millis(2_500);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(budget);
             let ctrl = Arc::clone(&run.control);
+            let first_network = Arc::new(OnceLock::new());
             let net_calls = Arc::new(AtomicUsize::new(0));
             let health_calls = Arc::new(AtomicUsize::new(0));
             let ledger_calls = Arc::new(AtomicUsize::new(0));
             run.control.on_request(move |method| match method {
                 "getNetwork" => {
                     let n = net_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    ctrl.network_delay_ms
-                        .store(if n == 1 { 800 } else { 0 }, Ordering::SeqCst);
+                    if n == 1 {
+                        let _ = first_network.set(Instant::now());
+                        ctrl.network_delay_ms.store(250, Ordering::SeqCst);
+                    } else {
+                        ctrl.network_delay_ms.store(0, Ordering::SeqCst);
+                    }
                 }
                 "getLedgerEntries" => {
                     let n = ledger_calls.fetch_add(1, Ordering::SeqCst) + 1;
                     ctrl.ledger_entries_delay_ms
-                        .store(if n == 1 { 800 } else { 0 }, Ordering::SeqCst);
+                        .store(if n == 1 { 250 } else { 0 }, Ordering::SeqCst);
                 }
                 "getHealth" => {
                     let n = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    ctrl.health_delay_ms
-                        .store(if n == 2 { 1_200 } else { 0 }, Ordering::SeqCst);
+                    if n == 2 {
+                        let started = *first_network.get().unwrap();
+                        *ctrl.hold_until.lock().unwrap() =
+                            Some(("getHealth", started + budget + Duration::from_millis(50)));
+                    }
                 }
                 _ => {}
             });
@@ -4941,6 +4952,7 @@ async fn x402_mainnet_early_deadline_accumulates_across_w_payer_and_entry() {
                 "auth={authenticated} W+payer+entry methods={:?}: {res}",
                 run.control.methods()
             );
+            assert_eq!(run.control.count("getHealth"), 2);
             assert_eq!(
                 run.control.count("getLedgerEntries"),
                 1,

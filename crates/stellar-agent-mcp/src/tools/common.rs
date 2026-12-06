@@ -13128,6 +13128,8 @@ pub(crate) mod tests {
             pub latest_ledger_delay_ms: std::sync::atomic::AtomicU64,
             /// Delay in milliseconds added to `simulateTransaction` answers.
             pub simulate_delay_ms: std::sync::atomic::AtomicU64,
+            /// Holds the next answer for the named method until this wall-clock instant.
+            pub hold_until: std::sync::Mutex<Option<(&'static str, std::time::Instant)>>,
             /// Ledger entries that replace the fixture's.
             pub entries: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
             /// Keyed balance answers consumed only by matching ledger reads.
@@ -13501,7 +13503,7 @@ pub(crate) mod tests {
                         serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result}),
                     )
                 };
-                match method {
+                let response = match method {
                     "getNetwork" => {
                         let mut result =
                             stellar_agent_test_support::signed_envelope::get_network_result(
@@ -13729,7 +13731,21 @@ pub(crate) mod tests {
                         response
                     }
                     other => panic!("unexpected method {other}"),
+                };
+                let hold_until = self
+                    .control
+                    .hold_until
+                    .lock()
+                    .unwrap()
+                    .take_if(|(held, _)| *held == method)
+                    .map(|(_, until)| until);
+                if let Some(until) = hold_until {
+                    let delay = until.saturating_duration_since(std::time::Instant::now());
+                    if !delay.is_zero() {
+                        return response.set_delay(delay);
+                    }
                 }
+                response
             }
         }
 

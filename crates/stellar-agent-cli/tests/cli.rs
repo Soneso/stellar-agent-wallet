@@ -2,6 +2,7 @@
 
 #[path = "../src/common/approval_fixture.rs"]
 mod approval_fixture;
+#[cfg(all(unix, feature = "test-helpers"))]
 #[path = "../src/common/remote_consent_fixture.rs"]
 mod remote_consent_fixture;
 
