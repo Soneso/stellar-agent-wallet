@@ -590,7 +590,7 @@ COVERAGE_OFF_COMMAND = (f"{COVERAGE_RUNNER} --workspace --no-default-features --
 COVERAGE_ON_COMMAND = (f"{COVERAGE_RUNNER} --workspace --features "
                        f"mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry {COVERAGE_SUMMARY} "
                        "--output-path cov-feature-on.json")
-COVERAGE_INSTALL_ACTION = "taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83"
+COVERAGE_INSTALL_ACTION = "taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a"
 # Each part installs these tools, each in its own step, before its measurement.
 COVERAGE_TOOLS = ("cargo-llvm-cov@0.8.7", "cargo-nextest@0.9.152")
 # Both parts free the directories of the test shards' cleanup and print the
@@ -994,7 +994,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                      'with': {'shared-key': 'test',
                               'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 }}"}},
-                    {'uses': 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83',
+                    {'uses': 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a',
                      'with': {'tool': 'cargo-nextest@0.9.152'}},
                     {'name': 'Run the shard tests',
                      'run': 'cargo nextest run --workspace --no-default-features --features '
@@ -1066,7 +1066,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                 'with': {'shared-key': 'feature-on',
                                          'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 "
                                                     '}}'}},
-                               {'uses': 'taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83',
+                               {'uses': 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a',
                                 'with': {'tool': 'cargo-nextest@0.9.152'}},
                                {'name': 'Run the shard tests',
                                 'run': 'cargo nextest run --workspace --features '
