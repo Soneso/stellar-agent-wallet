@@ -391,6 +391,17 @@ pub(super) fn retain(
     entry: &stellar_agent_core::approval::PendingApproval,
     intent: Option<&stellar_agent_core::approval::ClassicIntent>,
 ) -> OperationLink {
+    retain_with_consent(f, store, proof, entry, intent, true)
+}
+
+pub(super) fn retain_with_consent(
+    f: &MainnetConsentFixture,
+    store: &PersistedWindowStore,
+    proof: &ApprovalWitness,
+    entry: &stellar_agent_core::approval::PendingApproval,
+    intent: Option<&stellar_agent_core::approval::ClassicIntent>,
+    consent: bool,
+) -> OperationLink {
     use crate::policy_state::*;
     let ttl = proof.expires_at_ms() - proof.created_at_ms();
     let intent_digest = intent.map_or([1; 32], |intent| *intent.digest().as_bytes());
@@ -452,18 +463,20 @@ pub(super) fn retain(
         .unwrap()
         .try_into()
         .unwrap();
-    recorder
-        .record_consent(
-            view.record.id,
-            proof,
-            &ConsentPayload::new(
-                blob,
-                entry.mainnet_presence.clone().unwrap(),
-                entry.process_uid.clone(),
-                ConsentRow::Written,
-            ),
-        )
-        .unwrap();
+    if consent {
+        recorder
+            .record_consent(
+                view.record.id,
+                proof,
+                &ConsentPayload::new(
+                    blob,
+                    entry.mainnet_presence.clone().unwrap(),
+                    entry.process_uid.clone(),
+                    ConsentRow::Written,
+                ),
+            )
+            .unwrap();
+    }
     OperationLink {
         operation_id: handle.id(),
         attempt_index: 1,
@@ -3156,89 +3169,6 @@ pub(super) fn testnet_x402_root(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "assembles a storage-fixture message receipt from existing test facts"
-)]
-fn testnet_message_receipt(
-    context: &CheckedWriteContext<Testnet>,
-    store: &PersistedWindowStore,
-    policy: &VerifiedPolicy,
-    enablement: &EnablementRecord,
-    proof: &ApprovalWitness,
-    message: MessageFacts,
-    audit_proof: AuditReadiness,
-    now: u64,
-) -> MessageUseReceipt<Testnet> {
-    use crate::mainnet::{
-        SignerRole,
-        authorization::{Header, SignerBinding},
-        digest::BindingFacts,
-    };
-    use crate::policy_state::{DomainBinding, MintAuthority, MintRequest, MintedRecord};
-    let request = MintRequest {
-        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
-        intent_digest: None,
-        predecessor: None,
-        approval_operation: None,
-        chain: Caip2::Testnet,
-        binding: DomainBinding::Message {
-            domain: message.domain.clone(),
-            content_digest: message.content_digest,
-            ephemeral_public_key: message.ephemeral_public_key,
-        },
-        consumer: MainnetConsumer::X402Authenticated,
-        policy_sequence: policy.sequence(),
-        policy_digest: policy.digest(),
-        authority: MintAuthority::Approval {
-            nonce: proof.nonce().to_owned(),
-            expires_at_ms: proof.expires_at_ms(),
-        },
-        chain_deadline_ms: None,
-        restriction_end_ms: None,
-        authorization_ttl_ms: 60_000,
-        bindings: BindingFacts {
-            endpoint: None,
-            signer: [1; 32],
-            policy: policy.fact_digest(),
-            enablement: enablement.fact_digest(),
-            witness: None,
-            reservation: None,
-            authority: proof.fact_digest(),
-            audit: audit_proof.fact_digest(),
-            restriction: None,
-        },
-        holds: vec![],
-        parent: None,
-        operation: None,
-        floor: None,
-        native_reservation: None,
-    };
-    let minted = MintedRecord {
-        id: AuthorizationId::from_bytes([51; 32]),
-        issued_at_ms: now,
-        expires_at_ms: now + 60_000,
-        bindings_digest: [54; 32],
-        reservation: None,
-    };
-    let header = Header::assemble(
-        context,
-        store,
-        &request,
-        minted,
-        None,
-        SignerBinding {
-            public_key: message.ephemeral_public_key,
-            role: SignerRole::Sep10Ephemeral,
-        },
-        *enablement.nonce_digest(),
-        None,
-        audit_proof,
-    )
-    .unwrap();
-    crate::mainnet::message::tests::storage_receipt(header, message)
-}
-
 async fn consumer_final_case(consumer: MainnetConsumer, future: bool) {
     use stellar_agent_core::{
         approval::{
@@ -3540,16 +3470,8 @@ async fn consumer_final_case(consumer: MainnetConsumer, future: bool) {
                 store: &store,
             };
             run_message_shared_checks(&message_req).unwrap();
-            Some(testnet_message_receipt(
-                &context,
-                &store,
-                &policy,
-                &matching_enablement,
-                &proof,
-                message,
-                audit(&f),
-                now,
-            ))
+            let authorization = resolve_message_sign(message_req).unwrap();
+            Some(consume_message_sign(&context, authorization, &store).unwrap())
         } else {
             None
         };

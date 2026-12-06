@@ -9,8 +9,8 @@
 //! so do Soroban intent resolution, intent consumption, submission derivation
 //! and payload-release consumption. These library entries bind the actual
 //! network, payer, invocation, nonce and signature expiration ledger; the public
-//! protected Testnet workflows that would call them stay latched. Message
-//! execution and message receipt production remain concrete mainnet operations.
+//! protected Testnet workflows that would call them stay latched. Message mint,
+//! consumption and receipt validation also bind the checked actual chain.
 //!
 //! Public type controls (no execution or receipt production):
 //! ```
@@ -430,13 +430,11 @@
 use super::MainnetPrecondition;
 use super::audit_readiness::AuditReadiness;
 use super::authority::MainnetAuthority;
-use super::authorization::{
-    Authorization, MainnetMessageSignAuthorization, SignedSorobanIntent, Transaction, X402Submit,
-};
+use super::authorization::{Authorization, SignedSorobanIntent, Transaction, X402Submit};
 use super::message::{MessageFacts, MessageUseReceipt};
 use super::{AuthorizationId, MainnetAuthorizationError, MainnetConsumer};
 use crate::{
-    CheckedChain, CheckedWriteContext, Mainnet, MainnetWriteContext, StellarRpcClient,
+    CheckedChain, CheckedWriteContext, Mainnet, StellarRpcClient,
     cross_check::CrossCheckWitness,
     keyring::EnrolledSigner,
     policy_state::{OperationLink, PersistedWindowStore},
@@ -639,10 +637,6 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         })
     }
 
-    #[allow(
-        dead_code,
-        reason = "used by the concrete message resolver until its checked-chain migration"
-    )]
     fn message(
         context: &'a CheckedWriteContext<C>,
         consumer: MainnetConsumer,
@@ -978,7 +972,7 @@ pub async fn resolve_canonical_tx_sign<C: CheckedChain>(
 /// on the context's checked chain.
 ///
 /// The clock, the policy body, the consumer and its message receipt pairing,
-/// and an authenticated payment's receipt profile and chain are checked
+/// and an authenticated payment's receipt profile, chain and claim store are checked
 /// before the endpoint probe, the payer account read and the floor read. The
 /// network id, the invocation shape and the payer then bind the intent to the
 /// checked network and the enrolled account; the policy evaluates the
@@ -1054,24 +1048,10 @@ pub fn consume_soroban_intent<C: CheckedChain>(
 /// Returns a logged authorization refusal: the first failed check, or the
 /// store's refusal of the mint. A store failure refuses with
 /// `StoreUnavailable`.
-#[cfg_attr(
-    not(feature = "mainnet-write"),
-    expect(
-        clippy::needless_pass_by_value,
-        reason = "the request is consumed by the enabled API"
-    )
-)]
-pub fn resolve_message_sign(
-    req: MessageSignRequest<'_>,
-) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        report("resolve_message_sign", enabled::message(req))
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        req.context.absurd()
-    }
+pub fn resolve_message_sign<C: CheckedChain>(
+    req: MessageSignRequest<'_, C>,
+) -> Result<Authorization<C, super::authorization::MessageSign>, MainnetAuthorizationError> {
+    report("resolve_message_sign", enabled::message(req))
 }
 
 /// Consumes a message authorization once and returns the receipt of its
@@ -1080,27 +1060,22 @@ pub fn resolve_message_sign(
 /// The consume proves durable single use: it rechecks the audit lease and
 /// moves the record to used with a message consumption binding. It compares
 /// no challenge; the signing point checks the challenge against the receipt.
-/// A refused consume invalidates the record with the reason
-/// `consume_refused`; a record already settled or unknown is left as it is,
-/// and a cleanup that fails is logged and never replaces the refusal.
+/// Profile, chain and claim-store refusals bypass cleanup. After ownership
+/// admission, `UnknownAuthorization` also skips cleanup; other refusals attempt
+/// invalidation with `consume_refused`. Settled targets remain settled, but the
+/// shared invalidation may commit an expiry sweep. Cleanup failure is logged
+/// and never replaces the refusal.
 ///
 /// # Errors
-/// Returns the logged refusal: a binding of another domain, changed audit
-/// provenance or an uncovered tip, and every refusal of the store's consume.
-pub fn consume_message_sign(
-    context: &MainnetWriteContext,
-    auth: MainnetMessageSignAuthorization,
+/// Returns the logged refusal: profile, chain or claim-store mismatch before
+/// binding, audit provenance/anchor and locked consume errors. Identity
+/// refusals bypass cleanup.
+pub fn consume_message_sign<C: CheckedChain>(
+    context: &CheckedWriteContext<C>,
+    auth: Authorization<C, super::authorization::MessageSign>,
     store: &PersistedWindowStore,
-) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        enabled::consume_message(context, auth, store)
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = (auth, store);
-        context.absurd()
-    }
+) -> Result<MessageUseReceipt<C>, MainnetAuthorizationError> {
+    enabled::consume_message(context, auth, store)
 }
 
 /// Derives a one-use final payload authorization from the consumed intent.
@@ -1225,20 +1200,20 @@ fn invalidate<C: CheckedChain>(
 
 /// Invalidates the message record `id` after its consume refused.
 ///
-/// A used, expired, or invalidated record (`NotOpen`) and an unknown record
-/// are left as they are, silently. Any other failure, such as an I/O,
+/// A settled target stays settled, but shared invalidation may commit expiry
+/// maintenance for other records. A directly supplied unknown ID returns without
+/// commit; the message consumer skips this helper after `UnknownAuthorization`.
+/// `NotOpen` and unknown records are handled silently. Any other failure, such as an I/O,
 /// keyring, lock, or integrity failure of the store, is logged once at warn
 /// as a cleanup failure and leaves the record open until its lifetime ends;
 /// the caller returns its own refusal either way.
-#[allow(
-    dead_code,
-    reason = "shared message cleanup precedes protected Testnet message execution"
-)]
 pub(crate) fn invalidate_after_refused_consume<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
     id: AuthorizationId,
 ) {
+    #[cfg(test)]
+    MESSAGE_CLEANUP_ENTRIES.with(|entries| entries.set(entries.get() + 1));
     use super::MainnetPrecondition as P;
     match invalidate(store, context, id, InvalidationStage::ConsumeRefused) {
         Ok(()) | Err(MainnetAuthorizationError::Refused(P::NotOpen | P::UnknownAuthorization)) => {}
@@ -1257,6 +1232,16 @@ pub(crate) fn invalidate_after_refused_consume<C: CheckedChain>(
             );
         }
     }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static MESSAGE_CLEANUP_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn take_message_cleanup_entries() -> usize {
+    MESSAGE_CLEANUP_ENTRIES.with(|entries| entries.replace(0))
 }
 
 fn report<T>(
@@ -1689,7 +1674,6 @@ mod checks {
     }
 
     /// Binds current-policy consent to the checked profile and actual chain.
-    #[allow(dead_code, reason = "shared checks for message authorization")]
     pub(super) fn approval_scope<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -1714,7 +1698,6 @@ mod checks {
     }
 
     /// Audit evidence must name this profile, not be dated after resolution, and be at most 120 seconds old.
-    #[allow(dead_code, reason = "shared checks for message authorization")]
     pub(super) fn check_audit<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         audit: &AuditReadiness,
@@ -1732,7 +1715,6 @@ mod checks {
     }
 
     /// Separately loaded enablement and signed policy must agree before mint.
-    #[allow(dead_code, reason = "shared checks for message authorization")]
     pub(super) fn enablement_agreement<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         body: &MainnetBody,
@@ -2520,7 +2502,6 @@ mod enabled {
         }
     }
     pub(super) use soroban_use::*;
-    #[cfg(feature = "mainnet-write")]
     pub(super) use specialized::*;
 
     /// Soroban intent resolution, intent consumption, submission derivation
@@ -2569,10 +2550,10 @@ mod enabled {
             let identity =
                 OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
             let authenticated = req.authenticated;
-            // The consumed message names this profile and chain before any
-            // request or store read.
+            // The consumed message names this profile, chain and claim store
+            // before any request or store read.
             if let Some(receipt) = authenticated {
-                receipt_context(req.context, receipt.header())?;
+                receipt.check_owner(req.context, req.store)?;
             }
             let endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
             identity.network(req.intent.network_id)?;
@@ -2945,8 +2926,7 @@ mod enabled {
         }
     }
 
-    /// Message execution and message receipt production, concrete on mainnet.
-    #[cfg(feature = "mainnet-write")]
+    /// Message execution and receipt production on the context's checked chain.
     mod specialized {
         use super::super::super::{
             AuthorizationDomain, RecomputedFacts,
@@ -2959,9 +2939,12 @@ mod enabled {
             mainnet::decision::AuthorityScope,
         };
 
-        pub(in crate::mainnet::resolve) fn message(
-            req: MessageSignRequest<'_>,
-        ) -> Result<MainnetMessageSignAuthorization, MainnetAuthorizationError> {
+        pub(in crate::mainnet::resolve) fn message<C: CheckedChain>(
+            req: MessageSignRequest<'_, C>,
+        ) -> Result<
+            Authorization<C, super::super::super::authorization::MessageSign>,
+            MainnetAuthorizationError,
+        > {
             let now = now()?;
             let identity =
                 OperationContext::message(req.context, req.consumer, req.intent.consumer)?;
@@ -3075,11 +3058,19 @@ mod enabled {
                 req.audit,
             )
         }
-        pub(in crate::mainnet::resolve) fn consume_message(
-            context: &MainnetWriteContext,
-            auth: MainnetMessageSignAuthorization,
+        pub(in crate::mainnet::resolve) fn consume_message<C: CheckedChain>(
+            context: &CheckedWriteContext<C>,
+            auth: Authorization<C, super::super::super::authorization::MessageSign>,
             store: &PersistedWindowStore,
-        ) -> Result<MessageUseReceipt, MainnetAuthorizationError> {
+        ) -> Result<MessageUseReceipt<C>, MainnetAuthorizationError> {
+            report(
+                "consume_message_sign",
+                (|| {
+                    auth.header.check_profile(context.profile_name())?;
+                    auth.header.check_chain(context.chain())?;
+                    auth.header.check_store(store)
+                })(),
+            )?;
             let id = auth.id();
             let result = (|| {
                 let DomainBinding::Message {
@@ -3116,7 +3107,9 @@ mod enabled {
             match report("consume_message_sign", result) {
                 Ok(facts) => Ok(MessageUseReceipt::new(auth, facts)),
                 Err(error) => {
-                    super::invalidate_after_refused_consume(store, context, id);
+                    if error != refused(P::UnknownAuthorization) {
+                        super::invalidate_after_refused_consume(store, context, id);
+                    }
                     Err(error)
                 }
             }
@@ -3130,7 +3123,7 @@ pub(crate) mod accounting_tests;
 
 #[cfg(test)]
 #[path = "resolve_soroban_tests.rs"]
-mod soroban_tests;
+pub(super) mod soroban_tests;
 
 #[cfg(test)]
 #[path = "resolve_identity_tests.rs"]
@@ -3148,10 +3141,12 @@ pub(crate) mod final_tests;
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test assertions")]
     use super::super::authorization::{
-        MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization,
+        MainnetMessageSignAuthorization, MainnetSorobanIntentAuthorization,
+        MainnetTxSignAuthorization,
     };
     use super::super::{AccountingRefusal, MainnetPrecondition as P, fixtures::ResolverFixture};
     use super::*;
+    use crate::MainnetWriteContext;
     use stellar_agent_core::approval::witness::ApprovalWitness;
 
     include!("resolve_approval_tests.rs");
@@ -7751,6 +7746,101 @@ mod tests {
 
     const EPHEMERAL: [u8; 32] = [0xe1; 32];
 
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_mint_preserves_mainnet_bindings_and_bytes() {
+        for approved in [false, true] {
+            let f = x402_fixture();
+            let root = x402_root(&f);
+            let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
+            let message = message_facts([1; 32], EPHEMERAL);
+            let witness = f.x402_approval(&root, Some(MESSAGE_HOME_DOMAIN), f.now);
+            let authority = if approved {
+                f.approval_authority(&witness)
+            } else {
+                policy_authority(
+                    &f,
+                    AuthorityScope::X402Authenticated {
+                        home_domain: MESSAGE_HOME_DOMAIN.into(),
+                        tool: "stellar_x402_authenticated_payment".into(),
+                    },
+                    f.now,
+                    600_000,
+                )
+            };
+            let auth =
+                resolve_message_sign(f.message_request(&intent, &message, &authority)).unwrap();
+            assert_eq!(
+                auth.header.chain,
+                stellar_agent_core::profile::caip2::Caip2::Mainnet
+            );
+            assert_eq!(auth.header.signer.public_key, EPHEMERAL);
+            assert_eq!(
+                auth.header.signer.role,
+                super::super::SignerRole::Sep10Ephemeral
+            );
+            assert_eq!(auth.header.issued_at_ms, f.now);
+            assert_eq!(auth.header.expires_at_ms, f.now + 60_000);
+            assert!(auth.header.endpoint.is_none());
+            assert!(auth.header.witness_subject.is_none());
+            assert_eq!(
+                serde_json::to_string(&message.domain).unwrap(),
+                format!(
+                    "{{\"home_domain\":\"{MESSAGE_HOME_DOMAIN}\",\"web_auth_domain\":\"auth.anchor.example.com\",\"server_key\":\"{}\"}}",
+                    "5e".repeat(32)
+                )
+            );
+            let record = message_record(&f);
+            assert_eq!(record["chain"], "stellar:mainnet");
+            assert_eq!(record["domain"], "message");
+            assert!(record["native_reservation"].is_null());
+            assert!(record["parent"].is_null());
+            assert!(f.wire()["holds"].as_array().is_none_or(Vec::is_empty));
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_challenge_preserves_mainnet_network_diagnostics() {
+        use super::super::message::{ChallengeFacts, check_challenge_against_receipt};
+        let f = x402_fixture();
+        let root = x402_root(&f);
+        let facts = message_facts([1; 32], EPHEMERAL);
+        let receipt = f.message_receipt(&root, &facts);
+        let network: [u8; 32] =
+            Sha256::digest(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.as_bytes())
+                .into();
+        let client = stellar_strkey::ed25519::PublicKey(EPHEMERAL).to_string();
+        for (validated, completion) in [
+            (network, network),
+            ([9; 32], network),
+            (network, [9; 32]),
+            ([9; 32], [9; 32]),
+        ] {
+            let result = check_challenge_against_receipt(
+                &receipt,
+                MainnetConsumer::X402Authenticated,
+                &ChallengeFacts {
+                    validated_network_id: validated,
+                    completion_network_id: completion,
+                    message: &facts,
+                    client_account: client.as_str(),
+                },
+                f.now,
+            );
+            assert_eq!(
+                result,
+                if validated == network && completion == network {
+                    Ok(())
+                } else {
+                    Err(MainnetAuthorizationError::Refused(P::ChainNotMainnet))
+                }
+            );
+        }
+    }
+
     /// The message record of the fixture's ledger.
     fn message_record(f: &ResolverFixture) -> serde_json::Value {
         f.wire()["authorizations"]
@@ -8424,8 +8514,8 @@ mod tests {
             .map_or("", |value| value.trim_matches('"'))
     }
 
-    /// A record consumed already refuses its consume with `NotOpen`, stays
-    /// used, and needs no cleanup: the refusal is the one line logged.
+    /// A record consumed already refuses with `NotOpen` and stays used.
+    /// Shared cleanup finds no expired peer here, so only the refusal is logged.
     #[test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
@@ -8481,6 +8571,424 @@ mod tests {
             super::super::AuthorizationDomain::Message,
             &message.content_digest,
         )
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_consume_mainnet_identity_order_and_warnings() {
+        message_consume_identity_cases(&[
+            "profile_lag",
+            "profile_poison",
+            "profile_chain",
+            "profile_binding",
+            "chain_lag",
+            "chain_store",
+            "chain_binding",
+            "store",
+            "store_lag",
+            "store_poison",
+            "store_binding",
+            "unknown",
+        ]);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_consume_profile_precedes_poisoned_audit() {
+        message_consume_identity_cases(&["profile_poison"]);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_consume_foreign_store_has_no_effect() {
+        message_consume_identity_cases(&["store"]);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_consume_unknown_skips_cleanup_entry() {
+        message_consume_identity_cases(&["unknown"]);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_consume_chain_precedes_binding() {
+        message_consume_identity_cases(&["chain_binding"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn message_receipt_mainnet_store_precedes_continuation_requests() {
+        let foreign_dir = tempfile::TempDir::new().unwrap();
+        let foreign_store_path = foreign_dir.path().join("foreign-profile-window");
+        let (foreign_receipt, foreign_before) = {
+            use stellar_agent_core::{
+                approval::mainnet_fixtures::{
+                    ENABLEMENT_NONCE, MainnetConsentFixture, signed_policy_text,
+                },
+                mainnet::{
+                    decision::{AuthorityScope, MainnetDecision},
+                    enablement::verify_enablement,
+                },
+                policy::v1::{
+                    PolicyStateStore,
+                    verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+                },
+                profile::{
+                    caip2::{Caip2, MAINNET_PASSPHRASE},
+                    name::{ProfileNameSource, ResolvedProfileName},
+                },
+            };
+            use stellar_agent_test_support::webauthn::fixture_authenticator;
+            const FOREIGN_PROFILE: &str = "foreign-mainnet";
+            stellar_agent_core::audit_log::writer::AuditWriterRegistry::remove_for_test(
+                FOREIGN_PROFILE,
+            );
+            let foreign_f = MainnetConsentFixture::on_chain(FOREIGN_PROFILE, Caip2::Mainnet);
+            let raw = foreign_f.policy_body(2, &[&fixture_authenticator()]);
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+            let policy_path = foreign_dir.path().join("foreign-policy.toml");
+            std::fs::write(&policy_path, signed_policy_text(&raw, &owner)).unwrap();
+            let foreign_policy = load_verified_policy(
+                &PolicyLoad {
+                    path: &policy_path,
+                    profile: foreign_f.profile(),
+                    profile_name: foreign_f.name(),
+                    owner_pubkey: &owner.verifying_key().to_bytes(),
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &foreign_store_path,
+                },
+                PolicyStateStore::new(),
+                PinMode::Advance,
+            )
+            .unwrap();
+            let foreign_enablement = verify_enablement(
+                &foreign_policy,
+                foreign_f.name(),
+                ProfileNameSource::Flag,
+                foreign_f.profile(),
+                &foreign_f.home().join("profiles"),
+                &|_| Ok(ENABLEMENT_NONCE.to_owned()),
+            )
+            .unwrap();
+            let foreign_context = crate::NetworkContext::mainnet_write(
+                foreign_f.profile(),
+                &ResolvedProfileName::from_flag(foreign_f.name()),
+                &foreign_f.home().join("profiles"),
+                crate::MainnetEndpointFlags::default(),
+            )
+            .unwrap();
+            let key = &foreign_f.profile().policy_window_state_key_id;
+            crate::keyring::rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+            let audit_key = &foreign_f.profile().audit_log_hash_chain_key_id;
+            crate::keyring::load_or_mint_secret_32(audit_key).unwrap();
+            let foreign_now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = crate::clock::set_now_ms_for_test(foreign_now);
+            let foreign_audit = super::super::audit_readiness::audit_readiness(
+                foreign_f.profile(),
+                foreign_f.name(),
+            )
+            .unwrap();
+            let foreign_store = PersistedWindowStore::at_path(foreign_store_path.clone());
+            let decision = MainnetDecision::for_test(
+                stellar_agent_core::policy::Decision::Allow,
+                None,
+                foreign_policy.digest(),
+                foreign_policy.sequence(),
+                0,
+                foreign_f.name(),
+                Caip2::Mainnet.caip2_str(),
+                foreign_now,
+                600_000,
+                AuthorityScope::X402Authenticated {
+                    home_domain: MESSAGE_HOME_DOMAIN.into(),
+                    tool: "stellar_x402_authenticated_payment".into(),
+                },
+            );
+            let authority =
+                super::super::authority::MainnetAuthority::from_decision(&decision, None).unwrap();
+            let root = stellar_xdr::SorobanAuthorizedInvocation {
+                function: stellar_xdr::SorobanAuthorizedFunction::ContractFn(
+                    stellar_xdr::InvokeContractArgs {
+                        contract_address: stellar_xdr::ScAddress::Contract(
+                            stellar_xdr::ContractId(stellar_xdr::Hash([3; 32])),
+                        ),
+                        function_name: "transfer".try_into().unwrap(),
+                        args: vec![].try_into().unwrap(),
+                    },
+                ),
+                sub_invocations: vec![].try_into().unwrap(),
+            };
+            let intent = super::super::resolve::SorobanIntent {
+                consumer: MainnetConsumer::X402Authenticated,
+                root_invocation: &root,
+                network_id: Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into(),
+            };
+            let facts = message_facts([4; 32], EPHEMERAL);
+            let auth = resolve_message_sign(MessageSignRequest {
+                context: &foreign_context,
+                consumer: MainnetConsumer::X402Authenticated,
+                intent: &intent,
+                message: &facts,
+                policy: &foreign_policy,
+                enablement: &foreign_enablement,
+                authority: &authority,
+                audit: foreign_audit,
+                store: &foreign_store,
+                approval_operation: None,
+            })
+            .unwrap();
+            let receipt = consume_message_sign(&foreign_context, auth, &foreign_store).unwrap();
+            let bytes = std::fs::read(&foreign_store_path).unwrap();
+            (receipt, bytes)
+        };
+
+        let f = x402_fixture();
+        let parts = x402_parts(&f, 1);
+        let witness = f.x402_approval(&parts.root, Some(MESSAGE_HOME_DOMAIN), f.now);
+        let receipt = f.message_receipt_for(&parts.root, &parts.message, &witness);
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let intent = x402_intent(&parts.root, MainnetConsumer::X402Authenticated);
+        let authority = f.approval_authority(&witness);
+        let other = PersistedWindowStore::at_path(f.dir.path().join("foreign-window"));
+        let mut req = intent_request(&f, &context, &client, &intent, &authority);
+        req.authenticated = Some(&receipt);
+        req.store = &other;
+        let before = std::fs::read(f.window.path()).unwrap();
+        let result = resolve_soroban_intent(req).await;
+        assert!(
+            matches!(
+                result,
+                Err(MainnetAuthorizationError::Refused(P::StoreMismatch))
+            ),
+            "{result:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!other.path().exists());
+        assert_eq!(std::fs::read(f.window.path()).unwrap(), before);
+        let reopened = PersistedWindowStore::at_path(f.window.path().to_path_buf());
+        reopened
+            .open_authorizations(f.context.profile(), f.now)
+            .unwrap();
+        assert_eq!(std::fs::read(reopened.path()).unwrap(), before);
+
+        let mut foreign_req = intent_request(&f, &context, &client, &intent, &authority);
+        foreign_req.authenticated = Some(&foreign_receipt);
+        let result = resolve_soroban_intent(foreign_req).await;
+        assert!(
+            matches!(
+                result,
+                Err(MainnetAuthorizationError::Refused(P::ProfileMismatch))
+            ),
+            "{result:?}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert_eq!(std::fs::read(f.window.path()).unwrap(), before);
+        let reopened = PersistedWindowStore::at_path(f.window.path().to_path_buf());
+        reopened
+            .open_authorizations(f.context.profile(), f.now)
+            .unwrap();
+        assert_eq!(std::fs::read(reopened.path()).unwrap(), before);
+        assert_eq!(std::fs::read(&foreign_store_path).unwrap(), foreign_before);
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_revocation_before_consumption_refuses() {
+        let f = x402_fixture();
+        let parts = x402_parts(&f, 1);
+        let witness = f.x402_approval(&parts.root, Some(MESSAGE_HOME_DOMAIN), f.now);
+        let auth = message_under(
+            &f,
+            &parts,
+            &witness,
+            f.link(witness.nonce()).map(|link| link.operation_id),
+        )
+        .unwrap();
+        let id = auth.id();
+        revoke_record(&f, &witness);
+        let before = f.wire();
+        let result = consume_message_sign(&f.context, auth, &f.window);
+        assert!(
+            matches!(
+                result,
+                Err(MainnetAuthorizationError::Refused(P::ApprovalRevoked))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(f.wire()["approvals"], before["approvals"]);
+        assert_eq!(f.wire()["entries"], before["entries"]);
+        let reopened = PersistedWindowStore::at_path(f.window.path().to_path_buf());
+        assert!(
+            !reopened
+                .open_authorizations(f.context.profile(), f.now)
+                .unwrap()
+                .iter()
+                .any(|a| a.id == id)
+        );
+        assert_eq!(f.wire()["approvals"], before["approvals"]);
+    }
+
+    fn message_consume_identity_cases(cases: &[&str]) {
+        for &case in cases {
+            let f = x402_fixture();
+            let root = x402_root(&f);
+            let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
+            let message = message_facts([1; 32], EPHEMERAL);
+            let approval = f.x402_approval(&root, Some(MESSAGE_HOME_DOMAIN), f.now);
+            let mut auth = resolve_message_sign(f.message_request(
+                &intent,
+                &message,
+                &f.approval_authority(&approval),
+            ))
+            .unwrap();
+            let other = PersistedWindowStore::at_path(f.dir.path().join("foreign-window"));
+            let supplied = if case.contains("store") {
+                &other
+            } else {
+                &f.window
+            };
+            if case.starts_with("profile") {
+                auth.header.profile = "foreign".into();
+            }
+            if case.contains("chain") {
+                auth.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+            }
+            if case.contains("binding") {
+                auth.payload.binding = crate::policy_state::DomainBinding::Soroban {
+                    intent_digest: [8; 32],
+                };
+            }
+            if case.contains("lag") {
+                f.anchor_failure
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                append_audit(&f);
+            }
+            if case.contains("poison") {
+                let writer = auth.header.audit.writer().clone();
+                let _ = std::panic::catch_unwind(move || {
+                    let _held = writer.lock().unwrap();
+                    panic!("poison the audit writer");
+                });
+            }
+            if case == "unknown" {
+                auth.header.id = AuthorizationId::from_bytes([0xcd; 32]);
+            }
+            let expected = if case.starts_with("profile") {
+                P::ProfileMismatch
+            } else if case.starts_with("chain") {
+                P::ChainNotMainnet
+            } else if case.starts_with("store") {
+                P::StoreMismatch
+            } else {
+                P::UnknownAuthorization
+            };
+            let before = std::fs::read(f.window.path()).unwrap();
+            let other_before = std::fs::read(other.path()).ok();
+            take_message_cleanup_entries();
+            let (result, warnings) =
+                mainnet_warnings(|| consume_message_sign(&f.context, auth, supplied));
+            f.anchor_failure
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                matches!(result, Err(MainnetAuthorizationError::Refused(p)) if p == expected),
+                "{case}: {result:?}"
+            );
+            assert_eq!(take_message_cleanup_entries(), 0, "{case}: cleanup");
+            assert_eq!(warnings.len(), 1, "{case}: {warnings:?}");
+            assert_eq!(
+                field(&warnings[0], "message"),
+                "mainnet authorization refused"
+            );
+            assert_eq!(field(&warnings[0], "path"), "consume_message_sign");
+            assert_eq!(field(&warnings[0], "precondition"), expected.label());
+            assert_eq!(std::fs::read(f.window.path()).unwrap(), before, "{case}");
+            assert_eq!(std::fs::read(other.path()).ok(), other_before, "{case}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn message_mainnet_settled_cleanup_commits_peer_expiry() {
+        let f = x402_fixture();
+        let root = x402_root(&f);
+        let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
+        let authority = policy_authority(
+            &f,
+            AuthorityScope::X402Authenticated {
+                home_domain: MESSAGE_HOME_DOMAIN.into(),
+                tool: "stellar_x402_authenticated_payment".into(),
+            },
+            f.now,
+            600_000,
+        );
+        let peer_facts = message_facts([2; 32], EPHEMERAL);
+        let peer =
+            resolve_message_sign(f.message_request(&intent, &peer_facts, &authority)).unwrap();
+        let peer_id = peer.id();
+        let peer_end = peer.expires_at_ms();
+        f.clock.set(f.now + 1);
+        let message = message_facts([1; 32], EPHEMERAL);
+        let auth = resolve_message_sign(f.message_request(&intent, &message, &authority)).unwrap();
+        assert!(auth.expires_at_ms() > peer_end);
+        let id = auth.id();
+        let facts = RecomputedFacts {
+            content_digest: content_digest_of_message(&message),
+            entries_digest: super::super::digest::entries_digest(&[]),
+            audit: auth.header.audit.fresh_facts().unwrap(),
+        };
+        f.window
+            .consume_authorization(
+                &f.profile,
+                id,
+                &auth.consume_expect(&facts),
+                &ConsumptionBinding::Message {
+                    domain: message.domain.clone(),
+                    content_digest: message.content_digest,
+                    ephemeral_public_key: message.ephemeral_public_key,
+                },
+            )
+            .unwrap();
+        let before = f.wire();
+        f.clock.set(peer_end);
+        take_message_cleanup_entries();
+        let result = consume_message_sign(&f.context, auth, &f.window);
+        assert!(
+            matches!(result, Err(MainnetAuthorizationError::Refused(P::NotOpen))),
+            "{result:?}"
+        );
+        assert_eq!(take_message_cleanup_entries(), 1);
+        for reopened in [false, true] {
+            if reopened {
+                PersistedWindowStore::at_path(f.window.path().to_path_buf())
+                    .open_authorizations(&f.profile, peer_end)
+                    .unwrap();
+            }
+            let wire = f.wire();
+            let state = |id| {
+                wire["authorizations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["id"] == serde_json::to_value(id).unwrap())
+                    .unwrap()["state"]
+                    .clone()
+            };
+            assert_eq!(state(id), "used");
+            assert_eq!(state(peer_id), "expired");
+            assert_eq!(wire["approvals"], before["approvals"]);
+            assert_eq!(wire["entries"], before["entries"]);
+        }
     }
 
     /// The cleanup leaves a used record and an unknown identity as they

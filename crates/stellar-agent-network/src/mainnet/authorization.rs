@@ -807,7 +807,8 @@ impl<C: CheckedChain> Header<C> {
     }
 
     /// Requires `store` to be the claim store, the store whose ledger minted
-    /// the record (`StoreMismatch`).
+    /// the record (`StoreMismatch`). Both handles open the profile's resolved
+    /// store path. An unequal store path refuses without I/O or canonicalization.
     pub(crate) fn check_store(
         &self,
         store: &crate::policy_state::PersistedWindowStore,
@@ -1745,6 +1746,15 @@ pub(super) mod tests {
         }
         let _: fn(Authorization<crate::Mainnet, Transaction>) -> ! =
             authorization_mainnet_not_constructible_off;
+        let _: fn(Authorization<crate::Mainnet, MessageSign>) -> ! =
+            authorization_mainnet_not_constructible_off;
+        fn message_receipt_mainnet_not_constructible_off(
+            receipt: super::super::message::MessageUseReceipt,
+        ) -> ! {
+            match receipt.into_chain_marker() {}
+        }
+        let _: fn(super::super::message::MessageUseReceipt) -> ! =
+            message_receipt_mainnet_not_constructible_off;
     }
 
     pub(in crate::mainnet) mod typed_header {

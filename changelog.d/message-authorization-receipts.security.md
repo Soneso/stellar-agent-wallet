@@ -1,0 +1,5 @@
+- Checked library message mint, consume and receipt validation support protected Testnet in both builds; Mainnet context construction requires `mainnet-write`.
+- Message consumption refuses a foreign profile, chain or claim-store path before audit access or cleanup.
+- Unknown message authorization records skip refused-consume cleanup; settled-record cleanup preserves expiry maintenance.
+- Soroban intent resolution checks message receipt ownership before network requests. Public protected-Testnet execution remains latched.
+- Under the existing store lock, message consumption on either checked chain refuses a revoked approval. Refused-message cleanup retains spent consent.

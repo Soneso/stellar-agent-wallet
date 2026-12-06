@@ -2,8 +2,10 @@
 //! receipt of a consumed message authorization, and the checks that bind a
 //! challenge to that receipt before the ephemeral key signs it.
 //!
-//! A SEP-10 challenge on mainnet is signed only after three steps. The
-//! message resolver mints a zero-value [`super::AuthorizationDomain::Message`]
+//! Checked message use follows three steps on its actual chain: mint the bound
+//! record, consume it durably, and validate the prepared challenge against the
+//! receipt. The public authorized SEP-10 route remains Mainnet-only.
+//! The message resolver mints a zero-value [`super::AuthorizationDomain::Message`]
 //! record over [`MessageFacts`]; the consume makes that record durably used
 //! and returns a [`MessageUseReceipt`]; and
 //! [`check_challenge_against_receipt`] compares the challenge the SEP-10
@@ -13,9 +15,9 @@
 //! [`check_client_account`] also runs before the mint, so a challenge issued
 //! for another account never spends an approval.
 //!
-//! Without `mainnet-write`, Mainnet receipts remain uninhabited through their
-//! stored header's real chain marker. Generic storage supplies no Testnet
-//! receipt producer or challenge execution entry.
+//! `MessageUseReceipt<Testnet>` can be produced and checked in both builds.
+//! Mainnet receipt construction requires `mainnet-write` through the checked
+//! Mainnet context.
 
 use super::refusal::require;
 use super::{
@@ -57,7 +59,7 @@ pub struct ChallengeFacts<'a> {
 /// Proof that a message authorization was consumed: the record is durably
 /// used, and the receipt holds every fact it bound.
 ///
-/// Only concrete mainnet message consumption constructs one. The receipt owns the
+/// Checked message consumption constructs one. The receipt owns the
 /// authorization's audit lease, which it releases when it drops. It derives
 /// nothing, so it cannot be copied into a second signing.
 ///
@@ -74,19 +76,33 @@ struct ConsumedMessage<C: CheckedChain> {
     facts: MessageFacts,
 }
 
-impl MessageUseReceipt {
+impl<C: CheckedChain> MessageUseReceipt<C> {
     /// The receipt of the consumed authorization `inner`, whose message
     /// binding held `facts`.
-    #[cfg(feature = "mainnet-write")]
     pub(crate) fn new(
-        inner: super::authorization::MainnetMessageSignAuthorization,
+        inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
         facts: MessageFacts,
     ) -> Self {
         Self(ConsumedMessage { inner, facts })
     }
-}
 
-impl<C: CheckedChain> MessageUseReceipt<C> {
+    /// Checks the retained profile, checked chain and claim store before a continuation.
+    pub(crate) fn check_owner(
+        &self,
+        context: &crate::CheckedWriteContext<C>,
+        store: &crate::policy_state::PersistedWindowStore,
+    ) -> Result<(), MainnetAuthorizationError> {
+        let header = self.header();
+        header.check_profile(context.profile_name())?;
+        header.check_chain(context.chain())?;
+        header.check_store(store)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_chain_marker(self) -> C {
+        self.0.inner.header.chain_marker
+    }
+
     /// The identity of the consumed authorization record.
     #[must_use]
     pub fn id(&self) -> AuthorizationId {
@@ -111,8 +127,8 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
         self.0.facts.ephemeral_public_key
     }
 
-    /// The consumed authorization's header, whose profile and chain an
-    /// authenticated payment compares with its own context.
+    /// The consumed authorization's header, whose profile, chain and claim store
+    /// an authenticated payment compares through [`Self::check_owner`].
     pub(crate) fn header(&self) -> &super::authorization::Header<C> {
         &self.0.inner.header
     }
@@ -154,7 +170,6 @@ pub fn check_client_account(
 ///
 /// It differs from an enrolled signer's digest by its role tag and by the
 /// absence of a keyring coordinate, because the key has none.
-#[cfg(feature = "mainnet-write")]
 pub(crate) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
     use super::digest::{FACT_LABEL_SIGNER, FactDigest};
     let mut digest = FactDigest::new(FACT_LABEL_SIGNER);
@@ -169,11 +184,12 @@ pub(crate) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
 ///
 /// The checks run in this order, each refusing on its own:
 ///
-/// 1. The validated and the completion network ids are both the mainnet
-///    network id ([`MainnetPrecondition::ChainNotMainnet`]): a challenge
-///    validated under another network is never signed for mainnet.
+/// 1. Both network IDs and the retained header chain match the checked chain.
+///    Mainnet disagreement returns `ChainNotMainnet`; other disagreement returns
+///    `ChainMismatch`.
 /// 2. `consumer` is the bound consumer.
-/// 3. `issued_at <= now_ms < expires_at`.
+/// 3. The original authority ceiling, approval decision time and
+///    `issued_at <= now_ms < expires_at` hold.
 /// 4. The bound content digest and ephemeral key are the message's
 ///    ([`MainnetPrecondition::MessageUseMismatch`]).
 /// 5. The bound home domain, web authentication domain, and server key are
@@ -181,9 +197,10 @@ pub(crate) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
 /// 6. The challenge's client account is the ephemeral account
 ///    ([`MainnetPrecondition::MessageClientAccount`]).
 ///
-/// The header's chain is mainnet on every record, because the mint refuses
-/// any other, and its signer is the ephemeral key in the SEP-10 role, which
-/// check 4 compares through the binding.
+/// The header's chain is the checked chain bound at mint. Its signer is the
+/// ephemeral key in the SEP-10 role, which check 4 compares through the binding.
+/// This borrowed predicate neither signs nor consumes another durable use.
+/// Profile isolation is checked at production, consumption and continuation.
 ///
 /// [`MainnetPrecondition::ChainNotMainnet`]: super::MainnetPrecondition::ChainNotMainnet
 /// [`MainnetPrecondition::MessageUseMismatch`]: super::MainnetPrecondition::MessageUseMismatch
@@ -192,45 +209,41 @@ pub(crate) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
 /// # Errors
 ///
 /// [`MainnetAuthorizationError::Refused`] naming the first failed check.
-pub fn check_challenge_against_receipt(
-    receipt: &MessageUseReceipt,
+pub fn check_challenge_against_receipt<C: CheckedChain>(
+    receipt: &MessageUseReceipt<C>,
     consumer: MainnetConsumer,
     challenge: &ChallengeFacts<'_>,
     now_ms: u64,
 ) -> Result<(), MainnetAuthorizationError> {
-    #[cfg(feature = "mainnet-write")]
-    {
-        use sha2::{Digest as _, Sha256};
-        let mainnet: [u8; 32] =
-            Sha256::digest(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.as_bytes())
-                .into();
-        require(
-            challenge.validated_network_id == mainnet && challenge.completion_network_id == mainnet,
-            P::ChainNotMainnet,
-        )?;
-        let header = &receipt.0.inner.header;
-        header.check_consumer(consumer)?;
-        header.check_not_expired(now_ms)?;
-        let bound = &receipt.0.facts;
-        let message = challenge.message;
-        require(
-            bound.content_digest == message.content_digest
-                && bound.ephemeral_public_key == message.ephemeral_public_key,
-            P::MessageUseMismatch,
-        )?;
-        super::authorization::check_message_domain(
-            &bound.domain,
-            &bound.content_digest,
-            &message.domain,
-            &message.content_digest,
-        )?;
-        check_client_account(challenge.client_account, &message.ephemeral_public_key)
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        let _ = (consumer, challenge, now_ms);
-        match receipt.0.inner.header.chain_marker {}
-    }
+    use sha2::{Digest as _, Sha256};
+    let expected: [u8; 32] = Sha256::digest(C::CHAIN.network_passphrase().as_bytes()).into();
+    let mismatch = if C::CHAIN.is_mainnet() {
+        P::ChainNotMainnet
+    } else {
+        P::ChainMismatch
+    };
+    require(
+        challenge.validated_network_id == expected && challenge.completion_network_id == expected,
+        mismatch,
+    )?;
+    let header = &receipt.0.inner.header;
+    header.check_chain(C::CHAIN)?;
+    header.check_consumer(consumer)?;
+    header.check_not_expired(now_ms)?;
+    let bound = &receipt.0.facts;
+    let message = challenge.message;
+    require(
+        bound.content_digest == message.content_digest
+            && bound.ephemeral_public_key == message.ephemeral_public_key,
+        P::MessageUseMismatch,
+    )?;
+    super::authorization::check_message_domain(
+        &bound.domain,
+        &bound.content_digest,
+        &message.domain,
+        &message.content_digest,
+    )?;
+    check_client_account(challenge.client_account, &message.ephemeral_public_key)
 }
 
 #[cfg(test)]
@@ -238,24 +251,215 @@ pub(super) mod tests {
     #![allow(clippy::unwrap_used, reason = "test assertions")]
     use super::*;
 
-    /// Storage fixture only: no message is minted, claimed or consumed here.
-    pub(in crate::mainnet) fn storage_receipt<C: CheckedChain>(
-        header: super::super::authorization::Header<C>,
-        facts: MessageFacts,
-    ) -> MessageUseReceipt<C> {
-        use super::super::authorization::{Authorization, MessageSignInner};
-        let binding = crate::policy_state::DomainBinding::Message {
-            domain: facts.domain.clone(),
-            content_digest: facts.content_digest,
-            ephemeral_public_key: facts.ephemeral_public_key,
+    #[test]
+    #[serial_test::serial]
+    fn message_representation_retains_invalid_domain_and_lease() {
+        use crate::mainnet::authorization::tests::typed_header::{assemble, inputs};
+        use crate::mainnet::authorization::{Authorization, MessageSignInner};
+        inputs(|context, store, request, minted, audit, present| {
+            let weak = std::sync::Arc::downgrade(audit.writer());
+            let before = weak.strong_count();
+            let header = assemble(context, store, request, minted, audit, present).unwrap();
+            let facts = MessageFacts {
+                domain: MessageDomain {
+                    home_domain: "merchant.example".into(),
+                    web_auth_domain: "auth.example".into(),
+                    server_key: [71; 32],
+                },
+                content_digest: [72; 32],
+                ephemeral_public_key: [73; 32],
+            };
+            let receipt = MessageUseReceipt(ConsumedMessage {
+                inner: Authorization {
+                    header,
+                    payload: MessageSignInner {
+                        binding: crate::policy_state::DomainBinding::Message {
+                            domain: facts.domain.clone(),
+                            content_digest: facts.content_digest,
+                            ephemeral_public_key: facts.ephemeral_public_key,
+                        },
+                    },
+                },
+                facts: facts.clone(),
+            });
+            assert_eq!(receipt.id(), AuthorizationId::from_bytes([51; 32]));
+            assert_eq!(receipt.home_domain(), facts.domain.home_domain);
+            assert_eq!(receipt.content_digest(), facts.content_digest);
+            assert_eq!(receipt.ephemeral_public_key(), facts.ephemeral_public_key);
+            assert_eq!(
+                format!("{receipt:?}"),
+                format!(
+                    "MessageUseReceipt {{ domain: Soroban, id: {:?}, home_domain: \"merchant.example\", .. }}",
+                    AuthorizationId::from_bytes([51; 32])
+                )
+            );
+            assert_eq!(
+                weak.strong_count(),
+                before,
+                "moves retain exactly one audit lease"
+            );
+            drop(receipt);
+            assert_eq!(
+                weak.strong_count(),
+                before - 1,
+                "one final drop releases one lease"
+            );
+        });
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn message_challenge_rejects_a_corrupted_header_chain() {
+        use crate::mainnet::resolve::soroban_tests::Payment;
+        use sha2::{Digest as _, Sha256};
+        let p = Payment::new("message-header-chain", MainnetConsumer::X402Authenticated).await;
+        let mut receipt = p.receipt.unwrap();
+        receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Mainnet;
+        let network =
+            Sha256::digest(stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.as_bytes())
+                .into();
+        let facts = Payment::message_facts(receipt.home_domain());
+        for consumer in [
+            MainnetConsumer::X402Authenticated,
+            MainnetConsumer::X402Create,
+        ] {
+            assert_eq!(
+                check_challenge_against_receipt(
+                    &receipt,
+                    consumer,
+                    &ChallengeFacts {
+                        validated_network_id: network,
+                        completion_network_id: network,
+                        message: &facts,
+                        client_account: &account(facts.ephemeral_public_key),
+                    },
+                    p.now
+                ),
+                Err(MainnetAuthorizationError::Refused(P::ChainMismatch))
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn message_receipt_corruption_refuses_before_soroban_effects() {
+        use crate::mainnet::resolve::{resolve_soroban_intent, soroban_tests::Payment};
+        use stellar_agent_core::profile::caip2::Caip2;
+        for (case, expected) in [
+            ("profile", P::ProfileMismatch),
+            ("chain", P::ChainMismatch),
+            ("profile-chain", P::ProfileMismatch),
+            ("chain-store", P::ChainMismatch),
+            ("home", P::ApprovalSubjectMismatch),
+        ] {
+            let mut p = Payment::new(
+                &format!("receipt-corrupt-{case}"),
+                MainnetConsumer::X402Authenticated,
+            )
+            .await;
+            let mut receipt = p.receipt.take().unwrap();
+            if case.starts_with("profile") {
+                receipt.0.inner.header.profile = "foreign".to_owned();
+            }
+            if case.contains("chain") {
+                receipt.0.inner.header.chain = Caip2::Mainnet;
+            }
+            if case == "home" {
+                receipt.0.facts.domain.home_domain = "other.example.com".to_owned();
+            }
+            let before = p.bytes();
+            let probes = p.methods().await.len();
+            let intent = p.intent_for(&p.root);
+            let authority = p.authority();
+            let other = crate::policy_state::PersistedWindowStore::at_path(
+                p.store.path().with_extension("foreign"),
+            );
+            let mut request = p.request(&intent, &authority);
+            if case == "chain-store" {
+                request.store = &other;
+            }
+            request.authenticated = Some(&receipt);
+            let result = resolve_soroban_intent(request).await;
+            assert!(
+                matches!(result, Err(MainnetAuthorizationError::Refused(actual)) if actual == expected),
+                "{case}: {result:?}"
+            );
+            if case != "home" {
+                assert_eq!(p.methods().await.len(), probes, "{case}");
+            }
+            assert_eq!(p.bytes(), before, "{case}");
+            p.reopened_open();
+            assert_eq!(p.bytes(), before, "{case}");
+            assert!(!other.path().exists());
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn message_challenge_retains_authority_and_decision_time() {
+        use crate::mainnet::resolve::soroban_tests::{Authority, Payment};
+        use crate::policy_state::approvals::{
+            ConsentEvidenceEnforcementGuard, lifecycle_tests::advance_floor,
         };
-        MessageUseReceipt(ConsumedMessage {
-            inner: Authorization {
-                header,
-                payload: MessageSignInner { binding },
-            },
-            facts,
-        })
+        use sha2::{Digest as _, Sha256};
+        use stellar_agent_core::{approval::witness::ApprovedKind, profile::caip2::Caip2};
+        for kind in [Authority::Policy, Authority::Approval] {
+            let p = Payment::unconsumed(&format!("message-lifetime-{kind:?}"), kind).await;
+            let mut receipt = p.message_receipt();
+            let facts = Payment::message_facts("anchor.example.com");
+            let client = account(facts.ephemeral_public_key);
+            let network = Sha256::digest(Caip2::Testnet.network_passphrase().as_bytes()).into();
+            let challenge = ChallengeFacts {
+                validated_network_id: network,
+                completion_network_id: network,
+                message: &facts,
+                client_account: &client,
+            };
+            let check = |receipt: &MessageUseReceipt<crate::Testnet>, at| {
+                check_challenge_against_receipt(
+                    receipt,
+                    MainnetConsumer::X402Authenticated,
+                    &challenge,
+                    at,
+                )
+            };
+            let end = receipt.0.inner.header.expires_at_ms;
+            receipt.0.inner.header.expires_at_ms =
+                receipt.0.inner.header.authority.expires_at_ms() + 1;
+            assert_eq!(
+                check(&receipt, p.now - 1),
+                Err(MainnetAuthorizationError::Refused(P::LifetimeInvalid))
+            );
+            receipt.0.inner.header.expires_at_ms = end;
+            assert_eq!(check(&receipt, p.now), Ok(()));
+            receipt
+                .0
+                .inner
+                .header
+                .audit
+                .writer()
+                .lock()
+                .unwrap()
+                .initialize_consent_evidence()
+                .unwrap();
+            let _enabled =
+                ConsentEvidenceEnforcementGuard::new(p.f.name(), ApprovedKind::X402Payment);
+            advance_floor(p.f.profile(), p.f.name(), end - 1);
+            assert_eq!(check(&receipt, p.now), Ok(()));
+            advance_floor(p.f.profile(), p.f.name(), end);
+            let expected = if kind == Authority::Approval {
+                Err(MainnetAuthorizationError::Refused(P::Expired))
+            } else {
+                Ok(())
+            };
+            assert_eq!(check(&receipt, p.now), expected);
+        }
     }
 
     fn account(key: [u8; 32]) -> String {
@@ -292,7 +496,6 @@ pub(super) mod tests {
 
     /// The ephemeral signer fact is the key under the SEP-10 role tag, so it
     /// differs from the agent signer's fact over the same key.
-    #[cfg(feature = "mainnet-write")]
     #[test]
     fn the_ephemeral_signer_fact_names_the_key_and_the_sep10_role() {
         use super::super::digest::{FACT_LABEL_SIGNER, FactDigest};
@@ -324,13 +527,89 @@ pub(super) mod tests {
     /// produced.
     #[cfg(feature = "mainnet-write")]
     fn challenge_case(case: &str) -> Result<(), MainnetAuthorizationError> {
-        use super::super::fixtures::{message_facts, x402_fixture, x402_root};
+        use super::super::fixtures::{
+            MESSAGE_HOME_DOMAIN, message_facts, x402_fixture, x402_intent, x402_root,
+        };
         use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
         let f = x402_fixture();
         let root = x402_root(&f);
         let key = [0xe1; 32];
         let bound = message_facts([1; 32], key);
-        let receipt = f.message_receipt(&root, &bound);
+        if case == "soroban_header_chain" {
+            let approval = f.x402_approval(&root, Some(MESSAGE_HOME_DOMAIN), f.now);
+            let mut receipt = f.message_receipt_for(&root, &bound, &approval);
+            receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            return rt.block_on(async {
+                use super::super::resolve::{SorobanIntentRequest, resolve_soroban_intent};
+                use crate::policy_state::PersistedWindowStore;
+                let server = f.server().await;
+                let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+                let client = context.primary_client().unwrap();
+                let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
+                let authority = f.approval_authority(&approval);
+                let before = std::fs::read(f.window.path()).unwrap();
+                let other = PersistedWindowStore::at_path(f.dir.path().join("foreign-window"));
+                let foreign_result = resolve_soroban_intent(SorobanIntentRequest {
+                    context: &context,
+                    intent: &intent,
+                    nonce: 41,
+                    signature_expiration_ledger: 1_060,
+                    client: &client,
+                    probe_deadline: std::time::Duration::from_secs(1),
+                    witness: None,
+                    signer: &f.signer,
+                    policy: &f.policy,
+                    enablement: &f.enablement,
+                    authority: &authority,
+                    audit: f.audit(),
+                    store: &other,
+                    authenticated: Some(&receipt),
+                    operation: f.link_of(&authority),
+                })
+                .await;
+                assert!(
+                    matches!(
+                        foreign_result,
+                        Err(MainnetAuthorizationError::Refused(P::ChainNotMainnet))
+                    ),
+                    "chain precedes store: {foreign_result:?}"
+                );
+                assert!(server.received_requests().await.unwrap().is_empty());
+                assert!(!other.path().exists());
+
+                let result = resolve_soroban_intent(SorobanIntentRequest {
+                    context: &context,
+                    intent: &intent,
+                    nonce: 41,
+                    signature_expiration_ledger: 1_060,
+                    client: &client,
+                    probe_deadline: std::time::Duration::from_secs(1),
+                    witness: None,
+                    signer: &f.signer,
+                    policy: &f.policy,
+                    enablement: &f.enablement,
+                    authority: &authority,
+                    audit: f.audit(),
+                    store: &f.window,
+                    authenticated: Some(&receipt),
+                    operation: f.link_of(&authority),
+                })
+                .await;
+                assert!(server.received_requests().await.unwrap().is_empty());
+                assert_eq!(std::fs::read(f.window.path()).unwrap(), before);
+                let reopened = PersistedWindowStore::at_path(f.window.path().to_path_buf());
+                reopened
+                    .open_authorizations(f.context.profile(), f.now)
+                    .unwrap();
+                assert_eq!(std::fs::read(reopened.path()).unwrap(), before);
+                result.map(|_| ())
+            });
+        }
+        let mut receipt = f.message_receipt(&root, &bound);
         let mut message = bound.clone();
         let mut validated_network_id = network_id(MAINNET_PASSPHRASE);
         let mut completion_network_id = network_id(MAINNET_PASSPHRASE);
@@ -339,6 +618,9 @@ pub(super) mod tests {
         let mut client_account = account(key);
         match case {
             "accept" => {}
+            "header_chain" => {
+                receipt.0.inner.header.chain = stellar_agent_core::profile::caip2::Caip2::Testnet
+            }
             "testnet_validated" => validated_network_id = network_id(TESTNET_PASSPHRASE),
             "testnet_completion" => completion_network_id = network_id(TESTNET_PASSPHRASE),
             "consumer" => consumer = MainnetConsumer::X402Create,
@@ -375,6 +657,7 @@ pub(super) mod tests {
         ($name:ident, $case:literal, $expected:ident) => {
             #[cfg(feature = "mainnet-write")]
             #[test]
+            #[serial_test::serial(mainnet_clock)]
             #[serial_test::serial]
             fn $name() {
                 assert_eq!(
@@ -393,6 +676,16 @@ pub(super) mod tests {
         assert_eq!(challenge_case("accept"), Ok(()));
     }
 
+    challenge_case!(
+        a_challenge_with_a_corrupted_header_chain_refuses,
+        "header_chain",
+        ChainNotMainnet
+    );
+    challenge_case!(
+        a_receipt_with_a_corrupted_header_chain_refuses_soroban_intent,
+        "soroban_header_chain",
+        ChainNotMainnet
+    );
     challenge_case!(
         a_challenge_validated_under_testnet_refuses,
         "testnet_validated",

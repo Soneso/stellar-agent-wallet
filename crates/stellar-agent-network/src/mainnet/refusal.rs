@@ -274,7 +274,7 @@ pub enum MainnetPrecondition {
     ToolsetRestrictionMismatch,
     /// The restricting toolset grant's original end has passed.
     ToolsetGrantExpired,
-    /// The store differs from the one whose ledger minted the authorization.
+    /// The supplied store path differs from the authorization's bound claim store.
     StoreMismatch,
 }
 

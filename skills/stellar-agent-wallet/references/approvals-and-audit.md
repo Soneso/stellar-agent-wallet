@@ -977,17 +977,21 @@ windows.
 Before the wallet mints a Message authorization, it checks the consumer,
 verified policy and enablement, intent network, approval binding and lifetime,
 and audit readiness. The Message record binds the home domain, web-auth domain,
-server key, challenge digest, ephemeral key, policy, enablement, and approval.
+server key, challenge digest, ephemeral key, policy, enablement, and captured policy or approval authority.
 It reserves no value. Consuming the authorization returns a receipt. The
 receipt carries the bound facts and owns the audit lease. It moves into the
 payment proofs of the authenticated payment. The authenticated payment continues its used Message record with
 one Soroban intent. The intent permits one payload-release child under the same
 approval.
 
-A minted Message record is open. Successful consumption makes it used. Refused
-consumption attempts invalidation. An already settled record stays settled. If
-cleanup fails, the record remains open until expiry. The cleanup warning retains
-the primary refusal. Each authorization refusal emits one warn-level
+A minted Message record is open. Successful consumption makes it used.
+Message consumption checks profile, chain and claim-store path before audit access or cleanup.
+Those identity refusals and an unknown authorization record skip cleanup.
+Other refusals attempt invalidation. An already settled record stays settled,
+and shared cleanup can commit legitimate expiry maintenance. Failed cleanup
+keeps the primary refusal and an open record's original expiry. Message consumption
+also refuses an approval revoked after minting under the store lock.
+Each reported authorization refusal emits one warn-level
 `mainnet authorization refused` entry with `path` and `precondition`. The MCP
 identity mapper does not log that refusal again. A failed cleanup after a
 refused Message consumption emits `mainnet authorization cleanup failed`. It is

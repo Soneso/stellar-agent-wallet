@@ -23386,6 +23386,8 @@ pub(super) mod restricted_nonce_tests {
         chain_id: &str,
         expected_code: &str,
     ) {
+        let store_path = server.resolve_policy_window_state_path();
+        let store_before = std::fs::read(&store_path).ok();
         let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
         let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x72; 32]);
         let balance_id = "ab".repeat(32);
@@ -23664,6 +23666,11 @@ pub(super) mod restricted_nonce_tests {
         assert!(
             !server.security_profile().audit_log_path.exists(),
             "refusal ({expected_code}) must write no audit log"
+        );
+        assert_eq!(
+            std::fs::read(&store_path).ok(),
+            store_before,
+            "refusal ({expected_code}) must create no message record or other authority"
         );
     }
 

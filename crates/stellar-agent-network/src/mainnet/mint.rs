@@ -63,17 +63,19 @@ pub(crate) fn header<C: crate::CheckedChain>(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
 )]
-#[cfg(feature = "mainnet-write")]
-pub(crate) fn message(
-    context: &crate::MainnetWriteContext,
+pub(crate) fn message<C: crate::CheckedChain>(
+    context: &crate::CheckedWriteContext<C>,
     store: &crate::policy_state::PersistedWindowStore,
     request: MintRequest,
     minted: MintedRecord,
     ephemeral_public_key: [u8; 32],
     enablement: &EnablementRecord,
     audit: super::audit_readiness::AuditReadiness,
-) -> Result<super::authorization::MainnetMessageSignAuthorization, MainnetAuthorizationError> {
-    use super::authorization::{MainnetMessageSignAuthorization, MessageSignInner};
+) -> Result<
+    super::authorization::Authorization<C, super::authorization::MessageSign>,
+    MainnetAuthorizationError,
+> {
+    use super::authorization::{Authorization, MessageSignInner};
     let header = assemble(
         context,
         store,
@@ -88,7 +90,7 @@ pub(crate) fn message(
         None,
         audit,
     )?;
-    Ok(MainnetMessageSignAuthorization {
+    Ok(Authorization {
         header,
         payload: MessageSignInner {
             binding: request.binding,

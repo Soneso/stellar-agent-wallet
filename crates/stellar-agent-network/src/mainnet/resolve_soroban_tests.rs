@@ -68,7 +68,7 @@ const AUTHENTICATED_TOOL: &str = "stellar_x402_authenticated_payment";
 
 /// The authority a payment proceeds under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Authority {
+pub(in crate::mainnet) enum Authority {
     /// The operator's retained approval, under a rule that requires one.
     Approval,
     /// The signed policy's own decision, under a rule that allows.
@@ -90,17 +90,17 @@ enum Payee {
 /// How a payment fixture differs from a token payment to the envelope's
 /// destination account under the operator's approval, without a floor.
 #[derive(Clone, Copy, Debug)]
-struct Setup {
+pub(in crate::mainnet) struct Setup {
     consumer: MainnetConsumer,
     contract: [u8; 32],
     payee: Payee,
-    authority: Authority,
+    pub(in crate::mainnet) authority: Authority,
     /// The `balance_floor` of the payment rule, in stroops.
     floor: Option<i64>,
 }
 
 impl Setup {
-    fn of(consumer: MainnetConsumer) -> Self {
+    pub(in crate::mainnet) fn of(consumer: MainnetConsumer) -> Self {
         Self {
             consumer,
             contract: TOKEN,
@@ -257,29 +257,29 @@ async fn mount_readiness(server: &wiremock::MockServer) {
 /// approval and, for an authenticated payment, the used message record the
 /// payment continues. Under a floor the endpoint also serves readiness and
 /// the store's first write precedes the payment by [`COVERAGE_LEAD_MS`].
-struct Payment {
-    f: MainnetConsentFixture,
-    source: SignedTestEnvelope,
-    server: wiremock::MockServer,
-    context: CheckedWriteContext<Testnet>,
-    client: StellarRpcClient,
-    policy: VerifiedPolicy,
-    enablement: EnablementRecord,
-    agent: EnrolledSigner,
-    store: PersistedWindowStore,
-    root: SorobanAuthorizedInvocation,
-    consumer: MainnetConsumer,
-    proof: ApprovalWitness,
-    decision: MainnetDecision,
-    link: OperationLink,
-    receipt: Option<MessageUseReceipt<Testnet>>,
-    setup: Setup,
-    clock: crate::clock::TestClockGuard,
-    now: u64,
+pub(in crate::mainnet) struct Payment {
+    pub(in crate::mainnet) f: MainnetConsentFixture,
+    pub(in crate::mainnet) source: SignedTestEnvelope,
+    pub(in crate::mainnet) server: wiremock::MockServer,
+    pub(in crate::mainnet) context: CheckedWriteContext<Testnet>,
+    pub(in crate::mainnet) client: StellarRpcClient,
+    pub(in crate::mainnet) policy: VerifiedPolicy,
+    pub(in crate::mainnet) enablement: EnablementRecord,
+    pub(in crate::mainnet) agent: EnrolledSigner,
+    pub(in crate::mainnet) store: PersistedWindowStore,
+    pub(in crate::mainnet) root: SorobanAuthorizedInvocation,
+    pub(in crate::mainnet) consumer: MainnetConsumer,
+    pub(in crate::mainnet) proof: ApprovalWitness,
+    pub(in crate::mainnet) decision: MainnetDecision,
+    pub(in crate::mainnet) link: OperationLink,
+    pub(in crate::mainnet) receipt: Option<MessageUseReceipt<Testnet>>,
+    pub(in crate::mainnet) setup: Setup,
+    pub(in crate::mainnet) clock: crate::clock::TestClockGuard,
+    pub(in crate::mainnet) now: u64,
 }
 
 impl Payment {
-    async fn new(label: &str, consumer: MainnetConsumer) -> Self {
+    pub(in crate::mainnet) async fn new(label: &str, consumer: MainnetConsumer) -> Self {
         Self::of(label, consumer, TOKEN).await
     }
 
@@ -294,7 +294,48 @@ impl Payment {
         .await
     }
 
+    pub(in crate::mainnet) async fn unconsumed(label: &str, authority: Authority) -> Self {
+        let setup = Setup {
+            authority,
+            ..Setup::of(MainnetConsumer::X402Authenticated)
+        };
+        Self::build(label, setup, false).await
+    }
+
     async fn with(label: &str, setup: Setup) -> Self {
+        Self::build(label, setup, true).await
+    }
+
+    async fn build(label: &str, setup: Setup, consume_message: bool) -> Self {
+        Self::build_rules(label, setup, consume_message, None).await
+    }
+
+    pub(in crate::mainnet) async fn denying_authenticated(label: &str) -> Self {
+        Self::build_rules(
+            label,
+            Setup::of(MainnetConsumer::X402Authenticated),
+            true,
+            Some(5),
+        )
+        .await
+    }
+
+    pub(in crate::mainnet) async fn matching_payment_tools(label: &str) -> Self {
+        Self::build_rules(
+            label,
+            Setup::of(MainnetConsumer::X402Authenticated),
+            true,
+            Some(100),
+        )
+        .await
+    }
+
+    async fn build_rules(
+        label: &str,
+        setup: Setup,
+        consume_message: bool,
+        both_tools: Option<u64>,
+    ) -> Self {
         let Setup {
             consumer, contract, ..
         } = setup;
@@ -376,6 +417,16 @@ impl Payment {
         // The fixture's protected Testnet body matches only the actual chain.
         assert!(raw.contains(&format!("tool = \"{tool}\", chain = \"stellar:testnet\"")));
         assert!(!raw.contains("stellar:mainnet"));
+        if let Some(cap) = both_tools {
+            let start = raw.find("[[rules]]").unwrap();
+            let rule = &raw[start..];
+            raw = format!(
+                "{}{}\n{}",
+                &raw[..start],
+                rule.replace(AUTHENTICATED_TOOL, CREATE_TOOL),
+                rule.replace("max_stroops = \"100\"", &format!("max_stroops = \"{cap}\""))
+            );
+        }
         f.write_signed(&raw);
         let policy = f.current_policy();
         let enablement = enabled(&f, &policy, ENABLEMENT_NONCE);
@@ -462,7 +513,7 @@ impl Payment {
                 profile: context.profile(),
                 value: Some(ValueClass::single(ValueLeg {
                     kind: ActionKind::X402Payment,
-                    amount: Some(10),
+                    amount: Some(if both_tools == Some(5) { 5 } else { 10 }),
                     asset: Some(asset),
                     destination: Some(destination),
                 })),
@@ -498,14 +549,14 @@ impl Payment {
             clock,
             now,
         };
-        if authenticated {
+        if authenticated && consume_message {
             payment.receipt = Some(payment.message_receipt());
         }
         payment
     }
 
     /// The message facts of the authenticated payment's SEP-10 challenge.
-    fn message_facts(home_domain: &str) -> MessageFacts {
+    pub(in crate::mainnet) fn message_facts(home_domain: &str) -> MessageFacts {
         MessageFacts {
             domain: crate::mainnet::MessageDomain {
                 home_domain: home_domain.to_owned(),
@@ -517,164 +568,204 @@ impl Payment {
         }
     }
 
-    /// The receipt of the message record the authenticated payment
-    /// continues, minted under the payment's authority and consumed in the
-    /// payment's store, with the header the checked context assembles.
-    fn message_receipt(&self) -> MessageUseReceipt<Testnet> {
-        use crate::mainnet::{
-            AuthorizationDomain, RecomputedFacts,
-            digest::{content_digest, entries_digest},
-        };
-        use crate::policy_state::ConsumptionBinding;
+    pub(in crate::mainnet) fn message_request<'a>(
+        &'a self,
+        intent: &'a SorobanIntent<'a>,
+        facts: &'a MessageFacts,
+        authority: &'a MainnetAuthority<'a>,
+    ) -> MessageSignRequest<'a, Testnet> {
+        MessageSignRequest {
+            context: &self.context,
+            consumer: MainnetConsumer::X402Authenticated,
+            intent,
+            message: facts,
+            policy: &self.policy,
+            enablement: &self.enablement,
+            authority,
+            audit: audit(&self.f),
+            store: &self.store,
+            approval_operation: (self.setup.authority == Authority::Approval)
+                .then_some(self.link.operation_id),
+        }
+    }
+
+    pub(in crate::mainnet) fn message_authorization(
+        &self,
+        facts: &MessageFacts,
+    ) -> Authorization<Testnet, crate::mainnet::authorization::MessageSign> {
+        let intent = self.intent_for(&self.root);
+        let authority = self.authority();
+        resolve_message_sign(self.message_request(&intent, facts, &authority)).unwrap()
+    }
+
+    /// The production resolver and durable consumption create the receipt.
+    pub(in crate::mainnet) fn message_receipt(&self) -> MessageUseReceipt<Testnet> {
         let facts = Self::message_facts(CONSUMER_HOME_DOMAIN);
-        let audit = audit(&self.f);
-        let request = self.message_request(&facts, &audit);
-        let minted = self
-            .store
-            .mint_authorization(self.context.profile(), &request)
-            .unwrap();
-        let header = self.message_header(&request, minted, audit);
-        let expect = header.consume_expect(
-            request.binding.clone(),
-            &RecomputedFacts {
-                content_digest: content_digest(AuthorizationDomain::Message, &facts.content_digest),
-                entries_digest: entries_digest(&[]),
-                audit: header.audit.fresh_facts().unwrap(),
-            },
-        );
-        self.store
-            .consume_authorization(
-                self.context.profile(),
-                header.id,
-                &expect,
-                &ConsumptionBinding::Message {
-                    domain: facts.domain.clone(),
-                    content_digest: facts.content_digest,
-                    ephemeral_public_key: facts.ephemeral_public_key,
-                },
-            )
-            .unwrap();
-        crate::mainnet::message::tests::storage_receipt(header, facts)
+        let auth = self.message_authorization(&facts);
+        consume_message_sign(&self.context, auth, &self.store).unwrap()
     }
 
-    /// A receipt over the payment's used message record with one fault
-    /// injected by `edit` into its header or facts.
-    fn faulted_receipt(
-        &self,
-        edit: impl FnOnce(&mut crate::mainnet::authorization::Header<Testnet>, &mut MessageFacts),
-    ) -> MessageUseReceipt<Testnet> {
-        let used = self.receipt.as_ref().unwrap();
-        let mut facts = Self::message_facts(used.home_domain());
-        let audit = audit(&self.f);
-        let request = self.message_request(&facts, &audit);
-        let mut header = self.message_header(
-            &request,
-            crate::policy_state::MintedRecord {
-                id: used.id(),
-                issued_at_ms: used.header().issued_at_ms,
-                expires_at_ms: used.header().expires_at_ms,
-                bindings_digest: used.header().bindings_digest,
-                reservation: None,
-            },
-            audit,
-        );
-        edit(&mut header, &mut facts);
-        crate::mainnet::message::tests::storage_receipt(header, facts)
+    pub(in crate::mainnet) fn another_approval(
+        &mut self,
+        home: Option<&str>,
+        recorded: bool,
+    ) -> (ApprovalWitness, Option<OperationLink>) {
+        let entry = self.pending_message(home);
+        let digest = soroban_intent_digest(&testnet_network_id(), &self.root).unwrap();
+        let expectation = ApprovalExpectation {
+            kind: ApprovedKind::X402Payment,
+            subject: home.map_or_else(
+                || approval_subject_x402(&digest),
+                |home| approval_subject_x402_authenticated(&digest, home),
+            ),
+        };
+        self.attest_entry(&entry, expectation, recorded)
     }
 
-    fn message_header(
-        &self,
-        request: &crate::policy_state::MintRequest,
-        minted: crate::policy_state::MintedRecord,
-        audit: AuditReadiness,
-    ) -> crate::mainnet::authorization::Header<Testnet> {
-        crate::mainnet::authorization::Header::assemble(
-            &self.context,
-            &self.store,
-            request,
-            minted,
-            None,
-            crate::mainnet::authorization::SignerBinding {
-                public_key: CONSUMER_EPHEMERAL,
-                role: crate::mainnet::SignerRole::Sep10Ephemeral,
-            },
-            *self.enablement.nonce_digest(),
-            None,
-            audit,
+    fn pending_message(&self, home: Option<&str>) -> PendingApproval {
+        PendingApproval::new_x402_pending(
+            &testnet_network_id(),
+            &self.root,
+            home.map(str::to_owned),
+            process_uid_for_attestation().unwrap(),
+            600_000,
         )
         .unwrap()
     }
 
-    /// The message mint request the authenticated payment's authority
-    /// admits: the operator's approval or the policy's own decision.
-    fn message_request(
-        &self,
-        facts: &MessageFacts,
-        audit: &AuditReadiness,
-    ) -> crate::policy_state::MintRequest {
-        use crate::mainnet::digest::BindingFacts;
-        use crate::policy_state::{DomainBinding, MintAuthority, MintRequest};
-        let (authority, authority_fact, approval_operation) = match self.authority() {
-            MainnetAuthority::Approval(approval) => (
-                MintAuthority::Approval {
-                    nonce: approval.witness().nonce().to_owned(),
-                    expires_at_ms: approval.expires_at_ms(),
-                },
-                approval.witness().fact_digest(),
-                Some(self.link.operation_id),
-            ),
-            MainnetAuthority::Policy(policy) => (
-                MintAuthority::Policy(policy.binding()),
-                policy.binding().digest(),
-                None,
-            ),
+    fn attest_entry(
+        &mut self,
+        entry: &PendingApproval,
+        expectation: ApprovalExpectation,
+        recorded: bool,
+    ) -> (ApprovalWitness, Option<OperationLink>) {
+        use stellar_agent_core::approval::{
+            ConsentAudit, ConsentAuthorization, PendingApprovalStore, Surface, attest_and_persist,
+            mainnet_fixtures::ATTESTATION_KEY,
         };
-        let binding = DomainBinding::Message {
-            domain: facts.domain.clone(),
-            content_digest: facts.content_digest,
-            ephemeral_public_key: facts.ephemeral_public_key,
-        };
-        MintRequest {
-            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
-            intent_digest: None,
-            predecessor: None,
-            approval_operation,
-            chain: self.context.chain(),
-            binding,
-            consumer: MainnetConsumer::X402Authenticated,
-            policy_sequence: self.policy.sequence(),
-            policy_digest: self.policy.digest(),
-            authority,
-            chain_deadline_ms: None,
-            restriction_end_ms: None,
-            authorization_ttl_ms: 120_000,
-            bindings: BindingFacts {
-                endpoint: None,
-                signer: [1; 32],
-                policy: self.policy.fact_digest(),
-                enablement: self.enablement.fact_digest(),
-                witness: None,
-                reservation: None,
-                authority: authority_fact,
-                audit: audit.fact_digest(),
-                restriction: None,
+        let mut inbox = PendingApprovalStore::open(self.f.store_path()).unwrap();
+        inbox
+            .insert(
+                entry.clone(),
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            )
+            .unwrap();
+        let presence = self.f.presence(entry, &self.policy);
+        let readiness = audit(&self.f);
+        let blob = attest_and_persist(
+            &mut inbox,
+            entry,
+            &ATTESTATION_KEY,
+            &self.f.binding(),
+            Surface::Cli,
+            ConsentAudit::Writer(&mut readiness.writer().lock().unwrap()),
+            ConsentAuthorization::Mainnet {
+                presence,
+                policy: &self.policy,
             },
-            holds: vec![],
-            parent: None,
-            operation: None,
-            floor: None,
-            native_reservation: None,
+            |_, _| Err("unexpected grant".to_owned()),
+        )
+        .unwrap();
+        let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(blob.unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        self.now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        self.clock.set(self.now);
+        let witness = verify_approval(
+            &inbox,
+            self.f.profile(),
+            self.f.name(),
+            &entry.approval_nonce,
+            &blob,
+            &expectation,
+            &self.policy,
+            self.now,
+        )
+        .unwrap();
+        let link = recorded.then(|| {
+            retain(
+                &self.f,
+                &self.store,
+                &witness,
+                inbox.get(witness.nonce()).unwrap(),
+                None,
+            )
+        });
+        (witness, link)
+    }
+
+    /// Presents genuine consent whose durable record differs in one signed fact.
+    pub(in crate::mainnet) fn approval_record_case(
+        &mut self,
+        case: &str,
+    ) -> (ApprovalWitness, OperationLink) {
+        use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
+        let (recorded, link) = if case == "kind" {
+            let entry = self.f.payment(600_000);
+            let ApprovalKind::PaymentSimulated {
+                envelope_xdr_b64, ..
+            } = &entry.kind
+            else {
+                unreachable!()
+            };
+            let expectation = ApprovalExpectation {
+                kind: ApprovedKind::Payment,
+                subject: stellar_agent_core::approval::subject::approval_subject_classic(
+                    envelope_xdr_b64,
+                ),
+            };
+            self.attest_entry(&entry, expectation, true)
+        } else {
+            self.another_approval(
+                Some(if case == "subject" {
+                    "other.example.com"
+                } else {
+                    CONSUMER_HOME_DOMAIN
+                }),
+                !case.starts_with("waiting"),
+            )
+        };
+        if case.starts_with("waiting") {
+            let inbox = PendingApprovalStore::open(self.f.store_path()).unwrap();
+            let link = super::final_tests::retain_with_consent(
+                &self.f,
+                &self.store,
+                &recorded,
+                inbox.get(recorded.nonce()).unwrap(),
+                None,
+                false,
+            );
+            return (recorded, link);
         }
+        let mut inbox = PendingApprovalStore::open(self.f.store_path()).unwrap();
+        assert!(inbox.remove(recorded.nonce()).unwrap());
+        drop(inbox);
+        let mut presented = self.pending_message(Some(CONSUMER_HOME_DOMAIN));
+        presented.approval_nonce = recorded.nonce().to_owned();
+        presented.created_at_unix_ms = recorded.created_at_ms() - u64::from(case == "signed-times");
+        presented.expires_at_unix_ms = recorded.expires_at_ms() - u64::from(case == "signed-times");
+        let digest = soroban_intent_digest(&testnet_network_id(), &self.root).unwrap();
+        let expectation = ApprovalExpectation {
+            kind: ApprovedKind::X402Payment,
+            subject: approval_subject_x402_authenticated(&digest, CONSUMER_HOME_DOMAIN),
+        };
+        let witness = self.attest_entry(&presented, expectation, false).0;
+        (witness, link.unwrap())
     }
 
     /// The approval authority of the operator's consent, or the policy
     /// authority of the policy's own `allow`.
-    fn authority(&self) -> MainnetAuthority<'_> {
+    pub(in crate::mainnet) fn authority(&self) -> MainnetAuthority<'_> {
         let witness = (self.setup.authority == Authority::Approval).then_some(&self.proof);
         MainnetAuthority::from_decision(&self.decision, witness).unwrap()
     }
 
-    fn intent_for<'a>(&self, root: &'a SorobanAuthorizedInvocation) -> SorobanIntent<'a> {
+    pub(in crate::mainnet) fn intent_for<'a>(
+        &self,
+        root: &'a SorobanAuthorizedInvocation,
+    ) -> SorobanIntent<'a> {
         SorobanIntent {
             consumer: self.consumer,
             root_invocation: root,
@@ -682,7 +773,7 @@ impl Payment {
         }
     }
 
-    fn request<'a>(
+    pub(in crate::mainnet) fn request<'a>(
         &'a self,
         intent: &'a SorobanIntent<'a>,
         authority: &'a MainnetAuthority<'a>,
@@ -706,7 +797,7 @@ impl Payment {
         }
     }
 
-    async fn resolved(&self) -> Authorization<Testnet, IntentUse> {
+    pub(in crate::mainnet) async fn resolved(&self) -> Authorization<Testnet, IntentUse> {
         let intent = self.intent_for(&self.root);
         let authority = self.authority();
         resolve_soroban_intent(self.request(&intent, &authority))
@@ -714,7 +805,7 @@ impl Payment {
             .unwrap()
     }
 
-    async fn consumed(&self) -> IntentUseReceipt<Testnet> {
+    pub(in crate::mainnet) async fn consumed(&self) -> IntentUseReceipt<Testnet> {
         let signed = self.resolved().await.into_signed();
         consume_soroban_intent(
             &self.context,
@@ -725,16 +816,27 @@ impl Payment {
         .unwrap()
     }
 
-    fn wire(&self) -> serde_json::Value {
+    pub(in crate::mainnet) fn wire(&self) -> serde_json::Value {
         let bytes = std::fs::read(self.store.path()).unwrap();
         serde_json::from_slice(&bytes[32..]).unwrap()
     }
 
-    fn bytes(&self) -> Vec<u8> {
+    pub(in crate::mainnet) fn bytes(&self) -> Vec<u8> {
         std::fs::read(self.store.path()).unwrap()
     }
 
-    async fn methods(&self) -> Vec<String> {
+    pub(in crate::mainnet) fn adopt_operation(&self) {
+        crate::policy_state::OperationRecorder::new(
+            &self.store,
+            self.context.profile(),
+            &mut super::final_tests::Rows,
+            "adopt",
+        )
+        .lookup(&crate::policy_state::BusinessId::parse(self.proof.nonce()).unwrap())
+        .unwrap();
+    }
+
+    pub(in crate::mainnet) async fn methods(&self) -> Vec<String> {
         self.server
             .received_requests()
             .await
@@ -807,7 +909,7 @@ impl Payment {
 
     /// Appends an unanchored line to the audit log, so the anchor no
     /// longer covers its tip.
-    fn lag_audit_anchor(&self) {
+    pub(in crate::mainnet) fn lag_audit_anchor(&self) {
         use std::io::Write as _;
         let mut log = std::fs::OpenOptions::new()
             .append(true)
@@ -817,12 +919,12 @@ impl Payment {
     }
 
     /// A second store of the same profile.
-    fn other_store(&self) -> PersistedWindowStore {
+    pub(in crate::mainnet) fn other_store(&self) -> PersistedWindowStore {
         PersistedWindowStore::at_path(self.f.home().join("other-window"))
     }
 
     /// The store's record of `id`, or null.
-    fn record(&self, id: AuthorizationId) -> serde_json::Value {
+    pub(in crate::mainnet) fn record(&self, id: AuthorizationId) -> serde_json::Value {
         let id = serde_json::to_value(id).unwrap();
         self.wire()["authorizations"]
             .as_array()
@@ -834,7 +936,7 @@ impl Payment {
     }
 
     /// The records that continue `parent`.
-    fn children(&self, parent: AuthorizationId) -> Vec<serde_json::Value> {
+    pub(in crate::mainnet) fn children(&self, parent: AuthorizationId) -> Vec<serde_json::Value> {
         let parent = serde_json::to_value(parent).unwrap();
         self.wire()["authorizations"]
             .as_array()
@@ -848,7 +950,7 @@ impl Payment {
     /// What the used intent `parent` keeps through every later refusal:
     /// its record, the window's spend and the approval records with their
     /// consent.
-    fn retained(&self, parent: AuthorizationId) -> serde_json::Value {
+    pub(in crate::mainnet) fn retained(&self, parent: AuthorizationId) -> serde_json::Value {
         let wire = self.wire();
         serde_json::json!({
             "intent": self.record(parent),
@@ -858,7 +960,7 @@ impl Payment {
     }
 
     /// The identities a reopened store lists as open now.
-    fn reopened_open(&self) -> Vec<AuthorizationId> {
+    pub(in crate::mainnet) fn reopened_open(&self) -> Vec<AuthorizationId> {
         PersistedWindowStore::at_path(self.store.path().to_path_buf())
             .open_authorizations(self.context.profile(), self.now)
             .unwrap()
@@ -870,7 +972,7 @@ impl Payment {
     /// A second owner of `header`'s record with a fresh audit proof, as a
     /// replay presents it after the first owner was spent. Production code
     /// cannot copy a header, so only the durable store can refuse it.
-    fn replay_header(
+    pub(in crate::mainnet) fn replay_header(
         &self,
         header: &crate::mainnet::authorization::Header<Testnet>,
     ) -> crate::mainnet::authorization::Header<Testnet> {
@@ -967,7 +1069,7 @@ impl Payment {
     }
 
     /// The operator revokes the approval record of the payment's consent.
-    fn revoke_approval(&self) {
+    pub(in crate::mainnet) fn revoke_approval(&self) {
         use crate::policy_state::{ApprovalRecorder, ApprovalStatus};
         let id = ApprovalStatus::new(&self.store, self.context.profile())
             .find_by_nonce(self.proof.nonce())
@@ -1536,8 +1638,6 @@ async fn soroban_intent_refuses_before_mint_on_actual_chain() {
     drop(create);
 
     let auth = Payment::new("soroban-refuse-auth", MainnetConsumer::X402Authenticated).await;
-    let auth_before = auth.bytes();
-    let auth_probes = auth.methods().await.len();
     let auth_authority = auth.authority();
     let mut intent = auth.intent_for(&auth.root);
     intent.consumer = MainnetConsumer::X402Create;
@@ -1546,36 +1646,6 @@ async fn soroban_intent_refuses_before_mint_on_actual_chain() {
         P::ConsumerMismatch,
         "a plain request with a message receipt is never routed as authenticated"
     );
-    // An authenticated request whose receipt names another profile or chain
-    // refuses before the endpoint probe, the account read and the store.
-    for (case, expected) in [("profile", P::ProfileMismatch), ("chain", P::ChainMismatch)] {
-        let receipt = auth.faulted_receipt(|header, _| match case {
-            "profile" => header.profile = "foreign".to_owned(),
-            _ => header.chain = Caip2::Mainnet,
-        });
-        let intent = auth.intent_for(&auth.root);
-        let mut request = auth.request(&intent, &auth_authority);
-        request.authenticated = Some(&receipt);
-        assert_eq!(
-            refused(resolve_soroban_intent(request).await),
-            expected,
-            "{case}"
-        );
-        assert_eq!(auth.methods().await.len(), auth_probes, "{case}");
-        assert_eq!(auth.bytes(), auth_before, "{case}");
-    }
-    // Another home domain is another approval subject.
-    let receipt = auth.faulted_receipt(|_, facts| {
-        facts.domain.home_domain = "other.example.com".to_owned();
-    });
-    let intent = auth.intent_for(&auth.root);
-    let mut request = auth.request(&intent, &auth_authority);
-    request.authenticated = Some(&receipt);
-    assert_eq!(
-        refused(resolve_soroban_intent(request).await),
-        P::ApprovalSubjectMismatch
-    );
-    assert_eq!(auth.bytes(), auth_before);
 }
 
 /// A consumption fault: the change to the signed intent, the proposed intent

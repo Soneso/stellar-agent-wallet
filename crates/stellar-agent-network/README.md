@@ -19,8 +19,10 @@ exists only under a mainnet authorization. Code running as the same OS user
 with access to a keyring entry can read its seed directly. The keyring entry
 is the custody boundary. Ordinary submission refuses the declared mainnet
 passphrase or known mainnet host before RPC. The authorized entry points
-accept only a sealed authorization, which a build without `mainnet-write`
-cannot produce.
+accept only a sealed authorization. Mainnet sealed authorization cannot be
+produced without `mainnet-write`. Checked protected-Testnet message mint, consume
+and receipt validation are available at the shared library boundary in both
+builds; public protected-Testnet execution remains latched.
 
 It is part of the stellar-agent-wallet workspace and backs the `stellar-agent` executable, which holds the CLI and the MCP server.
 

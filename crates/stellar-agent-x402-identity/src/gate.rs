@@ -755,8 +755,10 @@ impl std::fmt::Debug for MainnetCounterpartySession {
 ///
 /// A failure before step 7 leaves the authorization ledger untouched and the
 /// approval unspent. A refused resolution writes no record. A refused
-/// consume leaves the record invalidated, or `Used` when it was already
-/// used. If cleanup fails, the record remains open until expiry. A failure
+/// consume bypasses cleanup for profile, chain, claim-store and unknown-record
+/// refusals. Other refusals attempt invalidation; settled records stay settled
+/// and legitimate expiry maintenance may commit. Cleanup failure preserves the
+/// primary refusal and an open record's original expiry. A failure
 /// at step 9 leaves the record `Used`: the approval is spent and the
 /// operator approves again.
 ///
