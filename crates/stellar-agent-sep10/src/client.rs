@@ -62,7 +62,7 @@
 //!
 //! # Body limits
 //!
-//! - **Answer body limit: 64 KiB (65,536 bytes)** — a successful answer above
+//! - **Answer body limit: 64 KiB (65,536 bytes)**: a successful answer above
 //!   this limit is refused before the crossing chunk is buffered; the refusal
 //!   is a [`Sep10Error::JwtParseError`]. The request timeout alone does not
 //!   bound the bytes a server can stream without `Content-Length`.
@@ -836,13 +836,16 @@ mod tests {
     /// answer body, the endpoint path, and the query stay out of the detail.
     #[tokio::test]
     async fn fetch_challenge_non_2xx_reports_method_and_status_only() {
+        let body = padded(
+            "BODYSECRET https://user:pw@leak.example/x \u{1b}[2J",
+            4 * 1024 * 1024,
+        );
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
         let mock_server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(path("/auth/QPATHSECRET"))
-            .respond_with(
-                ResponseTemplate::new(503)
-                    .set_body_string("BODYSECRET https://user:pw@leak.example/x \u{1b}[2J"),
-            )
+            .respond_with(ResponseTemplate::new(503).set_body_string(body))
             .mount(&mock_server)
             .await;
 
@@ -859,15 +862,20 @@ mod tests {
             ),
             "{err:?}"
         );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
     }
 
     /// A refused token request reports the method and the status only.
     #[tokio::test]
     async fn submit_non_2xx_reports_method_and_status_only() {
+        let body = padded("BODYSECRET", 4 * 1024 * 1024);
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/auth/QPATHSECRET"))
-            .respond_with(ResponseTemplate::new(401).set_body_string("BODYSECRET"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(body))
             .mount(&mock_server)
             .await;
 
@@ -884,6 +892,8 @@ mod tests {
             ),
             "{err:?}"
         );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
     }
 
     /// The detail of an error that carries an HTTP status, which a closed
@@ -985,6 +995,38 @@ mod tests {
             ),
             "expected JwtParseError for malformed JSON, got {err:?}"
         );
+
+        Mock::given(method("GET"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .fetch_challenge(simple_request(&secret_endpoint, Some("example.com")))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep10Error::JwtParseError { ref detail }
+                    if detail == "challenge answer is not SEP-10 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+            "account=",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -1011,6 +1053,37 @@ mod tests {
             ),
             "expected JwtParseError for missing token field, got {err:?}"
         );
+
+        Mock::given(method("POST"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&secret_endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep10Error::JwtParseError { ref detail }
+                    if detail == "token answer is not SEP-10 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -1309,50 +1382,6 @@ mod tests {
             ),
             "expected the empty-token refusal, got {err:?}"
         );
-    }
-
-    /// A refused answer's body stays unread whatever its size, so a 4 MiB
-    /// error page cannot leak into, or stall, the refusal.
-    #[tokio::test]
-    async fn non_success_answers_ignore_bodies_over_the_body_limit() {
-        let body = padded("BODYSECRET", 4 * 1024 * 1024);
-        assert_eq!(body.len(), 4 * 1024 * 1024);
-
-        let mock_server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/auth"))
-            .respond_with(ResponseTemplate::new(401).set_body_string(body.clone()))
-            .mount(&mock_server)
-            .await;
-        Mock::given(method("POST"))
-            .and(path("/auth"))
-            .respond_with(ResponseTemplate::new(400).set_body_string(body))
-            .mount(&mock_server)
-            .await;
-
-        let client = Sep10Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
-        let endpoint = format!("{}/auth", mock_server.uri());
-        let errors = [
-            client
-                .fetch_challenge(simple_request(&endpoint, Some("example.com")))
-                .await
-                .unwrap_err(),
-            client
-                .submit_signed_challenge(&endpoint, "FAKEXDR")
-                .await
-                .unwrap_err(),
-        ];
-        for (err, expected) in errors
-            .iter()
-            .zip(["GET returned HTTP 401", "POST returned HTTP 400"])
-        {
-            assert!(
-                matches!(err, Sep10Error::HttpError { detail } if detail == expected),
-                "expected {expected}, got {err:?}"
-            );
-            let rendered = format!("{err} {err:?}");
-            assert!(!rendered.contains("BODYSECRET"), "{rendered}");
-        }
     }
 
     /// A server passphrase with a multi-byte character across byte 16 renders

@@ -63,7 +63,7 @@
 //!
 //! # Body limits
 //!
-//! - **Answer body limit: 64 KiB (65,536 bytes)** — a successful answer above
+//! - **Answer body limit: 64 KiB (65,536 bytes)**: a successful answer above
 //!   this limit is refused before the crossing chunk is buffered; the refusal
 //!   is a [`Sep45Error::JwtParseError`]. A refused answer's error page is read
 //!   under the same cap, with `<unreadable>` standing in when it is over the
@@ -387,19 +387,14 @@ impl Sep45Client {
 
         let status = response.status();
         if !status.is_success() {
-            // The error page is read under the answer cap; an oversized or
-            // unreadable body becomes "<unreadable>". Use .chars().take(512)
-            // rather than &body[..512] to avoid a panic at a multi-byte UTF-8
-            // boundary in a server-controlled error body.
-            let body = error_page_text(response).await;
-            let truncated = if body.chars().count() > 512 {
-                format!("{}…", body.chars().take(512).collect::<String>())
-            } else {
-                body
-            };
-            return Err(Sep45Error::HttpError {
-                detail: format!("GET {web_auth_endpoint} returned HTTP {status}: {truncated}"),
-            });
+            let detail = error_page_detail(
+                "GET",
+                web_auth_endpoint,
+                status,
+                &mut ResponseChunks(response),
+            )
+            .await;
+            return Err(Sep45Error::HttpError { detail });
         }
 
         let bytes = read_capped_answer("GET", "challenge", response).await?;
@@ -487,19 +482,14 @@ impl Sep45Client {
 
         let status = response.status();
         if !status.is_success() {
-            // The error page is read under the answer cap; an oversized or
-            // unreadable body becomes "<unreadable>". char-boundary-safe
-            // truncation: .chars().take(512) avoids a panic at a multi-byte
-            // UTF-8 boundary in server-controlled response bodies.
-            let body_text = error_page_text(response).await;
-            let truncated = if body_text.chars().count() > 512 {
-                format!("{}…", body_text.chars().take(512).collect::<String>())
-            } else {
-                body_text
-            };
-            return Err(Sep45Error::HttpError {
-                detail: format!("POST {web_auth_endpoint} returned HTTP {status}: {truncated}"),
-            });
+            let detail = error_page_detail(
+                "POST",
+                web_auth_endpoint,
+                status,
+                &mut ResponseChunks(response),
+            )
+            .await;
+            return Err(Sep45Error::HttpError { detail });
         }
 
         let bytes = read_capped_answer("POST", "token", response).await?;
@@ -545,15 +535,13 @@ impl std::fmt::Debug for Sep45Client {
 
 /// The [`Sep45Error::HttpError`] for a successful-answer read that failed.
 ///
-/// The detail names the method and a fixed class: a timeout, a failed
-/// connection, or the transport's error kind. The URL the transport would
-/// append is removed first, so neither the endpoint's path nor its query (the
-/// contract id and the home domain) reaches the text.
+/// The detail names the method and a fixed class: a timeout or the transport's
+/// error kind. The URL the transport would append is removed first, so neither
+/// the endpoint's path nor its query (the contract id and the home domain)
+/// reaches the text.
 fn transport_failure(method: &str, error: reqwest::Error) -> Sep45Error {
     let detail = if error.is_timeout() {
         format!("{method} request timed out")
-    } else if error.is_connect() {
-        format!("{method} connection failed")
     } else {
         format!("{method} request failed: {}", error.without_url())
     };
@@ -611,18 +599,33 @@ fn parse_answer<T: serde::de::DeserializeOwned>(
     })
 }
 
-/// Reads a refused answer's error page under the answer cap.
+/// Builds a refused answer's `HttpError` detail from its error page.
 ///
-/// A page over [`MAX_ANSWER_BYTES`] or one that fails to read yields
-/// `"<unreadable>"`; its content is the server's text, used only for a
-/// truncated detail.
-async fn error_page_text(response: reqwest::Response) -> String {
-    match read_capped(MAX_ANSWER_BYTES, &mut ResponseChunks(response)).await {
-        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-        Err(CappedBodyError::TooLarge { .. }) | Err(CappedBodyError::Read(_)) => {
+/// The page is read under [`MAX_ANSWER_BYTES`]; a page over the limit or one
+/// that fails to read shows as `<unreadable>`. The text is cut after 512
+/// characters, never inside a multi-byte character.
+async fn error_page_detail<S: ChunkSource>(
+    method: &str,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+    source: &mut S,
+) -> String {
+    let text = match read_capped(MAX_ANSWER_BYTES, source).await {
+        Ok(bytes) => {
+            let page = String::from_utf8_lossy(&bytes);
+            let mut chars = page.chars();
+            let prefix: String = chars.by_ref().take(512).collect();
+            if chars.next().is_some() {
+                format!("{prefix}…")
+            } else {
+                prefix
+            }
+        }
+        Err(CappedBodyError::TooLarge { .. } | CappedBodyError::Read(_)) => {
             "<unreadable>".to_owned()
         }
-    }
+    };
+    format!("{method} {endpoint} returned HTTP {status}: {text}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -845,11 +848,47 @@ mod tests {
             })
             .await
             .unwrap_err();
-        // Non-JSON response → JwtParseError (JSON parse branch).
         assert!(
-            matches!(err, Sep45Error::JwtParseError { .. }),
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "challenge answer is not SEP-45 JSON \
+                                  (category=Syntax, line=1, column=2)"
+            ),
             "expected JwtParseError for malformed JSON, got {err:?}"
         );
+
+        Mock::given(method("GET"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .fetch_challenge(challenge_request(&secret_endpoint))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "challenge answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+            "account=",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -869,9 +908,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Sep45Error::JwtParseError { .. }),
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=23)"
+            ),
             "expected JwtParseError for missing token field, got {err:?}"
         );
+
+        Mock::given(method("POST"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&secret_endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -1183,6 +1258,29 @@ mod tests {
         );
     }
 
+    struct CountedChunks {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, ()>>,
+        reads: usize,
+    }
+
+    impl CountedChunks {
+        fn new(chunks: Vec<Result<Vec<u8>, ()>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl ChunkSource for CountedChunks {
+        type Error = ();
+
+        async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
+            self.reads += 1;
+            self.chunks.pop_front().transpose()
+        }
+    }
+
     #[tokio::test]
     async fn get_error_body_limit() {
         let body = padded("BODYSECRET", 4 * 1024 * 1024);
@@ -1211,6 +1309,48 @@ mod tests {
         );
         let rendered = format!("{err} {err:?}");
         assert!(!rendered.contains("BODYSECRET"), "{rendered}");
+
+        let oversized_chunks: Vec<Result<Vec<u8>, ()>> =
+            (0..256).map(|_| Ok(vec![b'a'; 16 * 1024])).collect();
+        assert_eq!(oversized_chunks.len() * 16 * 1024, 4 * 1024 * 1024);
+        let truncated_e = format!("{}…", "é".repeat(512));
+        let cases = [
+            (
+                "4 MiB in 16 KiB chunks",
+                oversized_chunks,
+                "<unreadable>",
+                5,
+            ),
+            (
+                "fails on second read",
+                vec![Ok(b"partial".to_vec()), Err(()), Ok(b"ignored".to_vec())],
+                "<unreadable>",
+                2,
+            ),
+            ("short page", vec![Ok(b"denied".to_vec())], "denied", 2),
+            (
+                "600 multibyte chars",
+                vec![Ok("é".repeat(600).into_bytes())],
+                truncated_e.as_str(),
+                2,
+            ),
+        ];
+        for (label, chunks, expected_text, expected_reads) in cases {
+            let mut source = CountedChunks::new(chunks);
+            let detail = error_page_detail(
+                "GET",
+                &endpoint,
+                reqwest::StatusCode::UNAUTHORIZED,
+                &mut source,
+            )
+            .await;
+            assert_eq!(
+                detail,
+                format!("GET {endpoint} returned HTTP 401 Unauthorized: {expected_text}"),
+                "{label}"
+            );
+            assert_eq!(source.reads, expected_reads, "{label}");
+        }
     }
 
     #[tokio::test]
