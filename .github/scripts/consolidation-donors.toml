@@ -54,6 +54,7 @@ landed = [
   "submission-engine-core",
   "toolset-grant-evidence",
   "typed-authorization-header",
+  "typed-signing-payloads",
   "witness-readiness-fee-caps",
 ]
 
@@ -220,6 +221,7 @@ scanner = [
   {suite = "crates/stellar-agent-mcp/tests/mcp/registry_walk.rs", reads = ["../../../stellar-agent-cli/src/commands/balances.rs", "../../../stellar-agent-cli/src/commands/fees/stats.rs", "../../../stellar-agent-network/src/account.rs", "../../../stellar-agent-network/src/fees.rs", "../../../stellar-agent-network/src/rpc_endpoint.rs", "../../src/tools/balances.rs", "../../src/tools/fee_stats.rs", "../../../stellar-agent-smart-account/src/managers/rule_creation.rs", "../../src/tools/canonical_commit.rs", "../../src/tools/claim.rs", "../../src/tools/common.rs", "../../src/tools/create_account.rs", "../../src/tools/dex_trade.rs", "../../src/tools/mpp.rs", "../../src/tools/pay.rs", "../../src/tools/rule_create.rs", "../../src/tools/submission_record.rs", "../../src/tools/toolsets.rs", "../../src/tools/trustline.rs", "../../src/tools/vault.rs", "../../src/tools/x402_authenticated_payment.rs", "../../src/tools/x402_create_payment.rs", "tools/rules.rs", "tools/value_audit.rs"], allowlists = {ALLOWED_NUMERIC_FIELD_NAMES = 0, MOVES_VALUE_SIMULATE_PHASE_EXEMPT = 5}},
   {suite = "crates/stellar-agent-network/src/friendbot.rs", reads = ["friendbot.rs"], allowlists = {ALLOWED_FRIENDBOT_HOSTS = 2}},
   {suite = "crates/stellar-agent-network/src/policy_state/approvals.rs", reads = ["approvals/mint_tests.rs"], allowlists = {}},
+  {suite = "crates/stellar-agent-network/src/signing/payload/tests.rs", reads = ["../payload.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/classic_resolve_context.rs", reads = ["tests/resolve-context/checked.rs", "tests/resolve-context/raw_canonical.rs", "tests/resolve-context/raw_ordinary.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/submit_capability.rs", reads = ["tests/submit-capability/checked.rs", "tests/submit-capability/cross_chain.rs", "tests/submit-capability/mainnet_off.rs"], allowlists = {}},
   {suite = "crates/stellar-agent-network/tests/network/audit_acquisition_discipline.rs", reads = ["crates/stellar-agent-cli/src/commands/accounts/create.rs", "crates/stellar-agent-cli/src/commands/claim.rs", "crates/stellar-agent-cli/src/commands/pay.rs", "crates/stellar-agent-cli/src/commands/smart_account/common.rs", "crates/stellar-agent-cli/src/commands/submission_record.rs", "crates/stellar-agent-cli/src/commands/tx/receipt.rs", "crates/stellar-agent-cli/src/commands/value_audit.rs", "crates/stellar-agent-cli/src/main.rs", "crates/stellar-agent-mcp/src/tools/rule_create.rs", "crates/stellar-agent-mcp/src/tools/rules.rs", "crates/stellar-agent-mcp/src/tools/value_audit.rs", "crates/stellar-agent-mpp/src/store.rs", "crates/stellar-agent-network/src/policy_state/approvals.rs", "self-test/value_audit.rs"], allowlists = {}},

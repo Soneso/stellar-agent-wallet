@@ -245,6 +245,19 @@
 # stellar-agent-network / lib / mainnet::resolve_message_tests::message_receipt_owner_precedes_continuation_requests (both; fixture requires loopback)
 # stellar-agent-network / lib / mainnet::message::tests::message_challenge_rejects_a_corrupted_header_chain (both; fixture requires loopback)
 #
+# Checked signing-payload library evidence, separate from public execution cells.
+# These tests do not activate public protected-Testnet signing or execution routes.
+# stellar-agent-network / lib / mainnet::authorization::tests::mainnet_marker_remains_empty (feature-off)
+# stellar-agent-network / lib / signing::payload::tests::checked_payload_types_preserve_chain_and_ownership (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::raw_payload_domains_keep_ordered_refusals (both)
+# stellar-agent-network / lib / signing::payload::tests::checked_transaction_payload_uses_capability_chain (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_soroban_payload_preserves_binding_and_order (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::all_signed_payload_kinds_keep_fixed_bytes (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::checked_payload_construction_has_no_signing_effects (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::payload_migration_preserves_predecessor_authority (both; fixture requires loopback)
+# stellar-agent-network / lib / signing::payload::tests::authorized::mainnet_payload_alias_debug_and_fixed_bytes (feature-on)
+# stellar-agent-network / lib / signing::payload::tests::authorized::mainnet_soroban_chain_refusal_precedes_clock (feature-on)
+#
 # Mainnet resolver evidence with mainnet-write enabled:
 # stellar-agent-network / lib / mainnet::resolve::tests::resolver_mainnet_compatibility_and_order_are_preserved (feature-on)
 # stellar-agent-network / lib / mainnet::resolve::tests::message_consumers_precede_policy_and_network (feature-on)
