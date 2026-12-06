@@ -713,6 +713,9 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) reservation: Option<WindowReservation>,
     pub(crate) witness_subject: Option<[u8; 32]>,
     pub(crate) submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
+    /// The oracle a transaction submission may consult about a negative
+    /// answer; `None` outside a minted transaction authorization.
+    pub(crate) oracle_scope: Option<OracleScope>,
     pub(crate) audit: AuditReadiness,
     pub(crate) issued_at_ms: u64,
     pub(crate) expires_at_ms: u64,
@@ -720,6 +723,43 @@ pub(crate) struct Header<C: CheckedChain> {
     pub(crate) operation: Option<crate::policy_state::OperationLink>,
     pub(crate) intent_digest: Option<[u8; 32]>,
     pub(crate) predecessor: Option<AuthorizationId>,
+}
+
+/// The oracle evidence scope of a transaction authorization: the checked
+/// profile's actual chain under its protected requirements, and the
+/// owner-signed oracle host of the verified enablement in the form
+/// [`normalize_endpoint_host`](stellar_agent_core::mainnet::enablement::normalize_endpoint_host)
+/// returns, with a nondefault port.
+///
+/// The mint copies it from the resolver-verified enablement and the checked
+/// context. The submit path reads it before the consumption takes the grant,
+/// and only a supplied oracle client inside this scope can confirm a negative
+/// answer. The scope authorizes no signing or send, and no stored format
+/// carries it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OracleScope {
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    host: String,
+}
+
+impl OracleScope {
+    /// The scope of an oracle at the signed `host` under `requirements`.
+    pub(crate) fn new(
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+        host: String,
+    ) -> Self {
+        Self { requirements, host }
+    }
+
+    /// The actual chain and protection the oracle's identity must satisfy.
+    pub(crate) fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+        self.requirements
+    }
+
+    /// The signed oracle host, normalized.
+    pub(crate) fn host(&self) -> &str {
+        &self.host
+    }
 }
 
 impl<C: CheckedChain> Header<C> {
@@ -763,6 +803,7 @@ impl<C: CheckedChain> Header<C> {
             reservation: minted.reservation,
             witness_subject,
             submission_anchor: None,
+            oracle_scope: None,
             audit,
             issued_at_ms: minted.issued_at_ms,
             expires_at_ms: minted.expires_at_ms,
@@ -3541,6 +3582,7 @@ pub(super) mod tests {
                     reservation: Some(WindowReservation::for_crate_tests(id, "mainnet-profile")),
                     witness_subject: Some([4; 32]),
                     submission_anchor: None,
+                    oracle_scope: None,
                     audit: AuditReadiness::for_crate_tests(
                         "mainnet-profile",
                         VerifiedTipFacts {
@@ -4716,6 +4758,7 @@ pub(super) mod tests {
                 reservation: minted.reservation,
                 witness_subject: witness.subject(),
                 submission_anchor: None,
+                oracle_scope: None,
                 audit,
                 issued_at_ms: minted.issued_at_ms,
                 expires_at_ms: minted.expires_at_ms,

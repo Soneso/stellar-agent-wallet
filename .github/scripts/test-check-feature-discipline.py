@@ -984,6 +984,7 @@ def testnet_driver(m, function=None, assignment=None, extra=''):
             f'  {assignment}\n{extra}'
             '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
             'build_provider_preflight() {\n' + f'  {assignment}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_oracle_outcome() {\n' + f'  {assignment}\n' + m.TESTNET_ORACLE_BUILD + '\n}\n'
             'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n'
             'build_browser_origin() {\n' + '\n'.join(m.TESTNET_BROWSER_BUILDS) + '\n}\n')
 
@@ -1013,12 +1014,12 @@ def case_testnet_driver_features(m, tmp, checker):
 def case_testnet_driver_partitions(m, tmp, checker):
     source = (ROOT / m.TESTNET_DRIVER).read_text()
     full = list(m.testnet_suite_entries(source))
-    assert len(full) == 64
+    assert len(full) == 65
     assert list(m.testnet_suite_entries(source, '')) == full
     for denominator in (2, 3):
         shares = [list(m.testnet_suite_entries(source, f'{k}/{denominator}'))
                   for k in range(1, denominator + 1)]
-        assert sum(map(len, shares)) == 64
+        assert sum(map(len, shares)) == 65
         for index, share in enumerate(shares):
             assert share == full[index::denominator], 'partition omits, duplicates or reorders a suite'
     for share in ('0/2', '3/2', '1/0', 'a/b', '1/2/3'):
@@ -1035,6 +1036,9 @@ def case_testnet_driver_partitions(m, tmp, checker):
     workflows['testnet.yml']['jobs']['provider-build'] = {
         'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build provider preflight',
         'env': {'SHARE': '2/2'}, 'run': m.TESTNET_PROVIDER_ENTRY}]}
+    workflows['testnet.yml']['jobs']['oracle-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build oracle outcome acceptance',
+        'env': {}, 'run': m.TESTNET_ORACLE_ENTRY}]}
     workflows['testnet.yml']['jobs']['platform-build'] = {
         'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build protected provisioning bundle',
         'env': {'SHARE': '1/2'}, 'run': m.TESTNET_PLATFORM_ENTRY}]}
@@ -1053,10 +1057,14 @@ def case_testnet_driver_partitions(m, tmp, checker):
         targets = {re.search(r'--test "([^" ]+)"', row['command'])[1]
                    for row in rows if row['job'] == f'acceptance-{index}' and '--test' in row['command']}
         assert targets == {entry['target'] for entry in full[index - 1::2]
-                           if entry['target'] not in (m.TESTNET_PROVIDER_TARGET, m.TESTNET_PLATFORM_TARGET, m.TESTNET_BROWSER_TARGET)}
+                           if entry['target'] not in (m.TESTNET_PROVIDER_TARGET, m.TESTNET_PLATFORM_TARGET, m.TESTNET_BROWSER_TARGET,
+                                                      m.TESTNET_ORACLE_TARGET)}
     builds = [row for row in rows if row['job'] == 'provider-build']
     assert len(builds) == 2 and {row['relied_on'] for row in builds} == {'off', 'on'}
     assert all('--no-run' in row['command'] and m.TESTNET_PROVIDER_TARGET in row['command'] for row in builds)
+    oracle = [row for row in rows if row['job'] == 'oracle-build']
+    assert len(oracle) == 2 and {row['relied_on'] for row in oracle} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and m.TESTNET_ORACLE_TARGET in row['command'] for row in oracle)
     platform = [row for row in rows if row['job'] == 'platform-build']
     assert len(platform) == 2 and {row['relied_on'] for row in platform} == {'off', 'on'}
     assert all('--no-run' in row['command'] and '--bin' not in row['command'] and m.TESTNET_PLATFORM_TARGET in row['command'] for row in platform)
@@ -1253,6 +1261,7 @@ def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
             f'  if needs_server_child "$crate" "$target"; then\n    {prebuild} 2>&1 | tee "$log"\n  fi\n'
             '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
             'build_provider_preflight() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_oracle_outcome() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_ORACLE_BUILD + '\n}\n'
             'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n'
             'build_browser_origin() {\n' + '\n'.join(m.TESTNET_BROWSER_BUILDS) + '\n}\n')
 
@@ -2515,7 +2524,7 @@ MUTATIONS = {
         "if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):",
         'if False:', 'testnet-driver-prebuild: prebuild rows'),
     'D3-testnet-prebuild-text': ('testnet-driver-prebuild',
-        "if '--no-run' in words and not (prebuild or provider_build):", 'if False:',
+        "if '--no-run' in words and not (prebuild or provider_build or oracle_build):", 'if False:',
         'testnet-driver-prebuild: changed prebuild: accepted'),
     'D3-isolate-workspace': ('graph-binary-views',
         "*translated['selection'], *translated['features']",
@@ -2550,13 +2559,13 @@ MUTATIONS = {
         'if functions != [TESTNET_FEATURES_FUNCTION]:', 'if False:',
         'testnet-driver-reviewed-text: changed function: accepted'),
     'D3-testnet-assignment': ('testnet-driver-reviewed-text',
-        'if assignments != [TESTNET_FEATURES_ASSIGNMENT, TESTNET_FEATURES_ASSIGNMENT]:', 'if False:',
+        'if assignments != [TESTNET_FEATURES_ASSIGNMENT] * 3:', 'if False:',
         'testnet-driver-reviewed-text: changed assignment: accepted'),
     'D3-testnet-manifest': ('testnet-driver-reviewed-text',
         'if not manifest.is_file():', 'if False:',
         'testnet-driver-reviewed-text: missing manifest: FileNotFoundError'),
     'D9-testnet-allowance': ('testnet-driver-activation',
-        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'platform-build', 'browser-build'))",
+        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER)\n    for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build', 'platform-build', 'browser-build'))",
         'TESTNET_ACTIVATION_ALLOWANCE = ()',
         'testnet-driver-activation: accepted form rejected: [\'D9: testnet.yml:acceptance-1:'),
     'D9-coverage-allowance': ('d9-coverage-allowance',

@@ -1059,7 +1059,7 @@ async fn shared_workflow_rejects_late_answers_and_deadline_sleeps() {
 }
 
 #[test]
-fn submit_owner_and_capability_boundaries_are_enforced() {
+fn checked_grants_erase_into_the_object_safe_recorder_capability() {
     fn object_safe(_: Option<&dyn SubmissionRecorder>) {}
     object_safe(None);
     let _: fn(SubmitGrant<Mainnet>) -> MainnetSubmitGrant = |grant| grant;
@@ -1425,54 +1425,6 @@ async fn clock_refusal_precedes_decode_and_consumption() {
             .unwrap()
             .iter()
             .any(|a| a.id == id)
-    );
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn private_authorized_admission_without_recorder_refuses() {
-    let c = case("submit-no-recorder", MainnetConsumer::CliPay).await;
-    let auth = resolve_tx_sign(c.request(None)).await.unwrap();
-    let id = auth.id();
-    let result = submission_workflow(
-        &c.client,
-        &signed(&c).await,
-        None,
-        Duration::from_secs(2),
-        TESTNET_PASSPHRASE,
-        None,
-        None,
-        None,
-        Admission::Authorized {
-            grant: Box::new(SubmitGrant::Tx(auth)),
-            consumer: c.consumer,
-            oracle: None,
-        },
-    )
-    .await;
-    assert!(matches!(
-        result,
-        Err(WorkflowError::Authorized(AuthorizedPathError::Refused(
-            MainnetPrecondition::BindingMismatch
-        )))
-    ));
-    assert!(
-        c.store
-            .open_authorizations(c.f.profile(), c.now)
-            .unwrap()
-            .iter()
-            .any(|a| a.id == id)
-    );
-    assert!(
-        c.store
-            .pending_reservations(c.f.profile())
-            .unwrap()
-            .is_empty()
-    );
-    assert_eq!(
-        stellar_agent_test_support::rpc_request_count(&c._primary, "sendTransaction").await,
-        0
     );
 }
 
@@ -2465,73 +2417,68 @@ async fn authorized_retries_preserve_bytes_and_consume_once() {
 #[serial_test::serial(keyring, mainnet_clock)]
 #[serial_test::serial]
 async fn protected_negative_answers_never_use_primary_or_foreign_chain_proof() {
-    for (send, poll, with_oracle) in [
-        ("ERROR", "SUCCESS", false),
-        ("PENDING", "FAILED", false),
-        ("ERROR", "SUCCESS", true),
-        ("PENDING", "FAILED", true),
-    ] {
-        let c = case("submit-negative", MainnetConsumer::CliPay).await;
-        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
-        let rec = recorder(&c, &auth);
-        let oracle_requests = c._oracle.received_requests().await.unwrap().len();
-        answers(&c, send, poll).await;
-        let foreign_oracle = StellarRpcClient::new(&c._oracle.uri()).unwrap();
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":"getNetwork"})))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(MAINNET_PASSPHRASE),
-            ))
-            .with_priority(1)
-            .mount(&c._oracle)
-            .await;
-        let error = submit_authorized_transaction_and_wait(
-            &c.client,
-            with_oracle.then_some(&foreign_oracle),
-            &signed(&c).await,
-            Duration::from_secs(2),
-            TESTNET_PASSPHRASE,
-            None,
-            &rec,
-            c.consumer,
-            SubmitGrant::Tx(auth),
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(error.code(), "submission.tx_timeout");
-        assert!(matches!(
-            rec.outcomes.lock().unwrap().as_slice(),
-            [SubmissionOutcome::TransportAfterSend { .. }]
-        ));
-        assert_eq!(
-            stellar_agent_test_support::rpc_request_count(&c._primary, "sendTransaction").await,
-            1
-        );
-        assert_eq!(
-            stellar_agent_test_support::rpc_request_count(&c._primary, "getTransaction").await,
-            usize::from(send == "PENDING")
-        );
-        if poll == "FAILED" {
-            let outcomes = rec.outcomes.lock().unwrap();
-            let SubmissionOutcome::TransportAfterSend { error } = &outcomes[0] else {
-                unreachable!()
+    // `None` is no oracle, `wrong-host` a loopback oracle outside the signed
+    // scope, `foreign` the bound oracle reporting Mainnet, and `bound` the
+    // checked oracle of the profile.
+    for oracle_kind in ["none", "wrong-host", "foreign", "bound"] {
+        for (send, poll) in [("ERROR", "SUCCESS"), ("PENDING", "FAILED")] {
+            let (c, bound) = confirmed_case("submit-negative", MainnetConsumer::CliPay).await;
+            let wrong_host = StellarRpcClient::new(&c._oracle.uri()).unwrap();
+            if oracle_kind == "foreign" {
+                oracle_identity(&c, OracleId::Network(MAINNET_PASSPHRASE, 29)).await;
+            }
+            let oracle = match oracle_kind {
+                "none" => None,
+                "wrong-host" => Some(&wrong_host),
+                _ => Some(&bound),
             };
-            assert!(error.contains("protected Testnet failure has no independent confirmation"));
+            let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+            let id = auth.id();
+            let observed = observe_grant(&c, auth, send, poll, oracle).await;
+            assert_eq!(
+                stellar_agent_test_support::rpc_request_count(&c._primary, "sendTransaction").await,
+                1
+            );
+            assert_eq!(
+                stellar_agent_test_support::rpc_request_count(&c._primary, "getTransaction").await,
+                usize::from(send == "PENDING")
+            );
+            match (send, oracle_kind) {
+                ("ERROR", _) => {
+                    observed.unconfirmed("which no independent answer confirms", 0);
+                    assert!(observed.oracle_methods.is_empty());
+                }
+                (_, "none") => {
+                    observed.unconfirmed("the profile names no oracle", 0);
+                    assert!(observed.oracle_methods.is_empty());
+                }
+                (_, "wrong-host") => {
+                    observed.unconfirmed("is not at the authorization's signed oracle host", 0);
+                    assert!(observed.oracle_methods.is_empty());
+                }
+                (_, "foreign") => {
+                    observed.unconfirmed("did not establish that it serves stellar:testnet", 0);
+                    assert_eq!(observed.oracle_methods, ["getNetwork"]);
+                }
+                _ => observed.confirmed(ORACLE_CODE),
+            }
+            assert_exposure_retained(&c, id);
+            let receipts = ReceiptStore::open_at(&c.f.home().join("receipts"), c.f.name())
+                .unwrap()
+                .all()
+                .unwrap();
+            if observed.outcomes.len() == 1
+                && matches!(
+                    observed.outcomes[0],
+                    SubmissionOutcome::TransportAfterSend { .. }
+                )
+            {
+                assert_eq!(
+                    receipts[0].status,
+                    stellar_agent_core::profile::receipt::ReceiptStatus::Pending
+                );
+            }
         }
-        assert_eq!(
-            c._oracle.received_requests().await.unwrap().len(),
-            oracle_requests
-        );
-        let receipts = ReceiptStore::open_at(&c.f.home().join("receipts"), c.f.name()).unwrap();
-        assert_eq!(receipts.all().unwrap().len(), 1);
-        assert_eq!(
-            receipts.all().unwrap()[0].status,
-            stellar_agent_core::profile::receipt::ReceiptStatus::Pending
-        );
-        assert_eq!(
-            c.store.pending_reservations(c.f.profile()).unwrap().len(),
-            1
-        );
     }
 }
 
@@ -2645,5 +2592,1083 @@ fn bound_signer_verifies_only_the_actual_network_payload() {
             .unwrap()
         );
         assert!(!grant_signer_signed(&envelope, &[8; 32], passphrase).unwrap());
+    }
+}
+
+// ── Actual-chain oracle outcomes ─────────────────────────────────────────────
+
+/// A base64 `TransactionResult` carrying `result`.
+fn result_b64(result: TransactionResultResult) -> String {
+    use stellar_xdr::WriteXdr as _;
+    TransactionResult {
+        fee_charged: 100,
+        result,
+        ext: stellar_xdr::TransactionResultExt::V0,
+    }
+    .to_xdr_base64(stellar_xdr::Limits::none())
+    .unwrap()
+}
+
+/// The oracle's failure result, which differs from the primary's `txBadSeq`.
+fn oracle_failure() -> Option<String> {
+    Some(result_b64(TransactionResultResult::TxInsufficientFee))
+}
+
+/// The code of [`oracle_failure`]; the primary's `txBadSeq` maps to
+/// `submission.sequence_number_stale`.
+const ORACLE_CODE: &str = "ledger.op_failed";
+
+/// The four CLI and four MCP classic consumers of a transaction grant.
+const CONSUMERS: [MainnetConsumer; 8] = [
+    MainnetConsumer::CliPay,
+    MainnetConsumer::McpPay,
+    MainnetConsumer::CliClaim,
+    MainnetConsumer::McpClaim,
+    MainnetConsumer::CliTrustline,
+    MainnetConsumer::McpTrustline,
+    MainnetConsumer::CliCreateAccount,
+    MainnetConsumer::McpCreateAccount,
+];
+
+/// A client whose endpoint identity is `url` and whose requests reach
+/// `server`: a distinct logical HTTPS host on a local mock.
+fn client_at(url: &str, server: &wiremock::MockServer) -> StellarRpcClient {
+    StellarRpcClient::with_test_transport(url, &server.uri()).unwrap()
+}
+
+/// What the case's oracle answers to `getTransaction`.
+enum OracleTx {
+    /// `status` naming the requested hash, with the result XDR.
+    Echo(&'static str, Option<String>),
+    /// A fixed result body.
+    Fixed(serde_json::Value),
+    /// An HTTP status without a JSON-RPC body.
+    Http(u16),
+    /// A body that is not JSON.
+    Malformed,
+    /// The oracle's usable `FAILED` answer, after a delay.
+    Late(Duration),
+}
+
+async fn oracle_transaction<C: CheckedChain>(case: &ClassicCase<C>, answer: OracleTx) {
+    use wiremock::Respond as _;
+    let echo = |status: &str, result: Option<String>| {
+        SubmissionEchoResponder::new(
+            json!({"status": status, "txHash": "", "ledger": 101, "createdAt": "1700000000", "resultXdr": result}),
+            C::CHAIN.network_passphrase(),
+        )
+    };
+    let mock =
+        Mock::given(method("POST")).and(body_partial_json(json!({"method":"getTransaction"})));
+    match answer {
+        OracleTx::Echo(status, result) => mock.respond_with(echo(status, result)),
+        OracleTx::Fixed(result) => {
+            mock.respond_with(stellar_agent_test_support::EchoIdResponder::new(result))
+        }
+        OracleTx::Http(status) => mock.respond_with(wiremock::ResponseTemplate::new(status)),
+        OracleTx::Malformed => {
+            mock.respond_with(wiremock::ResponseTemplate::new(200).set_body_string("{not json"))
+        }
+        OracleTx::Late(delay) => {
+            let responder = echo("FAILED", oracle_failure());
+            mock.respond_with(move |request: &wiremock::Request| {
+                responder.respond(request).set_delay(delay)
+            })
+        }
+    }
+    .with_priority(1)
+    .mount(&case._oracle)
+    .await;
+}
+
+/// What the case's oracle answers to `getNetwork`.
+enum OracleId {
+    /// A network report.
+    Network(&'static str, u32),
+    /// An HTTP status without a JSON-RPC body.
+    Http(u16),
+    /// The case chain's report, after a delay.
+    Late(Duration),
+}
+
+async fn oracle_identity<C: CheckedChain>(case: &ClassicCase<C>, answer: OracleId) {
+    use wiremock::Respond as _;
+    let mock = Mock::given(method("POST")).and(body_partial_json(json!({"method":"getNetwork"})));
+    match answer {
+        OracleId::Network(passphrase, protocol) => {
+            mock.respond_with(stellar_agent_test_support::EchoIdResponder::new(json!({
+                "friendbotUrl": "https://friendbot.stellar.org",
+                "passphrase": passphrase,
+                "protocolVersion": protocol
+            })))
+        }
+        OracleId::Http(status) => mock.respond_with(wiremock::ResponseTemplate::new(status)),
+        OracleId::Late(delay) => mock.respond_with(move |request: &wiremock::Request| {
+            stellar_agent_test_support::EchoIdResponder::new(
+                stellar_agent_test_support::signed_envelope::get_network_result(
+                    C::CHAIN.network_passphrase(),
+                ),
+            )
+            .respond(request)
+            .set_delay(delay)
+        }),
+    }
+    .with_priority(1)
+    .mount(&case._oracle)
+    .await;
+}
+
+async fn bodies(server: &wiremock::MockServer) -> Vec<serde_json::Value> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect()
+}
+
+/// What one authorized submission did, after the primary answered.
+struct Observed {
+    result: Result<SubmissionResult, WalletError>,
+    outcomes: Vec<SubmissionOutcome>,
+    consumptions: usize,
+    local_hash: String,
+    /// The JSON-RPC methods the case's oracle received during the call.
+    oracle_methods: Vec<String>,
+    /// The hashes the oracle's `getTransaction` requests named.
+    oracle_lookups: Vec<String>,
+    elapsed: Duration,
+}
+
+impl Observed {
+    /// The oracle's failure was reported once, under its own code, after one
+    /// identity and one lookup of the local hash on the oracle.
+    fn confirmed(&self, code: &str) {
+        let error = self.result.as_ref().expect_err("a confirmed failure");
+        assert_eq!(error.code(), code, "{:?}", self.outcomes);
+        assert!(
+            matches!(self.outcomes.as_slice(), [SubmissionOutcome::OnChainFailed { code: c }] if c == code),
+            "{:?}",
+            self.outcomes
+        );
+        assert_eq!(self.oracle_methods, ["getNetwork", "getTransaction"]);
+        assert_eq!(self.oracle_lookups, std::slice::from_ref(&self.local_hash));
+        assert_eq!(self.consumptions, 1);
+    }
+
+    /// The negative answer stayed an unknown outcome naming `reason`, after
+    /// `lookups` oracle transaction reads, and the oracle sent nothing.
+    fn unconfirmed(&self, reason: &str, lookups: usize) {
+        match &self.result {
+            Err(WalletError::Submission(SubmissionError::TxTimeout { tx_hash, .. })) => {
+                assert_eq!(tx_hash, &self.local_hash, "{reason}");
+            }
+            other => panic!("{reason}: expected the timeout shape, got {other:?}"),
+        }
+        assert!(
+            matches!(self.outcomes.as_slice(), [SubmissionOutcome::TransportAfterSend { error }] if error.contains(reason)),
+            "{reason}: {:?}",
+            self.outcomes
+        );
+        assert_eq!(self.oracle_lookups.len(), lookups, "{reason}");
+        assert!(
+            !self.oracle_methods.iter().any(|m| m == "sendTransaction"),
+            "{reason}"
+        );
+        assert_eq!(self.consumptions, 1);
+    }
+}
+
+async fn observe<C: CheckedChain>(
+    case: &ClassicCase<C>,
+    send: &str,
+    poll: &str,
+    oracle: Option<&StellarRpcClient>,
+) -> Observed
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
+    let auth = resolve_tx_sign(case.request(None)).await.unwrap();
+    observe_grant(case, auth, send, poll, oracle).await
+}
+
+async fn observe_grant<C: CheckedChain>(
+    case: &ClassicCase<C>,
+    auth: Authorization<C, TransactionUse>,
+    send: &str,
+    poll: &str,
+    oracle: Option<&StellarRpcClient>,
+) -> Observed
+where
+    RecorderSubmitGrant: From<SubmitGrant<C>>,
+{
+    let rec = recorder(case, &auth);
+    answers(case, send, poll).await;
+    let before = bodies(&case._oracle).await.len();
+    let envelope = signed(case).await;
+    let started = tokio::time::Instant::now();
+    let result = submit_authorized_transaction_and_wait(
+        &case.client,
+        oracle,
+        &envelope,
+        Duration::from_secs(2),
+        C::CHAIN.network_passphrase(),
+        None,
+        &rec,
+        case.consumer,
+        SubmitGrant::Tx(auth),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    let during = bodies(&case._oracle).await.split_off(before);
+    let outcomes = rec.outcomes.lock().unwrap().clone();
+    let consumptions = rec.intents.lock().unwrap().len();
+    Observed {
+        result,
+        outcomes,
+        consumptions,
+        local_hash: stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+            &envelope,
+            C::CHAIN.network_passphrase(),
+        ),
+        oracle_methods: during
+            .iter()
+            .map(|body| body["method"].as_str().unwrap().to_owned())
+            .collect(),
+        oracle_lookups: during
+            .iter()
+            .filter(|body| body["method"] == "getTransaction")
+            .map(|body| body["params"]["hash"].as_str().unwrap().to_owned())
+            .collect(),
+        elapsed,
+    }
+}
+
+/// The receipt, the window reservation and the sent request stand, and the
+/// grant is consumed: nothing a negative report decides releases them.
+fn assert_exposure_retained<C: CheckedChain>(
+    case: &ClassicCase<C>,
+    id: crate::mainnet::AuthorizationId,
+) {
+    let receipts = ReceiptStore::open_at(&case.f.home().join("receipts"), case.f.name())
+        .unwrap()
+        .all()
+        .unwrap();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        case.store
+            .pending_reservations(case.f.profile())
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        !case
+            .store
+            .open_authorizations(case.f.profile(), case.now)
+            .unwrap()
+            .iter()
+            .any(|a| a.id == id),
+        "the grant stays consumed"
+    );
+}
+
+async fn confirmed_case(
+    name: &str,
+    consumer: MainnetConsumer,
+) -> (ClassicCase<Testnet>, StellarRpcClient) {
+    let c = case(name, consumer).await;
+    oracle_transaction(&c, OracleTx::Echo("FAILED", oracle_failure())).await;
+    let oracle = c.checked_oracle();
+    (c, oracle)
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn protected_oracle_policy_follows_grant_chain() {
+    for consumer in CONSUMERS {
+        let (c, oracle) = confirmed_case("oracle-policy", consumer).await;
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        observe_grant(&c, auth, "PENDING", "FAILED", Some(&oracle))
+            .await
+            .confirmed(ORACLE_CODE);
+        assert_exposure_retained(&c, id);
+    }
+    // An ordinary submission keeps the primary's own failure and asks no oracle.
+    let (c, _) = confirmed_case("oracle-policy-ordinary", MainnetConsumer::CliPay).await;
+    answers(&c, "PENDING", "FAILED").await;
+    let before = bodies(&c._oracle).await.len();
+    let error = submit_transaction_and_wait(
+        &c.client,
+        &signed(&c).await,
+        Duration::from_secs(2),
+        TESTNET_PASSPHRASE,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "submission.sequence_number_stale");
+    assert_eq!(bodies(&c._oracle).await.len(), before);
+    // A protected submission without an oracle is never confirmed by the primary.
+    let (c, _) = confirmed_case("oracle-policy-none", MainnetConsumer::CliPay).await;
+    let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+    let id = auth.id();
+    let observed = observe_grant(&c, auth, "PENDING", "FAILED", None).await;
+    observed.unconfirmed("the profile names no oracle", 0);
+    assert!(observed.oracle_methods.is_empty());
+    assert_exposure_retained(&c, id);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn all_authorized_adapters_share_oracle_outcome_owner() {
+    use crate::endpoint_identity::SUBMIT_ORACLE_READS;
+    for consumer in CONSUMERS {
+        SUBMIT_ORACLE_READS
+            .scope(std::cell::Cell::new(0), async {
+                WORKFLOW_ENTRIES
+                    .scope(std::cell::Cell::new(0), async {
+                        let (c, oracle) = confirmed_case("oracle-owner", consumer).await;
+                        observe(&c, "PENDING", "FAILED", Some(&oracle))
+                            .await
+                            .confirmed(ORACLE_CODE);
+                        assert_eq!(WORKFLOW_ENTRIES.get().get(), 1, "{consumer:?}");
+                        assert_eq!(SUBMIT_ORACLE_READS.get().get(), 1, "{consumer:?}");
+                    })
+                    .await;
+            })
+            .await;
+    }
+    SUBMIT_ORACLE_READS
+        .scope(std::cell::Cell::new(0), async {
+            let (c, _) = confirmed_case("oracle-owner-ordinary", MainnetConsumer::CliPay).await;
+            answers(&c, "PENDING", "FAILED").await;
+            let _ = submit_transaction_and_wait(
+                &c.client,
+                &signed(&c).await,
+                Duration::from_secs(2),
+                TESTNET_PASSPHRASE,
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(SUBMIT_ORACLE_READS.get().get(), 0);
+        })
+        .await;
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_identity_uses_actual_chain_and_strict_protocol() {
+    let supported = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+    let above = *crate::SUPPORTED_PROTOCOL_VERSIONS.end() + 1;
+    for (passphrase, protocol, valid) in [
+        (TESTNET_PASSPHRASE, supported, true),
+        (TESTNET_PASSPHRASE, above - 1, true),
+        (MAINNET_PASSPHRASE, supported, false),
+        ("Custom Network ; 2026", supported, false),
+        ("", supported, false),
+        (TESTNET_PASSPHRASE, supported - 1, false),
+        (TESTNET_PASSPHRASE, above, false),
+    ] {
+        let (c, oracle) = confirmed_case("oracle-identity", MainnetConsumer::CliPay).await;
+        oracle_identity(&c, OracleId::Network(passphrase, protocol)).await;
+        let observed = observe(&c, "PENDING", "FAILED", Some(&oracle)).await;
+        if valid {
+            observed.confirmed(ORACLE_CODE);
+        } else {
+            let mapped = if passphrase == TESTNET_PASSPHRASE {
+                "runs an unsupported protocol version"
+            } else {
+                "serves a network other than the profile's"
+            };
+            observed.unconfirmed("did not establish that it serves stellar:testnet", 0);
+            observed.unconfirmed(mapped, 0);
+            assert_eq!(
+                observed.oracle_methods,
+                ["getNetwork"],
+                "{passphrase:?} {protocol}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn substituted_oracle_host_never_certifies_failure() {
+    for url in [
+        "https://third.example.invalid",
+        "https://oracle.example.invalid:8443",
+        "https://rpc.example.invalid:8443",
+        "https://oracle.foreign.invalid",
+    ] {
+        let (c, _) = confirmed_case("oracle-host", MainnetConsumer::CliPay).await;
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        let observed = observe_grant(
+            &c,
+            auth,
+            "PENDING",
+            "FAILED",
+            Some(&client_at(url, &c._oracle)),
+        )
+        .await;
+        observed.unconfirmed("is not at the authorization's signed oracle host", 0);
+        assert!(observed.oracle_methods.is_empty(), "{url}");
+        assert_exposure_retained(&c, id);
+    }
+    // The primary client itself is outside the signed scope.
+    let (c, _) = confirmed_case("oracle-host-primary", MainnetConsumer::CliPay).await;
+    observe(&c, "PENDING", "FAILED", Some(&c.client))
+        .await
+        .unconfirmed("is not at the authorization's signed oracle host", 0);
+    assert_eq!(
+        stellar_agent_test_support::rpc_request_count(&c._primary, "getTransaction").await,
+        1
+    );
+    // A spelling the enablement's normalization maps to the signed host works.
+    let (c, _) = confirmed_case("oracle-host-normalized", MainnetConsumer::CliPay).await;
+    let equivalent = client_at("https://ORACLE.Example.Invalid:443", &c._oracle);
+    observe(&c, "PENDING", "FAILED", Some(&equivalent))
+        .await
+        .confirmed(ORACLE_CODE);
+    // A below-threshold authorization without an anchor carries the same scope.
+    let c = ClassicCase::anchor_control(&unique_name("oracle-no-anchor"), true, false, |f| {
+        Ok(checked(f))
+    })
+    .await
+    .unwrap();
+    oracle_transaction(&c, OracleTx::Echo("FAILED", oracle_failure())).await;
+    let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+    assert!(auth.header.submission_anchor.is_none());
+    assert!(auth.header.oracle_scope.is_some());
+    observe_grant(&c, auth, "PENDING", "FAILED", Some(&c.checked_oracle()))
+        .await
+        .confirmed(ORACLE_CODE);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_negative_classification_uses_only_usable_oracle_evidence() {
+    let late = Duration::from_secs(3);
+    for (identity, transaction, reason, lookups) in [
+        (
+            None,
+            Some(OracleTx::Echo("SUCCESS", None)),
+            "the oracle reported \"SUCCESS\"",
+            1,
+        ),
+        (
+            None,
+            Some(OracleTx::Echo("NOT_FOUND", None)),
+            "the oracle reported \"NOT_FOUND\"",
+            1,
+        ),
+        (
+            None,
+            Some(OracleTx::Echo("MAYBE", None)),
+            "the oracle reported \"MAYBE\"",
+            1,
+        ),
+        (
+            Some(OracleId::Http(401)),
+            None,
+            "the oracle did not establish that it serves",
+            0,
+        ),
+        (
+            Some(OracleId::Http(403)),
+            None,
+            "the oracle did not establish that it serves",
+            0,
+        ),
+        (
+            None,
+            Some(OracleTx::Http(429)),
+            "the oracle could not be read",
+            1,
+        ),
+        (
+            None,
+            Some(OracleTx::Http(500)),
+            "the oracle could not be read",
+            1,
+        ),
+        (
+            None,
+            Some(OracleTx::Malformed),
+            "the oracle could not be read",
+            1,
+        ),
+        (
+            Some(OracleId::Late(late)),
+            None,
+            "the oracle did not establish",
+            0,
+        ),
+        (
+            None,
+            Some(OracleTx::Late(late)),
+            "the oracle did not answer before the submission deadline",
+            1,
+        ),
+    ] {
+        let c = case("oracle-classify", MainnetConsumer::CliPay).await;
+        oracle_transaction(
+            &c,
+            transaction.unwrap_or(OracleTx::Echo("FAILED", oracle_failure())),
+        )
+        .await;
+        if let Some(identity) = identity {
+            oracle_identity(&c, identity).await;
+        }
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        let observed =
+            observe_grant(&c, auth, "PENDING", "FAILED", Some(&c.checked_oracle())).await;
+        observed.unconfirmed(reason, lookups);
+        assert!(observed.elapsed < Duration::from_millis(3500), "{reason}");
+        assert_exposure_retained(&c, id);
+    }
+    // A primary SUCCESS stays the successful result and asks no oracle.
+    let (c, oracle) = confirmed_case("oracle-classify-success", MainnetConsumer::CliPay).await;
+    let observed = observe(&c, "PENDING", "SUCCESS", Some(&oracle)).await;
+    assert!(observed.result.is_ok(), "{:?}", observed.result);
+    assert!(observed.oracle_methods.is_empty());
+    // The oracle's own failure code wins over the primary's.
+    let (c, oracle) = confirmed_case("oracle-classify-code", MainnetConsumer::CliPay).await;
+    observe(&c, "PENDING", "FAILED", Some(&oracle))
+        .await
+        .confirmed(ORACLE_CODE);
+}
+
+/// The oracle's `FAILED` answer naming `tx_hash` (none when `None`), with
+/// the oracle's failure result.
+fn failed_naming(tx_hash: Option<String>) -> OracleTx {
+    let mut answer = json!({"status": "FAILED", "ledger": 101, "createdAt": "1700000000", "resultXdr": oracle_failure()});
+    if let Some(tx_hash) = tx_hash {
+        answer["txHash"] = json!(tx_hash);
+    }
+    OracleTx::Fixed(answer)
+}
+
+/// Submits a fresh grant whose oracle answers `answer` for the transaction
+/// whose local hash `answer_for` receives, after a primary `FAILED`.
+async fn oracle_record_case(answer_for: impl FnOnce(&str, &str) -> OracleTx) -> Observed {
+    let c = case("oracle-record", MainnetConsumer::CliPay).await;
+    let envelope = signed(&c).await;
+    let local = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+        &envelope,
+        TESTNET_PASSPHRASE,
+    );
+    let mainnet = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+        &envelope,
+        MAINNET_PASSPHRASE,
+    );
+    oracle_transaction(&c, answer_for(&local, &mainnet)).await;
+    let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+    let id = auth.id();
+    let observed = observe_grant(&c, auth, "PENDING", "FAILED", Some(&c.checked_oracle())).await;
+    assert_exposure_retained(&c, id);
+    observed
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_without_a_hash_stays_unknown() {
+    oracle_record_case(|_, _| failed_naming(None))
+        .await
+        .unconfirmed("names no transaction hash", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_with_a_malformed_hash_stays_unknown() {
+    for spelled in ["zz".repeat(32), "ab".to_owned()] {
+        oracle_record_case(|_, _| failed_naming(Some(spelled)))
+            .await
+            .unconfirmed("names a malformed transaction hash", 1);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_for_another_transaction_stays_unknown() {
+    // The same envelope hashed for Mainnet, then an unrelated transaction.
+    oracle_record_case(|_, mainnet| failed_naming(Some(mainnet.to_owned())))
+        .await
+        .unconfirmed("names another transaction", 1);
+    oracle_record_case(|_, _| failed_naming(Some("00".repeat(32))))
+        .await
+        .unconfirmed("names another transaction", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_hash_compares_parsed_bytes() {
+    let upper = |local: &str| local.to_ascii_uppercase();
+    let mixed = |local: &str| {
+        local
+            .chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                if i % 2 == 0 {
+                    ch.to_ascii_uppercase()
+                } else {
+                    ch
+                }
+            })
+            .collect::<String>()
+    };
+    for spell in [upper, mixed] {
+        oracle_record_case(|local, _| {
+            let spelled = spell(local);
+            assert_ne!(spelled, local);
+            failed_naming(Some(spelled))
+        })
+        .await
+        .confirmed(ORACLE_CODE);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_without_a_result_stays_unknown() {
+    oracle_record_case(|_, _| OracleTx::Echo("FAILED", None))
+        .await
+        .unconfirmed("carries no result", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_with_an_undecodable_result_stays_unknown() {
+    oracle_record_case(|_, _| OracleTx::Echo("FAILED", Some("AAAA".to_owned())))
+        .await
+        .unconfirmed("carries an undecodable result", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_with_a_success_result_stays_unknown() {
+    let success = result_b64(TransactionResultResult::TxSuccess(
+        vec![].try_into().unwrap(),
+    ));
+    oracle_record_case(|_, _| OracleTx::Echo("FAILED", Some(success)))
+        .await
+        .unconfirmed("carries a success result", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_failure_with_an_inner_success_result_stays_unknown() {
+    use stellar_xdr::{
+        Hash, InnerTransactionResult, InnerTransactionResultExt, InnerTransactionResultPair,
+    };
+    let inner_success = result_b64(TransactionResultResult::TxFeeBumpInnerSuccess(
+        InnerTransactionResultPair {
+            transaction_hash: Hash([0; 32]),
+            result: InnerTransactionResult {
+                fee_charged: 100,
+                result: InnerTransactionResultResult::TxSuccess(vec![].try_into().unwrap()),
+                ext: InnerTransactionResultExt::V0,
+            },
+        },
+    ));
+    oracle_record_case(|_, _| OracleTx::Echo("FAILED", Some(inner_success)))
+        .await
+        .unconfirmed("carries a success result", 1);
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn protected_send_refusal_and_confirmed_failure_keep_exposure() {
+    for (send, poll, reason) in [
+        (
+            "ERROR",
+            "SUCCESS",
+            Some("which no independent answer confirms"),
+        ),
+        (
+            "TIMEOUT",
+            "SUCCESS",
+            Some("the endpoint's answer is unknown"),
+        ),
+        ("PENDING", "FAILED", None),
+    ] {
+        let (c, oracle) = confirmed_case("oracle-exposure", MainnetConsumer::CliPay).await;
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        let observed = observe_grant(&c, auth, send, poll, Some(&oracle)).await;
+        match reason {
+            Some(reason) => {
+                observed.unconfirmed(reason, 0);
+                assert!(observed.oracle_methods.is_empty(), "{send}");
+            }
+            None => observed.confirmed(ORACLE_CODE),
+        }
+        assert_exposure_retained(&c, id);
+        let receipts = ReceiptStore::open_at(&c.f.home().join("receipts"), c.f.name())
+            .unwrap()
+            .all()
+            .unwrap();
+        assert_eq!(receipts[0].tx_hash, observed.local_hash);
+        assert_eq!(
+            stellar_agent_test_support::rpc_request_count(&c._primary, "sendTransaction").await,
+            1,
+            "{send}: one send, no resend after the report"
+        );
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_deadline_and_outcome_keep_original_lease() {
+    use std::sync::atomic::Ordering;
+    let restricted = |c: &ClassicCase<Testnet>| {
+        let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &c.rebuilt.unsigned_envelope_b64,
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        crate::mainnet::resolve::accounting_tests::Evidence::counted_payment(
+            &c.context,
+            &args,
+            c.now + 120_000,
+        )
+    };
+    // The lease stays held through both oracle reads and the paused outcome.
+    let c = ClassicCase::restricted(&unique_name("oracle-lease"), |f| Ok(checked(f)))
+        .await
+        .unwrap();
+    let (restriction, drops) = restricted(&c);
+    let mut request = c.request(None);
+    request.restriction = Some(restriction);
+    let auth = resolve_tx_sign(request).await.unwrap();
+    let mut rec = recorder(&c, &auth);
+    rec.lease = Some(drops.clone());
+    answers_observing(&c, "PENDING", "FAILED", Some(drops.clone())).await;
+    for rpc in ["getNetwork", "getTransaction"] {
+        let lease = drops.clone();
+        let passphrase = TESTNET_PASSPHRASE;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": rpc})))
+            .respond_with(move |request: &wiremock::Request| {
+                use wiremock::Respond as _;
+                assert_eq!(lease.load(Ordering::SeqCst), 0, "{rpc} under the lease");
+                let result = if rpc == "getNetwork" {
+                    stellar_agent_test_support::signed_envelope::get_network_result(passphrase)
+                } else {
+                    json!({"status": "FAILED", "txHash": "", "resultXdr": oracle_failure()})
+                };
+                SubmissionEchoResponder::new(result, passphrase).respond(request)
+            })
+            .with_priority(1)
+            .mount(&c._oracle)
+            .await;
+    }
+    let oracle = c.checked_oracle();
+    let envelope = signed(&c).await;
+    let mut future = Box::pin(submit_authorized_transaction_and_wait(
+        &c.client,
+        Some(&oracle),
+        &envelope,
+        Duration::from_secs(2),
+        TESTNET_PASSPHRASE,
+        None,
+        &rec,
+        c.consumer,
+        SubmitGrant::Tx(auth),
+    ));
+    tokio::select! {
+        () = rec.entered.notified() => {},
+        result = &mut future => panic!("returned before the outcome pause: {result:?}"),
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        stellar_agent_test_support::rpc_request_count(&c._oracle, "getTransaction").await,
+        1
+    );
+    rec.release.notify_one();
+    assert_eq!(future.await.unwrap_err().code(), ORACLE_CODE);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        rec.outcomes.lock().unwrap().as_slice(),
+        [SubmissionOutcome::OnChainFailed { .. }]
+    ));
+
+    // Cancellation during the oracle identity drops the lease once, keeps
+    // every durable obligation and invents no outcome.
+    let c = ClassicCase::restricted(&unique_name("oracle-cancel"), |f| Ok(checked(f)))
+        .await
+        .unwrap();
+    let (restriction, drops) = restricted(&c);
+    let mut request = c.request(None);
+    request.restriction = Some(restriction);
+    let auth = resolve_tx_sign(request).await.unwrap();
+    let rec = recorder(&c, &auth);
+    answers(&c, "PENDING", "FAILED").await;
+    oracle_identity(&c, OracleId::Late(Duration::from_secs(30))).await;
+    let oracle = c.checked_oracle();
+    let envelope = signed(&c).await;
+    let before = bodies(&c._oracle).await.len();
+    let mut future = Box::pin(submit_authorized_transaction_and_wait(
+        &c.client,
+        Some(&oracle),
+        &envelope,
+        Duration::from_secs(20),
+        TESTNET_PASSPHRASE,
+        None,
+        &rec,
+        c.consumer,
+        SubmitGrant::Tx(auth),
+    ));
+    loop {
+        tokio::select! {
+            result = &mut future => panic!("returned during the oracle identity: {result:?}"),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        if bodies(&c._oracle).await.len() > before {
+            break;
+        }
+    }
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(rec.outcomes.lock().unwrap().is_empty());
+    assert_eq!(
+        c.store.pending_reservations(c.f.profile()).unwrap().len(),
+        1
+    );
+    assert_eq!(
+        ReceiptStore::open_at(&c.f.home().join("receipts"), c.f.name())
+            .unwrap()
+            .all()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // The oracle spends what remains of the send deadline, never a fresh one.
+    for (identity, transaction, reason, lookups) in [
+        (
+            Some(OracleId::Late(Duration::from_secs(10))),
+            None,
+            "the oracle did not establish",
+            0,
+        ),
+        (
+            None,
+            Some(OracleTx::Late(Duration::from_secs(10))),
+            "the oracle did not answer before the submission deadline",
+            1,
+        ),
+    ] {
+        let c = case("oracle-deadline", MainnetConsumer::CliPay).await;
+        oracle_transaction(
+            &c,
+            transaction.unwrap_or(OracleTx::Echo("FAILED", oracle_failure())),
+        )
+        .await;
+        if let Some(identity) = identity {
+            oracle_identity(&c, identity).await;
+        }
+        let observed = observe(&c, "PENDING", "FAILED", Some(&c.checked_oracle())).await;
+        observed.unconfirmed(reason, lookups);
+    }
+
+    // No oracle request starts at or after the deadline.
+    let (c, oracle) = confirmed_case("oracle-expired", MainnetConsumer::CliPay).await;
+    let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+    let before = bodies(&c._oracle).await.len();
+    let verifier = crate::endpoint_identity::SubmitOracle::bind(
+        Some(&oracle),
+        auth.header.oracle_scope.as_ref(),
+        &auth.header.claim.profile,
+    )
+    .unwrap();
+    let error = verifier
+        .transaction(&stellar_xdr::Hash([0xcd; 32]), tokio::time::Instant::now())
+        .await
+        .unwrap_err();
+    assert!(error.contains("before the submission deadline"), "{error}");
+    assert_eq!(bodies(&c._oracle).await.len(), before);
+
+    // The real lookup is ready strictly before, exactly at, or after the
+    // original deadline. A runnable driver prevents Tokio's idle clock
+    // advance while loopback I/O completes; only the two barriers move it.
+    for (remaining_ms, arrival_ms, lookups, confirmed) in [
+        (500, -1, 1, true),
+        (500, 1, 1, false),
+        (500, 0, 1, false),
+        (0, 0, 0, false),
+    ] {
+        let (c, oracle) = confirmed_case("oracle-boundary", MainnetConsumer::CliPay).await;
+        let auth = resolve_tx_sign(c.request(None)).await.unwrap();
+        let id = auth.id();
+        let mut future = Box::pin(crate::endpoint_identity::SUBMIT_ORACLE_TIMING.scope(
+            (Duration::from_millis(remaining_ms), arrival_ms),
+            crate::endpoint_identity::SUBMIT_ORACLE_LOOKUP_STARTS.scope(
+                std::cell::Cell::new(0),
+                async {
+                    let observed =
+                        observe_grant(&c, auth, "PENDING", "FAILED", Some(&oracle)).await;
+                    let starts = crate::endpoint_identity::SUBMIT_ORACLE_LOOKUP_STARTS
+                        .with(std::cell::Cell::get);
+                    (observed, starts)
+                },
+            ),
+        ));
+        let (observed, starts) = loop {
+            tokio::select! {
+                biased;
+                observed = &mut future => break observed,
+                () = tokio::task::yield_now() => {},
+            }
+        };
+        tokio::time::resume();
+        assert_eq!(starts, lookups, "no lookup starts at the original deadline");
+        if confirmed {
+            observed.confirmed(ORACLE_CODE);
+        } else {
+            observed.unconfirmed(
+                "the oracle did not answer before the submission deadline",
+                lookups,
+            );
+        }
+        assert_exposure_retained(&c, id);
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn acceptance_hook_runs_the_production_oracle_verifier() {
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(5);
+    let (c, oracle) = confirmed_case("oracle-hook", MainnetConsumer::CliPay).await;
+    let requirements = c.context.profile().protection_requirements();
+    let local = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+        &signed(&c).await,
+        TESTNET_PASSPHRASE,
+    );
+    let local = tx_hash_bytes(&local).unwrap();
+    assert_eq!(
+        confirm_oracle_failure_for_test(&oracle, requirements, local, deadline()).await,
+        Ok(ORACLE_CODE)
+    );
+    assert_eq!(
+        stellar_agent_test_support::rpc_request_count(&c._oracle, "getTransaction").await,
+        1
+    );
+    let c = case("oracle-hook-mismatch", MainnetConsumer::CliPay).await;
+    oracle_transaction(&c, failed_naming(Some("00".repeat(32)))).await;
+    let error =
+        confirm_oracle_failure_for_test(&c.checked_oracle(), requirements, local, deadline())
+            .await
+            .unwrap_err();
+    assert!(error.contains("names another transaction"), "{error}");
+    // The protected requirements reach the probe: an unsupported protocol refuses.
+    let (c, oracle) = confirmed_case("oracle-hook-protocol", MainnetConsumer::CliPay).await;
+    let above = *crate::SUPPORTED_PROTOCOL_VERSIONS.end() + 1;
+    oracle_identity(&c, OracleId::Network(TESTNET_PASSPHRASE, above)).await;
+    let error = confirm_oracle_failure_for_test(&oracle, requirements, local, deadline())
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("runs an unsupported protocol version"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn oracle_submission_checks_do_not_change_read_capabilities() {
+    use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let server = wiremock::MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getNetwork"})))
+        .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+            stellar_agent_test_support::signed_envelope::get_network_result(MAINNET_PASSPHRASE),
+        ))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getTransaction"})))
+        .respond_with(SubmissionEchoResponder::new(
+            json!({"status": "FAILED", "txHash": "", "resultXdr": oracle_failure()}),
+            MAINNET_PASSPHRASE,
+        ))
+        .mount(&server)
+        .await;
+    let oracle = client_at("https://oracle.example.invalid", &server);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    crate::MainnetOracle::verify(&oracle, deadline)
+        .await
+        .expect("the legacy read verifies mainnet in both builds");
+    assert_eq!(bodies(&server).await.len(), 1);
+    let profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+        "oracle-read",
+        "https://rpc.example.invalid",
+        "signer",
+        "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL",
+        "nonce",
+        "nonce",
+    )
+    .primary_provider(PrimaryProviderRecord::new(
+        "Fixture primary operator",
+        "rpc.example.invalid",
+    ))
+    .oracle_provider_url(url::Url::parse("https://oracle.example.invalid").unwrap())
+    .oracle_provider(ProviderRecord::new(
+        "Fixture oracle operator",
+        "oracle.example.invalid",
+        true,
+    ))
+    .build();
+    let scope = crate::mainnet::authorization::OracleScope::new(
+        profile.protection_requirements(),
+        "oracle.example.invalid".to_owned(),
+    );
+    let verifier =
+        crate::endpoint_identity::SubmitOracle::bind(Some(&oracle), Some(&scope), &profile)
+            .unwrap();
+    let answer = verifier
+        .transaction(&stellar_xdr::Hash([0xcd; 32]), deadline)
+        .await;
+    if stellar_agent_core::build_info::MAINNET_WRITE {
+        assert!(answer.is_ok(), "{answer:?}");
+        assert_eq!(bodies(&server).await.len(), 3);
+    } else {
+        let error = answer.unwrap_err();
+        assert!(
+            error.contains("the oracle did not establish that it serves stellar:mainnet"),
+            "{error}"
+        );
+        assert_eq!(
+            bodies(&server).await.len(),
+            1,
+            "the write guard refuses the new verifier before any request"
+        );
     }
 }

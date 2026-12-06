@@ -1518,7 +1518,7 @@ whose outcome never comes back keeps that record, and three codes report one:
 
 | Code | What happened |
 | --- | --- |
-| `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a failure or a refusal the primary endpoint reported and the oracle did not confirm. It may still apply; settle it by transaction hash. |
+| `submission.tx_timeout` | The submission ended without a confirmed outcome: the deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. On a mainnet profile it also reports a refusal the primary endpoint reported, and a failure the primary reported that the oracle at the signed oracle host did not confirm for the same transaction hash. Protected-Testnet library submission applies the same rule; public protected-Testnet writes stay unavailable. It may still apply; settle it by transaction hash. |
 | `submission.tx_already_submitted` | An unresolved mainnet owner already holds this source and sequence, or an ordinary pending receipt or spending-window record refuses replay. Mainnet pair admission refuses before signing. Nothing was sent. |
 | `submission.hash_mismatch` | The endpoint reported a hash that does not describe the transaction that was sent. |
 

@@ -7,6 +7,10 @@ use stellar_agent_core::mainnet::enablement::EnablementRecord;
 
 /// The header of an authorization the enrolled agent signer acts under,
 /// bound to the endpoint identity the resolver established.
+///
+/// A transaction header also carries its
+/// [`OracleScope`](super::authorization::OracleScope) from `context` and
+/// `enablement`, and its submission anchor when `witness` yields one.
 #[allow(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
@@ -40,6 +44,13 @@ pub(crate) fn header<C: crate::CheckedChain>(
         audit,
     )?;
     if let crate::policy_state::DomainBinding::Transaction { tx_hash, .. } = &request.binding {
+        // Every transaction authorization carries its oracle scope, with or
+        // without an anchor: the checked profile's chain and protection, and
+        // the oracle host the owner signed into the verified enablement.
+        header.oracle_scope = Some(super::authorization::OracleScope::new(
+            context.profile().protection_requirements(),
+            enablement.oracle_host().to_owned(),
+        ));
         header.submission_anchor = witness.and_then(|witness| {
             crate::policy_state::SubmissionAnchor::from_witness(
                 crate::policy_state::ChainScope::for_chain(context.chain()),

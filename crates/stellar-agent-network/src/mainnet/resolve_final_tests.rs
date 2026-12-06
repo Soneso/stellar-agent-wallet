@@ -2054,6 +2054,15 @@ impl From<bool> for ClassicCaseMatrix {
 }
 
 impl<C: CheckedChain> ClassicCase<C> {
+    /// The checked oracle client of the case, as the surfaces build it: the
+    /// enablement's signed oracle host, routed to the case's oracle mock.
+    pub(crate) fn checked_oracle(&self) -> crate::StellarRpcClient {
+        self.context
+            .oracle_client(&self.enablement)
+            .unwrap()
+            .expect("the case profile names an oracle")
+    }
+
     pub(crate) async fn muxed_payment(
         name: &str,
         credit: bool,

@@ -2221,9 +2221,20 @@ Inside submission, identity and signer-set reads share a fresh 30-second pre-sen
 
 The wallet has no automatic failover: the secondary and oracle endpoints verify reads and never send a transaction. It has no circuit breaker either, because the CLI runs one command per process.
 
-Protected Testnet library submission keeps primary `FAILED` and send refusal outcomes uncertain.
-It reports `TransportAfterSend`, returns `submission.tx_timeout`, and retains exposure without consulting a Mainnet oracle.
-Mainnet oracle confirmation and ordinary Testnet refusal mapping retain their existing behavior.
+Authorized submission on Mainnet and protected Testnet shares one negative-answer verifier.
+A primary `FAILED` counts as failed on chain only when the oracle at the authorization's signed oracle host confirms it.
+The mint copies that host from the verified enablement, with the checked profile's chain, into the authorization; no stored format carries it.
+The supplied oracle client must normalize to that host, nondefault port included, and pass the profile's provider host and operator rules.
+Otherwise the submission sends no oracle request, records `TransportAfterSend` and returns `submission.tx_timeout`.
+An admitted oracle must report the grant's chain under the protected protocol rule.
+The oracle identity probe retries within the remaining send deadline; after identity succeeds, one `getTransaction` reads the local hash on the same client.
+No request starts at or after the send deadline, and an answer at or after it does not count.
+The answer counts only when it is `FAILED`, names the requested hash as parsed bytes, and carries a decodable failure result.
+The oracle's own result code is returned and reported as `OnChainFailed`.
+Every other answer, and every authorized send refusal, stays `TransportAfterSend` with `submission.tx_timeout`.
+The oracle never sends, and no negative report releases the receipt, the pending row, the reservation or the sequence.
+Ordinary submission keeps the primary's own `FAILED` and refusal mapping.
+Public protected-Testnet writes stay latched.
 
 ### Which accounts answer for which signatures
 

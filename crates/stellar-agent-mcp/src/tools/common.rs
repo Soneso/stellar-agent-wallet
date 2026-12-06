@@ -19861,6 +19861,9 @@ pub(crate) mod tests {
                     1,
                     "{tool:?}: the oracle was asked"
                 );
+                let records = authorizations(&run.f);
+                assert_eq!(records.len(), 1, "{tool:?}: one authorization");
+                assert_eq!(records[0]["state"], "used", "{tool:?}: consumed once");
                 let rows = window_records(&run.f);
                 assert!(!rows.is_empty(), "{tool:?}: the rows stand");
                 assert!(

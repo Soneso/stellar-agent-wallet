@@ -901,6 +901,7 @@ impl Payment {
                 digest: header.policy.digest,
             },
             enablement_nonce_digest: header.enablement_nonce_digest,
+            oracle_scope: header.oracle_scope.clone(),
             authority: AuthorityBinding::of(&header.authority.mint_authority()),
             reservation: header.reservation.as_ref().map(|reservation| {
                 crate::policy_state::WindowReservation::for_crate_tests(

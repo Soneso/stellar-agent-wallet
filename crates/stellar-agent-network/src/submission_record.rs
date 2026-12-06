@@ -302,9 +302,10 @@ pub enum SubmissionOutcome {
     /// that stops answering the confirmation poll, an endpoint whose
     /// reported transaction hash does not describe the transaction that was
     /// sent, and on a protected chain a negative answer no independent witness
-    /// confirms: a send refusal, and a `FAILED` confirmation the oracle does
-    /// not report as `FAILED` itself. Protected Testnet negative answers remain
-    /// uncertain without an oracle request.
+    /// confirms: a send refusal, and a `FAILED` confirmation the oracle at the
+    /// authorization's signed oracle host does not confirm with a `FAILED`
+    /// answer for the same hash and a failure result. Mainnet and protected
+    /// Testnet follow the same rule.
     TransportAfterSend {
         /// Non-secret diagnostic detail naming the condition.
         error: String,

@@ -95,7 +95,7 @@ if name == "timeout":
 
     def test_workflow_bounds(self):
         expected = {"ci.yml": 11, "coverage.yml": 2, "release.yml": 1,
-                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 7}
+                    "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 8}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
                 source = (ROOT / ".github/workflows" / filename).read_text()
@@ -122,6 +122,7 @@ if name == "timeout":
                         "acceptance-1": [acceptance_call],
                         "acceptance-2": [acceptance_call],
                         "provider-build": [build_call],
+                        "oracle-build": [build_call],
                         "platform-build": [build_call],
                         "platform-execution": ["        run: bash .github/scripts/install-packages.sh gnome-keyring dbus"],
                         "browser-build": [build_call],

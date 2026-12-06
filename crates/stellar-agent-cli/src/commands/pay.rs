@@ -11044,32 +11044,130 @@ pub(crate) mod tests {
 
         /// A confirmation the primary and the oracle both answer `FAILED`
         /// exits with the oracle's failure, and its reservation stands: a
-        /// reported failure does not release possible spending.
+        /// reported failure does not release possible spending. The oracle's
+        /// answer names the requested transaction hash, as a real `FAILED`
+        /// answer does.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn a_failed_confirmation_the_oracle_confirms_keeps_the_reservation() {
-            let fixture = Spec::new("mainnet-pay-failed-witnessed")
+            let run = oracle_failed_run("mainnet-pay-failed-witnessed", |_, _| {}).await;
+
+            assert_eq!(run.code, 1, "{}", run.envelope);
+            assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
+        }
+
+        /// Runs a payment whose primary answers `FAILED` with a bad sequence
+        /// and whose oracle answers `FAILED` with an insufficient fee naming
+        /// the requested hash, after `edit` changes the oracle's answer, which
+        /// it receives with the requested hash. One send happens, and the
+        /// reservation stands whatever the oracle says.
+        /// A change to the oracle's answer, given the requested hash.
+        type AnswerEdit = fn(&mut Value, &str);
+
+        async fn oracle_failed_run(label: &'static str, edit: AnswerEdit) -> Run {
+            let fixture = Spec::new(label)
                 .primary(accounts().with_script(|method, _, _| {
                     (method == "getTransaction").then(failed_confirmation)
                 }))
-                .oracle(accounts().with_script(|method, _, _| {
+                .oracle(accounts().with_script(move |method, _, body| {
                     // The oracle reports an insufficient fee, so the failure
                     // that settles names the oracle's answer.
                     (method == "getTransaction").then(|| {
+                        let requested = body["params"]["hash"].as_str().unwrap().to_owned();
                         let mut answer = failed_confirmation();
                         answer["resultXdr"] = json!("AAAAAAAAAGT////3AAAAAA==");
+                        answer["txHash"] = json!(requested);
+                        edit(&mut answer, &requested);
                         answer
                     })
                 }))
                 .build()
                 .await;
-
             let run = run(&fixture, &memo_args(&fixture)).await;
-
-            assert_eq!(run.code, 1, "{}", run.envelope);
-            assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
             assert_eq!(fixture.sent_envelopes().await.len(), 1);
             assert_eq!(fixture.pending_reservations(), 1, "the reservation stands");
+            run
+        }
+
+        /// An oracle `FAILED` answer that names another transaction, or no
+        /// transaction, confirms nothing: the payment exits with the timeout
+        /// shape and its reservation stands.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn an_oracle_failure_for_another_hash_times_out_and_stands() {
+            let other = oracle_failed_run("mainnet-pay-oracle-other-hash", |answer, _| {
+                answer["txHash"] = json!("00".repeat(32));
+            })
+            .await;
+            assert_eq!(other.code(), "submission.tx_timeout", "{}", other.envelope);
+            let missing = oracle_failed_run("mainnet-pay-oracle-no-hash", |answer, _| {
+                answer.as_object_mut().unwrap().remove("txHash");
+            })
+            .await;
+            assert_eq!(
+                missing.code(),
+                "submission.tx_timeout",
+                "{}",
+                missing.envelope
+            );
+        }
+
+        /// An oracle `FAILED` answer for the requested hash whose result is
+        /// missing, does not decode, or reports success confirms nothing.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn an_oracle_failure_without_a_usable_result_times_out_and_stands() {
+            let edits: [(&str, AnswerEdit); 3] = [
+                ("mainnet-pay-oracle-no-result", |answer, _| {
+                    answer.as_object_mut().unwrap().remove("resultXdr");
+                }),
+                ("mainnet-pay-oracle-bad-result", |answer, _| {
+                    answer["resultXdr"] = json!("AAAA");
+                }),
+                ("mainnet-pay-oracle-success-result", |answer, _| {
+                    // A `txSuccess` result without operations.
+                    answer["resultXdr"] = json!("AAAAAAAAAGQAAAAAAAAAAAAAAAA=");
+                }),
+            ];
+            for (label, edit) in edits {
+                let run = oracle_failed_run(label, edit).await;
+                assert_eq!(
+                    run.code(),
+                    "submission.tx_timeout",
+                    "{label}: {}",
+                    run.envelope
+                );
+            }
+        }
+
+        /// The oracle's hash is compared as bytes: an uppercase or mixed-case
+        /// spelling of the requested hash confirms the oracle's failure.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn an_oracle_failure_hash_in_any_case_confirms_the_failure() {
+            let edits: [(&str, AnswerEdit); 2] = [
+                ("mainnet-pay-oracle-upper", |answer, requested| {
+                    answer["txHash"] = json!(requested.to_ascii_uppercase());
+                }),
+                ("mainnet-pay-oracle-mixed", |answer, requested| {
+                    let mixed: String = requested
+                        .chars()
+                        .enumerate()
+                        .map(|(i, ch)| {
+                            if i % 2 == 0 {
+                                ch.to_ascii_uppercase()
+                            } else {
+                                ch
+                            }
+                        })
+                        .collect();
+                    answer["txHash"] = json!(mixed);
+                }),
+            ];
+            for (label, edit) in edits {
+                let run = oracle_failed_run(label, edit).await;
+                assert_eq!(run.code(), "ledger.op_failed", "{label}: {}", run.envelope);
+            }
         }
 
         /// A confirmation the primary answers `FAILED` and the oracle reports

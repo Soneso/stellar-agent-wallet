@@ -5,6 +5,31 @@
 //! `sendTransaction`, and polls `getTransaction` every 2 seconds until the
 //! transaction is confirmed (`SUCCESS`) or the timeout elapses.
 //!
+//! # One workflow
+//!
+//! [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`]
+//! and [`submit_authorized_transaction_and_wait`] run one private workflow:
+//! decode, endpoint probe, signature binding, local hash, pre-send record or
+//! grant consumption, send, and confirmation poll. A submission under a
+//! [`SubmitGrant`] uses the grant's actual chain for the probe, every
+//! signature, the bound signer, the hash and the recorded intent. Its anchor
+//! moves into the consumption, and its detached toolset restriction stays
+//! held until the awaited outcome report returns. Checked Testnet grants
+//! exist in both builds. Mainnet grants are uninhabited without
+//! `mainnet-write`. Public protected-Testnet writes stay latched.
+//!
+//! # Negative answers
+//!
+//! An ordinary submission reports the endpoint's own `FAILED` answer and
+//! send refusal as definitive. An authorized submission, on Mainnet or
+//! protected Testnet, reports a primary `FAILED` as failed on chain only when
+//! the oracle at the authorization's signed oracle host confirms it. The
+//! oracle must report the grant's chain under the protected protocol rule,
+//! then answer `FAILED` for the same hash with a failure result, all before
+//! the send deadline. Every other negative answer, and every authorized send
+//! refusal, is an unknown outcome under the timeout shape. No report
+//! releases the receipt, the reservation or the pending audit row.
+//!
 //! # Signing discipline
 //!
 //! The signing key is NOT accepted here. Signing is performed by
@@ -73,7 +98,7 @@ use stellar_xdr::{
 };
 
 use crate::client::{RpcEndpoint, StellarRpcClient, rpc_unreachable, unexpected_status};
-use crate::endpoint_identity::MainnetOracle;
+use crate::endpoint_identity::SubmitOracle;
 use crate::mainnet::authorization::{Authorization, Transaction as TransactionUse};
 use crate::mainnet::consumed::AuthorizationConsumed;
 use crate::mainnet::refusal::AuthorizedPathError;
@@ -176,6 +201,9 @@ pub enum SubmissionSignerKind {
 ///
 /// # Errors
 ///
+/// - [`WalletError::Validation`] wrapping `ConfigInvalid` for component
+///   `timeout` (`validation.config_invalid`) if `timeout` cannot be added to
+///   the current instant, before any record or request.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
 ///   `envelope_xdr` cannot be decoded or is a legacy `TxV0` envelope.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] or
@@ -233,16 +261,17 @@ pub async fn submit_transaction_and_wait(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: Option<&dyn SubmissionRecorder>,
 ) -> Result<SubmissionResult, WalletError> {
-    submission_workflow::<Testnet>(
+    submission_workflow::<OrdinaryChain>(
         client,
         envelope_xdr,
         None,
         timeout,
         network_passphrase,
         signer_kind,
-        recorder,
-        None,
-        Admission::Ordinary,
+        Admission::Ordinary {
+            recorder,
+            exposure: None,
+        },
     )
     .await
     .map_err(|error| error.ordinary().into_wallet_error(client, timeout))
@@ -391,16 +420,14 @@ pub async fn submit_transaction_and_wait_sent_by(
     recorder: Option<&dyn SubmissionRecorder>,
     exposure: Option<&crate::ExposedIntent>,
 ) -> Result<SubmissionResult, SentByError> {
-    submission_workflow::<Testnet>(
+    submission_workflow::<OrdinaryChain>(
         client,
         envelope_xdr,
         Some(send_by),
         timeout,
         network_passphrase,
         signer_kind,
-        recorder,
-        exposure,
-        Admission::Ordinary,
+        Admission::Ordinary { recorder, exposure },
     )
     .await
     .map_err(WorkflowError::ordinary)
@@ -800,13 +827,26 @@ impl ExposedReadContext<'_> {
 
 /// Admission retains authority separately from the recorder's object-safe seam.
 enum Admission<'a, C: CheckedChain> {
-    Ordinary,
+    /// An ordinary submission: its optional recorder and exposure, and the
+    /// endpoint's own negative answers.
+    Ordinary {
+        recorder: Option<&'a dyn SubmissionRecorder>,
+        exposure: Option<&'a crate::ExposedIntent>,
+    },
+    /// A submission under a checked-chain grant: the recorder that consumes
+    /// it, and the oracle client that may confirm a negative answer.
     Authorized {
         grant: Box<SubmitGrant<C>>,
         consumer: MainnetConsumer,
         oracle: Option<&'a StellarRpcClient>,
+        recorder: &'a dyn SubmissionRecorder,
     },
 }
+
+/// The chain parameter of an ordinary submission's workflow. An ordinary
+/// submission carries no checked chain: the workflow reads no fact of this
+/// parameter for it, and the endpoint probe decides the network.
+type OrdinaryChain = Testnet;
 
 enum WorkflowError {
     Send(SentByError),
@@ -871,8 +911,6 @@ async fn submission_workflow<C: CheckedChain>(
     timeout: Duration,
     network_passphrase: &str,
     signer_kind: Option<SubmissionSignerKind>,
-    recorder: Option<&dyn SubmissionRecorder>,
-    exposure: Option<&crate::ExposedIntent>,
     admission: Admission<'_, C>,
 ) -> Result<SubmissionResult, WorkflowError>
 where
@@ -880,19 +918,27 @@ where
 {
     #[cfg(test)]
     let _ = WORKFLOW_ENTRIES.try_with(|count| count.set(count.get() + 1));
-    if exposure.is_some() && recorder.is_none() {
-        return Err(crate::signed_intent::unavailable("missing_recorder").into());
-    }
-    let (grant, _restriction, oracle, now_ms) = match admission {
-        Admission::Ordinary => {
+    let (authorized, recorder, exposure, _restriction, witness, now_ms) = match admission {
+        Admission::Ordinary { recorder, exposure } => {
+            if exposure.is_some() && recorder.is_none() {
+                return Err(crate::signed_intent::unavailable("missing_recorder").into());
+            }
             refuse_mainnet_write(network_passphrase, client.url.as_str())
                 .map_err(WalletError::Network)?;
-            (None, None, None, None)
+            (
+                None,
+                recorder,
+                exposure,
+                None,
+                FailureWitness::Primary,
+                None,
+            )
         }
         Admission::Authorized {
             grant,
             consumer,
             oracle,
+            recorder,
         } => {
             let (grant, restriction) = (*grant).detach_restriction();
             let SubmitGrant::Tx(authorization) = &grant;
@@ -905,11 +951,25 @@ where
                 authorization,
                 now_ms,
             )?;
-            (Some(grant), restriction, oracle, Some(now_ms))
+            // The oracle's scope is read here, before the consumption takes
+            // the grant. Binding checks local facts only and refuses nothing.
+            let witness = FailureWitness::Oracle(SubmitOracle::bind(
+                oracle,
+                authorization.header.oracle_scope.as_ref(),
+                &authorization.header.claim.profile,
+            ));
+            (
+                Some((grant, recorder)),
+                Some(recorder),
+                None,
+                restriction,
+                witness,
+                Some(now_ms),
+            )
         }
     };
     checked_timeout_deadline(timeout)?;
-    let network_passphrase = if grant.is_some() {
+    let network_passphrase = if authorized.is_some() {
         C::CHAIN.network_passphrase()
     } else {
         network_passphrase
@@ -938,7 +998,11 @@ where
             AuthorizedPathError::Refused(MainnetPrecondition::DeadlineWithinMargin),
         )?;
         Some(SendBy {
-            at: checked_timeout_deadline(Duration::from_millis(ahead_ms))?,
+            at: tokio::time::Instant::now()
+                .checked_add(Duration::from_millis(ahead_ms))
+                .ok_or(AuthorizedPathError::Refused(
+                    MainnetPrecondition::DeadlineTooFar,
+                ))?,
             unix_ms,
         })
     } else {
@@ -950,17 +1014,17 @@ where
     // the signing path nor binding verification can construct a payload for
     // it. Refused here so it costs no round trip.
     reject_v0_envelope(&envelope)?;
-    if grant.is_some() && !matches!(envelope, TransactionEnvelope::Tx(_)) {
+    if authorized.is_some() && !matches!(envelope, TransactionEnvelope::Tx(_)) {
         return Err(AuthorizedPathError::Refused(MainnetPrecondition::BindingMismatch).into());
     }
     let envelope = &envelope;
-    let witness = if grant.is_none() {
-        FailureWitness::Primary
-    } else if C::CHAIN.is_mainnet() {
-        FailureWitness::Oracle(oracle)
-    } else {
-        FailureWitness::Conservative
-    };
+    // An authorized probe requires the checked profile's actual chain under
+    // its protections, which a checked context makes protected.
+    let requirements = authorized
+        .as_ref()
+        .map(|(SubmitGrant::Tx(authorization), _)| {
+            authorization.header.claim.profile.protection_requirements()
+        });
 
     // Wrap any exposed intent, with or without durable identity.
     let bound = exposed_recorder(recorder, exposure);
@@ -984,7 +1048,6 @@ where
         send_by,
         timeout,
         |budget| async move {
-            let authorized = grant.is_some();
             // Ask the endpoint which network it serves and which protocol it
             // runs, on the client instance that will send. The target network
             // is a property of the endpoint; the caller's declaration is only
@@ -995,20 +1058,11 @@ where
                     PreSendStage::EndpointIdentity,
                     IDENTITY_PROBE_READ,
                     |deadline| async move {
-                        if authorized {
-                            use stellar_agent_core::profile::{
-                                ProtectionRequirements, ProtectionSetting,
-                            };
-                            let requirements = ProtectionRequirements::derive(
-                                C::CHAIN,
-                                Some(ProtectionSetting::MainnetEquivalent),
-                            )
-                            .map_err(|_| {
-                                WalletError::Network(NetworkError::MainnetWriteForbidden)
-                            })?;
-                            client.probe_endpoint(requirements, deadline).await
-                        } else {
-                            client.endpoint_identity(network_passphrase, deadline).await
+                        match requirements {
+                            Some(requirements) => {
+                                client.probe_endpoint(requirements, deadline).await
+                            }
+                            None => client.endpoint_identity(network_passphrase, deadline).await,
                         }
                     },
                 )
@@ -1054,7 +1108,7 @@ where
             let tx_hash_hex = compute_local_tx_hash_hex(envelope, network_passphrase)?;
             let local_hash_bytes = tx_hash_bytes(&tx_hash_hex)?;
 
-            if let Some(SubmitGrant::Tx(authorization)) = &grant {
+            if let Some((SubmitGrant::Tx(authorization), _)) = &authorized {
                 if !grant_signer_signed(
                     envelope,
                     &authorization.signer_public_key(),
@@ -1072,9 +1126,12 @@ where
                 Some(bound) => Some(bound),
                 None => send_by.map(SendBy::from_instant).transpose()?,
             };
-            let submission_anchor = grant.as_ref().and_then(|SubmitGrant::Tx(authorization)| {
-                authorization.header.submission_anchor.clone()
-            });
+            let submission_anchor =
+                authorized
+                    .as_ref()
+                    .and_then(|(SubmitGrant::Tx(authorization), _)| {
+                        authorization.header.submission_anchor.clone()
+                    });
             let intent = SubmissionIntent {
                 chain_scope: crate::policy_state::ChainScope::from_passphrase(network_passphrase)
                     .map_err(WalletError::from)?,
@@ -1091,12 +1148,9 @@ where
 
             // The record is written before the send, so a submission whose
             // outcome never comes back is still one the wallet remembers.
-            if let Some(grant) = grant {
+            if let Some((grant, rec)) = authorized {
                 let SubmitGrant::Tx(authorization) = &grant;
                 let authorization_id = authorization.id();
-                let rec = recorder.ok_or(AuthorizedPathError::Refused(
-                    MainnetPrecondition::BindingMismatch,
-                ))?;
                 let proof = rec.pre_send_authorized(&intent, grant.into()).await?;
                 if let Err(precondition) = proof_matches(&proof, &intent, authorization_id) {
                     rec.outcome(
@@ -1247,26 +1301,34 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 ///
 /// # Negative answers
 ///
-/// Protected Testnet reports negative answers as `TransportAfterSend`, returns
-/// `TxTimeout`, and never requests Mainnet oracle confirmation.
-/// On Mainnet, a negative answer of `client` alone settles nothing, because a primary
+/// On Mainnet and protected Testnet alike, in both builds for Testnet, a
+/// negative answer of `client` alone settles nothing, because a primary
 /// endpoint that reports a failure for a transaction that applies would
 /// erase a real debit from the operator's spending window:
 ///
-/// - A `FAILED` confirmation is checked against `oracle`: one `getNetwork`
-///   that has to report the mainnet passphrase, then one `getTransaction`
-///   for the same hash, both bounded by the remaining deadline. Only the
-///   oracle's own `FAILED` is reported to the recorder as
-///   [`SubmissionOutcome::OnChainFailed`], with the oracle's result code, and
-///   that failure is returned. The wallet's
+/// - A `FAILED` confirmation is checked against `oracle`, and only when the
+///   grant's oracle scope admits it. The client's endpoint must normalize to
+///   the oracle host the owner signed into the enablement, nondefault port
+///   included, and the checked profile's provider rules must accept it as an
+///   independent oracle. Otherwise no oracle request is sent. An admitted
+///   oracle must report the grant's chain under the protected protocol rule.
+///   The oracle identity probe retries within the remaining send deadline;
+///   after identity succeeds, one `getTransaction` reads the local hash on
+///   the same client. No request starts at or after the send deadline,
+///   and an answer at or after it does not count.
+/// - Only the oracle's `FAILED` answer that names the requested hash, compared
+///   as parsed bytes, and carries a decodable failure result is reported to
+///   the recorder as [`SubmissionOutcome::OnChainFailed`], with the code of
+///   the oracle's result, and that failure is returned. The wallet's
 ///   [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
 ///   retains the reservation, the receipt and the pending audit row for that
-///   report too. Any other oracle answer, an oracle error, or no answer
-///   before the deadline records [`SubmissionOutcome::TransportAfterSend`]
-///   and returns [`SubmissionError::TxTimeout`]. So do an oracle that reports
-///   another network or whose identity cannot be read, and a missing oracle
-///   (`oracle` is `None`). The reservation, the receipt and the pending audit
-///   row stand. Unlinked window entries end through checked recovery, their horizon,
+///   report too.
+/// - Any other oracle answer, an oracle error, a missing or wrong hash, a
+///   missing, undecodable or success result, no answer before the deadline,
+///   an oracle outside the scope, and a missing oracle (`oracle` is `None`)
+///   record [`SubmissionOutcome::TransportAfterSend`] and return
+///   [`SubmissionError::TxTimeout`]. The reservation, the receipt and the
+///   pending audit row stand. Unlinked window entries end through checked recovery, their horizon,
 ///   or an acknowledged untimed clear. Classified bound signed-intent window legs
 ///   keep their ledger-witness horizon after clear; intents without an
 ///   authenticated purpose or execution bound count indefinitely. Total debits
@@ -1274,7 +1336,11 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 /// - A `sendTransaction` refusal is never confirmed, since a refused
 ///   transaction has no record an oracle could report. It records
 ///   [`SubmissionOutcome::TransportAfterSend`] naming the refusal and
-///   returns [`SubmissionError::TxTimeout`] the same way.
+///   returns [`SubmissionError::TxTimeout`] the same way, with no oracle
+///   request.
+///
+/// The oracle is read only; it never sends. A primary `SUCCESS` is returned
+/// without an oracle request.
 ///
 /// A refusal of the consumption proof before the send is still reported as
 /// rejected: nothing was sent. A send-by instant that passes after the
@@ -1288,18 +1354,23 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 ///
 /// # Errors
 ///
+/// - [`WalletError::Validation`] wrapping `ConfigInvalid` for component
+///   `timeout` (`validation.config_invalid`) if `timeout` cannot be added to
+///   the current instant, after the local gate and before decoding.
 /// - [`WalletError::Network`] wrapping
 ///   [`NetworkError::MainnetAuthorizationRefused`] if a check of the grant
-///   fails, the envelope is a fee bump, its deadline is missing or within the
-///   send margin, the send-by instant passes before the first attempt, the
-///   bound signer did not sign, or the recorder's proof does not match. The
-///   broken precondition is logged.
+///   fails, the envelope is a fee bump, its deadline is missing, within the
+///   send margin or too far to represent, the send-by instant passes before
+///   the first attempt, the bound signer did not sign, or the recorder's
+///   proof does not match. The broken precondition is logged.
 /// - [`WalletError::Network`] wrapping
 ///   [`NetworkError::EndpointNetworkMismatch`] if the endpoint does not serve
-///   the authorized chain, and the other errors of [`submit_transaction_and_wait`] for the
-///   identity probe, the signature binding, the send, and the poll, except
-///   that a send refusal and an unconfirmed `FAILED` confirmation return
-///   [`SubmissionError::TxTimeout`] as described above.
+///   the authorized chain, or [`NetworkError::MainnetWriteForbidden`] if the
+///   endpoint of a Testnet grant reports Mainnet, and the other errors of
+///   [`submit_transaction_and_wait`] for the identity probe, the signature
+///   binding, the send, and the poll, except that a send refusal and an
+///   unconfirmed `FAILED` confirmation return [`SubmissionError::TxTimeout`]
+///   as described above.
 /// - The recorder's refusal from
 ///   [`SubmissionRecorder::pre_send_authorized`].
 ///
@@ -1367,12 +1438,11 @@ where
         timeout,
         network_passphrase,
         signer_kind,
-        Some(recorder),
-        None,
         Admission::Authorized {
             grant: Box::new(grant),
             consumer,
             oracle,
+            recorder,
         },
     )
     .await
@@ -1428,17 +1498,17 @@ fn authorized_send_by_error(
 /// pending audit row and the reservation for every outcome it receives.
 #[derive(Clone, Copy)]
 enum FailureWitness<'a> {
-    /// The endpoint's own `FAILED` confirmation and its own send refusal are
-    /// reported as definitive.
+    /// An ordinary submission: the endpoint's own `FAILED` confirmation and
+    /// its own send refusal are reported as definitive.
     Primary,
-    /// A mainnet submission: a `FAILED` confirmation is reported as failed on
-    /// chain only when this oracle reports `FAILED` for the same hash, and a
-    /// send refusal is reported as an unknown outcome. `None` is a profile
-    /// without an oracle, whose negative answers are therefore reported as
-    /// unknown outcomes.
-    Oracle(Option<&'a StellarRpcClient>),
-    /// Protected Testnet retains uncertainty without consulting a Mainnet oracle.
-    Conservative,
+    /// An authorized submission on Mainnet or protected Testnet, in both
+    /// builds: a `FAILED` confirmation is reported as failed on chain only
+    /// when the bound oracle reports a usable `FAILED` answer for the same
+    /// hash, and a send refusal is reported as an unknown outcome. `Err`
+    /// names why no oracle answer can count: no oracle, no signed scope, a
+    /// host outside the scope or a provider the profile's rules refuse. Its
+    /// negative answers are then reported as unknown outcomes.
+    Oracle(Result<SubmitOracle<'a>, &'static str>),
 }
 
 /// The local gate of a checked submission, before any request: the chain,
@@ -1656,12 +1726,14 @@ where
 
     tracing::info!(tx_hash = %redacted, "submit_transaction_and_wait: transaction submitted");
 
+    // The endpoint's hash equals the local one here.
     Ok(poll_for_confirmation(
         poll,
         url,
         send_deadline,
         timeout.as_secs(),
         intent,
+        server_tx_hash.0,
         recorder,
         signer_kind,
         witness,
@@ -1705,7 +1777,7 @@ async fn refuse_past_send_by(
     let (outcome, sent_tx_hash) = if attempts == 0 {
         let code = match witness {
             FailureWitness::Primary => send_by_elapsed(url, timeout).code(),
-            FailureWitness::Oracle(_) | FailureWitness::Conservative => {
+            FailureWitness::Oracle(_) => {
                 WalletError::Network(NetworkError::MainnetAuthorizationRefused).code()
             }
         };
@@ -1912,6 +1984,7 @@ async fn poll_for_confirmation<P, F>(
     send_deadline: tokio::time::Instant,
     timeout_secs: u64,
     intent: &SubmissionIntent,
+    tx_hash: [u8; 32],
     recorder: Option<&dyn SubmissionRecorder>,
     signer_kind: Option<SubmissionSignerKind>,
     witness: FailureWitness<'_>,
@@ -2020,6 +2093,7 @@ where
             "FAILED" => {
                 return Err(settle_failed_answer(
                     &record,
+                    tx_hash,
                     witness,
                     send_deadline,
                     timeout_secs,
@@ -2062,18 +2136,24 @@ where
 ///
 /// Under [`FailureWitness::Primary`] the answer is reported as failed on
 /// chain, and the failure it maps to is returned. Under
-/// [`FailureWitness::Oracle`] the answer is a claim the oracle is consulted
-/// about. Only the oracle's own `FAILED` for the same hash is reported as
-/// failed on chain, under the code mapped from the oracle's record. Anything
-/// else is reported as an unknown outcome, as for a lost answer, and the
-/// caller gets the timeout shape.
-/// Conservative protected-Testnet handling always reports an unknown outcome
-/// without requesting oracle confirmation. The wallet's
+/// [`FailureWitness::Oracle`] the answer is a claim the bound oracle is
+/// consulted about, within what remains of `send_deadline`: its identity
+/// first, then its answer for the same hash, on the same client. Only an
+/// answer that [`usable_oracle_failure`] admits is reported as failed on
+/// chain, once, under the code mapped from the oracle's result, even when the
+/// primary's result names another failure. Anything else is reported once as
+/// an unknown outcome, as for a lost answer, and the caller gets the timeout
+/// shape. The wallet's
 /// [`WalletSubmissionRecorder`](crate::submission_record::WalletSubmissionRecorder)
 /// retains the reservation, the receipt and the pending audit row for every
 /// one of these reports.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the answer, its witness and the facts the record settles against"
+)]
 async fn settle_failed_answer(
     record: &TransactionRecord,
+    tx_hash: [u8; 32],
     witness: FailureWitness<'_>,
     send_deadline: tokio::time::Instant,
     timeout_secs: u64,
@@ -2083,12 +2163,12 @@ async fn settle_failed_answer(
     let redacted = redact_tx_hash(&intent.tx_hash);
     let confirmed = match witness {
         FailureWitness::Primary => Ok(map_failed_record(record)),
-        FailureWitness::Conservative => {
-            Err("protected Testnet failure has no independent confirmation".to_owned())
-        }
-        FailureWitness::Oracle(oracle) => oracle_failed_answer(oracle, intent, send_deadline)
+        FailureWitness::Oracle(Err(unbound)) => Err(unbound.to_owned()),
+        FailureWitness::Oracle(Ok(oracle)) => oracle
+            .transaction(&stellar_xdr::Hash(tx_hash), send_deadline)
             .await
-            .map(|oracle_record| map_failed_record(&oracle_record)),
+            .and_then(|oracle_record| usable_oracle_failure(&oracle_record, &tx_hash))
+            .map(|result| map_failed_result(Some(&result))),
     };
     let err = match confirmed {
         Ok(err) => err,
@@ -2134,69 +2214,70 @@ async fn settle_failed_answer(
     err
 }
 
-/// Asks `oracle` for the submission's transaction, bounded by `deadline`,
-/// and returns its answer when that answer is `FAILED`.
+/// Runs the submit path's oracle verifier against `oracle` for the
+/// transaction `tx_hash` under `requirements`, strictly before `deadline`:
+/// the identity probe, the one transaction lookup, and the record rules of
+/// [`usable_oracle_failure`]. Returns the code the oracle's failure maps to,
+/// or why its answer confirms nothing.
 ///
-/// The oracle's answer counts only once the oracle reports the mainnet
-/// passphrase: its identity is checked first, within the same deadline, and
-/// an oracle that serves another network or whose identity cannot be read
-/// confirms nothing.
+/// The verifier runs without a grant, so no signed-host scope applies. The
+/// Testnet acceptance target reaches the production verifier through this
+/// entry. Only compiled when the `test-hooks` Cargo feature is enabled. Never
+/// include `test-hooks` in production or release builds.
 ///
 /// # Errors
 ///
-/// Why the oracle did not confirm the failure, as non-secret text: no oracle,
-/// a failed identity check, no answer before the deadline, a read error, or
-/// an answer other than `FAILED`.
-async fn oracle_failed_answer(
-    oracle: Option<&StellarRpcClient>,
-    intent: &SubmissionIntent,
+/// Why the oracle confirms nothing, as non-secret text.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub async fn confirm_oracle_failure_for_test(
+    oracle: &StellarRpcClient,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    tx_hash: [u8; 32],
     deadline: tokio::time::Instant,
-) -> Result<TransactionRecord, String> {
-    let Some(oracle) = oracle else {
-        return Err("the profile names no oracle".to_owned());
-    };
-    let oracle = MainnetOracle::verify(oracle, deadline)
+) -> Result<&'static str, String> {
+    SubmitOracle::unscoped_for_test(oracle, requirements)
+        .transaction(&stellar_xdr::Hash(tx_hash), deadline)
         .await
-        .map_err(|e| format!("the oracle did not establish that it serves mainnet: {e}"))?;
-    oracle_failed_record(oracle, intent, deadline).await
+        .and_then(|record| usable_oracle_failure(&record, &tx_hash))
+        .map(|result| map_failed_result(Some(&result)).code())
 }
 
-/// Reads the verified oracle's answer for the submission's transaction,
-/// bounded by `deadline`, and returns it when it is `FAILED`.
+/// The result of the oracle's `FAILED` answer `record` when the answer can
+/// confirm that the transaction `hash` failed on chain.
 ///
-/// An answer that completes at or after the deadline is not read, as in the
-/// confirmation poll.
+/// The answer must name a transaction hash that parses as 32 hex-encoded
+/// bytes, in either case, equal to `hash`, and carry a result that decodes
+/// and is not a success. The ordinary mapping of [`map_failed_record`] stays
+/// as it is for an endpoint's own answer.
 ///
 /// # Errors
 ///
-/// As [`oracle_failed_answer`], without the identity cases.
-async fn oracle_failed_record(
-    oracle: MainnetOracle<'_>,
-    intent: &SubmissionIntent,
-    deadline: tokio::time::Instant,
-) -> Result<TransactionRecord, String> {
-    let oracle = oracle.client();
-    let hash = tx_hash_bytes(&intent.tx_hash).map_err(|e| e.to_string())?;
-    let answer = tokio::time::timeout_at(
-        deadline,
-        oracle.get_transaction_record(&stellar_xdr::Hash(hash)),
-    )
-    .await;
-    if tokio::time::Instant::now() >= deadline {
-        return Err("the oracle did not answer before the submission deadline".to_owned());
+/// Why the answer confirms nothing, as fixed text: a missing, malformed or
+/// different transaction hash, or a missing, undecodable or success result.
+fn usable_oracle_failure(
+    record: &TransactionRecord,
+    hash: &[u8; 32],
+) -> Result<TransactionResult, String> {
+    let named = record
+        .tx_hash()
+        .ok_or("the oracle's FAILED answer names no transaction hash")?;
+    let named = stellar_agent_core::hex::decode_hex32(named)
+        .map_err(|_| "the oracle's FAILED answer names a malformed transaction hash")?;
+    if named != *hash {
+        return Err("the oracle's FAILED answer names another transaction".to_owned());
     }
-    match answer {
-        Err(_) => Err("the oracle did not answer before the submission deadline".to_owned()),
-        Ok(Err(e)) => Err(format!(
-            "the oracle could not be read: {}",
-            oracle.url.scrub_display(&e)
-        )),
-        Ok(Ok(record)) if record.status() == "FAILED" => Ok(record),
-        Ok(Ok(record)) => Err(format!(
-            "the oracle reported {}",
-            oracle.url.scrub(record.status())
-        )),
+    let result = record
+        .result()
+        .map_err(|_| "the oracle's FAILED answer carries an undecodable result")?
+        .ok_or("the oracle's FAILED answer carries no result")?;
+    if matches!(
+        result.result,
+        TransactionResultResult::TxSuccess(_) | TransactionResultResult::TxFeeBumpInnerSuccess(_)
+    ) {
+        return Err("the oracle's FAILED answer carries a success result".to_owned());
     }
+    Ok(result)
 }
 
 /// Sleeps `interval` before the next confirmation poll, or until `deadline`
@@ -2254,12 +2335,11 @@ async fn record_timeout(
 ///   caller gets the timeout shape, which is what the agent's recovery
 ///   protocol is written against.
 ///
-/// Under [`FailureWitness::Oracle`] a refusal settles nothing either: it is
-/// the endpoint's word alone, and no oracle can confirm it because a refused
-/// transaction has no record. It is recorded as an unknown outcome naming
-/// the refusal, and the caller gets the timeout shape.
-/// [`FailureWitness::Conservative`] applies the same uncertain outcome to
-/// protected Testnet without consulting an oracle.
+/// Under [`FailureWitness::Oracle`], on Mainnet and protected Testnet, a
+/// refusal settles nothing either: it is the endpoint's word alone, and no
+/// oracle is asked, because a refused transaction has no record. It is
+/// recorded as an unknown outcome naming the refusal, and the caller gets the
+/// timeout shape.
 async fn handle_send_failure(
     recorder: Option<&dyn SubmissionRecorder>,
     intent: &SubmissionIntent,
@@ -2275,12 +2355,7 @@ async fn handle_send_failure(
         return mapped;
     };
 
-    if definitive
-        && matches!(
-            witness,
-            FailureWitness::Oracle(_) | FailureWitness::Conservative
-        )
-    {
+    if definitive && matches!(witness, FailureWitness::Oracle(_)) {
         tracing::warn!(
             tx_hash = %redact_tx_hash(&intent.tx_hash),
             code = mapped.code(),
@@ -2705,11 +2780,15 @@ fn map_rpc_error_generic(
 /// `ledger.op_failed`. The reason is the display of the typed decode error
 /// [`TransactionRecord::result`] returns: wallet-formatted text around the
 /// XDR decoder's own error message, which carries no bytes from the response,
-/// so its length is bounded by construction. A `FAILED` status is definitive either way: the
-/// transaction did not apply, and the caller neither retries nor waits.
+/// so its length is bounded by construction. For an endpoint's own `FAILED`
+/// answer, as ordinary submission and its callers read it, the mapping is the
+/// reported failure either way. An oracle's `FAILED` answer under an
+/// authorized submission counts only after [`usable_oracle_failure`] admits
+/// it, so a missing or undecodable result never reaches this mapping there.
 ///
-/// Every `FAILED` arm that reads a `getTransaction` answer calls this, so the
-/// returned error and a receipt's `Failed { code }` derive from one path.
+/// Every `FAILED` arm that reads an endpoint's own `getTransaction` answer
+/// calls this, so the returned error and a receipt's `Failed { code }`
+/// derive from one path.
 pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
     match record.result() {
         Ok(result) => map_failed_result(result.as_ref()),
@@ -3514,12 +3593,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conservative_failed_answer_reports_uncertainty() {
+    async fn unbound_oracle_failed_answer_reports_uncertainty() {
         let recorder = Outcomes::default();
         let intent = poll_intent();
         let error = settle_failed_answer(
             &answer("FAILED"),
-            FailureWitness::Conservative,
+            [0xcd; 32],
+            FailureWitness::Oracle(Err("the authorization binds no signed oracle host")),
             tokio::time::Instant::now() + Duration::from_secs(2),
             2,
             &intent,
@@ -3529,12 +3609,12 @@ mod tests {
         assert_eq!(error.code(), "submission.tx_timeout");
         assert!(
             matches!(recorder.0.lock().unwrap().as_slice(), [SubmissionOutcome::TransportAfterSend { error }]
-            if error.contains("protected Testnet failure has no independent confirmation"))
+            if error.contains("the authorization binds no signed oracle host"))
         );
     }
 
     #[tokio::test]
-    async fn conservative_send_refusal_reports_uncertainty() {
+    async fn authorized_send_refusal_reports_uncertainty() {
         let recorder = Outcomes::default();
         let error = handle_send_failure(
             Some(&recorder),
@@ -3542,7 +3622,7 @@ mod tests {
             &stellar_rpc_client::Error::TransactionSubmissionFailed("TxBadSeq".into()),
             &RpcEndpoint::plain("https://rpc.example.invalid"),
             2,
-            FailureWitness::Conservative,
+            FailureWitness::Oracle(Err("the profile names no oracle")),
         )
         .await;
         assert_eq!(error.code(), "submission.tx_timeout");
@@ -3553,7 +3633,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conservative_unsent_expiry_remains_authorization_refusal() {
+    async fn authorized_unsent_expiry_remains_authorization_refusal() {
         let recorder = Outcomes::default();
         let result = refuse_past_send_by(
             &RpcEndpoint::plain("https://rpc.example.invalid"),
@@ -3561,7 +3641,7 @@ mod tests {
             0,
             Duration::from_secs(2),
             Some(&recorder),
-            FailureWitness::Conservative,
+            FailureWitness::Oracle(Err("the profile names no oracle")),
         )
         .await;
         assert!(matches!(
@@ -3608,6 +3688,7 @@ mod tests {
                 deadline,
                 1,
                 &intent,
+                [0xcd; 32],
                 Some(&recorder),
                 None,
                 FailureWitness::Primary,
@@ -3656,6 +3737,7 @@ mod tests {
             deadline,
             1,
             &intent,
+            [0xcd; 32],
             Some(&recorder),
             None,
             FailureWitness::Primary,
@@ -3789,6 +3871,7 @@ mod tests {
                     send_deadline,
                     timeout.as_secs(),
                     intent,
+                    [0xcd; 32],
                     Some(recorder),
                     None,
                     FailureWitness::Primary,
@@ -4973,8 +5056,22 @@ mod tests {
                 })
                 .mount(&server)
                 .await;
-            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let client = oracle_client(&server);
             (server, client)
+        }
+
+        /// The signed oracle host of [`LedgerFixture::with_oracle`].
+        const ORACLE_URL: &str = "https://oracle.example.invalid";
+
+        /// A client at the signed oracle host whose requests reach `server`.
+        fn oracle_client(server: &MockServer) -> StellarRpcClient {
+            client_at(ORACLE_URL, server)
+        }
+
+        /// A client whose endpoint identity is `url` and whose requests reach
+        /// `server`, so distinct logical hosts reach local mocks.
+        fn client_at(url: &str, server: &MockServer) -> StellarRpcClient {
+            StellarRpcClient::with_test_transport(url, &server.uri()).unwrap()
         }
 
         /// Answers as `inner` does, after `delay`.
@@ -5026,18 +5123,21 @@ mod tests {
 
         impl Case {
             async fn new(label: &str) -> Self {
-                let fx = LedgerFixture::new(label, NOW);
+                let fx = LedgerFixture::with_oracle(label, NOW);
                 let envelope = fixtures::signed_envelope();
                 Self::with_fixture(fx, envelope).await
             }
 
             async fn with_envelope(label: &str, envelope: SignedTestEnvelope) -> Self {
-                Self::with_fixture(LedgerFixture::new(label, NOW), envelope).await
+                Self::with_fixture(LedgerFixture::with_oracle(label, NOW), envelope).await
             }
 
+            /// The primary is the profile's logical HTTPS host, routed to a
+            /// local mock; an oracle is another logical host. Two loopback
+            /// ports are one provider host under the provider rules.
             async fn with_fixture(fx: LedgerFixture, envelope: SignedTestEnvelope) -> Self {
                 let server = MockServer::start().await;
-                let client = StellarRpcClient::new(&server.uri()).unwrap();
+                let client = client_at("https://rpc.example.invalid", &server);
                 let holds = vec![fixtures::hold(&fx.name, NOW, 100)];
                 Self {
                     fx,
@@ -5383,7 +5483,7 @@ mod tests {
             let case = Case::new("submit-client").await;
             mount(&case.server, &case.envelope, MAINNET_PASSPHRASE, 0).await;
             let recorder = case.recorder(None);
-            let other = StellarRpcClient::new(&case.server.uri()).unwrap();
+            let other = client_at(case.client.url(), &case.server);
             let authorization =
                 case.grant_for((other.url.authority(), other.id()), case.binding(|_| {}));
             let id = authorization.id();
@@ -5762,6 +5862,79 @@ mod tests {
             let log = std::fs::read_to_string(&case.fx.profile.audit_log_path).unwrap();
             assert!(!log.contains("submission.sequence_number_stale"), "{log}");
             case.server.verify().await;
+        }
+
+        /// Submits under a grant of `fx` whose primary answers `FAILED` and
+        /// whose oracle would confirm it, and asserts that the oracle receives
+        /// no request and the submission stands.
+        async fn assert_oracle_outside_the_scope(fx: LedgerFixture) {
+            let case = Case::with_fixture(fx, fixtures::signed_envelope()).await;
+            mount_answers(
+                &case.server,
+                &case.envelope,
+                MAINNET_PASSPHRASE,
+                1,
+                json!({ "hash": case.envelope.tx_hash_hex(), "status": "PENDING",
+                    "latestLedger": 1000, "latestLedgerCloseTime": "1699999999" }),
+                transaction_answer(&case.envelope, "FAILED", Some(BAD_SEQ_RESULT_XDR)),
+            )
+            .await;
+            let oracle_result = result_xdr(TransactionResultResult::TxInsufficientFee);
+            let (oracle_server, oracle) = oracle_answering(transaction_answer(
+                &case.envelope,
+                "FAILED",
+                Some(&oracle_result),
+            ))
+            .await;
+            let recorder = case.recorder(None);
+            let result = case.submit_witnessed(&recorder, Some(&oracle)).await;
+            assert_submission_stands(&case, &recorder, result);
+            assert_eq!(requests(&oracle_server).await, 0);
+            case.server.verify().await;
+        }
+
+        /// A grant without a signed oracle scope confirms nothing, and its
+        /// oracle receives no request.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn a_failed_confirmation_without_an_oracle_scope_asks_no_oracle() {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            assert_oracle_outside_the_scope(LedgerFixture::new("submit-oracle-unscoped", NOW))
+                .await;
+        }
+
+        /// An oracle at the signed host whose provider record names the
+        /// primary's operator fails the profile's provider rules, confirms
+        /// nothing, and receives no request.
+        #[tokio::test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        async fn a_failed_confirmation_through_a_refused_oracle_provider_asks_no_oracle() {
+            use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            assert_oracle_outside_the_scope(LedgerFixture::with_profile(
+                "submit-oracle-operator",
+                NOW,
+                |b| {
+                    b.rpc_url("https://rpc.example.invalid")
+                        .primary_provider(PrimaryProviderRecord::new(
+                            "Fixture operator",
+                            "rpc.example.invalid",
+                        ))
+                        .oracle_provider_url(url::Url::parse(ORACLE_URL).unwrap())
+                        .oracle_provider(ProviderRecord::new(
+                            "Fixture operator",
+                            "oracle.example.invalid",
+                            true,
+                        ))
+                },
+            ))
+            .await;
         }
 
         /// A `FAILED` confirmation with an oracle that cannot be reached, and

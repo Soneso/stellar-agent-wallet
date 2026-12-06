@@ -282,8 +282,14 @@ impl SigningLedgerObservation {
 /// [`MainnetOracle::verify`] is the only public constructor, and the
 /// crate's single-request form of it is the only other one. Both ask the
 /// endpoint `getNetwork` through the client and return a value only when the
-/// answer names mainnet and passes [`check_protocol_version`]. Submission failure confirmation and receipt-clear prechecks use this type to require a verified mainnet oracle before reading transaction evidence.
+/// answer names mainnet and passes [`check_protocol_version`]. Receipt-clear
+/// prechecks use this type to require a verified mainnet oracle before
+/// reading transaction evidence, in both builds.
 /// Outcome recovery verifies both endpoint identities before collecting evidence for a committed recovery decision.
+/// The type proves the endpoint's chain only, not a signed oracle host or an
+/// independent provider. Authorized submission confirms a negative answer
+/// through a separate crate-private verifier bound to the authorization's
+/// signed oracle host, on Mainnet and protected Testnet.
 ///
 /// ```compile_fail,E0451
 /// use stellar_agent_network::{MainnetOracle, StellarRpcClient};
@@ -357,6 +363,154 @@ impl std::fmt::Debug for MainnetOracle<'_> {
         f.debug_struct("MainnetOracle")
             .field("authority", &self.client.url.authority())
             .finish()
+    }
+}
+
+/// The oracle client an authorized submission consults about a primary
+/// `FAILED` answer, admitted against the authorization's
+/// [`OracleScope`](crate::mainnet::authorization::OracleScope).
+///
+/// [`Self::bind`] is the only constructor. It checks only local facts, so
+/// it sends no request and never refuses the submission: an oracle outside
+/// the scope leaves every negative answer unconfirmed. [`Self::transaction`]
+/// then reads through the same client, under the submission's remaining send
+/// deadline. The write-evidence probe applies here only; [`MainnetOracle`]
+/// keeps its read semantics.
+#[derive(Clone, Copy)]
+pub(crate) struct SubmitOracle<'a> {
+    client: &'a crate::StellarRpcClient,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// The entries of [`SubmitOracle::transaction`] in a test's scope.
+    pub(crate) static SUBMIT_ORACLE_READS: std::cell::Cell<usize>;
+    /// Clock barriers around the real oracle lookup in deadline tests.
+    pub(crate) static SUBMIT_ORACLE_TIMING: (std::time::Duration, i64);
+    /// Counts polling starts, including requests cut off before reaching loopback.
+    pub(crate) static SUBMIT_ORACLE_LOOKUP_STARTS: std::cell::Cell<usize>;
+}
+
+impl<'a> SubmitOracle<'a> {
+    /// Admits `oracle` when the authorization's `scope` exists, the client's
+    /// endpoint normalizes to the scope's signed host, nondefault port
+    /// included, and the checked `profile` accepts it as its oracle provider
+    /// under
+    /// [`check_profile_role_provider`](stellar_agent_core::profile::schema::check_profile_role_provider):
+    /// HTTPS, the attested host and operator, and independence from the
+    /// primary endpoint's host, whatever the port.
+    ///
+    /// # Errors
+    ///
+    /// Why no answer of the oracle can count, as fixed text.
+    pub(crate) fn bind(
+        oracle: Option<&'a crate::StellarRpcClient>,
+        scope: Option<&crate::mainnet::authorization::OracleScope>,
+        profile: &stellar_agent_core::profile::schema::Profile,
+    ) -> Result<Self, &'static str> {
+        let client = oracle.ok_or("the profile names no oracle")?;
+        let scope = scope.ok_or("the authorization binds no signed oracle host")?;
+        if !stellar_agent_core::mainnet::enablement::normalize_endpoint_host(client.url())
+            .is_ok_and(|host| host == scope.host())
+        {
+            return Err("the oracle is not at the authorization's signed oracle host");
+        }
+        stellar_agent_core::profile::schema::check_profile_role_provider(
+            profile,
+            stellar_agent_core::profile::schema::ProviderRole::Oracle,
+            client.url(),
+        )
+        .map_err(|_| "the oracle does not pass the profile's provider rules")?;
+        Ok(Self {
+            client,
+            requirements: scope.requirements(),
+        })
+    }
+
+    /// The verifier over `client` under `requirements`, without a signed
+    /// scope, for the `test-hooks` acceptance entry.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn unscoped_for_test(
+        client: &'a crate::StellarRpcClient,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    ) -> Self {
+        Self {
+            client,
+            requirements,
+        }
+    }
+
+    /// Checks that the oracle serves the scope's chain under its protected
+    /// protocol rule, then reads its `FAILED` answer for `hash`, both
+    /// strictly before `deadline`.
+    ///
+    /// No request starts at or after `deadline`, a request in flight is cut
+    /// at it, and an answer that completes at or after it does not count. The
+    /// identity probe retries within the same deadline. The transaction is
+    /// read only after the identity passes.
+    ///
+    /// # Errors
+    ///
+    /// Why the oracle confirms nothing, as non-secret text: no identity
+    /// before the deadline, an identity of another chain, an unsupported
+    /// protocol or a credential refusal, no answer before the deadline, a
+    /// read error, or a status other than `FAILED`.
+    pub(crate) async fn transaction(
+        self,
+        hash: &stellar_xdr::Hash,
+        deadline: tokio::time::Instant,
+    ) -> Result<crate::transaction_record::TransactionRecord, String> {
+        #[cfg(test)]
+        let _ = SUBMIT_ORACLE_READS.try_with(|count| count.set(count.get() + 1));
+        let chain = self.requirements.chain();
+        crate::operational::await_before_deadline(
+            deadline,
+            self.client.probe_endpoint(self.requirements, deadline),
+        )
+        .await
+        .ok_or("the oracle did not establish its identity before the submission deadline")?
+        .map_err(|error| {
+            let error =
+                crate::cross_check::identity_error(error, &self.client.url.authority(), chain);
+            format!("the oracle did not establish that it serves {chain}: {error}")
+        })?;
+        #[cfg(test)]
+        if let Ok((remaining, _)) = SUBMIT_ORACLE_TIMING.try_with(|timing| *timing) {
+            tokio::time::pause();
+            tokio::time::advance((deadline - remaining) - tokio::time::Instant::now()).await;
+        }
+        let record = crate::operational::await_before_deadline(deadline, async {
+            #[cfg(test)]
+            let _ = SUBMIT_ORACLE_LOOKUP_STARTS.try_with(|count| count.set(count.get() + 1));
+            let record = self.client.get_transaction_record(hash).await;
+            #[cfg(test)]
+            if let Ok((_, offset_ms)) = SUBMIT_ORACLE_TIMING.try_with(|timing| *timing) {
+                let offset = std::time::Duration::from_millis(offset_ms.unsigned_abs());
+                let arrival = if offset_ms < 0 {
+                    deadline - offset
+                } else {
+                    deadline + offset
+                };
+                tokio::time::advance(arrival - tokio::time::Instant::now()).await;
+            }
+            record
+        })
+        .await
+        .ok_or("the oracle did not answer before the submission deadline")?
+        .map_err(|error| {
+            format!(
+                "the oracle could not be read: {}",
+                self.client.url.scrub_display(&error)
+            )
+        })?;
+        if record.status() != "FAILED" {
+            return Err(format!(
+                "the oracle reported {}",
+                self.client.url.scrub(record.status())
+            ));
+        }
+        Ok(record)
     }
 }
 

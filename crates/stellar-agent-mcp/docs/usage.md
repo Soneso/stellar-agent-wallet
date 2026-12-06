@@ -111,7 +111,8 @@ same `business_id` returns that stored outcome; a retry under another
 Ordinary signing and submission refuse mainnet. Authorized entry points check
 sealed authority independently. Durable consumption precedes sending.
 Checked Mainnet and protected-Testnet library submission share one workflow.
-Public protected-Testnet writes remain latched; its library negative outcomes retain uncertainty without consulting a Mainnet oracle.
+Public protected-Testnet writes remain latched.
+In library submission on either chain, a primary failure counts only when the oracle at the signed oracle host confirms it; every negative outcome retains exposure.
 Classic MCP authorization refusal renders
 `the mainnet write was refused before submission; nothing was sent`.
 Classic MCP uses this message at both signing and submission boundaries.

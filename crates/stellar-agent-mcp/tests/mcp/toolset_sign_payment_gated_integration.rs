@@ -2269,6 +2269,7 @@ async fn missing_envelope_and_asset_reports_missing_envelope_without_pending_ent
 
 /// Under Allow, a current grant and genuine protocol nonce submit without
 /// consent. Irrelevant invented consent fields have the direct route's behavior.
+/// The ordinary gated submission holds its caller's lease through the send.
 #[tokio::test]
 #[serial]
 async fn permissive_policy_submits_without_payment_consent() {
@@ -2279,25 +2280,6 @@ async fn permissive_policy_submits_without_payment_consent() {
     write_pin_with_sign_payment(toolsets.path(), TOOLSET_NAME);
     assert_approved_submission_audit(
         "allow-audit",
-        approval.path(),
-        &approval.path().join("grants.toml"),
-        toolsets.path(),
-        &key,
-        false,
-    )
-    .await;
-}
-
-#[tokio::test]
-#[serial]
-async fn ordinary_gated_submission_holds_its_callers_lease() {
-    let _root = crate::common::isolated_data_root();
-    let key = setup_mock_keyring();
-    let toolsets = TempDir::new().unwrap();
-    let approval = TempDir::new().unwrap();
-    write_pin_with_sign_payment(toolsets.path(), TOOLSET_NAME);
-    assert_approved_submission_audit(
-        "ordinary-lease",
         approval.path(),
         &approval.path().join("grants.toml"),
         toolsets.path(),

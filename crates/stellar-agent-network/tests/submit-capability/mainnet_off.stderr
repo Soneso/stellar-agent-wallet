@@ -1,5 +1,27 @@
-error[E0574]: expected struct, variant or union type, found enum `Mainnet`
- --> tests/submit-capability/mainnet_off.rs:4:22
+error[E0451]: fields `header` and `payload` of struct `Authorization` are private
+ --> tests/submit-capability/mainnet_off.rs:5:25
   |
-4 |     let _authority = Mainnet {};
-  |                      ^^^^^^^ not a struct, variant or union type
+5 |     let Authorization { header, payload } = authorization;
+  |                         ^^^^^^  ^^^^^^^ private field
+  |                         |
+  |                         private field
+
+error[E0451]: fields `header` and `payload` of struct `Authorization` are private
+ --> tests/submit-capability/mainnet_off.rs:6:37
+  |
+6 |     SubmitGrant::Tx(Authorization { header, payload })
+  |                                     ^^^^^^  ^^^^^^^ private field
+  |                                     |
+  |                                     private field
+
+error: type `authorization::Header<stellar_agent_network::Mainnet>` is private
+ --> tests/submit-capability/mainnet_off.rs:5:25
+  |
+5 |     let Authorization { header, payload } = authorization;
+  |                         ^^^^^^ private type
+
+error: type `authorization::Header<stellar_agent_network::Mainnet>` is private
+ --> tests/submit-capability/mainnet_off.rs:6:37
+  |
+6 |     SubmitGrant::Tx(Authorization { header, payload })
+  |                                     ^^^^^^ private type

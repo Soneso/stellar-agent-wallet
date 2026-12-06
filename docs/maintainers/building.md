@@ -1265,12 +1265,34 @@ It also requires `FILTER` to be set; an empty value selects preflight.
 The build driver and runner resolve relative artifact and attempt paths from the caller's working directory.
 Temporary output lives in the attempt directory and is removed on exit;
 retained attempt logs, statuses and metrics remain available.
-Both legacy shares explicitly delegate the provider, platform and browser targets; the
-final workflow result requires both legacy shares and all three separate execution
-results, together with their uncredentialed builds.
+Both legacy shares explicitly delegate the provider, oracle outcome, platform and
+browser targets; the final workflow result requires both legacy shares, all three
+separate execution jobs and their four uncredentialed builds.
 Local driver execution still runs the target directly. Both paths reuse
 cargo-free attempt handling and retain first failures even after diagnostic
 retry success. The existing suites keep their uncredentialed route.
+
+#### Oracle outcome verifier
+
+`oracle_outcome_testnet_acceptance` in `stellar-agent-network` drives the submit
+path's oracle verifier through its `test-hooks` entry against the manifest's
+oracle. It funds an ephemeral account through Friendbot and submits two ordinary
+payments through the manifest's primary: one applies, one fails on chain.
+The failed hash must return the code of the primary's own answer. The applied
+hash and a hash that names no transaction must confirm nothing.
+It validates the complete provider manifest before resolving credentials or
+building clients, including when a filter selects only this target.
+It reads the primary and oracle roles and their credential slots as above, uses
+no keyring and unlocks no protected route. Its evidence names only the oracle
+URL's redacted authority.
+Run the direct target with `--no-default-features --features
+testnet-acceptance,test-hooks --test oracle_outcome_testnet_acceptance`, then
+add `mainnet-write`. Its registry index is 64, so it belongs to `SHARE=1/2`; an
+unset share selects it too.
+In CI the uncredentialed `oracle-build` job builds it without a share pin, and
+the credentialed `provider-execution` job runs the prebuilt binary through
+`run-oracle-outcome.sh` after the provider preflight. That runner checks the
+artifact metadata as the provider runner does, with an empty share.
 
 Provider acceptance requires successful observations in both feature states.
 The helper labels injected adapters with `evidence = "provider-preflight-offline"`.
@@ -1365,7 +1387,7 @@ Through the driver, select `FILTER=platform_provisioning_testnet_acceptance`,
 The driver clears headless selectors on explicit platform selection; direct
 execution refuses contradictions. Index 62 belongs to share `1/2` and
 `browser_origin_testnet_acceptance` at index 63 belongs to share `2/2` in the
-64-suite registry (32/32). An unfiltered local headless run now fails before
+65-suite registry (33/32). An unfiltered local headless run now fails before
 building. Unrelated headless legacy filters remain supported.
 
 CI keeps legacy storage selection separate. `platform-build` installs only

@@ -81,7 +81,8 @@ Rules:
       feature-on-test-extra, and coverage-on in
       coverage.yml may name mainnet-write in feature lists; the testnet driver's resolved suite lists
       and exact isolated on-state build are allowed in its two legacy acceptance jobs;
-      the exact provider, platform and browser prebuilds are allowed in their build jobs;
+      the exact provider, oracle outcome, platform and browser prebuilds are allowed in
+      their build jobs;
       release-shaped builds activate it through the binary defaults
   D10 the CI and documented feature lists equal the declared features
       except default and mainnet-write
@@ -174,17 +175,22 @@ POSITIVE_CONTROLS = {
     ('-p', 'stellar-agent-approval-remote'): tuple(name for name in PACKAGES if name != PACKAGES[2]),
 }
 # The testnet acceptance driver passes each suite the feature list that this
-# function prints and run_suite and build_provider_preflight assign to features.
+# function prints and run_suite, build_provider_preflight and build_oracle_outcome
+# assign to features.
 # D3 reads both assignments as reviewed text and resolves $features for each value
 # of MAINNET_WRITE the driver accepts: off gives the suite's feature, on
 # gives mainnet-write before it when the crate's manifest has a line that
 # starts with a mainnet-write assignment, as the grep reads it.
 TESTNET_DRIVER = '.github/scripts/run-testnet-acceptance.sh'
 TESTNET_ACTIVATION_ALLOWANCE = tuple(
-    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'platform-build', 'browser-build'))
+    ('testnet.yml', job, TESTNET_DRIVER)
+    for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build', 'platform-build', 'browser-build'))
 TESTNET_PROVIDER_TARGET = 'provider_preflight_testnet_acceptance'
 TESTNET_PROVIDER_BUILD = 'cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json'
 TESTNET_PROVIDER_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-provider-preflight'
+TESTNET_ORACLE_TARGET = 'oracle_outcome_testnet_acceptance'
+TESTNET_ORACLE_BUILD = 'cargo test -p stellar-agent-network --no-default-features --features "$features" --test oracle_outcome_testnet_acceptance --no-run --message-format=json'
+TESTNET_ORACLE_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-oracle-outcome'
 TESTNET_PLATFORM_TARGET = 'platform_provisioning_testnet_acceptance'
 TESTNET_PLATFORM_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-platform-provisioning'
 TESTNET_PLATFORM_BUILDS = (
@@ -261,7 +267,8 @@ ENV_FILE_READERS = {
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
 # D9 allows legacy suite/build commands in the two acceptance jobs and the exact
-# provider, platform and browser prebuilds in their respective build jobs.
+# provider, oracle outcome, platform and browser prebuilds in their respective
+# build jobs.
 DATA_SCRIPTS = {
     '.github/scripts/test-check-production-surface.py':
         'drives metadata-only consumers with local cargo and rustc fixtures',
@@ -1072,7 +1079,7 @@ def testnet_feature_lists(root, source, entry):
         raise ValueError(f'{TESTNET_DRIVER}: suite_features differs from the reviewed text')
     assignments = [line.strip(BLANKS) for line in source.split('\n')
                    if re.search(r'(?<![\w-])features=', line)]
-    if assignments != [TESTNET_FEATURES_ASSIGNMENT, TESTNET_FEATURES_ASSIGNMENT]:
+    if assignments != [TESTNET_FEATURES_ASSIGNMENT] * 3:
         raise ValueError(f'{TESTNET_DRIVER}: the features assignment differs from the reviewed text')
     manifest = pathlib.Path(root) / 'crates' / entry['crate'] / 'Cargo.toml'
     if not manifest.is_file():
@@ -1091,6 +1098,16 @@ def check_provider_build(source):
     bodies = re.findall(r'^build_provider_preflight\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
     if len(bodies) != 1 or list(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != [TESTNET_PROVIDER_BUILD]:
         raise ValueError('provider build command differs from the reviewed command')
+
+
+def oracle_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_ORACLE_ENTRY]
+
+
+def check_oracle_build(source):
+    bodies = re.findall(r'^build_oracle_outcome\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or list(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != [TESTNET_ORACLE_BUILD]:
+        raise ValueError('oracle outcome build command differs from the reviewed command')
 
 
 def platform_entry(text):
@@ -1117,6 +1134,7 @@ def inventory(root, workflows, scripts):
     if TESTNET_DRIVER in scripts:
         source = scripts[TESTNET_DRIVER]
         check_provider_build(source)
+        check_oracle_build(source)
         check_platform_build(source)
         check_browser_build(source)
         functions = re.findall(r'^build_acceptance_binary\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
@@ -1125,6 +1143,7 @@ def inventory(root, workflows, scripts):
     rows = []
     def add(workflow, job, step, source, command, env, runner, matrix):
         provider_build = source == TESTNET_DRIVER and command == TESTNET_PROVIDER_BUILD
+        oracle_build = source == TESTNET_DRIVER and command == TESTNET_ORACLE_BUILD
         platform_build = source == TESTNET_DRIVER and command in TESTNET_PLATFORM_BUILDS
         browser_build = source == TESTNET_DRIVER and command in TESTNET_BROWSER_BUILDS
         if source == TESTNET_DRIVER:
@@ -1142,6 +1161,11 @@ def inventory(root, workflows, scripts):
             if build_job and not provider_entry(env['_run']):
                 raise ValueError('provider build entry differs from the reviewed command')
             if provider_build != build_job:
+                return
+            oracle_job = (workflow, job) == ('testnet.yml', 'oracle-build')
+            if oracle_job and not oracle_entry(env['_run']):
+                raise ValueError('oracle outcome build entry differs from the reviewed command')
+            if oracle_build != oracle_job:
                 return
         words = shlex.split(command)
         family, _ = subcommand(words)
@@ -1167,7 +1191,7 @@ def inventory(root, workflows, scripts):
             variants = builds
         if source.endswith('run-testnet-acceptance.sh') and family != 'build' and not (platform_build or browser_build):
             prebuild = command == TESTNET_PREBUILD
-            if '--no-run' in words and not (prebuild or provider_build):
+            if '--no-run' in words and not (prebuild or provider_build or oracle_build):
                 raise ValueError(f'{TESTNET_DRIVER}: the paired prebuild differs from the reviewed text')
             children = testnet_child_suites(scripts[source]) if prebuild else set()
             contexts, variants, seen = variants, [], set()
@@ -1176,7 +1200,9 @@ def inventory(root, workflows, scripts):
                     provider = entry['target'] == TESTNET_PROVIDER_TARGET
                     if provider_build and not provider:
                         continue
-                    if entry['target'] in (TESTNET_PROVIDER_TARGET, TESTNET_PLATFORM_TARGET, TESTNET_BROWSER_TARGET) and '--delegate-provider-preflight' in values['_run']:
+                    if oracle_build and entry['target'] != TESTNET_ORACLE_TARGET:
+                        continue
+                    if entry['target'] in (TESTNET_PROVIDER_TARGET, TESTNET_PLATFORM_TARGET, TESTNET_BROWSER_TARGET, TESTNET_ORACLE_TARGET) and '--delegate-provider-preflight' in values['_run']:
                         continue
                     if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):
                         continue
@@ -1690,7 +1716,7 @@ class Checker:
         yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text()
 
     def D9(self):
-        """Allow legacy acceptance and the exact provider, platform and browser build entries."""
+        """Allow legacy acceptance and the exact provider, oracle, platform and browser build entries."""
         for workflow, document in self.workflows.items():
             top = document.get('env', {})
             jobs = document.get('jobs') or {'composite': {'steps': document.get('runs', {}).get('steps', [])}}
@@ -1707,12 +1733,15 @@ class Checker:
                             if job_name == 'provider-build' and (workflow != 'testnet.yml' or
                                     not provider_entry(text)):
                                 self.fail('D9', f'{where}: provider build entry differs')
+                            if job_name == 'oracle-build' and (workflow != 'testnet.yml' or not oracle_entry(text)):
+                                self.fail('D9', f'{where}: oracle outcome build entry differs')
                             if job_name == 'platform-build' and (workflow != 'testnet.yml' or not platform_entry(text)):
                                 self.fail('D9', f'{where}: platform build entry differs')
                             if job_name == 'browser-build' and (workflow != 'testnet.yml' or not browser_entry(text)):
                                 self.fail('D9', f'{where}: browser build entry differs')
                             try:
                                 check_provider_build(source)
+                                check_oracle_build(source)
                                 check_platform_build(source)
                                 check_browser_build(source)
                             except ValueError as error:
@@ -2083,6 +2112,8 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "trustline_classic_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "mainnet-write,testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'oracle-build', 'step': 'Build oracle outcome acceptance', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-network --no-default-features --features "testnet-acceptance,test-hooks" --test oracle_outcome_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'testnet-acceptance,test-hooks'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'oracle-build', 'step': 'Build oracle outcome acceptance', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-network --no-default-features --features "mainnet-write,testnet-acceptance,test-hooks" --test oracle_outcome_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance,test-hooks'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     # The paired prebuild of the child-driver suites, once per job and state.
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --no-run', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
