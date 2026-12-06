@@ -4027,9 +4027,26 @@ STATE="$ROOT/state"
   done
   printf '\n'
 } >>"$LOG"
-MODE=$(cat "$ROOT/mode")
+MODE=$(<"$ROOT/mode")
 FORM="$NAME $*"
-conf() { sed -n "s/^$1=//p" "$ROOT/conf" | head -n 1; }
+# Read the live configuration with shell builtins: every wrapper call and
+# each deaf-server poll consults it.
+conf() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "${line%%=*}" = "$1" ]; then
+      printf '%s\n' "${line#*=}"
+      return 0
+    fi
+  done <"$ROOT/conf"
+}
+configured() {
+  local line
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ "$line" != "$1" ] || return 0
+  done <"$ROOT/conf"
+  return 1
+}
 has() { [ -e "$STATE/$1" ]; }
 refuse() {
   echo "stellar-agent-wrapper: refused: $2" >&2
@@ -4051,8 +4068,8 @@ private() {
 }
 terminal() { [ -t 0 ] && [ -t 2 ] || fail no_terminal; }
 runtime() { has checked || fail runtime_before_check; }
-! grep -qxF "fail=$FORM" "$ROOT/conf" || fail step
-if grep -qxF "unknown=$FORM" "$ROOT/conf"; then
+! configured "fail=$FORM" || fail step
+if configured "unknown=$FORM"; then
   echo "error: unexpected argument found" >&2
   exit 2
 fi
@@ -4448,13 +4465,26 @@ STUB
 #!/bin/bash
 ROOT=${0%/stubs/*}
 for pattern in "$@"; do :; done
-{
-  grep -qx pgrep=no-server "$ROOT/conf" || cat "$ROOT/state/procs"
-  grep -qx daemons=none "$ROOT/conf" || cat "$ROOT/state/daemons"
-  if [ -e "$ROOT/state/holder" ]; then
-    printf '%s\t%s\n' 999 "$ROOT/prefix/bin/stellar-agent-mcp --profile mainnet"
-  fi
-} | PATTERN=$pattern awk -F '\t' 'BEGIN { status = 1 } $2 ~ ENVIRON["PATTERN"] { print $1; status = 0 } END { exit status }'
+holder=no
+[ ! -e "$ROOT/state/holder" ] || holder=yes
+PATTERN=$pattern ROOT=$ROOT HOLDER=$holder exec awk -F '\t' '
+  FILENAME == ARGV[1] {
+    if ($0 == "pgrep=no-server") no_server = 1
+    if ($0 == "daemons=none") no_daemons = 1
+    next
+  }
+  FILENAME == ARGV[2] && no_server { next }
+  FILENAME == ARGV[3] && no_daemons { next }
+  $2 ~ ENVIRON["PATTERN"] { print $1; found = 1 }
+  END {
+    if (ENVIRON["HOLDER"] == "yes" &&
+        ENVIRON["ROOT"] "/prefix/bin/stellar-agent-mcp --profile mainnet" ~ ENVIRON["PATTERN"]) {
+      print 999
+      found = 1
+    }
+    exit !found
+  }
+' "$ROOT/conf" "$ROOT/state/procs" "$ROOT/state/daemons"
 STUB
   {
     printf '#!/bin/bash\nSETTLE=%q\nPERL=%q\n' "$VALIDATION_SETTLE_SECONDS" "$PERL"
@@ -4618,7 +4648,17 @@ status_after() {
 
 # Prints the record file of entry $2 in record directory $1.
 entry_file() {
-  printf '%s/%s\n' "$1" "$(names_in "$1" | grep -E "^[0-9]+-$2\.txt$")"
+  local file name index found=""
+  for file in "$1"/[0-9]*-"$2".txt; do
+    [ -e "$file" ] || continue
+    name=${file##*/}
+    index=${name%%-*}
+    case "$index" in *[!0-9]*) continue ;; esac
+    [ -z "$found" ] || fail "$1 holds more than one $2 entry"
+    found=$file
+  done
+  [ -n "$found" ] || fail "$1 holds no $2 entry"
+  printf '%s\n' "$found"
 }
 
 # Writes the wrapper, sudo, and tool stubs of the validation roots into
@@ -4762,7 +4802,11 @@ required_observations() {
 
 # Prints the assessment of entry $2 in record directory $1.
 assessment_of() {
-  sed -n 's/^assessment: //p' "$(entry_file "$1" "$2")"
+  local file line
+  file=$(entry_file "$1" "$2")
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in 'assessment: '*) printf '%s\n' "${line#assessment: }" ;; esac
+  done <"$file"
 }
 
 # Fails unless entry $2 of record directory $1 has assessment $3.
@@ -4776,7 +4820,7 @@ expect_assessment() {
 # required observation of platform $2 and phase $3 and the binary-identity
 # entry, each with its header and one assessment as its last line.
 expect_record_complete() {
-  local record=$1 got want name field
+  local record=$1 got want name field line fields phase_seen assessments last
   got=$(names_in "$record" | sed -E 's/^[0-9]+-//; s/\.txt$//' | grep -vx binary-identity | LC_ALL=C sort)
   want=$(required_observations "$2" "$3")
   [ "$got" = "$want" ] || fail "$2 $3 entries:
@@ -4785,23 +4829,40 @@ expected:
 $want"
   names_in "$record" | grep -qE '^[0-9]+-binary-identity\.txt$' || fail "$2 $3 has no binary-identity entry"
   for name in $(names_in "$record"); do
+    fields="" phase_seen=no assessments=0 last=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        'observation: '?* | 'phase: '?* | 'platform: '?* | 'executable-sha256: '?*) fields="$fields ${line%%:*}" ;;
+      esac
+      [ "$line" != "phase: $3" ] || phase_seen=yes
+      case "$line" in 'assessment: '*) assessments=$((assessments + 1)) ;; esac
+      last=$line
+    done <"$record/$name"
     for field in observation phase platform executable-sha256; do
-      grep -q "^$field: ." "$record/$name" || fail "$2 $3 $name has no $field line"
+      case " $fields " in
+        *" $field "*) ;;
+        *) fail "$2 $3 $name has no $field line" ;;
+      esac
     done
-    grep -qx "phase: $3" "$record/$name" || fail "$2 $3 $name names another phase"
-    [ "$(grep -c '^assessment: ' "$record/$name")" -eq 1 ] || fail "$2 $3 $name has no single assessment"
-    tail -n 1 "$record/$name" | grep -qxE 'assessment: (ok|failed|incomplete|not applicable)' ||
-      fail "$2 $3 $name does not end with its assessment"
+    [ "$phase_seen" = yes ] || fail "$2 $3 $name names another phase"
+    [ "$assessments" -eq 1 ] || fail "$2 $3 $name has no single assessment"
+    case "$last" in
+      'assessment: ok' | 'assessment: failed' | 'assessment: incomplete' | 'assessment: not applicable') ;;
+      *) fail "$2 $3 $name does not end with its assessment" ;;
+    esac
   done
 }
 
 # Fails unless every entry of record directory $1 is ok except the IDs $2...,
 # whose assessments the case checks itself.
 expect_others_ok() {
-  local record=$1 name id
+  local record=$1 name id index
   shift
   for name in $(names_in "$record"); do
-    id=$(printf '%s' "$name" | sed -E 's/^[0-9]+-//; s/\.txt$//')
+    id=$name
+    index=${id%%-*}
+    case "$index" in '' | *[!0-9]*) ;; *) id=${id#*-} ;; esac
+    id=${id%.txt}
     case " $* " in
       *" $id "*) continue ;;
     esac
@@ -5361,9 +5422,8 @@ case_validation_guided_evidence() {
 }
 
 case_validation_missing_observation() {
-  local platform root script record platforms entry reply label index id invalid_commit='}'
-  # Invalid input reaches the parser's line bound without leaving it waiting.
-  for index in $(seq 199); do invalid_commit="$invalid_commit| "; done
+  local platform root script record platforms entry reply label index id invalid_commit='}|<EOF>'
+  # EOF ends the malformed paste. The line-bound case exercises 200 lines.
   for platform in $PLATFORMS; do
     root="$WORK/missing-$platform"
     prepare_validation "$platform" "$root"
