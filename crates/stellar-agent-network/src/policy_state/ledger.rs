@@ -2843,6 +2843,36 @@ impl PersistedWindowStore {
         Ok(expires)
     }
 
+    /// Durably claims `minted`, this store's mint record for `request`, as
+    /// its signing boundary does before a signature is attached. For tests
+    /// that seed library-produced records on either chain, in both builds; it
+    /// signs and sends nothing.
+    ///
+    /// # Errors
+    ///
+    /// Every refusal of [`Self::claim_authorization`].
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn claim_minted_for_test(
+        &self,
+        profile: &Profile,
+        request: &MintRequest,
+        minted: &MintedRecord,
+    ) -> Result<u64, WindowStoreError> {
+        let expect = ClaimExpect {
+            operation: request.operation,
+            intent_digest: request.intent_digest,
+            predecessor: request.predecessor,
+            domain: request.binding.domain(),
+            consumer: request.consumer,
+            bindings_digest: minted.bindings_digest,
+            policy_sequence: request.policy_sequence,
+            policy_digest: request.policy_digest,
+            authority: request.authority.clone(),
+        };
+        self.claim_authorization(profile, minted.id, &expect)
+    }
+
     /// Durably claims an open authorization before its signature is requested.
     /// The claim retains its holds and commits under the window-state lock.
     /// The lock is released before this method returns. Operation identity must

@@ -214,6 +214,7 @@ pub use accounting::{
 };
 pub mod approvals;
 pub mod budget;
+mod exposure_origin;
 pub mod ledger;
 pub mod lock;
 pub mod notices;
@@ -236,6 +237,7 @@ pub use budget::{
     InformationalBound, NativeClass, NativeObligation, NativeTotal, RuleBudget,
     SnapshotUnavailable, Undecided, UsageUnavailable,
 };
+pub use exposure_origin::ExposureOrigin;
 pub use ledger::{
     AuthorizationState, ClaimExpect, ConsumeExpect, ConsumeReceipt, ConsumptionBinding,
     DomainBinding, FeeBumpFacts, MAX_OPEN_AUTHORIZATIONS, MintAuthority, MintRequest, MintedRecord,

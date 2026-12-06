@@ -273,6 +273,10 @@ name = "pay_timeout_reconcile_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 
 [[test]]
+name = "status_receipt_testnet_acceptance"
+required-features = ["testnet-acceptance"]
+
+[[test]]
 name = "profile_init_enroll_signer_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 

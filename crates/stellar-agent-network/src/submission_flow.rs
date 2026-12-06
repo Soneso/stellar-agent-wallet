@@ -2,6 +2,12 @@
 //! Each binary renders the results in its own wire form.
 
 pub(crate) mod recovery;
+mod selection;
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use selection::settlement_selections_for_test;
+pub use selection::{ClearSelection, clear_requirements, status_requirements};
+use selection::{Subject, settlement_selection};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -357,7 +363,11 @@ pub fn submission_error_envelope(
 /// Returns `None` off mainnet, when the window store cannot name the chain
 /// scope of `profile`, when the profile configures no oracle, and when the
 /// oracle client cannot be built. The recovery driver requires checked
-/// evidence from both the primary and the oracle.
+/// evidence from both the primary and the oracle. On testnet the paired
+/// recovery engine does not run and the legacy pass reads no oracle, so an
+/// ordinary target settles on the primary alone, while a target with
+/// protected opening provenance keeps its evidence unavailable: its status is
+/// the cached result or `UNKNOWN`, never an ordinary primary answer.
 pub fn settlement_oracle(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -550,10 +560,13 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 /// returns [`ReconcilePass::Completed`], or [`ReconcilePass::Failed`] on refusal.
 /// Earlier committed work remains committed.
 ///
-/// After a completed legacy stage, the recovery stage runs the bounded
-/// recovery driver of [`crate::policy_state::recover_outcomes`] once, then repairs the receipt of
-/// every retained committed recovery decision when `receipts` and the writer are available.
-/// Idle passes repair too. Accounting obligations drain in [`finish_reconciliation`].
+/// After a completed legacy stage on mainnet, the recovery stage runs the
+/// bounded recovery driver of [`crate::policy_state::recover_outcomes`] once,
+/// then repairs the receipt of every retained committed recovery decision
+/// when `receipts` and the writer are available. Idle passes repair too. On
+/// testnet the paired recovery engine does not run, so the pass returns the
+/// legacy stage's result. Accounting obligations drain in
+/// [`finish_reconciliation`].
 ///
 /// The pass binds no host. On mainnet the caller passes clients whose hosts
 /// the enablement verified in the same process.
@@ -603,7 +616,7 @@ pub async fn reconcile_pass_committed(
         receipts,
         now_ms,
         operations_writer,
-        true,
+        (true, None),
         committed,
     )
     .await
@@ -661,30 +674,54 @@ pub async fn reconcile_legacy_pass_committed(
         receipts,
         now_ms,
         operations_writer,
-        false,
+        (false, None),
         committed,
     )
     .await
 }
 
-/// Whether `business_id` names a record or tombstone in the verified window.
+/// Runs the dispatch-time pass for an invocation naming `business_id`, with
+/// the stages the shared security selection admits.
 ///
-/// The read sends no request, so the caller's request order stays as it is.
-/// An absent, unparsable or unreadable id reads as not stored.
-#[must_use]
-pub fn business_id_is_stored(
+/// The full pass runs on mainnet when the business id is absent, unparsable
+/// or not stored. An invocation whose business id is already stored replays
+/// or conflicts before it builds anything, so its pass runs the legacy stage
+/// alone, as [`reconcile_legacy_pass`] does. When the stored-id read fails,
+/// the pass also runs the legacy stage alone and logs the read error once; it
+/// never fails the dispatch. On testnet the paired recovery engine does not
+/// run, so the pass is the legacy stage's. The stored-id read sends no
+/// request, so the caller's request order stays as it is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass arguments plus the invocation's business id"
+)]
+pub async fn reconcile_dispatch(
     profile: &Profile,
     window: &PersistedWindowStore,
+    client: &StellarRpcClient,
+    oracle: Option<&StellarRpcClient>,
+    receipts: Option<&ReceiptStore>,
+    now_ms: u64,
     business_id: Option<&str>,
-) -> bool {
-    let Some(Ok(business_id)) = business_id.map(crate::policy_state::BusinessId::parse) else {
-        return false;
-    };
-    crate::policy_state::OperationStatus::new(window, profile)
-        .view(&business_id)
-        .is_ok_and(|view| view.is_some())
+    operations_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
+) -> ReconcilePass {
+    reconcile_stages(
+        profile,
+        window,
+        client,
+        oracle,
+        receipts,
+        now_ms,
+        operations_writer,
+        (true, business_id),
+        &mut CommittedBatch::default(),
+    )
+    .await
 }
 
+/// The pass stages: the expiry edges and the legacy stage, then the recovery
+/// stage when the caller requests it (`stages.0`) and the shared security
+/// selection admits it for the invocation's business id (`stages.1`).
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the stage selection and the caller's batch"
@@ -697,9 +734,22 @@ async fn reconcile_stages(
     receipts: Option<&ReceiptStore>,
     now_ms: u64,
     operations_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
-    recovery: bool,
+    stages: (bool, Option<&str>),
     committed: &mut CommittedBatch,
 ) -> ReconcilePass {
+    let (requested, business_id) = stages;
+    let recovery = requested
+        && match settlement_selection(profile, window, Subject::Dispatch(business_id)) {
+            Ok(selection) => selection.recovery,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.submission_code(),
+                    "window reconcile: the stored business id could not be read; the pass runs \
+                     the legacy stage alone"
+                );
+                false
+            }
+        };
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("expire"));
     let writer = if profile.chain_id.is_mainnet() {
@@ -926,7 +976,7 @@ pub struct StatusRequest<'a> {
     pub window: &'a PersistedWindowStore,
     /// The primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// The mainnet settlement oracle, when available.
+    /// The mainnet settlement oracle, when available; the testnet lookup reads none.
     pub oracle: Option<&'a StellarRpcClient>,
     /// Starts one fresh bounded evidence run for this hash's stopped attempt,
     /// before its retry time or after its runs are exhausted. The run resets
@@ -938,11 +988,14 @@ pub struct StatusRequest<'a> {
 /// The chain observation and the records after reconciliation and delivery.
 #[derive(Debug)]
 pub struct StatusOutcome {
-    /// Recovery results for authenticated mainnet classic attempts and detached subjects.
+    /// Recovery results for authenticated mainnet classic attempts and
+    /// detached subjects, and the cached results of a protected testnet
+    /// target.
     pub recovery: crate::policy_state::RecoveryReport,
     /// Authenticated progress after repair, with any current repair failure marked pending.
     pub progress: Option<crate::policy_state::operations::SubmissionProgress>,
-    /// Checked recovery status or UNKNOWN for wallet-owned mainnet subjects; otherwise the endpoint's status.
+    /// Checked recovery status or UNKNOWN for a wallet-owned mainnet subject
+    /// and a protected testnet target; otherwise the endpoint's status.
     pub chain_status: String,
     /// The including ledger, when known.
     pub ledger: Option<u32>,
@@ -982,9 +1035,10 @@ pub enum StatusFailure {
     SelectorRefused(WalletError),
 }
 
-/// Resolves a status call's selectors before any reconciliation. This
-/// submission facade still routes non-mainnet profiles around retained
-/// operation lookup, so their selectors target only the supplied hash.
+/// Resolves a status call's selectors from the authenticated window, on
+/// either network, before any settlement readiness, client or
+/// reconciliation. The read uses window authentication keys only and sends
+/// no request.
 ///
 /// # Errors
 ///
@@ -995,13 +1049,6 @@ pub fn select_status(
     window: &PersistedWindowStore,
     selectors: &crate::policy_state::StatusSelectors,
 ) -> Result<crate::policy_state::StatusTarget, StatusFailure> {
-    if !profile.chain_id.is_mainnet() {
-        return Ok(crate::policy_state::StatusTarget {
-            operation_id: None,
-            tx_hash: selectors.tx_hash.clone(),
-            provenance: None,
-        });
-    }
     crate::policy_state::OperationStatus::new(window, profile)
         .select(selectors)
         .map_err(StatusFailure::WindowUnreadable)?
@@ -1089,17 +1136,27 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
 }
 
 /// Reconciles one transaction and reads its resulting receipt and reservation.
-/// Wallet-owned mainnet hashes use checked recovery evidence or UNKNOWN without a primary lookup.
-/// Unrecorded hashes and testnet hashes retain the primary lookup.
+///
+/// One shared security selection decides the lookup's steps from the
+/// authenticated window. Wallet-owned mainnet hashes use checked recovery
+/// evidence or UNKNOWN without a primary lookup. A testnet hash that selects
+/// an operation or tombstone with protected opening provenance does the
+/// same from its cached results: its paired recovery engine does not run
+/// here, an attempt without a checked decision reports `NeedsEvidence` with
+/// its stored reason, and `retry_recovery` changes nothing. A selected
+/// tombstone without a checked decision reports UNKNOWN with no recovery
+/// object. Every other hash, ordinary testnet included, retains the primary
+/// lookup, whose answer settles only an ordinary exposure.
 ///
 /// Mainnet recovery and accounting delivery use the caller's audit writer.
 /// After reconciliation, recovery, the drain and receipt repair share one
 /// writer acquisition, made by the first of them that needs it.
 ///
-/// On a mainnet profile, after accounting delivery, the lookup repairs the
-/// checked receipt of the transaction's committed recovery decision. A
-/// repair refusal is logged with its code and detail, and the lookup
-/// continues. Approval repair then reads the receipt again.
+/// For a mainnet hash and a protected testnet target, after accounting
+/// delivery, the lookup repairs the checked receipt of the transaction's
+/// committed recovery decision. A repair refusal is logged with its code and
+/// detail, and the lookup continues. Approval repair then reads the receipt
+/// again.
 ///
 /// # Errors
 /// Returns the typed failure at the step that refuses the status lookup.
@@ -1134,15 +1191,19 @@ pub async fn transaction_status_committed(
     status_lookup(request, approval_dir, writer, committed, true).await
 }
 
-/// [`transaction_status`] without its settlement steps, for a mainnet
-/// profile with no verified enablement.
+/// [`transaction_status`] without its settlement steps, for a target whose
+/// protected settlement readiness is not verified: a mainnet profile with no
+/// verified enablement, or a protected testnet target whose profile cannot
+/// pass the protected enablement check.
 ///
 /// It runs no reconciliation, no recovery stage, and no release, so no
 /// reservation, hold, or outcome changes. It reads the cached recovery
 /// results, delivers owed accounting obligations, repairs the receipts of
-/// committed decisions, reports `UNKNOWN` for every wallet-owned mainnet
-/// subject without a checked decision, and asks the primary endpoint only for
-/// a genuinely unrecorded hash.
+/// committed decisions and approval consumption, reports `UNKNOWN` for every
+/// wallet-owned mainnet subject and protected testnet target without a
+/// checked decision, and asks the primary endpoint only for any other hash.
+/// The delivery and the repairs write the window, the receipts and the audit
+/// log, so the call is not read-only.
 ///
 /// # Errors
 /// The errors of [`transaction_status`], except a reconciliation refusal.
@@ -1189,15 +1250,16 @@ async fn status_lookup(
     let receipt = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
-    let wallet_owned = profile.chain_id.is_mainnet()
-        && (receipt.is_some()
-            || held.is_some()
-            || match stellar_agent_core::hex::decode_hex32(tx_hash) {
-                Ok(hash) => crate::policy_state::OperationStatus::new(window, profile)
-                    .owns_transaction(&hash)
-                    .map_err(StatusFailure::WindowUnreadable)?,
-                Err(_) => false,
-            });
+    let selection = settlement_selection(
+        profile,
+        window,
+        Subject::Transaction {
+            tx_hash,
+            recorded: receipt.is_some() || held.is_some(),
+        },
+    )
+    .map_err(StatusFailure::WindowUnreadable)?;
+    let wallet_owned = selection.managed;
     let envelope_hash = receipt
         .as_ref()
         .map(|r| r.envelope_hash.as_str())
@@ -1205,8 +1267,10 @@ async fn status_lookup(
     // The caller asked about this transaction by name, so the reservation and
     // the receipt reconcile together with no budget. A submission whose
     // receipt is missing reconciles from its authenticated reservation.
-    // On mainnet this legacy pass sends no chain request and keeps unexpired reservations pending.
-    // The recovery stage below checks primary and oracle evidence for authenticated classic attempts.
+    // On mainnet, and for a testnet exposure the exposure classification
+    // keeps, this legacy pass sends no chain request and keeps unexpired
+    // reservations pending. On mainnet the recovery stage below checks
+    // primary and oracle evidence for authenticated classic attempts.
     if settle && let Some(envelope_hash) = envelope_hash {
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;
@@ -1247,7 +1311,9 @@ async fn status_lookup(
     };
     let mut sequences = "not run";
     let mut recovery_report = crate::policy_state::RecoveryReport::default();
-    if profile.chain_id.is_mainnet()
+    // A protected testnet target reads its cached projection only: its paired
+    // recovery engine does not run, and no primary answer replaces it.
+    if selection.cached
         && status_recovery_enabled()
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
@@ -1258,7 +1324,10 @@ async fn status_lookup(
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?,
         )
         .map_err(StatusFailure::WindowUnreadable)?;
-        if settle && let Some(handle) = writer.handle() {
+        if settle
+            && selection.recovery
+            && let Some(handle) = writer.handle()
+        {
             let recovered = crate::policy_state::recovery::recover_outcomes_committed(
                 window,
                 profile,
@@ -1301,7 +1370,7 @@ async fn status_lookup(
     let _ = drain_accounting_obligations(window, profile, profile_name, Some(&receipts), || {
         writer.for_drain()
     });
-    let repair = if profile.chain_id.is_mainnet()
+    let repair = if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         writer.handle().map(|writer| {
@@ -1344,7 +1413,7 @@ async fn status_lookup(
         )
         .map_err(StatusFailure::RepairRefused)?;
     }
-    if profile.chain_id.is_mainnet()
+    if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         recovery_report.refresh_settlements(
@@ -1352,7 +1421,7 @@ async fn status_lookup(
             Some(&hash),
         );
     }
-    let mut progress = if profile.chain_id.is_mainnet()
+    let mut progress = if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         crate::policy_state::OperationStatus::new(window, profile)
@@ -1404,6 +1473,9 @@ async fn status_lookup(
                     .to_owned(),
                     Some(decision.ledger),
                 ),
+                // A compacted tombstone keeps no attempt to recover: its
+                // stored projection is the answer, with no recovery object.
+                None if selection.tombstone => ("UNKNOWN".to_owned(), None),
                 None => {
                     let reason = if settle {
                         crate::policy_state::recovery::RecoveryReason::MissingProvenance
@@ -1469,6 +1541,8 @@ mod tests {
     )]
 
     use super::*;
+
+    include!("submission_flow_selection_tests.rs");
 
     /// A reconciliation pass on a mainnet profile applies the operation store's
     /// expiry edges before its other work. A `Sending` attempt whose

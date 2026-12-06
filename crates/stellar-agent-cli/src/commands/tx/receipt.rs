@@ -34,15 +34,33 @@
 //!
 //! # The decision
 //!
-//! On mainnet, the authenticated transaction lookup can identify an operation
-//! in `sent_outcome_unknown`. It is the clear's target only when its
+//! The clear first selects its target from local state: the receipt, the
+//! authenticated hold, and on either network the operation in
+//! `sent_outcome_unknown` that the authenticated transaction lookup
+//! identifies. That operation is the clear's target only when its
 //! authenticated classic exposure names the envelope of the receipt being
 //! cleared; the receipt's transaction hash alone selects nothing, and another
-//! envelope's operation stays untouched. With `--acknowledge`, its cancellation preflight
+//! envelope's operation stays untouched. An unreadable window refuses with
+//! its typed code. With `--acknowledge`, its cancellation preflight
 //! runs before audit writer acquisition, including on interrupted-clear resumes.
 //! A refused preflight leaves the audit log, queued rows, receipt and window
 //! unchanged. A cleared receipt with a retained clear row resumes cancellation
 //! without reconciliation and reports `reservation_released: false`.
+//!
+//! The selected exposure's opening protection then decides the rest, from
+//! the selection `tx status` uses: the stored provenance of an operation
+//! whose attempt exposed the transaction and names the envelope; mainnet for
+//! any other mainnet exposure; and for any other testnet exposure, standard
+//! only when nothing shows protection. Evidence of protection is a protected
+//! current profile or stored profile file, an operation record, tombstone or
+//! approval with protected provenance in the window, an authorization record
+//! without an operation link, or a witness anchor on the hold. Such an
+//! unlinked testnet exposure is ambiguous and refused with
+//! `submission.not_clearable` before the enablement check, any client and
+//! any request, whatever acknowledgements the call carries, and nothing
+//! changes; a re-run under `--acknowledge` whose authenticated audit history
+//! holds this envelope's clear row finishes that clear. The current profile
+//! setting and the receipt never lower the selected protection.
 //!
 //! Under an untimed authenticated hold, a receipt already cleared by an
 //! operator is otherwise refused with `submission.not_clearable`; every other receipt
@@ -59,30 +77,35 @@
 //! and a `failed` one goes on to the endpoint. Then the chain: an endpoint
 //! that reports `SUCCESS`, or `FAILED` for a held reservation, is refused the
 //! same way and left for `tx status`, and so is an endpoint that cannot
-//! answer. On a mainnet profile the clear first requires a verified
-//! enablement: without one it refuses with
-//! `profile.mainnet_enablement_invalid` before any client is built, and
-//! nothing is reconciled, released or written. The enablement binds the
+//! answer. A protected exposure, every mainnet one and a protected testnet
+//! one, first requires a verified enablement once its target is selected:
+//! without one it refuses with `profile.mainnet_enablement_invalid` before
+//! any client is built, and nothing is reconciled, released or written. A
+//! profile whose current requirements are not protected cannot pass that
+//! check, so it cannot clear a protected exposure. The enablement binds the
 //! primary and oracle hosts, so the oracle it binds is asked as well and
 //! refuses the clear the same way. Its `SUCCESS` refuses, and so does
 //! its `FAILED` for a held reservation. So do an oracle that cannot answer
-//! and one that does not report the mainnet passphrase or whose identity
-//! cannot be read. An oracle client that cannot be built refuses with its own
-//! error. A credential refusal keeps its code, such as
-//! `network.rpc_credential_refused`, and any other construction failure is
-//! `network.witness_unavailable`. Every oracle precheck read ends by one deadline: the profile's submit timeout, counted from the oracle's identity read.
+//! and one that does not report the exposure's chain, or under protection an
+//! unsupported protocol, or whose identity cannot be read. An oracle client
+//! that cannot be built refuses with its own error. A credential refusal
+//! keeps its code, such as `network.rpc_credential_refused`, and any other
+//! construction failure is `network.witness_unavailable`. Every oracle
+//! precheck read ends by one deadline: the profile's submit timeout, counted
+//! from before the clear's first endpoint request. A timeout no deadline can
+//! represent refuses with `validation.config_invalid` before any request.
 //!
 //! Without `--acknowledge` nothing is reconciled or written: the verb exits 1
 //! with `submission.acknowledgement_required`, and the message names the next
 //! step, computed from the record. An unbounded exposure needs `--acknowledge`
 //! and `--acknowledge-unbounded`. That is an authenticated hold without a time
-//! bound on every network and, on mainnet, a sent `pending`, `ambiguous` or
-//! `failed` receipt without one when no hold exists. Otherwise, for a sent
+//! bound on every network and, for a protected exposure, a sent `pending`,
+//! `ambiguous` or `failed` receipt without one when no hold exists. Otherwise, for a sent
 //! `pending` receipt whose time bound is open on the host clock, the next step
 //! is to wait for the bound to pass or run `tx status`. Every other record
 //! needs `--acknowledge`.
-//! An authenticated untimed mainnet `sent_outcome_unknown` operation is an
-//! unbounded exposure as well, with or without a hold. The prompt and
+//! An authenticated untimed `sent_outcome_unknown` operation is an
+//! unbounded exposure as well, on either network, with or without a hold. The prompt and
 //! `clear_decision` decide it through one check, before any receipt time
 //! bound is read, so a receipt bound never refuses its clear with
 //! `submission.still_pending`. Its clear row records `unbounded_exposure: true`.
@@ -98,9 +121,9 @@
 //! - **Audit history lookup fails.** Refused with the verifier's code, such as
 //!   `audit.chain_broken` for a broken chain, where the profile has an audit
 //!   writer. The receipt remains clearable for a retry.
-//! - **Endpoint failure.** A testnet reconciliation read of the primary failed, and the reservation stood. Refused with
+//! - **Endpoint failure.** A reconciliation read of the primary for an ordinary testnet exposure failed, and the reservation stood. Refused with
 //!   `network.rpc_unreachable`, the code `tx status` reports when the
-//!   endpoint cannot be asked; nothing more changes. The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+//!   endpoint cannot be asked; nothing more changes. The legacy reconciliation pass sends no chain request for a protected exposure and keeps unexpired reservations pending.
 //! - **Untimed hold.** Without `--acknowledge-unbounded`, refused with
 //!   `submission.unbounded_exposure`. With it, the receipt is cleared and the
 //!   hold's entries marked cleared whatever the receipt records; the clear row
@@ -156,8 +179,8 @@
 //! expiry plus their admitted window, and a timelock schedule also requires its
 //! terminal witness. Intents without an authenticated purpose or execution
 //! bound never close and count indefinitely.
-//! A mainnet `sent_outcome_unknown` operation bound to the receipt's envelope
-//! becomes `cancelled` after the receipt mark. That commit records the last exposed attempt's `unknown`
+//! A `sent_outcome_unknown` operation bound to the receipt's envelope
+//! becomes `cancelled` after the receipt mark, on either network. That commit records the last exposed attempt's `unknown`
 //! native release: `CloseTime(max_time * 1000)` when timed, `Always` when untimed.
 //! The operation record remains; clearing grants no retry under its business id.
 //!
@@ -172,11 +195,22 @@
 //! acknowledgement in the authenticated audit history and finishes the mark,
 //! reporting the `reservation_released` value that row records. It needs no
 //! window entry, so pruning does not strand it. A `success`, `failed` or
-//! `reorged` receipt resumes before reconciliation. A `pending` or `ambiguous`
-//! receipt, recovered or not, still passes the applicable endpoint, oracle and
-//! orphan-retention checks first, and one of them can refuse the re-run. A
-//! recovered receipt that records `success` resumes its interrupted clear
+//! `reorged` receipt resumes before reconciliation.
+//! For an exposure with established opening protection (a linked operation,
+//! Mainnet, or ordinary Testnet), a `pending` or `ambiguous` receipt re-run first
+//! passes endpoint and orphan-retention checks. Protected exposures also require
+//! the oracle check; any of these checks can refuse the re-run.
+//! A recovered receipt that records `success` resumes its interrupted clear
 //! without them.
+//!
+//! An unlinked Testnet exposure whose origin is ambiguous follows a separate
+//! resume path under `--acknowledge`.
+//! After target selection, it finishes a clear whose row the authenticated
+//! audit history holds for this envelope, before the enablement check, client
+//! construction, or any endpoint or oracle request.
+//! The operation preflight and audit-history read precede completion and can
+//! refuse it. A recorded unbounded clear also requires `--acknowledge-unbounded`;
+//! without a matching clear row, the call refuses with `submission.not_clearable`.
 //!
 //! # Concurrency
 //!
@@ -216,7 +250,7 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::profile::receipt::{
     ReceiptStatus, ReceiptStore, ReleaseEvidence, SubmissionReceipt,
 };
-use stellar_agent_network::MainnetOracle;
+use stellar_agent_network::ReadOracle;
 use stellar_agent_network::policy_state::{
     AccountingDecision, ClearForm, OperationId, OperationRecorder, OperationState, OperationStatus,
     PersistedWindowStore, ReconcileFailureKind, ReconcileReport, ReportedAnswer, SubmissionHold,
@@ -272,8 +306,9 @@ pub struct ClearArgs {
     ///
     /// Required on every network for an authenticated hold without a time
     /// bound, whatever its receipt records or the endpoint reports. Also
-    /// required on mainnet for a sent `pending`, `ambiguous` or `failed`
-    /// receipt without one when no hold exists. Both acknowledgement flags are also required to finish a
+    /// required for a sent `pending`, `ambiguous` or `failed` receipt
+    /// without one when no hold exists and the exposure is protected, on
+    /// mainnet or protected testnet. Both acknowledgement flags are also required to finish a
     /// recorded unbounded clear.
     #[arg(long)]
     pub acknowledge_unbounded: bool,
@@ -346,31 +381,6 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     }
 
     let window = PersistedWindowStore::for_profile(&resolved.name);
-    // A mainnet clear is an operator decision the endpoints' answers gate, so
-    // it runs only on a verified enablement, whose record binds the primary
-    // and oracle hosts the clients below are built from.
-    if profile.chain_id.is_mainnet() {
-        let refusal = match crate::commands::policy_engine::settlement_enablement(
-            "tx receipt clear",
-            &resolved,
-            &profile,
-            window.path(),
-        ) {
-            Ok(Some(_)) => None,
-            Ok(None) => Some(Envelope::<()>::err(
-                &stellar_agent_core::error::WalletError::Validation(
-                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
-                        binding: "mainnet_table",
-                    },
-                ),
-            )),
-            Err(refusal) => Some(refusal),
-        };
-        if let Some(refusal) = refusal {
-            render_json(&refusal);
-            return 1;
-        }
-    }
     let scope = stellar_agent_network::policy_state::ChainScope::for_chain(profile.chain_id);
     if let Err(error) = window.require_chain_scope(&profile, &scope) {
         render_json(&Envelope::<()>::err_raw(
@@ -446,14 +456,76 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // An authenticated untimed operation record makes the exposure unbounded
-    // whatever bound the unauthenticated receipt carries.
-    let op_untimed = op_clear.is_some_and(|clear| clear.form == ClearForm::Untimed);
     let op_context = |clear| OperationClearContext {
         window: &window,
         profile: &profile,
         clear,
     };
+    // The selected exposure's opening requirements, from the shared
+    // selection status uses: a linked operation's stored provenance, mainnet,
+    // or standard testnet without protection evidence. The current profile
+    // setting and the receipt never lower them.
+    let requirements = match stellar_agent_network::submission_flow::clear_requirements(
+        &profile,
+        &window,
+        &tx_hash,
+        &args.envelope_hash,
+    ) {
+        Ok(selection) => {
+            if selection.ambiguous {
+                return resolve_ambiguous_exposure(
+                    args,
+                    &resolved.name,
+                    &profile,
+                    origin,
+                    &window,
+                    &receipts,
+                    existing.as_ref(),
+                    held.as_ref(),
+                    op_clear.map(op_context),
+                );
+            }
+            selection.requirements
+        }
+        Err(error) => {
+            render_json(&Envelope::<()>::err_raw(
+                error.submission_code(),
+                format!("the spending-window file could not be read: {error}"),
+            ));
+            return 1;
+        }
+    };
+    // A clear of a protected exposure is an operator decision the endpoints'
+    // answers gate, so it runs only on a verified enablement, whose record
+    // binds the primary and oracle hosts the clients below are built from. A
+    // profile that cannot pass the check, such as one switched to standard
+    // after the exposure opened protected, cannot clear it.
+    if requirements.is_protected() {
+        let refusal = match crate::commands::policy_engine::settlement_enablement(
+            "tx receipt clear",
+            &resolved,
+            &profile,
+            window.path(),
+        ) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(Envelope::<()>::err(
+                &stellar_agent_core::error::WalletError::Validation(
+                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                        binding: "mainnet_table",
+                    },
+                ),
+            )),
+            Err(refusal) => Some(refusal),
+        };
+        if let Some(refusal) = refusal {
+            render_json(&refusal);
+            return 1;
+        }
+    }
+    let protected = requirements.is_protected();
+    // An authenticated untimed operation record makes the exposure unbounded
+    // whatever bound the unauthenticated receipt carries.
+    let op_untimed = op_clear.is_some_and(|clear| clear.form == ClearForm::Untimed);
 
     if args.acknowledge
         && let Some(record) = &existing
@@ -571,6 +643,16 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // the operator. An endpoint that cannot answer is not a license to clear: a
     // transaction in flight is exactly the case in which the operator's
     // decision can be wrong.
+    // One deadline bounds the oracle's identity and transaction precheck
+    // reads by the profile's submit timeout, counted from before the first
+    // endpoint request; a timeout no deadline can represent refuses here.
+    let oracle_deadline = match checked_deadline(profile.submit_timeout()) {
+        Ok(deadline) => deadline,
+        Err(refusal) => {
+            render_json(&refusal);
+            return 1;
+        }
+    };
     let context = crate::common::network::profile_network_context(&profile);
     let client = match context.primary_client() {
         Ok(c) => c,
@@ -579,10 +661,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             return 1;
         }
     };
-    // On a mainnet profile the primary endpoint's answer is not the only one
-    // that counts: the oracle the verified enablement binds is asked the same
-    // question below.
-    let oracle = if scope.chain().is_mainnet() {
+    // For a protected exposure the primary endpoint's answer is not the only
+    // one that counts: the oracle the verified enablement binds is asked the
+    // same question below, on the exposure's actual chain.
+    let oracle = if protected {
         match context.oracle_client(&profile) {
             Ok(oracle) => oracle,
             Err(e) => {
@@ -622,10 +704,10 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         return 1;
     }
 
-    // One deadline bounds the oracle's identity and transaction precheck reads by the profile's submit timeout.
-    let oracle_deadline = tokio::time::Instant::now() + profile.submit_timeout();
     // The oracle is refused on the same terms as the endpoint, and only an
-    // oracle that reports mainnet answers at all. The legacy mainnet reconciliation pass below sends no chain request.
+    // oracle that reports the exposure's chain under its protocol rule
+    // answers at all. The legacy reconciliation pass below sends no chain
+    // request for a protected exposure.
     let veto = if unbounded_hold {
         OracleVeto::Nothing
     } else if held.is_none() {
@@ -634,13 +716,15 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         OracleVeto::SuccessAndFailure
     };
     let checked_oracle = match &oracle {
-        Some(oracle) => match oracle_precheck(oracle, &tx_hash, oracle_deadline, veto).await {
-            Ok(checked) => Some(checked),
-            Err(refusal) => {
-                render_json(&refusal);
-                return 1;
+        Some(oracle) => {
+            match oracle_precheck(oracle, requirements, &tx_hash, oracle_deadline, veto).await {
+                Ok(checked) => Some(checked),
+                Err(refusal) => {
+                    render_json(&refusal);
+                    return 1;
+                }
             }
-        },
+        }
         None => None,
     };
 
@@ -700,7 +784,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
             held.as_ref(),
             &tx_hash,
             now_ms,
-            context.chain_id.is_mainnet(),
+            protected,
             op_untimed,
             releases,
         ));
@@ -782,7 +866,9 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     }
 
     // Reconcile with the legacy pass `tx status` runs, applying accounting expiry before considering any chain request.
-    // On mainnet the pass sends no chain request and keeps unexpired reservations pending.
+    // For a mainnet exposure and a testnet one the exposure classification
+    // keeps, the pass sends no chain request and keeps unexpired reservations
+    // pending.
     let report = match window
         .reconcile_one_within(
             &profile,
@@ -844,7 +930,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
         held_now.as_ref(),
         verified_decision.as_deref(),
         now_ms,
-        context.chain_id.is_mainnet(),
+        protected,
         op_untimed,
         args.acknowledge_unbounded,
     ) {
@@ -1124,6 +1210,217 @@ fn finish_recorded_unbounded_clear(
     Some(0)
 }
 
+fn ambiguous_origin_refusal() -> i32 {
+    render_json(&Envelope::<()>::err_raw(
+        "submission.not_clearable",
+        "no retained operation links this submission, and its profile or spending window shows \
+         protection, so the protection it opened under is unknown and it is not cleared by an \
+         operator",
+    ));
+    1
+}
+
+/// Resolves an ambiguous testnet exposure immediately after target selection,
+/// before any enablement check, client construction, or fresh endpoint query.
+///
+/// No operation links the exposure, and its profile, stored profile file,
+/// window or witness anchor shows protection, so its opening setting is
+/// unknown and no acknowledgement makes a new clear the operator's to take.
+/// The exception is a re-run under `--acknowledge` whose authenticated audit
+/// history already holds this envelope's clear row: that decision already
+/// committed, so this function finishes marking its receipt (and any recorded
+/// hold release or operation transition) without consulting the endpoint.
+/// Without an audit log no such row exists, so no writer is acquired.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "resuming a recorded clear needs the selected exposure stores and target"
+)]
+fn resolve_ambiguous_exposure(
+    args: &ClearArgs,
+    profile_name: &str,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    origin: stellar_agent_core::profile::loader::ProfileOrigin,
+    window: &PersistedWindowStore,
+    receipts: &ReceiptStore,
+    existing: Option<&SubmissionReceipt>,
+    held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
+    op_clear: Option<OperationClearContext<'_>>,
+) -> i32 {
+    if !args.acknowledge || !profile.audit_log_path.exists() {
+        return ambiguous_origin_refusal();
+    }
+    if let Some(ctx) = op_clear
+        && let Err(envelope) = check_operation_clear(ctx)
+    {
+        render_json(&envelope);
+        return 1;
+    }
+    let writer = match crate::commands::value_audit::require_value_audit_writer_for_origin(
+        profile,
+        profile_name,
+        origin,
+    ) {
+        Ok(Some(writer)) => writer,
+        Ok(None) => return ambiguous_origin_refusal(),
+        Err(e) => {
+            render_json(&Envelope::<()>::err(&e));
+            return 1;
+        }
+    };
+    resolve_ambiguous_with_writer(
+        args,
+        profile_name,
+        profile,
+        &writer,
+        window,
+        receipts,
+        existing,
+        held,
+        op_clear,
+    )
+}
+
+/// Completes or refuses an ambiguous exposure once the keyed audit writer is
+/// held, consulting verified audit history before touching any endpoint.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "resuming a recorded clear needs the selected exposure stores and writer"
+)]
+fn resolve_ambiguous_with_writer(
+    args: &ClearArgs,
+    profile_name: &str,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    writer: &std::sync::Arc<std::sync::Mutex<stellar_agent_core::audit_log::AuditWriter>>,
+    window: &PersistedWindowStore,
+    receipts: &ReceiptStore,
+    existing: Option<&SubmissionReceipt>,
+    held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
+    op_clear: Option<OperationClearContext<'_>>,
+) -> i32 {
+    match clear_row_recorded(profile_name, writer, &args.envelope_hash) {
+        Ok(true) => {}
+        Ok(false) => return ambiguous_origin_refusal(),
+        Err(envelope) => {
+            render_json(&envelope);
+            return 1;
+        }
+    }
+    if let Some(record) = existing
+        && matches!(record.status, ReceiptStatus::ClearedByOperator)
+    {
+        if let Some(ctx) = op_clear
+            && let Some(code) =
+                finish_recorded_operation_clear(args, profile_name, Some(writer), record, ctx)
+        {
+            return code;
+        }
+        render_json(&already_cleared_refusal(&record.status));
+        return 1;
+    }
+    if held.is_none()
+        && let Some(record) = existing
+        && let Some(code) = finish_recorded_unbounded_clear(
+            args,
+            profile_name,
+            Some(writer),
+            receipts,
+            record,
+            profile.chain_id.caip2_str(),
+            op_clear,
+        )
+    {
+        return code;
+    }
+    let unbounded_released =
+        match unbounded_clear_recorded(profile_name, writer, &args.envelope_hash) {
+            Ok(recorded) => recorded,
+            Err(envelope) => {
+                render_json(&envelope);
+                return 1;
+            }
+        };
+    let Some(record) = existing else {
+        render_json(&Envelope::<()>::err_raw(
+            "submission.record_unavailable",
+            "the submission receipt is missing for this recorded clear",
+        ));
+        return 1;
+    };
+    if unbounded_released.is_some() && !args.acknowledge_unbounded {
+        render_json(&Envelope::<()>::err_raw(
+            "submission.unbounded_exposure",
+            format!(
+                "the clear of untimed transaction {} is recorded; pass \
+                 --acknowledge --acknowledge-unbounded to finish it",
+                stellar_agent_network::redact_tx_hash(&record.tx_hash),
+            ),
+        ));
+        return 1;
+    }
+    let decision = if held.is_some() {
+        match window.operator_clear_decision(
+            profile,
+            &args.envelope_hash,
+            args.acknowledge,
+            args.acknowledge_unbounded,
+        ) {
+            Ok(decision) => Some(decision),
+            Err(error) => {
+                render_json(&Envelope::<()>::err_raw(
+                    error.submission_code(),
+                    error.to_string(),
+                ));
+                return 1;
+            }
+        }
+    } else {
+        None
+    };
+    let reservation_released = decision
+        .as_ref()
+        .is_some_and(AccountingDecision::releases_capacity);
+    let mark = if unbounded_released.is_some() {
+        ClearMark::UntimedHold
+    } else {
+        ClearMark::for_hold(held)
+    };
+    let data = match record_and_mark_clear_with(
+        profile_name,
+        Some(writer),
+        receipts,
+        record,
+        None,
+        reservation_released,
+        unbounded_released.is_some(),
+        mark,
+        profile.chain_id.caip2_str(),
+        || {
+            if let Some(decision) = decision {
+                window
+                    .apply_accounting_decision(profile, decision)
+                    .map_err(|error| {
+                        Envelope::<()>::err_raw(error.submission_code(), error.to_string())
+                    })?;
+            }
+            Ok(())
+        },
+    ) {
+        Ok(data) => data,
+        Err(envelope) => {
+            render_json(&envelope);
+            return 1;
+        }
+    };
+    if let Some(ctx) = op_clear
+        && let Err(envelope) = apply_operation_clear(profile_name, Some(writer), ctx)
+    {
+        render_json(&envelope);
+        return 1;
+    }
+    render_json(&Envelope::ok(data));
+    0
+}
+
 /// Authenticated `SentOutcomeUnknown` operation target for an operator clear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OperationClear {
@@ -1155,20 +1452,17 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Resolves the `SentOutcomeUnknown` operation target for `tx_hash` on a
-/// mainnet profile. The receipt's `tx_hash` is unauthenticated, so only an
+/// Resolves the `SentOutcomeUnknown` operation target for `tx_hash` on either
+/// network. The receipt's `tx_hash` is unauthenticated, so only an
 /// operation whose authenticated classic exposure names `envelope_hash`, the
 /// receipt being cleared, is a target; another envelope's operation stays
-/// untouched.
+/// untouched. An unreadable window refuses with its typed code.
 fn pending_operation_clear(
     window: &PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
     tx_hash: &str,
     envelope_hash: &str,
 ) -> Result<Option<OperationClear>, Envelope<()>> {
-    if !profile.chain_id.is_mainnet() {
-        return Ok(None);
-    }
     let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash) else {
         return Ok(None);
     };
@@ -1496,12 +1790,12 @@ fn clearable(status: &ReceiptStatus, held: Option<&SubmissionHold>) -> bool {
 /// (`op_untimed`) needs it whatever the receipt records. Otherwise the
 /// authenticated hold decides when present: one without an execution bound
 /// needs it on every network, whatever the receipt records. Without a hold, a
-/// sent mainnet receipt the operator can clear needs it when the receipt
-/// carries no time bound.
+/// sent receipt of a `protected` exposure, mainnet or protected testnet, that
+/// the operator can clear needs it when the receipt carries no time bound.
 fn unbounded_exposure(
     receipt: Option<&SubmissionReceipt>,
     held: Option<&SubmissionHold>,
-    mainnet: bool,
+    protected: bool,
     op_untimed: bool,
 ) -> bool {
     if op_untimed {
@@ -1510,7 +1804,7 @@ fn unbounded_exposure(
     match held {
         Some(hold) => hold.max_time == 0,
         None => {
-            mainnet
+            protected
                 && receipt.is_some_and(|receipt| {
                     receipt.status.is_operator_clearable_without_hold()
                         && receipt.submitted
@@ -1518,6 +1812,29 @@ fn unbounded_exposure(
                 })
         }
     }
+}
+
+/// The instant `timeout` after now: the deadline of the clear's oracle
+/// precheck reads.
+///
+/// # Errors
+///
+/// `validation.config_invalid` naming `submit_timeout_seconds` when no
+/// instant can represent the deadline.
+fn checked_deadline(timeout: std::time::Duration) -> Result<tokio::time::Instant, Envelope<()>> {
+    tokio::time::Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| {
+            Envelope::<()>::err(&stellar_agent_core::error::WalletError::Validation(
+                stellar_agent_core::error::ValidationError::ConfigInvalid {
+                    component: "submit_timeout_seconds",
+                    reason: format!(
+                        "a timeout of {} seconds cannot be represented as a deadline",
+                        timeout.as_secs()
+                    ),
+                },
+            ))
+        })
 }
 
 /// Refuses a second clear on a submission already cleared by an operator.
@@ -1553,7 +1870,8 @@ fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
 /// `op_untimed` marks an authenticated untimed `sent_outcome_unknown`
 /// operation record. Its exposure is unbounded before any receipt bound is
 /// read, so such a clear needs `--acknowledge-unbounded` and never refuses
-/// with `submission.still_pending`.
+/// with `submission.still_pending`. `protected` is the selected exposure's
+/// opening protection.
 #[allow(
     clippy::too_many_arguments,
     reason = "the decision reads the receipt, its reconciliation, and the authenticated records"
@@ -1564,7 +1882,7 @@ fn clear_decision(
     held_now: Option<&SubmissionHold>,
     verified_decision: Option<&str>,
     now_ms: u64,
-    mainnet: bool,
+    protected: bool,
     op_untimed: bool,
     acknowledge_unbounded: bool,
 ) -> ClearDecision {
@@ -1652,7 +1970,7 @@ fn clear_decision(
             &stellar_agent_core::error::WalletError::Network(failure.to_network_error()),
         ));
     }
-    if unbounded_exposure(Some(receipt), held_now, mainnet, op_untimed) {
+    if unbounded_exposure(Some(receipt), held_now, protected, op_untimed) {
         if !acknowledge_unbounded {
             return ClearDecision::Refuse(unbounded_exposure_refusal(receipt));
         }
@@ -1734,10 +2052,11 @@ impl OracleVeto {
     }
 }
 
-/// Checks that the oracle serves mainnet and asks it what became of
-/// `tx_hash`, both reads bounded by `deadline`. Returns the checked oracle
+/// Checks that the oracle serves the actual chain of the selected exposure's
+/// `requirements` under their protocol rule, and asks it what became of
+/// `tx_hash`, both reads bounded by `deadline`. Returns the checked read view
 /// to the caller, which passes it to `reconcile_one_within`; that legacy pass
-/// ignores the oracle and sends no chain request on mainnet.
+/// ignores the oracle and sends no chain request for a protected exposure.
 ///
 /// # Errors
 ///
@@ -1750,13 +2069,19 @@ impl OracleVeto {
 /// the acknowledgement and reconciliation decide.
 async fn oracle_precheck<'o>(
     oracle: &'o stellar_agent_network::StellarRpcClient,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     tx_hash: &str,
     deadline: tokio::time::Instant,
     veto: OracleVeto,
-) -> Result<MainnetOracle<'o>, Envelope<()>> {
+) -> Result<ReadOracle<'o>, Envelope<()>> {
     use stellar_agent_core::error::{NetworkError, WalletError, WitnessUnavailableReason};
     let client = oracle;
-    let oracle = match MainnetOracle::verify(client, deadline).await {
+    let chain = if requirements.chain().is_mainnet() {
+        "mainnet"
+    } else {
+        "testnet"
+    };
+    let oracle = match ReadOracle::verify(client, requirements, deadline).await {
         Ok(oracle) => oracle,
         Err(
             e @ WalletError::Network(NetworkError::WitnessUnavailable {
@@ -1768,7 +2093,7 @@ async fn oracle_precheck<'o>(
             return Err(Envelope::<()>::err_raw(
                 "submission.not_clearable",
                 format!(
-                    "the oracle did not establish that it serves mainnet, so its answer does \
+                    "the oracle did not establish that it serves {chain}, so its answer does \
                      not count and the submission cannot be cleared: {e}"
                 ),
             ));
@@ -1855,7 +2180,7 @@ fn acknowledgement_required(
     held: Option<&stellar_agent_network::policy_state::SubmissionHold>,
     tx_hash: &str,
     now_ms: u64,
-    mainnet: bool,
+    protected: bool,
     op_untimed: bool,
     releases: bool,
 ) -> Envelope<()> {
@@ -1882,7 +2207,7 @@ fn acknowledgement_required(
     });
     // The held time bound decides wherever a reservation is held, an
     // orphan's included.
-    let exposure = unbounded_exposure(existing, held, mainnet, op_untimed);
+    let exposure = unbounded_exposure(existing, held, protected, op_untimed);
     let next = if exposure {
         "pass --acknowledge --acknowledge-unbounded to state that this untimed transaction can \
          still apply after the clear"
@@ -3135,7 +3460,7 @@ mod tests {
     }
 
     /// The code and message of the refusal `oracle_precheck` returned.
-    fn oracle_refusal_error(checked: Result<MainnetOracle<'_>, Envelope<()>>) -> (String, String) {
+    fn oracle_refusal_error(checked: Result<ReadOracle<'_>, Envelope<()>>) -> (String, String) {
         let error = checked
             .err()
             .and_then(|refusal| refusal.error)
@@ -3143,66 +3468,106 @@ mod tests {
         (error.code, error.message)
     }
 
+    /// The protected requirements of both chains, each with the passphrase
+    /// its oracle must report.
+    fn protected_chains() -> [(
+        stellar_agent_core::profile::ProtectionRequirements,
+        &'static str,
+    ); 2] {
+        use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        [
+            (
+                ProtectionRequirements::derive(Caip2::Mainnet, None).expect("mainnet"),
+                MAINNET_PASSPHRASE,
+            ),
+            (
+                ProtectionRequirements::derive(
+                    Caip2::Testnet,
+                    Some(ProtectionSetting::MainnetEquivalent),
+                )
+                .expect("protected testnet"),
+                TESTNET_PASSPHRASE,
+            ),
+        ]
+    }
+
     /// The oracle's `SUCCESS` and `FAILED` refuse a clear of a bounded hold,
     /// and so does an oracle that cannot answer; its `NOT_FOUND` refuses
     /// nothing. Without a hold only its `SUCCESS` refuses. For an untimed
-    /// hold no oracle report refuses the clear.
+    /// hold no oracle report refuses the clear. Each holds for an oracle that
+    /// serves the exposure's chain, mainnet and protected testnet alike.
     #[tokio::test]
     async fn the_oracle_answer_decides_whether_a_clear_is_refused() {
-        use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
         use stellar_agent_network::StellarRpcClient;
 
         let tx_hash = "af".repeat(32);
-        for status in ["SUCCESS", "FAILED", "NOT_FOUND"] {
-            let (_server, oracle) = oracle_reporting(MAINNET_PASSPHRASE, status).await;
-            assert!(
-                oracle_precheck(&oracle, &tx_hash, oracle_deadline(), OracleVeto::Nothing)
+        for (requirements, passphrase) in protected_chains() {
+            for status in ["SUCCESS", "FAILED", "NOT_FOUND"] {
+                let (_server, oracle) = oracle_reporting(passphrase, status).await;
+                assert!(
+                    oracle_precheck(
+                        &oracle,
+                        requirements,
+                        &tx_hash,
+                        oracle_deadline(),
+                        OracleVeto::Nothing
+                    )
                     .await
                     .is_ok(),
-                "{status}: an untimed hold's clear is not refused on an oracle report"
-            );
-        }
-        for (veto, status, refused) in [
-            (OracleVeto::SuccessAndFailure, "SUCCESS", true),
-            (OracleVeto::SuccessAndFailure, "FAILED", true),
-            (OracleVeto::SuccessAndFailure, "NOT_FOUND", false),
-            (OracleVeto::Success, "SUCCESS", true),
-            (OracleVeto::Success, "FAILED", false),
-            (OracleVeto::Success, "NOT_FOUND", false),
-        ] {
-            let (_server, oracle) = oracle_reporting(MAINNET_PASSPHRASE, status).await;
-
-            let checked = oracle_precheck(&oracle, &tx_hash, oracle_deadline(), veto).await;
-
-            assert_eq!(checked.is_err(), refused, "{veto:?} {status}");
-            if refused {
-                let (code, message) = oracle_refusal_error(checked);
-                assert_eq!(code, "submission.not_clearable", "{status}");
-                assert!(
-                    message.starts_with(&format!(
-                        "the oracle reports this transaction as {}",
-                        status.to_lowercase()
-                    )),
-                    "{message}"
+                    "{status}: an untimed hold's clear is not refused on an oracle report"
                 );
             }
-        }
+            for (veto, status, refused) in [
+                (OracleVeto::SuccessAndFailure, "SUCCESS", true),
+                (OracleVeto::SuccessAndFailure, "FAILED", true),
+                (OracleVeto::SuccessAndFailure, "NOT_FOUND", false),
+                (OracleVeto::Success, "SUCCESS", true),
+                (OracleVeto::Success, "FAILED", false),
+                (OracleVeto::Success, "NOT_FOUND", false),
+            ] {
+                let (_server, oracle) = oracle_reporting(passphrase, status).await;
 
-        let unreachable = StellarRpcClient::new("http://127.0.0.1:9").expect("client");
-        let (code, message) = oracle_refusal_error(
-            oracle_precheck(
-                &unreachable,
-                &tx_hash,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-                OracleVeto::Nothing,
-            )
-            .await,
-        );
-        assert_eq!(code, "network.rpc_unreachable");
-        assert!(
-            message.contains("the oracle's identity could not be read"),
-            "{message}"
-        );
+                let checked =
+                    oracle_precheck(&oracle, requirements, &tx_hash, oracle_deadline(), veto).await;
+
+                assert_eq!(checked.is_err(), refused, "{veto:?} {status}");
+                if refused {
+                    let (code, message) = oracle_refusal_error(checked);
+                    assert_eq!(code, "submission.not_clearable", "{status}");
+                    assert!(
+                        message.starts_with(&format!(
+                            "the oracle reports this transaction as {}",
+                            status.to_lowercase()
+                        )),
+                        "{message}"
+                    );
+                } else {
+                    assert_eq!(
+                        checked.expect("checked").requirements(),
+                        requirements,
+                        "the view keeps the requested chain"
+                    );
+                }
+            }
+
+            let unreachable = StellarRpcClient::new("http://127.0.0.1:9").expect("client");
+            let (code, message) = oracle_refusal_error(
+                oracle_precheck(
+                    &unreachable,
+                    requirements,
+                    &tx_hash,
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                    OracleVeto::Nothing,
+                )
+                .await,
+            );
+            assert_eq!(code, "network.rpc_unreachable");
+            assert!(
+                message.contains("the oracle's identity could not be read"),
+                "{message}"
+            );
+        }
     }
 
     /// An oracle whose identity answer arrives after the deadline is an
@@ -3239,6 +3604,7 @@ mod tests {
         let (code, message) = oracle_refusal_error(
             oracle_precheck(
                 &oracle,
+                protected_chains()[0].0,
                 &"af".repeat(32),
                 tokio::time::Instant::now() + DEADLINE,
                 OracleVeto::SuccessAndFailure,
@@ -3266,36 +3632,55 @@ mod tests {
     }
 
     /// An oracle that reports another network refuses the clear whatever it
-    /// answers about the transaction, and its transaction is never asked.
+    /// answers about the transaction, and its transaction is never asked: a
+    /// testnet oracle for a mainnet exposure, and a mainnet or custom-network
+    /// oracle for a protected testnet exposure.
     #[tokio::test]
     async fn an_oracle_on_another_network_refuses_the_clear() {
-        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
 
         let tx_hash = "af".repeat(32);
-        let (server, oracle) = oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
+        let [mainnet, testnet] = protected_chains();
+        for (requirements, reported, chain) in [
+            (mainnet.0, TESTNET_PASSPHRASE, "mainnet"),
+            (testnet.0, MAINNET_PASSPHRASE, "testnet"),
+            (testnet.0, "Custom Network ; 2026", "testnet"),
+        ] {
+            let (server, oracle) = oracle_reporting(reported, "NOT_FOUND").await;
 
-        let (code, message) = oracle_refusal_error(
-            oracle_precheck(&oracle, &tx_hash, oracle_deadline(), OracleVeto::Nothing).await,
-        );
+            let (code, message) = oracle_refusal_error(
+                oracle_precheck(
+                    &oracle,
+                    requirements,
+                    &tx_hash,
+                    oracle_deadline(),
+                    OracleVeto::Nothing,
+                )
+                .await,
+            );
 
-        assert_eq!(code, "submission.not_clearable");
-        assert!(
-            message.starts_with("the oracle did not establish that it serves mainnet"),
-            "{message}"
-        );
-        let asked: Vec<String> = server
-            .received_requests()
-            .await
-            .expect("recorded")
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body).expect("json")["method"]
-                    .as_str()
-                    .expect("method")
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(asked, ["getNetwork"], "the transaction is never asked");
+            assert_eq!(code, "submission.not_clearable", "{reported}");
+            assert!(
+                message.starts_with(&format!(
+                    "the oracle did not establish that it serves {chain}"
+                )),
+                "{message}"
+            );
+            let asked: Vec<String> = server
+                .received_requests()
+                .await
+                .expect("recorded")
+                .iter()
+                .map(|request| {
+                    serde_json::from_slice::<serde_json::Value>(&request.body).expect("json")
+                        ["method"]
+                        .as_str()
+                        .expect("method")
+                        .to_owned()
+                })
+                .collect();
+            assert_eq!(asked, ["getNetwork"], "the transaction is never asked");
+        }
     }
 
     /// An oracle whose transaction answer arrives after the deadline refuses
@@ -3316,6 +3701,7 @@ mod tests {
         let started = std::time::Instant::now();
         let checked = oracle_precheck(
             &oracle,
+            protected_chains()[0].0,
             &tx_hash,
             tokio::time::Instant::now() + DEADLINE,
             OracleVeto::SuccessAndFailure,
@@ -3564,13 +3950,28 @@ mod tests {
         keyring_mock::install().expect("mock keyring");
         let dir = tempfile::tempdir().expect("dir");
 
+        // A corrupt testnet window refuses with its typed code, as on mainnet,
+        // rather than skipping the operation lookup.
         let testnet = Profile::builder_testnet_named("op-tn", "s", "op-tn", "n", "op-tn").build();
         let tn_window = PersistedWindowStore::at_path(dir.path().join("tn.window"));
-        std::fs::write(tn_window.path(), b"corrupt-testnet-window").expect("corrupt tn");
         assert_eq!(
             pending_operation_clear(&tn_window, &testnet, &"aa".repeat(32), &"ab".repeat(32))
-                .expect("testnet"),
+                .expect("empty testnet window"),
             None
+        );
+        std::fs::write(tn_window.path(), b"corrupt-testnet-window").expect("corrupt tn");
+        let tn_err =
+            pending_operation_clear(&tn_window, &testnet, &"aa".repeat(32), &"ab".repeat(32))
+                .expect_err("a corrupt testnet window refuses")
+                .error
+                .expect("error");
+        assert_eq!(tn_err.code, "submission.record_unavailable");
+        assert!(
+            tn_err
+                .message
+                .contains("the spending-window file could not be read:"),
+            "{}",
+            tn_err.message
         );
 
         let name = "op-no-mw";
@@ -4261,6 +4662,1408 @@ mod tests {
         assert_eq!(intents[0].expiry_observed_at_ms, None);
     }
 
+    /// Clear-test views of the shared testnet selection fixture.
+    impl crate::common::selection_fixture::TestnetFixture {
+        /// Answers every `getTransaction` with `status`, ahead of the mock's
+        /// own `SUCCESS`.
+        async fn answer_transaction(&self, status: &str) {
+            use wiremock::matchers::{body_partial_json, method};
+            wiremock::Mock::given(method("POST"))
+                .and(body_partial_json(
+                    serde_json::json!({ "method": "getTransaction" }),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "status": status,
+                        "latestLedger": 1006,
+                        "oldestLedger": 1
+                    }),
+                ))
+                .with_priority(1)
+                .mount(&self.server)
+                .await;
+        }
+
+        /// Whether the window still holds the hold of `envelope_hash`.
+        fn held(&self, envelope_hash: &str) -> bool {
+            self.window()
+                .pending_reservations(&self.profile)
+                .expect("window")
+                .iter()
+                .any(|hold| hold.id == envelope_hash)
+        }
+
+        /// The stored status of the receipt of `envelope_hash`.
+        fn receipt_of(&self, envelope_hash: &str) -> Option<ReceiptStatus> {
+            self.receipts()
+                .get(envelope_hash)
+                .expect("receipt store")
+                .map(|receipt| receipt.status)
+        }
+
+        /// The stored state of the operation `seeded` names.
+        fn state_of(&self, seeded: &crate::common::selection_fixture::Seeded) -> OperationState {
+            OperationStatus::new(&self.window(), &self.profile)
+                .projection(&seeded.operation_id.expect("operation"))
+                .expect("window")
+                .expect("retained")
+                .state
+        }
+
+        /// The profile's audit rows of `kind` for `envelope_hash`.
+        fn rows_of(&self, kind: &str, envelope_hash: &str) -> usize {
+            std::fs::read_to_string(&self.profile.audit_log_path)
+                .unwrap_or_default()
+                .lines()
+                .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("row"))
+                .filter(|row| row["kind"] == kind && row["envelope_hash"] == envelope_hash)
+                .count()
+        }
+
+        /// Mints a transaction authorization for `[n; 32]` that names no
+        /// operation, through the window store's own mint, under the policy
+        /// pin a mint compares with; the pin is removed afterwards.
+        fn mint_outside_an_operation(
+            &self,
+            n: u8,
+        ) -> Result<
+            stellar_agent_network::policy_state::MintedRecord,
+            stellar_agent_network::policy_state::WindowStoreError,
+        > {
+            use stellar_agent_core::policy::pin::{self, Pin, PinScope};
+            use stellar_agent_core::policy::state_lock::WindowStoreLock;
+            use stellar_agent_network::policy_state::{
+                DomainBinding, MintAuthority, MintRequest, PolicyAuthorityBinding,
+            };
+            let window = self.window();
+            std::fs::create_dir_all(window.path().parent().expect("dir")).expect("dir");
+            let scope = PinScope::for_profile(window.path(), &self.profile);
+            {
+                let lock = WindowStoreLock::acquire_for(
+                    window.path(),
+                    &self.profile.policy_window_state_key_id,
+                )
+                .expect("window lock");
+                pin::write_for_test(&lock, &scope, &Pin::new(1, [7; 32], [9; 32]).expect("pin"))
+                    .expect("write pin");
+            }
+            let now_ms = stellar_agent_core::timefmt::now_unix_ms().expect("clock");
+            let minted = window.mint_authorization(
+                &self.profile,
+                &MintRequest {
+                    pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                    intent_digest: None,
+                    predecessor: None,
+                    approval_operation: None,
+                    chain: self.profile.chain_id,
+                    consumer: stellar_agent_network::mainnet::MainnetConsumer::CliPay,
+                    binding: DomainBinding::Transaction {
+                        unsigned_envelope_sha256: [n ^ 0xff; 32],
+                        tx_hash: [n; 32],
+                        source: crate::common::selection_fixture::SOURCE.to_owned(),
+                        sequence: crate::common::selection_fixture::SEQUENCE + 1,
+                        max_time: None,
+                    },
+                    policy_sequence: 1,
+                    policy_digest: [7; 32],
+                    authority: MintAuthority::Policy(PolicyAuthorityBinding {
+                        policy_digest: [7; 32],
+                        policy_sequence: 1,
+                        rule_index: 0,
+                        evaluated_at_ms: now_ms,
+                        governing_until_ms: now_ms + 600_000,
+                        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+                    }),
+                    chain_deadline_ms: None,
+                    restriction_end_ms: None,
+                    authorization_ttl_ms: 60_000,
+                    bindings: stellar_agent_network::mainnet::digest::BindingFacts {
+                        endpoint: None,
+                        signer: [2; 32],
+                        policy: [3; 32],
+                        enablement: [4; 32],
+                        witness: None,
+                        reservation: None,
+                        authority: [7; 32],
+                        audit: [8; 32],
+                        restriction: None,
+                    },
+                    holds: vec![],
+                    parent: None,
+                    operation: None,
+                    floor: None,
+                    native_reservation: None,
+                },
+            );
+            let entry = scope.pin_entry_ref();
+            keyring_core::Entry::new(&entry.service, &entry.account)
+                .expect("pin entry")
+                .delete_credential()
+                .expect("remove pin");
+            minted
+        }
+
+        /// Writes the stored profile as `self.profile` holds it.
+        fn store_profile(&self) {
+            stellar_agent_core::profile::loader::save_to_dir(
+                &self.name,
+                &self.profile,
+                &self.profiles_dir(),
+            )
+            .expect("save profile");
+        }
+    }
+
+    /// The code and message of a refusal envelope.
+    fn refusal(envelope: &serde_json::Value) -> (&str, &str) {
+        (
+            envelope["error"]["code"].as_str().unwrap_or_default(),
+            envelope["error"]["message"].as_str().unwrap_or_default(),
+        )
+    }
+
+    /// An untimed hold that no operation links, recorded through
+    /// `record_pending` under a protected testnet profile without any mint,
+    /// is ambiguous: with or without its receipt, and with or without the
+    /// acknowledgements, the clear refuses with `submission.not_clearable`
+    /// before any request and changes no hold, receipt, audit row or window
+    /// byte. The ordinary control, the same hold under a standard profile in
+    /// a clean window, clears as before.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn protected_testnet_hold_outside_an_operation_cannot_clear() {
+        use crate::common::selection_fixture::TestnetFixture;
+        for with_receipt in [false, true] {
+            let fixture =
+                TestnetFixture::new(&format!("ld4-protected-hold-{with_receipt}"), true).await;
+            let hold = TestnetFixture::unlinked(0x5a, 0);
+            fixture.seed_hold(&hold, 400_000);
+            if with_receipt {
+                fixture.seed_receipt(&hold);
+            }
+            // The profile's audit log already exists, as a persisted
+            // profile's does; the refusal adds no row to it.
+            drop(
+                crate::commands::value_audit::require_value_audit_writer(
+                    &fixture.profile,
+                    &fixture.name,
+                )
+                .expect("writer"),
+            );
+            let window = fixture.window_bytes();
+            let audit = fixture.audit_rows();
+            let receipt = fixture.receipt_of(&hold.envelope_hash);
+            for (acknowledge, unbounded) in [(true, true), (true, false), (false, false)] {
+                let (code, envelope) = fixture
+                    .clear(&hold.envelope_hash, acknowledge, unbounded)
+                    .await;
+                assert_eq!(
+                    code, 1,
+                    "receipt={with_receipt} ack={acknowledge}: {envelope}"
+                );
+                let (code, message) = refusal(&envelope);
+                assert_eq!(code, "submission.not_clearable", "{envelope}");
+                assert!(
+                    message.contains("the protection it opened under is unknown"),
+                    "{message}"
+                );
+            }
+            assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
+            assert_eq!(fixture.window_bytes(), window, "no window write");
+            assert_eq!(
+                fixture.audit_rows(),
+                audit,
+                "no audit row: {}",
+                std::fs::read_to_string(&fixture.profile.audit_log_path).unwrap_or_default()
+            );
+            assert_eq!(
+                fixture.rows_of("submission_receipt_cleared", &hold.envelope_hash),
+                0
+            );
+            assert_eq!(fixture.receipt_of(&hold.envelope_hash), receipt);
+            assert!(fixture.held(&hold.envelope_hash), "the hold stands");
+        }
+
+        // Without an audit log no clear row can exist, so the acknowledged
+        // refusal acquires no writer and creates no log.
+        let fresh = TestnetFixture::new("ld4-protected-hold-no-log", true).await;
+        let hold = TestnetFixture::unlinked(0x5c, 0);
+        fresh.seed_hold(&hold, 400_000);
+        let (code, envelope) = fresh.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(
+            refusal(&envelope).0,
+            "submission.not_clearable",
+            "{envelope}"
+        );
+        assert_eq!(code, 1);
+        assert!(
+            !fresh.profile.audit_log_path.exists(),
+            "the refusal opens no audit log"
+        );
+        assert_eq!(fresh.requests().await, Vec::<String>::new(), "no request");
+
+        let control = TestnetFixture::new("ld4-ordinary-hold", false).await;
+        let hold = TestnetFixture::unlinked(0x5b, 0);
+        control.seed_hold(&hold, 400_000);
+        let (code, envelope) = control.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            control.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert!(!control.held(&hold.envelope_hash));
+        assert_eq!(
+            control.rows_of("submission_receipt_cleared", &hold.envelope_hash),
+            1
+        );
+        assert!(
+            control
+                .requests()
+                .await
+                .iter()
+                .any(|method| method == "getTransaction"),
+            "the ordinary clear reconciles on the primary"
+        );
+    }
+
+    /// A standard testnet profile's unlinked hold is ambiguous when its
+    /// window retains a protected operation, and the clear refuses with
+    /// `submission.not_clearable` before any request. A clear whose
+    /// authenticated audit history already holds this envelope's unbounded
+    /// clear row finishes it even so. The ordinary control, an unlinked hold
+    /// in a clean window, clears.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn ambiguous_legacy_testnet_origin_cannot_clear() {
+        use crate::common::selection_fixture::{Seeded, TestnetFixture};
+
+        // Evidence (b): a retained operation that opened protected.
+        let mut fixture = TestnetFixture::new("ld4-ambiguous-window", true).await;
+        fixture.seed_exposed("protected-order", 0x61, 0);
+        fixture.set_protected(false);
+        let hold = TestnetFixture::unlinked(0x62, 0);
+        fixture.seed_hold(&hold, 400_000);
+        fixture.seed_receipt(&hold);
+        drop(
+            crate::commands::value_audit::require_value_audit_writer(
+                &fixture.profile,
+                &fixture.name,
+            )
+            .expect("writer"),
+        );
+        let window = fixture.window_bytes();
+        let audit = fixture.audit_rows();
+        let (code, envelope) = fixture.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "submission.not_clearable",
+            "{envelope}"
+        );
+        assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
+        assert_eq!(fixture.window_bytes(), window);
+        assert_eq!(fixture.audit_rows(), audit);
+        assert!(fixture.held(&hold.envelope_hash));
+        assert_eq!(
+            fixture.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+
+        // Evidence (c): an authorization minted outside any operation.
+        let minted = TestnetFixture::new("ld4-ambiguous-mint", false).await;
+        minted
+            .mint_outside_an_operation(0x66)
+            .expect("a testnet mint may omit its operation");
+        let hold = TestnetFixture::unlinked(0x67, 0);
+        minted.seed_hold(&hold, 400_000);
+        let (code, envelope) = minted.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "submission.not_clearable",
+            "{envelope}"
+        );
+        assert_eq!(minted.requests().await, Vec::<String>::new(), "no request");
+        assert!(minted.held(&hold.envelope_hash));
+
+        // A recorded clear finishes on its row: the window shows protection,
+        // the unbounded clear row of an unlinked receipt is written and its
+        // mark interrupted, and the re-run completes it.
+        let mut resume = TestnetFixture::new("ld4-ambiguous-resume", true).await;
+        resume.seed_exposed("evidence-order", 0x64, 0);
+        resume.set_protected(false);
+        resume.answer_transaction("NOT_FOUND").await;
+        let receipt_only = Seeded {
+            operation_id: None,
+            tx_hash: stellar_agent_core::hex::encode(&[0x63; 32]),
+            envelope_hash: stellar_agent_core::hex::encode(&[0x9c; 32]),
+            max_time: 0,
+        };
+        resume.seed_receipt(&receipt_only);
+        let writer =
+            crate::commands::value_audit::require_value_audit_writer(&resume.profile, &resume.name)
+                .expect("writer");
+        let stored = resume
+            .receipts()
+            .get(&receipt_only.envelope_hash)
+            .expect("store")
+            .expect("receipt");
+        record_and_mark_clear_with(
+            &resume.name,
+            Some(&writer),
+            &resume.receipts(),
+            &stored,
+            None,
+            false,
+            true,
+            ClearMark::UntimedHold,
+            "stellar:testnet",
+            || Err(Envelope::<()>::err_raw("test.interrupted", "interrupted")),
+        )
+        .expect_err("the interrupted clear refuses");
+        drop(writer);
+        assert_eq!(
+            resume.rows_of("submission_receipt_cleared", &receipt_only.envelope_hash),
+            1
+        );
+        let selection = stellar_agent_network::submission_flow::clear_requirements(
+            &resume.profile,
+            &resume.window(),
+            &receipt_only.tx_hash,
+            &receipt_only.envelope_hash,
+        )
+        .expect("selection");
+        assert!(selection.ambiguous, "the window shows protection");
+        let (code, envelope) = resume.clear(&receipt_only.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            resume.receipt_of(&receipt_only.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(
+            resume.rows_of("submission_receipt_cleared", &receipt_only.envelope_hash),
+            1,
+            "no second clear row"
+        );
+
+        // The ordinary control: an unlinked hold in a clean window.
+        let control = TestnetFixture::new("ld4-ambiguous-control", false).await;
+        let hold = TestnetFixture::unlinked(0x65, 0);
+        control.seed_hold(&hold, 400_000);
+        let (code, envelope) = control.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            control.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+    }
+
+    /// A committed ambiguous clear resumes immediately after target selection,
+    /// before any fresh endpoint check: an interrupted mark completes once
+    /// with its recorded `reservation_released` value both when the primary
+    /// endpoint is unavailable and when the primary now answers `SUCCESS`,
+    /// with zero client constructions or endpoint requests.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn committed_ambiguous_clear_resumes_before_endpoint_checks() {
+        use crate::common::selection_fixture::{PRIMARY_HOST, Seeded, TestnetFixture};
+        use crate::test_rpc::clients_built_by;
+
+        // Case 1: unavailable endpoint (`https://127.0.0.1:9`) with recorded
+        // `reservation_released = true` and a still-pending receipt.
+        let mut unavailable = TestnetFixture::new("ld4-resume-unavailable", true).await;
+        unavailable.seed_exposed("resume-evidence-1", 0x68, 0);
+        unavailable.set_protected(false);
+        let _dead_route =
+            crate::common::mainnet_write::set_test_routes(&[(PRIMARY_HOST, "https://127.0.0.1:9")]);
+        let receipt_pending = Seeded {
+            operation_id: None,
+            tx_hash: stellar_agent_core::hex::encode(&[0x69; 32]),
+            envelope_hash: stellar_agent_core::hex::encode(&[0x96; 32]),
+            max_time: 0,
+        };
+        unavailable.seed_receipt(&receipt_pending);
+        let writer = crate::commands::value_audit::require_value_audit_writer(
+            &unavailable.profile,
+            &unavailable.name,
+        )
+        .expect("writer");
+        let stored = unavailable
+            .receipts()
+            .get(&receipt_pending.envelope_hash)
+            .expect("store")
+            .expect("receipt");
+        record_and_mark_clear_with(
+            &unavailable.name,
+            Some(&writer),
+            &unavailable.receipts(),
+            &stored,
+            None,
+            true,
+            true,
+            ClearMark::UntimedHold,
+            "stellar:testnet",
+            || Err(Envelope::<()>::err_raw("test.interrupted", "interrupted")),
+        )
+        .expect_err("interrupted clear refuses");
+        drop(writer);
+        let selection = stellar_agent_network::submission_flow::clear_requirements(
+            &unavailable.profile,
+            &unavailable.window(),
+            &receipt_pending.tx_hash,
+            &receipt_pending.envelope_hash,
+        )
+        .expect("selection");
+        assert!(selection.ambiguous, "window shows protection");
+        // Missing --acknowledge-unbounded refuses without hitting the endpoint.
+        let ((code, envelope), built) =
+            clients_built_by(unavailable.clear(&receipt_pending.envelope_hash, true, false)).await;
+        assert_eq!((code, built), (1, 0), "{envelope}");
+        assert_eq!(refusal(&envelope).0, "submission.unbounded_exposure");
+        assert_eq!(
+            unavailable.receipt_of(&receipt_pending.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+        // With both acknowledgements the mark completes once with recorded
+        // reservation_released = true and zero client constructions.
+        let ((code, envelope), built) =
+            clients_built_by(unavailable.clear(&receipt_pending.envelope_hash, true, true)).await;
+        assert_eq!((code, built), (0, 0), "{envelope}");
+        assert_eq!(envelope["data"]["reservation_released"], true, "{envelope}");
+        assert_eq!(
+            unavailable.receipt_of(&receipt_pending.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(
+            unavailable.rows_of("submission_receipt_cleared", &receipt_pending.envelope_hash),
+            1,
+            "no second clear row"
+        );
+        // A repeat run refuses as already cleared with zero client constructions.
+        let ((code, envelope), built) =
+            clients_built_by(unavailable.clear(&receipt_pending.envelope_hash, true, true)).await;
+        assert_eq!((code, built), (1, 0), "{envelope}");
+        let (err_code, message) = refusal(&envelope);
+        assert_eq!(err_code, "submission.not_clearable", "{envelope}");
+        assert!(message.contains("already cleared"), "{message}");
+        assert_eq!(
+            unavailable.rows_of("submission_receipt_cleared", &receipt_pending.envelope_hash),
+            1
+        );
+        drop(_dead_route);
+
+        // Case 2: primary now answers SUCCESS, receipt is ambiguous, recorded
+        // `reservation_released = false`; completes once with zero requests.
+        let mut succeeded = TestnetFixture::new("ld4-resume-success", true).await;
+        succeeded.seed_exposed("resume-evidence-2", 0x6a, 0);
+        succeeded.set_protected(false);
+        succeeded.answer_transaction("SUCCESS").await;
+        let receipt_ambiguous = Seeded {
+            operation_id: None,
+            tx_hash: stellar_agent_core::hex::encode(&[0x6b; 32]),
+            envelope_hash: stellar_agent_core::hex::encode(&[0x94; 32]),
+            max_time: 0,
+        };
+        succeeded.seed_receipt(&receipt_ambiguous);
+        succeeded
+            .receipts()
+            .finalize(
+                &receipt_ambiguous.envelope_hash,
+                ReceiptStatus::Ambiguous,
+                None,
+            )
+            .expect("ambiguous");
+        let writer = crate::commands::value_audit::require_value_audit_writer(
+            &succeeded.profile,
+            &succeeded.name,
+        )
+        .expect("writer");
+        let stored = succeeded
+            .receipts()
+            .get(&receipt_ambiguous.envelope_hash)
+            .expect("store")
+            .expect("receipt");
+        record_and_mark_clear_with(
+            &succeeded.name,
+            Some(&writer),
+            &succeeded.receipts(),
+            &stored,
+            None,
+            false,
+            true,
+            ClearMark::UntimedHold,
+            "stellar:testnet",
+            || Err(Envelope::<()>::err_raw("test.interrupted", "interrupted")),
+        )
+        .expect_err("interrupted clear refuses");
+        drop(writer);
+        let ((code, envelope), built) =
+            clients_built_by(succeeded.clear(&receipt_ambiguous.envelope_hash, true, true)).await;
+        assert_eq!((code, built), (0, 0), "{envelope}");
+        assert_eq!(
+            envelope["data"]["reservation_released"], false,
+            "{envelope}"
+        );
+        assert_eq!(envelope["data"]["cleared_from"], "ambiguous", "{envelope}");
+        assert_eq!(
+            succeeded.requests().await,
+            Vec::<String>::new(),
+            "primary SUCCESS is never queried"
+        );
+        assert_eq!(
+            succeeded.receipt_of(&receipt_ambiguous.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(
+            succeeded.rows_of(
+                "submission_receipt_cleared",
+                &receipt_ambiguous.envelope_hash
+            ),
+            1,
+            "no second clear row"
+        );
+    }
+
+    /// Both audit-failure arms on an ambiguous clear refuse with their typed
+    /// `audit.*` code before any endpoint request and leave window, receipt,
+    /// hold, and audit log unchanged: writer-acquisition refusal and
+    /// verified-history refusal.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn ambiguous_clear_audit_failures_refuse_unchanged() {
+        use crate::common::selection_fixture::TestnetFixture;
+
+        // Arm 1: writer-acquisition failure (audit key deleted after log exists).
+        let mut acquire_fail = TestnetFixture::new("ld4-audit-acquire", true).await;
+        acquire_fail.seed_exposed("audit-ev-1", 0x6c, 0);
+        acquire_fail.set_protected(false);
+        let hold = TestnetFixture::unlinked(0x6d, 0);
+        acquire_fail.seed_hold(&hold, 400_000);
+        acquire_fail.seed_receipt(&hold);
+        drop(
+            crate::commands::value_audit::require_value_audit_writer(
+                &acquire_fail.profile,
+                &acquire_fail.name,
+            )
+            .expect("writer"),
+        );
+        let key_ref = &acquire_fail.profile.audit_log_hash_chain_key_id;
+        keyring_core::Entry::new(&key_ref.service, &key_ref.account)
+            .expect("key entry")
+            .delete_credential()
+            .expect("delete audit key");
+        let window_before = acquire_fail.window_bytes();
+        let audit_before = std::fs::read(&acquire_fail.profile.audit_log_path).expect("log");
+        let (code, envelope) = acquire_fail.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "audit.chain_key_unavailable",
+            "{envelope}"
+        );
+        assert_eq!(acquire_fail.requests().await, Vec::<String>::new());
+        assert_eq!(acquire_fail.window_bytes(), window_before);
+        assert_eq!(
+            std::fs::read(&acquire_fail.profile.audit_log_path).expect("log"),
+            audit_before
+        );
+        assert!(acquire_fail.held(&hold.envelope_hash));
+        assert_eq!(
+            acquire_fail.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+
+        // Arm 2: verified-history failure.
+        // 2a. Through public `clear`: a broken retained archive causes keyed
+        // acquisition's retained-history verification to refuse before any
+        // request or state change.
+        let mut history_fail = TestnetFixture::new("ld4-audit-history", true).await;
+        history_fail.seed_exposed("audit-ev-2", 0x6e, 0);
+        history_fail.set_protected(false);
+        let hold = TestnetFixture::unlinked(0x6f, 0);
+        history_fail.seed_hold(&hold, 400_000);
+        history_fail.seed_receipt(&hold);
+        let writer = crate::commands::value_audit::require_value_audit_writer(
+            &history_fail.profile,
+            &history_fail.name,
+        )
+        .expect("writer");
+        break_clear_history(
+            &history_fail.profile.audit_log_path,
+            &mut writer.lock().expect("writer lock"),
+        );
+        let log_path = &history_fail.profile.audit_log_path;
+        let window_before = history_fail.window_bytes();
+        let audit_before = std::fs::read(log_path).expect("log");
+        let (code, envelope) = history_fail.clear(&hold.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (err_code, err_msg) = refusal(&envelope);
+        assert_eq!(err_code, "audit.chain_key_unavailable", "{envelope}");
+        assert!(
+            err_msg.contains("audit.history_unverified"),
+            "public clear surfaces retained-history refusal: {envelope}"
+        );
+        assert_eq!(history_fail.requests().await, Vec::<String>::new());
+        assert_eq!(history_fail.window_bytes(), window_before);
+        assert_eq!(std::fs::read(log_path).expect("log"), audit_before);
+        assert!(history_fail.held(&hold.envelope_hash));
+        assert_eq!(
+            history_fail.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+
+        // 2b. Once the writer is held, a broken retained archive during
+        // `clear_row_recorded` refuses with the integrity error's own typed
+        // `audit.chain_broken` code and leaves durable state unchanged.
+        let receipts = history_fail.receipts();
+        let stored_receipt = receipts
+            .get(&hold.envelope_hash)
+            .expect("store")
+            .expect("receipt");
+        let stored_hold = history_fail
+            .window()
+            .pending_reservations(&history_fail.profile)
+            .expect("window")
+            .into_iter()
+            .find(|r| r.id == hold.envelope_hash)
+            .expect("hold");
+        crate::common::render::take_rendered_for_test();
+        let code = resolve_ambiguous_with_writer(
+            &ClearArgs {
+                envelope_hash: hold.envelope_hash.clone(),
+                profile: Some(history_fail.name.clone()),
+                acknowledge: true,
+                acknowledge_unbounded: true,
+                output: OutputFormat::Json,
+            },
+            &history_fail.name,
+            &history_fail.profile,
+            &writer,
+            &history_fail.window(),
+            &receipts,
+            Some(&stored_receipt),
+            Some(&stored_hold),
+            None,
+        );
+        let envelope = crate::test_rpc::last_rendered();
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "audit.chain_broken",
+            "verified-history failure emits its typed audit integrity code: {envelope}"
+        );
+        assert_eq!(history_fail.requests().await, Vec::<String>::new());
+        assert_eq!(history_fail.window_bytes(), window_before);
+        assert_eq!(std::fs::read(log_path).expect("log"), audit_before);
+        assert!(history_fail.held(&hold.envelope_hash));
+        assert_eq!(
+            history_fail.receipt_of(&hold.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+        drop(writer);
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&history_fail.name);
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&acquire_fail.name);
+    }
+
+    /// The clear selects its target from authenticated testnet state on
+    /// either setting. A linked standard `sent_outcome_unknown` operation,
+    /// untimed under an edited receipt bound and timed, clears and becomes
+    /// `cancelled`; an interrupted transition finishes once on a re-run; a
+    /// repeat clear refuses as already cleared. A cross-wired receipt leaves
+    /// the other operation untouched. A protected linked operation refuses
+    /// with `profile.mainnet_enablement_invalid` before any request, also
+    /// after the profile is switched to standard. A missing target refuses
+    /// before that check, and a corrupt window with its typed code.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn retained_protected_clear_uses_authenticated_target() {
+        use crate::common::selection_fixture::{Seeded, TestnetFixture};
+        let now_s = stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000;
+
+        let fixture = TestnetFixture::new("r5-standard", false).await;
+        fixture.answer_transaction("NOT_FOUND").await;
+
+        // An untimed operation outranks the receipt's edited open bound.
+        let untimed = fixture.seed_exposed("r5-untimed", 0x71, 0);
+        fixture.seed_receipt(&Seeded {
+            max_time: now_s + 3_600,
+            ..untimed.clone()
+        });
+        let (code, envelope) = fixture.clear(&untimed.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(refusal(&envelope).0, "submission.unbounded_exposure");
+        assert_eq!(
+            fixture.state_of(&untimed),
+            OperationState::SentOutcomeUnknown
+        );
+        let (code, envelope) = fixture.clear(&untimed.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(fixture.state_of(&untimed), OperationState::Cancelled);
+        assert_eq!(
+            fixture.receipt_of(&untimed.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        let (code, envelope) = fixture.clear(&untimed.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (code, message) = refusal(&envelope);
+        assert_eq!(code, "submission.not_clearable");
+        assert!(message.contains("already cleared"), "{message}");
+
+        // A timed operation past its bound clears; an interrupted transition
+        // leaves the operation unknown until the re-run finishes it once.
+        // Each fixture holds one exposure of its source and sequence.
+        let fixture = TestnetFixture::new("r5-standard-timed", false).await;
+        fixture.answer_transaction("NOT_FOUND").await;
+        let timed = fixture.seed_exposed("r5-timed", 0x72, now_s - 600);
+        fixture.seed_receipt(&timed);
+        let path = fixture.window().path().to_path_buf();
+        let key_id = fixture.profile.policy_window_state_key_id.clone();
+        BEFORE_OPERATION_TRANSITION.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let lock = stellar_agent_core::policy::state_lock::WindowStoreLock::acquire_for(
+                    &path, &key_id,
+                )
+                .expect("test window lock");
+                Some(Box::new(lock) as TransitionHookGuard)
+            }));
+        });
+        let (code, envelope) = fixture.clear(&timed.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(refusal(&envelope).0, "submission.record_unavailable");
+        assert_eq!(
+            fixture.receipt_of(&timed.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(fixture.state_of(&timed), OperationState::SentOutcomeUnknown);
+        let (code, envelope) = fixture.clear(&timed.envelope_hash, true, false).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(fixture.state_of(&timed), OperationState::Cancelled);
+        assert_eq!(
+            fixture.rows_of("submission_receipt_cleared", &timed.envelope_hash),
+            1
+        );
+
+        // A receipt carrying another envelope's transaction hash selects no
+        // operation; the other operation stays unknown.
+        let fixture = TestnetFixture::new("r5-standard-cross", false).await;
+        fixture.answer_transaction("NOT_FOUND").await;
+        let other = fixture.seed_exposed("r5-other", 0x73, 0);
+        let cross = Seeded {
+            operation_id: None,
+            tx_hash: other.tx_hash.clone(),
+            envelope_hash: stellar_agent_core::hex::encode(&[0x74; 32]),
+            max_time: 0,
+        };
+        fixture.seed_receipt(&cross);
+        let _ = fixture.clear(&cross.envelope_hash, true, true).await;
+        assert_eq!(fixture.state_of(&other), OperationState::SentOutcomeUnknown);
+        assert_eq!(
+            fixture.receipt_of(&other.envelope_hash),
+            None,
+            "the other operation's receipt key is untouched"
+        );
+
+        // A corrupt window refuses with its typed code before any request.
+        let corrupt = TestnetFixture::new("r5-corrupt", false).await;
+        let receipt_only = TestnetFixture::unlinked(0x75, 0);
+        corrupt.seed_receipt(&receipt_only);
+        std::fs::create_dir_all(corrupt.window().path().parent().expect("dir")).expect("dir");
+        std::fs::write(corrupt.window().path(), b"corrupt-testnet-window").expect("corrupt");
+        let expected = corrupt
+            .window()
+            .require_chain_scope(
+                &corrupt.profile,
+                &stellar_agent_network::policy_state::ChainScope::for_chain(
+                    corrupt.profile.chain_id,
+                ),
+            )
+            .expect_err("corrupt")
+            .submission_code();
+        let (code, envelope) = corrupt.clear(&receipt_only.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(refusal(&envelope).0, expected, "{envelope}");
+        assert_eq!(corrupt.requests().await, Vec::<String>::new());
+        assert_eq!(
+            corrupt.receipt_of(&receipt_only.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+
+        // A protected linked operation needs the protected enablement, which
+        // this profile cannot pass, before and after it is switched to
+        // standard; a missing target refuses before that check.
+        let mut protected = TestnetFixture::new("r5-protected", true).await;
+        let linked = protected.seed_exposed("r5-protected-order", 0x76, 0);
+        protected.seed_receipt(&linked);
+        let missing = stellar_agent_core::hex::encode(&[0x77; 32]);
+        for current in [true, false] {
+            protected.set_protected(current);
+            let window = protected.window_bytes();
+            let audit = protected.audit_rows();
+            let (code, envelope) = protected.clear(&missing, true, true).await;
+            assert_eq!(code, 1, "{envelope}");
+            assert_eq!(refusal(&envelope).0, "submission.record_unavailable");
+            let (code, envelope) = protected.clear(&linked.envelope_hash, true, true).await;
+            assert_eq!(code, 1, "current={current}: {envelope}");
+            let (code, message) = refusal(&envelope);
+            assert_eq!(code, "profile.mainnet_enablement_invalid", "{envelope}");
+            assert!(message.contains("mainnet_table"), "{message}");
+            assert_eq!(protected.requests().await, Vec::<String>::new());
+            assert_eq!(protected.window_bytes(), window);
+            assert_eq!(protected.audit_rows(), audit);
+            assert_eq!(
+                protected.state_of(&linked),
+                OperationState::SentOutcomeUnknown
+            );
+            assert_eq!(
+                protected.receipt_of(&linked.envelope_hash),
+                Some(ReceiptStatus::Pending)
+            );
+        }
+    }
+
+    /// The oracle a clear asks is chosen by the selected exposure's
+    /// authenticated requirements, never by the profile's chain alone: a
+    /// protected testnet operation selects protected testnet requirements,
+    /// under which a testnet oracle answers and a mainnet, custom-network or
+    /// unsupported-protocol oracle refuses before its transaction is read. A
+    /// standard testnet operation selects standard requirements, so no
+    /// oracle is asked. A protected exposure whose profile has no
+    /// enablement never falls back to a primary-only clear. A mainnet
+    /// oracle read stays usable in this build.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn receipt_oracle_follows_retained_chain() {
+        use crate::common::selection_fixture::TestnetFixture;
+        use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use wiremock::matchers::{body_partial_json, method};
+
+        let fixture = TestnetFixture::new("r6-protected", true).await;
+        let linked = fixture.seed_exposed("r6-protected-order", 0x81, 0);
+        fixture.seed_receipt(&linked);
+        let selection = stellar_agent_network::submission_flow::clear_requirements(
+            &fixture.profile,
+            &fixture.window(),
+            &linked.tx_hash,
+            &linked.envelope_hash,
+        )
+        .expect("selection");
+        assert!(!selection.ambiguous);
+        assert_eq!(selection.requirements.chain(), Caip2::Testnet);
+        assert!(selection.requirements.is_protected());
+
+        let (_testnet_server, testnet_oracle) =
+            oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
+        let checked = oracle_precheck(
+            &testnet_oracle,
+            selection.requirements,
+            &linked.tx_hash,
+            oracle_deadline(),
+            OracleVeto::SuccessAndFailure,
+        )
+        .await
+        .expect("a testnet oracle serves the selected chain");
+        assert_eq!(checked.requirements(), selection.requirements);
+
+        for reported in [MAINNET_PASSPHRASE, "Custom Network ; 2026"] {
+            let (server, oracle) = oracle_reporting(reported, "NOT_FOUND").await;
+            let (code, message) = oracle_refusal_error(
+                oracle_precheck(
+                    &oracle,
+                    selection.requirements,
+                    &linked.tx_hash,
+                    oracle_deadline(),
+                    OracleVeto::Nothing,
+                )
+                .await,
+            );
+            assert_eq!(code, "submission.not_clearable", "{reported}");
+            assert!(
+                message.starts_with("the oracle did not establish that it serves testnet"),
+                "{message}"
+            );
+            assert_eq!(
+                crate::test_rpc::methods(&server).await,
+                ["getNetwork"],
+                "the transaction is never asked"
+            );
+        }
+
+        let unsupported = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getNetwork" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({ "passphrase": TESTNET_PASSPHRASE, "protocolVersion": 999 }),
+            ))
+            .mount(&unsupported)
+            .await;
+        let oracle =
+            stellar_agent_network::StellarRpcClient::new(&unsupported.uri()).expect("client");
+        let (code, _) = oracle_refusal_error(
+            oracle_precheck(
+                &oracle,
+                selection.requirements,
+                &linked.tx_hash,
+                oracle_deadline(),
+                OracleVeto::Nothing,
+            )
+            .await,
+        );
+        assert_eq!(
+            code, "submission.not_clearable",
+            "protected testnet is strict"
+        );
+        assert_eq!(crate::test_rpc::methods(&unsupported).await, ["getNetwork"]);
+
+        // The public clear of the protected exposure never downgrades to an
+        // ordinary primary-only clear without its enablement.
+        let (code, envelope) = fixture.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(refusal(&envelope).0, "profile.mainnet_enablement_invalid");
+        assert_eq!(fixture.requests().await, Vec::<String>::new());
+
+        // A standard operation selects standard requirements: no oracle.
+        let standard = TestnetFixture::new("r6-standard", false).await;
+        let ordinary = standard.seed_exposed("r6-standard-order", 0x82, 0);
+        let selection = stellar_agent_network::submission_flow::clear_requirements(
+            &standard.profile,
+            &standard.window(),
+            &ordinary.tx_hash,
+            &ordinary.envelope_hash,
+        )
+        .expect("selection");
+        assert!(!selection.ambiguous);
+        assert!(!selection.requirements.is_protected());
+
+        // A mainnet read stays usable whatever the build.
+        let (_mainnet_server, mainnet_oracle) =
+            oracle_reporting(MAINNET_PASSPHRASE, "NOT_FOUND").await;
+        let checked = oracle_precheck(
+            &mainnet_oracle,
+            protected_chains()[0].0,
+            &linked.tx_hash,
+            oracle_deadline(),
+            OracleVeto::SuccessAndFailure,
+        )
+        .await;
+        assert!(
+            checked.is_ok(),
+            "mainnet-write={}",
+            stellar_agent_core::build_info::MAINNET_WRITE
+        );
+    }
+
+    /// Runs public `tx receipt clear` on an enabled protected-testnet fixture
+    /// in both feature builds, exercising the public oracle-selection branch
+    /// end-to-end: valid testnet oracle clears, wrong chain or unsupported
+    /// protocol refuses before `getTransaction`, independent host/provider
+    /// bindings refuse before any request, `submit_timeout_seconds` deadlines
+    /// bound both `getNetwork` and `getTransaction`, and oracle veto rules
+    /// hold for bounded-hold, unheld-timed and untimed-hold exposures with
+    /// unchanged durable state on every refusal.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn public_protected_testnet_clear_enforces_oracle_rules() {
+        use crate::common::selection_fixture::{ORACLE_HOST, PRIMARY_HOST, TestnetFixture};
+        use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+        use wiremock::matchers::{body_partial_json, method};
+
+        let now_s = stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000;
+        let supported_protocol =
+            *stellar_agent_network::endpoint_identity::SUPPORTED_PROTOCOL_VERSIONS.start();
+
+        // 1. Valid testnet oracle + supported protocol + NOT_FOUND clears.
+        let (ok_oracle, _) = oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
+        let mut valid = TestnetFixture::new("r6-pub-valid", true).await;
+        valid.answer_transaction("NOT_FOUND").await;
+        let linked = valid.seed_exposed("r6-pub-valid-op", 0x83, 0);
+        valid.seed_receipt(&linked);
+        valid.seed_hold(&linked, 400_000);
+        valid.enable_protected(&ok_oracle.uri());
+        let (code, envelope) = valid.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            valid.receipt_of(&linked.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(valid.state_of(&linked), OperationState::Cancelled);
+        assert!(!valid.held(&linked.envelope_hash));
+        assert_eq!(
+            valid.rows_of("submission_receipt_cleared", &linked.envelope_hash),
+            1
+        );
+        assert_eq!(
+            crate::test_rpc::methods(&ok_oracle).await,
+            ["getNetwork", "getTransaction"]
+        );
+
+        // 2. Wrong chain (mainnet, custom) and unsupported protocol (999)
+        // refuse before `getTransaction` with no durable effects.
+        let mut wrong = TestnetFixture::new("r6-pub-wrong-oracle", true).await;
+        wrong.answer_transaction("NOT_FOUND").await;
+        let linked = wrong.seed_exposed("r6-pub-wrong-op", 0x84, 0);
+        wrong.seed_receipt(&linked);
+        wrong.seed_hold(&linked, 400_000);
+        let (seed_oracle, _) = oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
+        wrong.enable_protected(&seed_oracle.uri());
+        let window_before = wrong.window_bytes();
+        let audit_before = wrong.audit_rows();
+
+        for reported in [MAINNET_PASSPHRASE, "Custom Network ; 2026"] {
+            let (bad_oracle, _) = oracle_reporting(reported, "NOT_FOUND").await;
+            wrong.route_oracle(&bad_oracle.uri());
+            let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+            assert_eq!(code, 1, "{reported}: {envelope}");
+            let (err_code, err_msg) = refusal(&envelope);
+            assert_eq!(err_code, "submission.not_clearable", "{envelope}");
+            assert!(
+                err_msg.starts_with("the oracle did not establish that it serves testnet"),
+                "{err_msg}"
+            );
+            assert_eq!(
+                crate::test_rpc::methods(&bad_oracle).await,
+                ["getNetwork"],
+                "{reported}: wrong-chain oracle never receives getTransaction"
+            );
+            assert_eq!(wrong.window_bytes(), window_before);
+            assert_eq!(wrong.audit_rows(), audit_before);
+            assert_eq!(
+                wrong.receipt_of(&linked.envelope_hash),
+                Some(ReceiptStatus::Pending)
+            );
+            assert_eq!(wrong.state_of(&linked), OperationState::SentOutcomeUnknown);
+            assert!(wrong.held(&linked.envelope_hash));
+        }
+
+        let bad_proto = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getNetwork" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({ "passphrase": TESTNET_PASSPHRASE, "protocolVersion": 999 }),
+            ))
+            .mount(&bad_proto)
+            .await;
+        wrong.route_oracle(&bad_proto.uri());
+        let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(refusal(&envelope).0, "submission.not_clearable");
+        assert_eq!(crate::test_rpc::methods(&bad_proto).await, ["getNetwork"]);
+        assert_eq!(wrong.window_bytes(), window_before);
+        assert_eq!(wrong.audit_rows(), audit_before);
+        assert_eq!(
+            wrong.receipt_of(&linked.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+        assert_eq!(wrong.state_of(&linked), OperationState::SentOutcomeUnknown);
+        assert!(wrong.held(&linked.envelope_hash));
+
+        // 3. Independent host/provider binding refuses before any request
+        // and leaves durable state untouched.
+        let profile_path = wrong.profiles_dir().join(format!("{}.toml", wrong.name));
+        let good_toml = std::fs::read_to_string(&profile_path).expect("profile toml");
+        let (idle_oracle, _) = oracle_reporting(TESTNET_PASSPHRASE, "NOT_FOUND").await;
+        wrong.route_oracle(&idle_oracle.uri());
+        let primary_before = wrong.requests().await.len();
+
+        // 3a. Moved oracle host (both URL and oracle record host moved).
+        let moved_toml = good_toml.replace(ORACLE_HOST, "moved-oracle.example.invalid");
+        assert_ne!(moved_toml, good_toml);
+        std::fs::write(&profile_path, &moved_toml).expect("write moved oracle");
+        let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (err_code, err_msg) = refusal(&envelope);
+        assert_eq!(err_code, "profile.mainnet_enablement_invalid", "{envelope}");
+        assert!(err_msg.contains("on_disk_oracle_host"), "{err_msg}");
+        assert_eq!(wrong.requests().await.len(), primary_before);
+        assert_eq!(
+            crate::test_rpc::methods(&idle_oracle).await,
+            Vec::<String>::new()
+        );
+        assert_eq!(wrong.window_bytes(), window_before);
+        assert_eq!(wrong.audit_rows(), audit_before);
+        assert!(wrong.held(&linked.envelope_hash));
+
+        // 3b. Same operator as primary, same host as primary, and
+        // non-independent declaration each refuse before any request.
+        for (label, mutated) in [
+            (
+                "same-operator",
+                good_toml.replace("Fixture oracle operator", "Fixture primary operator"),
+            ),
+            ("same-host", good_toml.replace(ORACLE_HOST, PRIMARY_HOST)),
+            (
+                "not-independent",
+                good_toml.replace(
+                    "independent_of_primary = true",
+                    "independent_of_primary = false",
+                ),
+            ),
+        ] {
+            assert_ne!(mutated, good_toml, "{label}");
+            std::fs::write(&profile_path, &mutated).expect("write mutated profile");
+            let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+            assert_eq!(code, 1, "{label}: {envelope}");
+            assert_eq!(
+                refusal(&envelope).0,
+                "validation.provider_attestation_invalid",
+                "{label}: {envelope}"
+            );
+            assert_eq!(wrong.requests().await.len(), primary_before, "{label}");
+            assert_eq!(
+                crate::test_rpc::methods(&idle_oracle).await,
+                Vec::<String>::new(),
+                "{label}"
+            );
+            assert_eq!(wrong.window_bytes(), window_before, "{label}");
+            assert_eq!(wrong.audit_rows(), audit_before, "{label}");
+            assert_eq!(
+                wrong.receipt_of(&linked.envelope_hash),
+                Some(ReceiptStatus::Pending),
+                "{label}"
+            );
+            assert_eq!(
+                wrong.state_of(&linked),
+                OperationState::SentOutcomeUnknown,
+                "{label}"
+            );
+            assert!(wrong.held(&linked.envelope_hash), "{label}");
+        }
+        std::fs::write(&profile_path, &good_toml).expect("restore profile");
+
+        // 4. Deadlines: `submit_timeout_seconds = Some(1)` bounds both
+        // `getNetwork` and `getTransaction`, leaving durable state untouched.
+        wrong.profile.submit_timeout_seconds = Some(1);
+        wrong.save();
+
+        let slow_net = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getNetwork" }),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(2_500)),
+            )
+            .mount(&slow_net)
+            .await;
+        wrong.route_oracle(&slow_net.uri());
+        let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "network.rpc_unreachable",
+            "{envelope}"
+        );
+        assert_eq!(crate::test_rpc::methods(&slow_net).await, ["getNetwork"]);
+        assert_eq!(wrong.window_bytes(), window_before);
+        assert_eq!(wrong.audit_rows(), audit_before);
+        assert!(wrong.held(&linked.envelope_hash));
+
+        let slow_tx = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getNetwork" }),
+            ))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "passphrase": TESTNET_PASSPHRASE,
+                    "protocolVersion": supported_protocol,
+                }),
+            ))
+            .mount(&slow_tx)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getTransaction" }),
+            ))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_delay(std::time::Duration::from_millis(2_500)),
+            )
+            .mount(&slow_tx)
+            .await;
+        wrong.route_oracle(&slow_tx.uri());
+        let (code, envelope) = wrong.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "network.rpc_unreachable",
+            "{envelope}"
+        );
+        assert_eq!(
+            crate::test_rpc::methods(&slow_tx).await,
+            ["getNetwork", "getTransaction"]
+        );
+        assert_eq!(wrong.window_bytes(), window_before);
+        assert_eq!(wrong.audit_rows(), audit_before);
+        assert_eq!(
+            wrong.receipt_of(&linked.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+        assert_eq!(wrong.state_of(&linked), OperationState::SentOutcomeUnknown);
+        assert!(wrong.held(&linked.envelope_hash));
+
+        // 5a. Bounded hold: oracle SUCCESS and FAILED both veto the clear.
+        let mut bounded = TestnetFixture::new("r6-pub-bounded", true).await;
+        bounded.answer_transaction("NOT_FOUND").await;
+        let linked = bounded.seed_exposed("r6-pub-bounded-op", 0x85, now_s - 600);
+        bounded.seed_receipt(&linked);
+        bounded.seed_hold(&linked, 400_000);
+        let (oracle_success, _) = oracle_reporting(TESTNET_PASSPHRASE, "SUCCESS").await;
+        bounded.enable_protected(&oracle_success.uri());
+        let window_before = bounded.window_bytes();
+        let audit_before = bounded.audit_rows();
+        let (code, envelope) = bounded.clear(&linked.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (err_code, err_msg) = refusal(&envelope);
+        assert_eq!(err_code, "submission.not_clearable", "{envelope}");
+        assert!(err_msg.contains("the oracle"), "{err_msg}");
+        assert_eq!(
+            crate::test_rpc::methods(&oracle_success).await,
+            ["getNetwork", "getTransaction"]
+        );
+        assert_eq!(bounded.window_bytes(), window_before);
+        assert_eq!(bounded.audit_rows(), audit_before);
+        assert!(bounded.held(&linked.envelope_hash));
+
+        let (oracle_failed, _) = oracle_reporting(TESTNET_PASSPHRASE, "FAILED").await;
+        bounded.route_oracle(&oracle_failed.uri());
+        let (code, envelope) = bounded.clear(&linked.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (err_code, err_msg) = refusal(&envelope);
+        assert_eq!(err_code, "submission.not_clearable", "{envelope}");
+        assert!(err_msg.contains("the oracle"), "{err_msg}");
+        assert_eq!(
+            crate::test_rpc::methods(&oracle_failed).await,
+            ["getNetwork", "getTransaction"]
+        );
+        assert_eq!(bounded.window_bytes(), window_before);
+        assert_eq!(bounded.audit_rows(), audit_before);
+        assert!(bounded.held(&linked.envelope_hash));
+
+        // 5b. Unheld timed op: oracle SUCCESS vetoes; oracle FAILED clears.
+        let mut unheld = TestnetFixture::new("r6-pub-unheld", true).await;
+        unheld.answer_transaction("NOT_FOUND").await;
+        let linked = unheld.seed_exposed("r6-pub-unheld-op", 0x86, now_s - 600);
+        unheld.seed_receipt(&linked);
+        let (oracle_success, _) = oracle_reporting(TESTNET_PASSPHRASE, "SUCCESS").await;
+        unheld.enable_protected(&oracle_success.uri());
+        let window_before = unheld.window_bytes();
+        let audit_before = unheld.audit_rows();
+        let (code, envelope) = unheld.clear(&linked.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        let (err_code, err_msg) = refusal(&envelope);
+        assert_eq!(err_code, "submission.not_clearable", "{envelope}");
+        assert!(err_msg.contains("the oracle"), "{err_msg}");
+        assert_eq!(unheld.window_bytes(), window_before);
+        assert_eq!(unheld.audit_rows(), audit_before);
+
+        let (oracle_failed, _) = oracle_reporting(TESTNET_PASSPHRASE, "FAILED").await;
+        unheld.route_oracle(&oracle_failed.uri());
+        let (code, envelope) = unheld.clear(&linked.envelope_hash, true, false).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            unheld.receipt_of(&linked.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(unheld.state_of(&linked), OperationState::Cancelled);
+        assert_eq!(
+            crate::test_rpc::methods(&oracle_failed).await,
+            ["getNetwork", "getTransaction"]
+        );
+
+        // 5c. Untimed hold: oracle SUCCESS does not veto once both
+        // acknowledgements are supplied, and missing `--acknowledge-unbounded`
+        // refuses with unchanged durable state.
+        let mut untimed = TestnetFixture::new("r6-pub-untimed", true).await;
+        untimed.answer_transaction("NOT_FOUND").await;
+        let linked = untimed.seed_exposed("r6-pub-untimed-op", 0x87, 0);
+        untimed.seed_receipt(&linked);
+        untimed.seed_hold(&linked, 400_000);
+        let (oracle_success, _) = oracle_reporting(TESTNET_PASSPHRASE, "SUCCESS").await;
+        untimed.enable_protected(&oracle_success.uri());
+        drop(
+            crate::commands::value_audit::require_value_audit_writer(
+                &untimed.profile,
+                &untimed.name,
+            )
+            .expect("writer"),
+        );
+        let window_before = untimed.window_bytes();
+        let audit_before = untimed.audit_rows();
+        let (code, envelope) = untimed.clear(&linked.envelope_hash, true, false).await;
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            refusal(&envelope).0,
+            "submission.unbounded_exposure",
+            "{envelope}"
+        );
+        assert_eq!(untimed.window_bytes(), window_before);
+        assert_eq!(untimed.audit_rows(), audit_before);
+        assert_eq!(
+            untimed.rows_of("submission_receipt_cleared", &linked.envelope_hash),
+            0
+        );
+        assert!(untimed.held(&linked.envelope_hash));
+
+        let (code, envelope) = untimed.clear(&linked.envelope_hash, true, true).await;
+        assert_eq!(code, 0, "{envelope}");
+        assert_eq!(
+            untimed.receipt_of(&linked.envelope_hash),
+            Some(ReceiptStatus::ClearedByOperator)
+        );
+        assert_eq!(untimed.state_of(&linked), OperationState::Cancelled);
+        assert!(!untimed.held(&linked.envelope_hash));
+        assert_eq!(
+            untimed.rows_of("submission_receipt_cleared", &linked.envelope_hash),
+            1
+        );
+    }
+
+    /// A submit timeout no deadline can represent refuses the clear with
+    /// `validation.config_invalid` naming `submit_timeout_seconds`, before
+    /// any client request and with nothing changed; a representable timeout
+    /// gives a deadline.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn an_unrepresentable_oracle_deadline_refuses_before_any_request() {
+        use crate::common::selection_fixture::TestnetFixture;
+        assert!(checked_deadline(std::time::Duration::from_secs(60)).is_ok());
+        let refused = checked_deadline(std::time::Duration::from_secs(u64::MAX))
+            .expect_err("unrepresentable")
+            .error
+            .expect("error");
+        assert_eq!(refused.code, "validation.config_invalid");
+        assert!(
+            refused.message.contains("submit_timeout_seconds"),
+            "{}",
+            refused.message
+        );
+
+        let mut fixture = TestnetFixture::new("carry-deadline", false).await;
+        fixture.profile.submit_timeout_seconds = Some(u64::try_from(i64::MAX).expect("max"));
+        fixture.store_profile();
+        let receipt_only = TestnetFixture::unlinked(0x91, 0);
+        fixture.seed_receipt(&receipt_only);
+        let window = fixture.window_bytes();
+        let (code, envelope) = fixture
+            .clear(&receipt_only.envelope_hash, true, false)
+            .await;
+        assert_eq!(code, 1, "{envelope}");
+        let (code, message) = refusal(&envelope);
+        assert_eq!(code, "validation.config_invalid", "{envelope}");
+        assert!(message.contains("submit_timeout_seconds"), "{message}");
+        assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
+        assert_eq!(fixture.window_bytes(), window);
+        assert_eq!(
+            fixture.receipt_of(&receipt_only.envelope_hash),
+            Some(ReceiptStatus::Pending)
+        );
+    }
+
     /// Mainnet clear tests: the operation clear helpers on seeded exposed
     /// operations, and `run_clear` on a stored mainnet profile whose primary
     /// and oracle hosts are routed to mocked endpoints.
@@ -4456,25 +6259,81 @@ mod tests {
             handle.id()
         }
 
-        /// `pending_operation_clear` resolves only mainnet `SentOutcomeUnknown` classic exposures and maps `max_time` to `ClearForm`.
-        #[test]
+        /// `pending_operation_clear` resolves authenticated classic
+        /// `SentOutcomeUnknown` exposures on both chains and maps `max_time`
+        /// to `ClearForm`: an empty testnet window selects nothing, a seeded
+        /// testnet operation selects its timed or untimed target, a
+        /// cross-wired envelope selects nothing, and corrupt storage refuses.
+        #[tokio::test(flavor = "current_thread")]
         #[serial]
-        fn pending_operation_clear_resolves_only_mainnet_unknown_operations() {
+        async fn pending_operation_clear_resolves_authenticated_classic_unknown_operations() {
+            {
+                use crate::common::selection_fixture::TestnetFixture;
+                let bound =
+                    stellar_agent_core::timefmt::now_unix_ms().expect("clock") / 1_000 + 3_600;
+                // Each fixture holds one exposure of its source and sequence.
+                for (n, max_time, form) in [
+                    (0x13, bound, ClearForm::Timed),
+                    (0x14, 0, ClearForm::Untimed),
+                ] {
+                    let fixture = TestnetFixture::new(&format!("op-unit-testnet-{n}"), false).await;
+                    let window = fixture.window();
+                    assert_eq!(
+                        pending_operation_clear(
+                            &window,
+                            &fixture.profile,
+                            &"aa".repeat(32),
+                            &"ab".repeat(32)
+                        )
+                        .expect("empty testnet window"),
+                        None
+                    );
+                    let seeded = fixture.seed_exposed(&format!("tn-{n}"), n, max_time);
+                    assert_eq!(
+                        pending_operation_clear(
+                            &window,
+                            &fixture.profile,
+                            &seeded.tx_hash,
+                            &seeded.envelope_hash
+                        )
+                        .expect("testnet target"),
+                        Some(OperationClear {
+                            operation_id: seeded.operation_id.expect("operation"),
+                            attempt_index: 1,
+                            form,
+                        })
+                    );
+                    assert_eq!(
+                        pending_operation_clear(
+                            &window,
+                            &fixture.profile,
+                            &seeded.tx_hash,
+                            &"ee".repeat(32)
+                        )
+                        .expect("cross-wired"),
+                        None,
+                        "a testnet hash whose exposure names another envelope selects nothing"
+                    );
+                    std::fs::write(window.path(), b"corrupt-testnet-window").expect("corrupt");
+                    let err = pending_operation_clear(
+                        &window,
+                        &fixture.profile,
+                        &seeded.tx_hash,
+                        &seeded.envelope_hash,
+                    )
+                    .expect_err("a corrupt testnet window refuses")
+                    .error
+                    .expect("error");
+                    assert_eq!(err.code, "submission.record_unavailable");
+                }
+            }
+
             let storage_sandbox =
                 stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             keyring_mock::install().expect("mock keyring");
             let dir = tempfile::tempdir().expect("dir");
-
-            let testnet =
-                Profile::builder_testnet_named("op-tn", "s", "op-tn", "n", "op-tn").build();
-            let tn_window = PersistedWindowStore::at_path(dir.path().join("tn.window"));
-            assert_eq!(
-                pending_operation_clear(&tn_window, &testnet, &"aa".repeat(32), &"ab".repeat(32))
-                    .expect("testnet"),
-                None
-            );
 
             let name = "op-unit-lookup";
             let mut mainnet = Profile::builder_mainnet_named(
@@ -5442,6 +7301,58 @@ mod tests {
                 message.starts_with("the oracle reports this transaction as failed"),
                 "{message}"
             );
+        }
+
+        /// A sent untimed mainnet receipt without a hold is an unbounded
+        /// exposure of a protected chain: the prompt without `--acknowledge`
+        /// names `--acknowledge-unbounded`, and the acknowledged clear without
+        /// it refuses with `submission.unbounded_exposure` and leaves the
+        /// receipt pending.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn an_unheld_untimed_receipt_needs_the_unbounded_acknowledgement() {
+            let fixture = Spec::new("clear-mainnet-unheld-untimed")
+                .primary(answering("NOT_FOUND"))
+                .oracle(answering("NOT_FOUND"))
+                .build()
+                .await;
+            let source =
+                stellar_agent_test_support::signed_envelope::account_id_for_seed(AGENT_SEED);
+            let receipts = ReceiptStore::open(fixture.name).expect("receipt store");
+            receipts
+                .try_begin(ENVELOPE_HASH, TX_HASH, &source, 7, 0, 1_000)
+                .expect("receipt");
+            receipts.mark_submitted(ENVELOPE_HASH).expect("sent");
+
+            crate::common::render::take_rendered_for_test();
+            let code = run_clear(&ClearArgs {
+                envelope_hash: ENVELOPE_HASH.to_owned(),
+                profile: Some(fixture.name.to_owned()),
+                acknowledge: false,
+                acknowledge_unbounded: false,
+                output: OutputFormat::Json,
+            })
+            .await;
+            let prompt = last_rendered();
+            assert_eq!(code, 1, "{prompt}");
+            assert_eq!(
+                prompt["error"]["code"],
+                "submission.acknowledgement_required"
+            );
+            assert!(
+                prompt["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("--acknowledge-unbounded")),
+                "{prompt}"
+            );
+
+            let (code, envelope) = clear(&fixture, false).await;
+            assert_eq!(code, 1, "{envelope}");
+            assert_eq!(
+                envelope["error"]["code"], "submission.unbounded_exposure",
+                "{envelope}"
+            );
+            assert_eq!(receipt_status(&fixture), ReceiptStatus::Pending);
         }
 
         /// A `failed` receipt without a hold clears on the acknowledgement

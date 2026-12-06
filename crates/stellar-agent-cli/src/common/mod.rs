@@ -69,6 +69,8 @@ pub(crate) mod refusal_log_fixture;
 #[cfg(test)]
 pub(crate) mod remote_consent_fixture;
 pub mod render;
+#[cfg(test)]
+pub(crate) mod selection_fixture;
 pub mod served_pages;
 pub mod signer_ceremony;
 pub(crate) mod spending_preview;

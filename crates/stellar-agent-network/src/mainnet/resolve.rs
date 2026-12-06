@@ -5372,7 +5372,10 @@ mod tests {
             ["getNetwork", "getLedgerEntries"]
         );
         let identity = client
-            .mainnet_endpoint_identity(tokio::time::Instant::now() + Duration::from_secs(1))
+            .read_identity(
+                crate::endpoint_identity::MAINNET_REQUIREMENTS,
+                tokio::time::Instant::now() + Duration::from_secs(1),
+            )
             .await
             .unwrap();
         assert_eq!(identity.authority(), context.authority());

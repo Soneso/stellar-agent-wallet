@@ -1050,6 +1050,10 @@ impl WalletServer {
         let window_store = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(
             &stellar_agent_core::profile::name::profile_name_for_approval(&profile),
         );
+        let window_store = match selection {
+            Some((_, dir)) => window_store.with_profile_dir(dir.to_path_buf()),
+            None => window_store,
+        };
 
         let tool_registry = Arc::new(build_tool_registry()?);
         let tool_catalogue = Arc::new(ToolCatalogueAdapter::new(Arc::clone(&tool_registry)));
@@ -1897,9 +1901,11 @@ impl WalletServer {
 
     /// Builds the settlement oracle through this server's network context for checked mainnet outcome recovery alongside the primary RPC.
     ///
-    /// `None` for a profile on another chain, whose reconciliation never
-    /// reads an oracle, and for a mainnet profile that names none. A client
-    /// that cannot be built is logged and also yields `None`.
+    /// `None` for a testnet profile, whose reconciliation runs no paired
+    /// recovery and reads no oracle, and for a mainnet profile that names
+    /// none. A testnet target with protected opening provenance keeps its
+    /// evidence unavailable, never ordinary. A client that cannot be built is
+    /// logged and also yields `None`.
     /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     pub(crate) fn settlement_oracle(&self) -> Option<stellar_agent_network::StellarRpcClient> {
         stellar_agent_network::submission_flow::settlement_oracle(
@@ -1910,7 +1916,9 @@ impl WalletServer {
     }
 
     /// Whether this call may run settlement steps: the reconcile pass, the
-    /// recovery stage and its release.
+    /// recovery stage and its release. This is the profile-level answer the
+    /// dispatch gate uses; a status lookup of a selected target uses
+    /// [`Self::settlement_allowed_for`].
     ///
     /// Off mainnet the answer is `true`. On mainnet it is `true` only when
     /// the startup mainnet write context, verified policy, enablement record,
@@ -1940,6 +1948,27 @@ impl WalletServer {
             profiles_dir,
         })?;
         Ok(true)
+    }
+
+    /// Whether this call may run settlement steps for a selected status
+    /// target whose opening requirements are `requirements`.
+    ///
+    /// A testnet target with protected opening requirements runs none: its
+    /// protected settlement through this server is deferred, so the lookup
+    /// answers from its cached results, and no write context becomes a
+    /// prerequisite of the lookup. Every other target gets the
+    /// [`Self::settlement_allowed`] answer of this server's profile.
+    ///
+    /// # Errors
+    /// The refusals of [`Self::settlement_allowed`].
+    pub(crate) fn settlement_allowed_for(
+        &self,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    ) -> Result<bool, rmcp::model::CallToolResult> {
+        if requirements.is_protected() && !requirements.chain().is_mainnet() {
+            return Ok(false);
+        }
+        self.settlement_allowed()
     }
 
     pub(crate) fn mainnet_write_admission(
@@ -2802,9 +2831,48 @@ pub(crate) mod tests {
                         .unwrap();
                 }
                 assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
+                assert_target_settlement(&server, mainnet);
                 assert!(server.current_mainnet_policy().is_none());
                 assert_eq!(reads.load(Ordering::SeqCst), 0);
             }
+        }
+    }
+
+    /// The target-level settlement answer: a testnet target with protected
+    /// opening requirements is never settled through this server, whatever
+    /// the startup profile; a standard testnet target and a mainnet target
+    /// get the profile-level answer, `true` off mainnet.
+    fn assert_target_settlement(server: &WalletServer, mainnet: bool) {
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        let requirements = |chain, setting| ProtectionRequirements::derive(chain, setting).unwrap();
+        let profile_level = server.settlement_allowed().unwrap();
+        assert!(
+            !server
+                .settlement_allowed_for(requirements(
+                    Caip2::Testnet,
+                    Some(ProtectionSetting::MainnetEquivalent)
+                ))
+                .unwrap(),
+            "a protected testnet target is deferred"
+        );
+        assert_eq!(
+            server
+                .settlement_allowed_for(requirements(
+                    Caip2::Testnet,
+                    Some(ProtectionSetting::Standard)
+                ))
+                .unwrap(),
+            profile_level
+        );
+        assert_eq!(
+            server
+                .settlement_allowed_for(requirements(Caip2::Mainnet, None))
+                .unwrap(),
+            profile_level
+        );
+        if !mainnet {
+            assert!(profile_level, "an ordinary testnet target settles");
         }
     }
 
@@ -3131,6 +3199,232 @@ pub(crate) mod tests {
         selected_profiles_startup(false, Some((true, false, false))).await;
     }
 
+    /// A server started with [`WalletServer::new_with_selection`] from a
+    /// standard testnet profile in a non-default directory reads that selected
+    /// directory when classifying exposures on both `window_store` and
+    /// `stellar_transaction_status`: if the selected profile file later
+    /// becomes protected or unreadable while the default directory still holds
+    /// a standard file, an unlinked hold stays ambiguous and unsettled.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn selected_profile_dir_protects_stale_startup_exposures() {
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::name::ProfileNameSource;
+        use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+        use stellar_agent_core::profile::schema::default_profile_dir;
+        use stellar_agent_core::profile::{ProtectionSetting, loader};
+        use stellar_agent_network::policy_state::{ChainScope, ExposureOrigin, SubmissionHold};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct SuccessTxResponder;
+        impl Respond for SuccessTxResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = request.body_json().unwrap();
+                let id = body["id"].clone();
+                let hash = body["params"]["hash"].as_str().unwrap_or_default();
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "status": "SUCCESS",
+                        "txHash": hash,
+                        "ledger": 1005,
+                        "createdAt": "1700000000",
+                        "latestLedger": 1006,
+                        "oldestLedger": 1,
+                    }
+                }))
+            }
+        }
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({ "method": "getTransaction" }),
+            ))
+            .respond_with(SuccessTxResponder)
+            .mount(&rpc)
+            .await;
+
+        let name = "selected-stale";
+        let selected_dir = tempfile::TempDir::new().unwrap();
+        let default_dir = default_profile_dir().unwrap();
+        let build = |setting| {
+            Profile::builder_testnet_named(name, "s-stale", "acct", "n-svc", "n-acct")
+                .protections(setting)
+                .rpc_url(rpc.uri())
+                .audit_log_path(home.path().join(format!("{name}.jsonl")))
+                .with_noop_engine()
+                .build()
+        };
+        let standard = build(ProtectionSetting::Standard);
+        let protected = build(ProtectionSetting::MainnetEquivalent);
+
+        // Put a standard profile in the default directory so any fallback away
+        // from `selected_dir` reads standard instead of the selected file.
+        loader::save_to_dir(name, &standard, &default_dir).unwrap();
+        loader::save_to_dir(name, &standard, selected_dir.path()).unwrap();
+
+        let server = WalletServer::new_with_selection(
+            standard.clone(),
+            ProfileNameSource::Flag,
+            selected_dir.path(),
+        )
+        .unwrap();
+
+        let source = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let seed_unlinked = |byte: u8, seq: i64| -> (String, String) {
+            let tx_hash = stellar_agent_core::hex::encode(&[byte; 32]);
+            let envelope_hash = stellar_agent_core::hex::encode(&[byte ^ 0xff; 32]);
+            let receipts = ReceiptStore::open(name).unwrap();
+            receipts
+                .try_begin(&envelope_hash, &tx_hash, source, seq, 0, 1_000)
+                .unwrap();
+            receipts.mark_submitted(&envelope_hash).unwrap();
+            server
+                .window_store
+                .record_pending(
+                    &standard,
+                    &[WindowEntry::new(
+                        StateKey::new(name, 1, "native", 86_400),
+                        now_ms,
+                        75,
+                        WindowLimit::Amount {
+                            asset: "native".to_owned(),
+                            window: "1d".to_owned(),
+                            max_stroops: 1_000_000,
+                        },
+                    )],
+                    &SubmissionHold {
+                        destinations: Default::default(),
+                        chain_scope: ChainScope::for_chain(standard.chain_id),
+                        id: envelope_hash.clone(),
+                        tx_hash: tx_hash.clone(),
+                        source: source.to_owned(),
+                        sequence: seq,
+                        max_time: 0,
+                        pending_since_ms: now_ms.saturating_sub(600_000),
+                        submission_ledger: 1_000,
+                        submission_anchor: None,
+                        operator_required: false,
+                    },
+                )
+                .unwrap();
+            (tx_hash, envelope_hash)
+        };
+        let call_status = |tx_hash: &str| {
+            let server = server.clone();
+            let tx_hash = tx_hash.to_owned();
+            async move {
+                let result = server
+                    .call_stellar_transaction_status(StellarTransactionStatusArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        tx_hash: Some(tx_hash),
+                        business_id: None,
+                        retry_recovery: false,
+                    })
+                    .await
+                    .unwrap();
+                let text = &result.content[0].as_text().unwrap().text;
+                serde_json::from_str::<serde_json::Value>(text).unwrap()
+            }
+        };
+
+        // 1. Selected file becomes protected while default_dir stays standard.
+        let (tx_protected, env_protected) = seed_unlinked(0x31, 10);
+        loader::save_to_dir(name, &protected, selected_dir.path()).unwrap();
+        assert_eq!(
+            server
+                .window_store
+                .exposure_origin(&server.profile, &tx_protected, &env_protected)
+                .unwrap(),
+            ExposureOrigin::Ambiguous,
+            "selected file becoming protected classifies unlinked hold as ambiguous"
+        );
+        let status = call_status(&tx_protected).await;
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(
+            status["data"]["record"]["status"], "pending",
+            "status reuses selected profile dir and does not settle ambiguous hold: {status}"
+        );
+        assert_eq!(
+            status["data"]["record"]["reservation_open"], true,
+            "{status}"
+        );
+        assert_eq!(
+            ReceiptStore::open(name)
+                .unwrap()
+                .get(&env_protected)
+                .unwrap()
+                .unwrap()
+                .status,
+            ReceiptStatus::Pending
+        );
+
+        // 2. Selected file becomes unreadable while default_dir stays standard.
+        let (tx_corrupt, env_corrupt) = seed_unlinked(0x32, 11);
+        std::fs::write(
+            selected_dir.path().join(format!("{name}.toml")),
+            "version = [",
+        )
+        .unwrap();
+        assert_eq!(
+            server
+                .window_store
+                .exposure_origin(&server.profile, &tx_corrupt, &env_corrupt)
+                .unwrap(),
+            ExposureOrigin::Ambiguous,
+            "unreadable selected file classifies unlinked hold as ambiguous"
+        );
+        let status = call_status(&tx_corrupt).await;
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(
+            status["data"]["record"]["status"], "pending",
+            "status reuses selected profile dir on unreadable selected file: {status}"
+        );
+        assert_eq!(
+            status["data"]["record"]["reservation_open"], true,
+            "{status}"
+        );
+
+        // 3. Ordinary control: restoring standard in selected_dir settles the hold.
+        let (tx_ordinary, env_ordinary) = seed_unlinked(0x33, 12);
+        loader::save_to_dir(name, &standard, selected_dir.path()).unwrap();
+        assert!(
+            server
+                .window_store
+                .exposure_origin(&server.profile, &tx_ordinary, &env_ordinary)
+                .unwrap()
+                .is_ordinary(),
+            "standard selected file classifies unlinked hold as ordinary"
+        );
+        let status = call_status(&tx_ordinary).await;
+        assert_eq!(status["ok"], true, "{status}");
+        assert_eq!(status["data"]["chain_status"], "SUCCESS", "{status}");
+        assert_eq!(
+            status["data"]["record"]["status"], "success",
+            "ordinary control records primary SUCCESS: {status}"
+        );
+        assert_eq!(
+            ReceiptStore::open(name)
+                .unwrap()
+                .get(&env_ordinary)
+                .unwrap()
+                .unwrap()
+                .status,
+            ReceiptStatus::Success
+        );
+    }
+
     async fn selected_profiles_startup(count_rpc: bool, only_case: Option<(bool, bool, bool)>) {
         use ed25519_dalek::SigningKey;
         use sha2::Digest as _;
@@ -3335,6 +3629,7 @@ pub(crate) mod tests {
             if server.mainnet_context.is_none() {
                 reads.store(0, std::sync::atomic::Ordering::SeqCst);
                 assert_eq!(server.settlement_allowed().unwrap(), !mainnet);
+                assert_target_settlement(&server, mainnet);
                 assert!(server.current_mainnet_policy().is_none());
                 assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             }

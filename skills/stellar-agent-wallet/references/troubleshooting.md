@@ -633,6 +633,11 @@ The endpoint-report cases below apply without a checked recovery decision.
   <ENVELOPE_HASH> --acknowledge`, and the bounded spend stays charged through
   the horizon. An untimed hold clears with `--acknowledge
   --acknowledge-unbounded`.
+- A testnet operation or tombstone that opened with `mainnet-equivalent`
+  protections reports from its cached results the same way: `UNKNOWN` without
+  a checked decision and no primary lookup, whatever the profile's current
+  setting. Its paired recovery does not run in this release. The `On testnet`
+  answers in this list describe ordinary testnet records.
 - `record.status: "ambiguous"` with `record.release_code:
   "submission.accounting_expired"`: the accounting horizon has passed. The
   horizon starts with the later of the recorded execution bound and first local

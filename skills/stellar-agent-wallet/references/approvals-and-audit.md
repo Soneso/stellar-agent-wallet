@@ -1072,10 +1072,11 @@ each acquisition. Any listing change outside the writer discards the index,
 and a missing, replaced, or shortened active file refuses through the walk.
 The eleventh rotation deletes the oldest archive. Callers hold the writer guard
 during settlement and clear lookups. Accounting delivery retains it through
-append and acknowledgement. On testnet, `tx status` and
+append and acknowledgement. For an ordinary testnet target, `tx status` and
 `stellar_transaction_status` acquire the writer only to deliver an
 unacknowledged accounting event. On mainnet the recovery decision and the
-receipt repair take it as well. A receipt projection that is owed alone
+receipt repair take it as well, and for a testnet target whose operation
+opened with protected provenance the receipt repair does. A receipt projection that is owed alone
 completes without the writer. When the writer cannot be acquired or the
 retained history does not verify, both still render their answer. The refusal
 is logged at WARN, and the obligation stays owed. On mainnet no recovery

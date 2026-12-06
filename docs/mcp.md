@@ -1208,7 +1208,7 @@ envelope.
 | `stellar_claim_commit` | Recheck record, witness, sign, submit. A mainnet commit of an intent stored under `business_id` rebuilds the envelope from that intent without the nonce. | Signs and submits. Two-phase verb; approval spine. |
 | `stellar_balances` | Fetch native XLM balance and optional trustline balances for an account. | Read-only. |
 | `stellar_friendbot` | Fund a testnet account via Friendbot. HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, returns `network.friendbot_account_already_funded`. Check the balance of an account created by an earlier attempt. | Mutating, testnet-only; gated. |
-| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. Every wallet-owned mainnet transaction without a checked decision reports `UNKNOWN`, including orphan receipts and claims without receipts. Only an unrecorded hash uses the primary status lookup. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
+| `stellar_transaction_status` | Reconcile one submitted transaction against the chain and update the wallet's record of it, by its receipt or, when the receipt is missing, by its reservation. The way out of `submission.tx_timeout`. A reported failure or missing transaction alone does not release possible spending. Reports `record.release_code` for an accounting disposition such as `submission.accounting_expired`, `record.settlement_evidence: "unavailable"` with an optional `record.settlement_decision_id`, and `reservation` for a hold that remains. On a mainnet profile an authenticated classic attempt reports cached recovery evidence or `UNKNOWN` and sends no additional lookup. Every wallet-owned mainnet transaction without a checked decision reports `UNKNOWN`, including orphan receipts and claims without receipts. On mainnet only an unrecorded hash uses the primary status lookup. A testnet operation that opened with `mainnet-equivalent` protections answers from its cached results the same way, its settlement deferred. The legacy reconciliation pass keeps unexpired mainnet reservations pending without a chain request. On mainnet the call reconciles only with the startup mainnet write context, verified policy, enablement record, and explicit profiles directory. The operation also requires build support and successful halt and freshness checks. Without the startup prerequisites it uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup. | Reads the chain and writes the wallet's record; moves no value and never sends. Not annotated read-only. |
 
 `stellar_balances` accepts canonical G/M addresses, reads the G base, and echoes the full address.
 At most 100 raw asset entries are accepted, including duplicates.
@@ -1251,7 +1251,15 @@ A missing or different memo refuses `policy.deny.memo_binding_mismatch`, which n
 
 For an authenticated classic mainnet attempt, transaction status uses cached
 recovery evidence or `UNKNOWN` and sends no additional transaction lookup.
-Only a hash the wallet never recorded keeps the primary lookup. A managed attempt also returns
+On mainnet only a hash the wallet never recorded keeps the primary lookup.
+A testnet operation or tombstone that opened with `mainnet-equivalent`
+protections also answers from its cached results and sends no primary lookup.
+A retained attempt without a checked decision reports `UNKNOWN` with
+`NeedsEvidence`. A compacted tombstone without a checked decision reports
+`UNKNOWN` with no `recovery` object.
+This server defers its settlement and paired recovery, whatever the profile's
+current setting, and `retry_recovery` has no effect on testnet. An ordinary
+testnet hash keeps the primary lookup. A managed attempt also returns
 `recovery` with typed results, retry class, `earliest_retry_ms` and
 `next_action`. A detached wallet-owned mainnet subject without a retained
 operation reports its typed status under `recovery.subject`. The optional `retry_recovery` argument, default `false`,
@@ -1288,13 +1296,13 @@ server stops to settle the attempt.
 | --- | --- | --- | --- |
 | `chain_id` | string | yes | CAIP-2 chain identifier; must match the profile. |
 | `tx_hash` | string | one of `tx_hash` and `business_id` | Transaction hash, 64 lowercase hex characters: the `details.tx_hash` of an unknown-outcome error. |
-| `business_id` | string | one of `tx_hash` and `business_id` | Business id of a mainnet operation. With `tx_hash`, both must name the same operation. On testnet it is checked for shape and echoed. |
+| `business_id` | string | one of `tx_hash` and `business_id` | Business id of a retained operation, on either network. With `tx_hash`, both must name the same operation. |
 | `retry_recovery` | bool | no, default `false` | Starts one new bounded evidence run for a stopped mainnet attempt. It never sends a transaction. |
 
-The selectors follow `stellar-agent tx status --business-id`: neither refuses with `validation.usage_error`, an unknown mainnet business id with `operation.unknown`, and two selectors naming different operations with `validation.usage_error`.
-A mainnet business id alone targets the latest exposed classic hash; without one it reads no network and reports null hash keys.
-Every success payload adds `operation`, the stored projection described for [`tx status`](cli-reference/stellar-ops.md), or `null` for an unrecorded hash and on testnet.
-A testnet business id alone returns `business_id`, `operation`, `chain`, `receipt` and `reservation`, the last four null.
+The selectors follow `stellar-agent tx status --business-id` and resolve from the authenticated window before settlement readiness or any client: neither refuses with `validation.usage_error`, an unknown business id with `operation.unknown`, and two selectors naming different operations with `validation.usage_error`.
+A business id alone targets the latest exposed classic hash; without one it reads no network and reports null hash keys.
+Every success payload adds `operation`, the stored projection described for [`tx status`](cli-reference/stellar-ops.md), or `null` for a hash that no retained operation exposed.
+This server has no operator clear; `stellar-agent tx receipt clear` is the only clear.
 
 A v1 rule set that names tools explicitly must include `stellar_transaction_status` to reconcile timed-out submissions through that server; the server logs `policy.transaction_status_unmatched` at startup when neither that tool nor `*` appears.
 

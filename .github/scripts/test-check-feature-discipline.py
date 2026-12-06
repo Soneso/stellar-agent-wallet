@@ -1014,12 +1014,12 @@ def case_testnet_driver_features(m, tmp, checker):
 def case_testnet_driver_partitions(m, tmp, checker):
     source = (ROOT / m.TESTNET_DRIVER).read_text()
     full = list(m.testnet_suite_entries(source))
-    assert len(full) == 65
+    assert len(full) == 67
     assert list(m.testnet_suite_entries(source, '')) == full
     for denominator in (2, 3):
         shares = [list(m.testnet_suite_entries(source, f'{k}/{denominator}'))
                   for k in range(1, denominator + 1)]
-        assert sum(map(len, shares)) == 65
+        assert sum(map(len, shares)) == 67
         for index, share in enumerate(shares):
             assert share == full[index::denominator], 'partition omits, duplicates or reorders a suite'
     for share in ('0/2', '3/2', '1/0', 'a/b', '1/2/3'):
