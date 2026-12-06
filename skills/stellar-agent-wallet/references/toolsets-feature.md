@@ -302,8 +302,11 @@ policy's `RequireApproval` requires consent bound to the executed envelope,
 or on mainnet to the stored intent retained by either payment preparation route.
 Preparation requires `propose-transaction` without a signing grant. Commit
 checks its own grant under the profile's protection requirements, which the
-recheck requires unchanged, retains its lease through submission, and stops at the
-earliest policy or grant end. Limits from both policies account for one payment.
+recheck requires unchanged. It retains its lease until submission returns,
+after the send, any oracle reads and the outcome report, and releases it before
+later recovery. Its signing authority stops at the earliest policy or grant
+end; the lease neither renews that end nor stops the clock. Limits from both
+policies account for one payment.
 Both direct and toolset mainnet payment preparations store canonical intent.
 Either route resumes the same record and retains its approval interval.
 A toolset commit probes the endpoint before resolving its business ID.
@@ -320,6 +323,7 @@ fee, subject to the approved fee bound and current caps.
 Its fresh deadline ends strictly before authority, retained execution and grant
 expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
 The grant lease spans nonce consumption, final resolution and submission.
+Submission holds it through the send, any oracle reads and the complete outcome report.
 Final resolution independently checks intent, exact grant facts and grant expiry.
 The commit reuses the catch-up source account and obtains one witness over the
 final rebuilt bytes. A witness or final cap, margin or grant refusal before

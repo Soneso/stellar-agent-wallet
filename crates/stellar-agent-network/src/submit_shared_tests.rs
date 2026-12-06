@@ -92,7 +92,7 @@ async fn case(name: &str, consumer: MainnetConsumer) -> ClassicCase<Testnet> {
     .unwrap()
 }
 
-fn unique_name(prefix: &str) -> String {
+pub(super) fn unique_name(prefix: &str) -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     format!(
         "{prefix}-{}",
@@ -100,7 +100,7 @@ fn unique_name(prefix: &str) -> String {
     )
 }
 
-async fn signed<C: CheckedChain>(case: &ClassicCase<C>) -> String {
+pub(super) async fn signed<C: CheckedChain>(case: &ClassicCase<C>) -> String {
     signed_on(
         &case.rebuilt.unsigned_envelope_b64,
         CONSUMER_SIGNER_SEED,
@@ -2610,13 +2610,13 @@ fn result_b64(result: TransactionResultResult) -> String {
 }
 
 /// The oracle's failure result, which differs from the primary's `txBadSeq`.
-fn oracle_failure() -> Option<String> {
+pub(super) fn oracle_failure() -> Option<String> {
     Some(result_b64(TransactionResultResult::TxInsufficientFee))
 }
 
 /// The code of [`oracle_failure`]; the primary's `txBadSeq` maps to
 /// `submission.sequence_number_stale`.
-const ORACLE_CODE: &str = "ledger.op_failed";
+pub(super) const ORACLE_CODE: &str = "ledger.op_failed";
 
 /// The four CLI and four MCP classic consumers of a transaction grant.
 const CONSUMERS: [MainnetConsumer; 8] = [

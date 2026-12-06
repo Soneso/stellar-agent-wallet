@@ -139,6 +139,28 @@
 # stellar-agent-mcp / mcp / toolset_sign_payment_gated_integration::permissive_policy_submits_without_payment_consent (both; ordinary caller lease)
 # stellar-agent-mcp / mcp / mainnet_oracle_required_integration::public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity (on; existing Mainnet public entry)
 # stellar-agent-mcp / mcp / protections_integration::shared_submission_does_not_activate_protected_testnet_public_commits (both; refusal only)
+# Toolset restriction lease supporting evidence, separate from the public revocation cell below.
+# The runtime's real grant lease restricts genuine checked resolution and the shared submit
+# workflow; peer processes meet every writer busy through each outcome. Library only: public
+# protected-Testnet routes stay latched, and no Mainnet public cell moves to both builds.
+# stellar-agent-network / lib / submit::lease_tests::runtime_lease_reaches_checked_payment_submission (both; loopback, peer processes, policy allow and genuine approval authority)
+# stellar-agent-network / lib / submit::lease_tests::writers_stay_excluded_until_outcome_completion (both; loopback, peer processes, post-inner outcome barrier, transport failure and retry exhaustion)
+# stellar-agent-network / lib / submit::lease_tests::refusal_and_cancellation_release_only_local_lease (both; loopback, peer processes, pre-send, send, oracle and outcome-tail cancellation)
+# stellar-agent-network / lib / submit::lease_tests::restricted_submission_consumes_its_approval_after_the_lease_drops (both; loopback, peer processes, genuine approval authority and timeout)
+# stellar-agent-network / lib / submit::lease_tests::restricted_scope_refuses_before_execution (both; loopback, peer processes)
+# stellar-agent-network / lib / mainnet::restriction::tests::mainnet_runtime_lease_reaches_checked_payment_submission (on)
+# stellar-agent-network / lib / mainnet::restriction::tests::mainnet_writers_stay_excluded_until_outcome_completion (on)
+# stellar-agent-network / lib / mainnet::restriction::tests::mainnet_refusal_and_cancellation_release_only_local_lease (on)
+# stellar-agent-network / lib / mainnet::restriction::tests::mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops (on)
+# stellar-agent-network / lib / mainnet::restriction::tests::mainnet_restricted_scope_refuses_before_execution (on)
+# Standard-Testnet public route through stellar_toolset_invoke, both builds; the caller keeps the lease:
+# stellar-agent-mcp / mcp / toolset_payment_context::lease_holds_toolset_writers_off_until_submission_returns (both; direct and toolset preparations, peer writers, release after the finalized outcome)
+# stellar-agent-mcp / mcp / toolset_payment_context::approved_context_commit_consumes_its_approval_after_the_lease_drops (both; direct and toolset preparations, approval completion after release)
+# stellar-agent-mcp / mcp / toolset_payment_context::grant_end_is_checked_again_at_the_nonce (both; one lease per commit)
+# Mainnet public route, feature-on:
+# stellar-agent-mcp / lib / tools::toolsets_mainnet_tests::public_mainnet_commit_holds_the_lease_through_submission (on; release after the ended attempt)
+# stellar-agent-mcp / lib / tools::toolsets_mainnet_tests::public_refreshed_toolset_deadline_clips_to_grant_end (on; one lease after the final witness)
+# stellar-agent-mcp / mcp / registry_walk::the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_signer (both; restriction before signing)
 # Shared classic resolution, canonical identity, deadline and atomic-attempt references.
 # These library tests do not activate public protected-Testnet execution or close
 # public delivery, signer, single-use, audit or floor cells below.

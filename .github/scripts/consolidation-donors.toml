@@ -53,6 +53,7 @@ landed = [
   "strict-funding-entries",
   "submission-engine-core",
   "toolset-grant-evidence",
+  "toolset-restriction-lease",
   "typed-authorization-header",
   "witness-readiness-fee-caps",
 ]

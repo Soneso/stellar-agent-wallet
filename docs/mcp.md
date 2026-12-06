@@ -595,7 +595,10 @@ It evaluates the routed rule and the `stellar_toolset_invoke` rule against one
 private window image at one instant, and both must permit under the same
 authority. Its holds keep each evaluation's repeated criteria; a shared key
 takes the larger count and the tighter cap. The authorization expires no later
-than the grant, and the grant's lease is held until submission returns.
+than the grant, and the grant's lease is held until submission returns, after
+the send, any oracle reads and the outcome report. The lease neither extends
+the authorization nor stops the clock, and recovery after the return holds no
+lease.
 On mainnet, the toolset dispatcher admits only the exact `stellar_pay` and
 `stellar_pay_commit` actions.
 
@@ -2058,8 +2061,8 @@ names no tool. A gated payment or rule-creation call that meets an install or
 grant write in progress answers the business code `toolset.coordination_busy`.
 Rule-creation grant lookups share a read lock, so concurrent lookups do not
 block each other. A `stellar_pay_commit` action of `stellar_toolset_invoke` rechecks
-its grant before it uses the nonce and holds the grant lease through
-submission. The resolution and the recheck run under the server profile's
+its grant before it uses the nonce and holds the grant lease until submission
+returns, after the send, any oracle reads and the outcome report. The resolution and the recheck run under the server profile's
 protection requirements. That recheck answers its refusals as business codes:
 `toolset.binding_mismatch`, `toolset.grant_invocation_mismatch`, `toolset.coordination_busy`,
 `toolset.coordination_unavailable`, `toolset.grant_changed`,

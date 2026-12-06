@@ -355,6 +355,7 @@ fee, subject to the approved fee bound and current caps.
 Its fresh deadline ends strictly before authority, retained execution and grant
 expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
 The grant lease spans nonce consumption, final resolution and submission.
+Submission holds it through the send, any oracle reads and the complete outcome report.
 Final resolution independently checks intent, exact grant facts and grant expiry.
 The commit reuses the catch-up source account and obtains one witness over the
 final rebuilt bytes. A witness or final cap, margin or grant refusal before
@@ -490,8 +491,12 @@ enable no write. On a protected testnet profile, `stellar_toolset_invoke`
 refuses every write action with `profile.protected_writes_unavailable`.
 
 A `stellar_pay_commit` action of `stellar_toolset_invoke` runs the recheck
-before it uses the nonce and holds the grant lease through submission. No CLI
-command runs it. It answers these refusals as business codes:
+before it uses the nonce and holds the grant lease through submission. The
+lease ends when submission returns, after the send, any oracle reads and the
+outcome report; a cancelled commit drops it at once. Owed approval consumption
+completes after the lease ends. The lease grants no write authority and does
+not stop the clock. No CLI command runs it. It answers these refusals as
+business codes:
 
 - `toolset.grant_invocation_mismatch`: the invocation or the protection
   requirements differ from the ones the grant was verified for.

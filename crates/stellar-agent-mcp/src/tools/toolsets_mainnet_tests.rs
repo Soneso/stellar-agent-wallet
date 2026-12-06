@@ -1280,7 +1280,7 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
     use stellar_agent_core::approval::{ToolsetGrantStore, build_attested_grant};
     for first in [false, true] {
         for (fraction, lifetime) in [(0, 45_000), (123, 45_000), (0, 30_000)] {
-            let run = Run::with_recording(
+            let mut run = Run::with_recording(
                 "allow",
                 "allow",
                 &["propose-transaction", "sign-payment"],
@@ -1288,6 +1288,13 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 true,
             )
             .await;
+            let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let released = Arc::clone(&releases);
+            run.f
+                .server
+                .set_toolset_lease_release_probe_for_test(Arc::new(move || {
+                    released.fetch_add(1, Ordering::SeqCst);
+                }));
             let now = now_unix_ms().unwrap() / 1000 * 1000 - 1000 + fraction;
             let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             let _policy =
@@ -1333,7 +1340,17 @@ async fn public_refreshed_toolset_deadline_clips_to_grant_end() {
                 assert_eq!(sent.len(), 1);
                 assert_eq!(envelope_deadline(&sent[0]), (end - 1) / 1000);
                 assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+                assert_eq!(
+                    releases.load(Ordering::SeqCst),
+                    1,
+                    "one lease from the final witness through submission"
+                );
             } else {
+                assert_eq!(
+                    releases.load(Ordering::SeqCst),
+                    0,
+                    "an infeasible deadline refuses before the lease is acquired"
+                );
                 assert_eq!(
                     run.oracle_control.count("getLedgerEntries"),
                     0,
@@ -3764,17 +3781,22 @@ async fn public_commit_queue_store_failure_refuses_without_queueing() {
 }
 
 /// A mainnet toolset commit hands its grant lease to submission: during the
-/// send, grant revocation and the install lock refuse busy with the grant
-/// bytes unchanged, and both succeed once the commit returns.
+/// send and the confirmation, grant revocation and the install lock refuse
+/// busy with the grant bytes unchanged. The detached restriction drops once,
+/// after the awaited outcome report ended the operation's attempt, with both
+/// writers still refused at that moment; both succeed once the commit
+/// returns.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn public_mainnet_commit_holds_the_lease_through_submission() {
+    use stellar_agent_network::policy_state::{BusinessId, OperationState, OperationStatus};
     for first in [false, true] {
-        let run =
+        let mut run =
             Run::new_enforced("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         let args = Tool::Pay.prepare_args(&run.f);
+        let business = BusinessId::parse(args["business_id"].as_str().unwrap()).unwrap();
         let prepared = run.prepare_route(&args, first).await;
         assert_eq!(prepared["ok"], true, "{prepared}");
         run.grant(args["destination"].as_str().unwrap());
@@ -3784,10 +3806,7 @@ async fn public_mainnet_commit_holds_the_lease_through_submission() {
         let observed = Arc::clone(&seen);
         let root = run.root.path().to_owned();
         let grants = run.grants.clone();
-        *run.control.on_request.lock().unwrap() = Some(Arc::new(move |method: &str| {
-            if method != "sendTransaction" {
-                return;
-            }
+        let writers = move || {
             let before = std::fs::read(&grants).unwrap();
             let revoke = stellar_agent_core::approval::ToolsetGrantStore::open(
                 grants.clone(),
@@ -3795,7 +3814,7 @@ async fn public_mainnet_commit_holds_the_lease_through_submission() {
             )
             .and_then(|mut store| store.revoke_toolset(TOOLSET));
             let install = stellar_agent_toolsets_install::lock_toolsets(&root);
-            observed.lock().unwrap().push([
+            [
                 matches!(
                     revoke,
                     Err(stellar_agent_core::approval::ApprovalError::WriterLocked)
@@ -3805,16 +3824,48 @@ async fn public_mainnet_commit_holds_the_lease_through_submission() {
                     Err(stellar_agent_toolsets_install::ToolsetInstallError::Busy)
                 ),
                 std::fs::read(&grants).unwrap() == before,
-            ]);
+            ]
+        };
+        let at_request = writers.clone();
+        *run.control.on_request.lock().unwrap() = Some(Arc::new(move |method: &str| {
+            if matches!(method, "sendTransaction" | "getTransaction") {
+                observed
+                    .lock()
+                    .unwrap()
+                    .push((method.to_owned(), at_request()));
+            }
         }));
+        let at_release = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let released = Arc::clone(&at_release);
+        let (store, profile) = (
+            run.f.server.window_store.clone(),
+            run.f.server.security_profile().clone(),
+        );
+        run.f
+            .server
+            .set_toolset_lease_release_probe_for_test(Arc::new(move || {
+                let state = OperationStatus::new(&store, &profile)
+                    .view(&business)
+                    .unwrap()
+                    .map(|operation| operation.state);
+                released.lock().unwrap().push((state, writers()));
+            }));
         let result = run.invoke("stellar_pay_commit", commit).await;
         *run.control.on_request.lock().unwrap() = None;
         assert_eq!(result["ok"], true, "{result}");
         assert_eq!(run.control.sent().len(), 1);
+        let seen = seen.lock().unwrap().clone();
+        let mut methods: Vec<&str> = seen.iter().map(|(method, _)| method.as_str()).collect();
+        methods.dedup();
+        assert_eq!(methods, ["sendTransaction", "getTransaction"], "{seen:?}");
+        assert!(
+            seen.iter().all(|(_, held)| *held == [true, true, true]),
+            "the lease holds off revocation and install, with unchanged grant bytes, during the send and the confirmation: {seen:?}"
+        );
         assert_eq!(
-            *seen.lock().unwrap(),
-            vec![[true, true, true]],
-            "the lease holds off revocation and install, with unchanged grant bytes, during the send"
+            *at_release.lock().unwrap(),
+            vec![(Some(OperationState::SentOutcomeUnknown), [true, true, true])],
+            "the restriction drops once, after the outcome report ended the attempt, while it still holds"
         );
         let mut store = stellar_agent_core::approval::ToolsetGrantStore::open(
             run.grants.clone(),

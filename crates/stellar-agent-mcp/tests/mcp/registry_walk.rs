@@ -1436,6 +1436,7 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "mainnet_authority(",
             "finalize_canonical(",
             ".write_audit()",
+            "toolset_restriction(",
             "commit_envelope_and_verify_nonce_with_candidate(",
             "sign_and_submit_classic(",
         ],
@@ -1451,6 +1452,14 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "sign_and_submit_classic(",
         );
     }
+    assert_called_between(
+        "pay.rs",
+        pay,
+        "pub(crate) async fn stellar_pay_commit_impl(",
+        ".write_audit()",
+        "toolset_restriction(",
+        "sign_and_submit_classic(",
+    );
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),

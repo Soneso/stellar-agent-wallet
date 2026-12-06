@@ -3,7 +3,9 @@
 //! The outer `stellar_toolset_invoke` rules below are built under the
 //! fixture's signed-text loader and substituted below the minimum validator.
 //! These focused rules isolate resolution; signed admission is exercised by
-//! the MCP public-route tests with complete payment minimums.
+//! the MCP public-route tests with complete payment minimums. The Mainnet runs
+//! of the `submit::lease_tests` case bodies at the end use the genuine classic
+//! case fixture and the toolsets runtime's real grant lease.
 
 #![allow(
     clippy::unwrap_used,
@@ -1171,4 +1173,102 @@ async fn restricted_resolution_checks_requirements_before_endpoint() {
             assert_eq!(f.wire(), before);
         }
     }
+}
+
+/// The checked Mainnet context of a case fixture.
+fn mainnet(
+    f: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+) -> Result<crate::CheckedWriteContext<crate::Mainnet>, stellar_agent_core::error::WalletError> {
+    crate::NetworkContext::mainnet_write(
+        f.profile(),
+        &stellar_agent_core::profile::ResolvedProfileName::from_flag(f.name()),
+        &f.home().join("profiles"),
+        crate::MainnetEndpointFlags::default(),
+    )
+}
+
+/// The real runtime lease restricts Mainnet payments through checked
+/// resolution and submission, as `submit::lease_tests` proves on Testnet.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_runtime_lease_reaches_checked_payment_submission() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::runtime_lease_cases(
+        "mainnet::restriction::tests::mainnet_runtime_lease_reaches_checked_payment_submission",
+        mainnet,
+    )
+    .await;
+}
+
+/// The real runtime lease excludes every writer through each Mainnet outcome.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_writers_stay_excluded_until_outcome_completion() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::outcome_lease_cases(
+        "mainnet::restriction::tests::mainnet_writers_stay_excluded_until_outcome_completion",
+        mainnet,
+    )
+    .await;
+}
+
+/// Mainnet refusals and cancellations release only the local real lease.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_refusal_and_cancellation_release_only_local_lease() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::refusal_lease_cases(
+        "mainnet::restriction::tests::mainnet_refusal_and_cancellation_release_only_local_lease",
+        mainnet,
+    )
+    .await;
+}
+
+/// A Mainnet restricted approval is consumed only after the real lease drops.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::approval_lease_cases(
+        "mainnet::restriction::tests::mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops",
+        mainnet,
+    )
+    .await;
+}
+
+/// Real runtime leases of a foreign scope refuse in Mainnet's checked
+/// resolver, a protected Testnet lease among them, with no chain conversion.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_restricted_scope_refuses_before_execution() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::scope_refusal_cases(
+        "mainnet::restriction::tests::mainnet_restricted_scope_refuses_before_execution",
+        mainnet,
+        (
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap(),
+        ),
+        None,
+    )
+    .await;
 }

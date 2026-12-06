@@ -3010,7 +3010,8 @@ signing runs `resolve_canonical_tx_sign`, which refuses with
 `DeadlineTooFar` a canonical envelope whose deadline does not lie before that
 end, and `begin_canonical_attempt`. Direct canonical commits need no protocol nonce.
 Toolset commits verify and consume the original invocation proof after audit
-readiness and lease acquisition. The lease spans submission.
+readiness and lease acquisition. The lease spans submission through the send,
+any oracle reads and the awaited outcome report.
 The verified grant also clips the rebuilt deadline; final resolution independently
 requires the candidate's deadline to precede the leased grant's end.
 
@@ -3783,6 +3784,9 @@ Grant binding compares profile, actual chain and protection requirements before 
 It compares the exact destination, canonical asset and decoded amount before expiry.
 Requirements are admission scope and do not change grant fact-digest bytes.
 Binding borrows the live grant; its ownership stays with the request, pending resolution, authorization and submission scope.
+The submit workflow detaches the restriction before the consumption and drops it when it returns, after the awaited outcome report, or when its future is dropped.
+A standard Testnet toolset commit keeps the restriction in its own scope through the awaited submission instead.
+Either way, a restricted approval's owed consumption completes after the drop, and grant and installation writers stay refused until then.
 The original grant end caps authorization lifetime and the canonical deadline; retrying never renews it.
 Native SAC reservations use the context's actual passphrase and reject negative native amounts with `policy.accounting_invalid`.
 Invalidation releases only an open, unexpired, unclaimed record's own holds.

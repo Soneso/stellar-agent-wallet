@@ -2002,11 +2002,19 @@ async fn classic_checked_chains(contend: bool) {
     assert_eq!(mainnet, expected, "every Mainnet case ran");
 }
 
+/// A genuine operator consent retained in the case's window store and
+/// pending approval store, for resolving a payment under approval authority.
+pub(crate) struct ClassicApproval {
+    pub(crate) witness: ApprovalWitness,
+    pub(crate) nonce: String,
+    pub(crate) operation: crate::policy_state::OperationLink,
+}
+
 /// One genuine classic case on `chain` for `consumer`: a protected profile
-/// under its own name, a signed policy allowing the consumer's tool, its
-/// enablement and enrolled agent signer, mock primary and oracle endpoints
-/// that serve the source account and a claimable balance, and the checked
-/// rebuild of the consumer's stored intent with its witness and its policy
+/// under its own name, a signed policy allowing or requiring approval for the
+/// consumer's tool, its enablement and enrolled agent signer, mock primary and
+/// oracle endpoints that serve the source account and a claimable balance, and
+/// the checked rebuild of the consumer's stored intent with its witness and its
 /// authority. The wall clock is fixed while the case lives.
 pub(crate) struct ClassicCase<C: CheckedChain> {
     pub(crate) f: MainnetConsentFixture,
@@ -2030,7 +2038,9 @@ pub(crate) struct ClassicCase<C: CheckedChain> {
     operation_tool: crate::policy_state::OperationTool,
     pub(crate) rebuilt: crate::operation_entry::CanonicalRebuild,
     inputs: crate::cross_check::ClassicInputs,
-    authority: MainnetAuthority<'static>,
+    decision: stellar_agent_core::mainnet::decision::MainnetDecision,
+    authority: Option<MainnetAuthority<'static>>,
+    pub(crate) approval: Option<ClassicApproval>,
     pub(crate) store: PersistedWindowStore,
     pub(crate) anchor_failure: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
@@ -2040,7 +2050,10 @@ struct ClassicCaseOptions {
     oracle_claim_amount: Option<i64>,
     credit: bool,
     muxed: bool,
+    /// The muxed destination's ID; 42 when `None`.
+    mux_id: Option<u64>,
     restricted: bool,
+    require_approval: bool,
     witness_optional: bool,
     zero_ledger: bool,
     failing_anchor: bool,
@@ -2163,6 +2176,60 @@ impl<C: CheckedChain> ClassicCase<C> {
         )
         .await
     }
+    /// A restricted MCP payment case: the issued `USD` asset when `credit`,
+    /// and the destination's muxed form with ID `mux_id` when it is `Some`.
+    pub(crate) async fn restricted_payment(
+        name: &str,
+        credit: bool,
+        mux_id: Option<u64>,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            MainnetConsumer::McpPay,
+            context_for,
+            ClassicCaseOptions {
+                restricted: true,
+                credit,
+                muxed: mux_id.is_some(),
+                mux_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
+    /// A restricted MCP payment case whose routed and outer signed policy rules
+    /// both require approval, with genuine WebAuthn consent persisted in the
+    /// case's approval and window stores.
+    pub(crate) async fn restricted_approved_payment(
+        name: &str,
+        credit: bool,
+        mux_id: Option<u64>,
+        context_for: impl Fn(
+            &MainnetConsentFixture,
+        )
+            -> Result<CheckedWriteContext<C>, stellar_agent_core::error::WalletError>,
+    ) -> Result<Self, stellar_agent_core::error::WalletError> {
+        Self::new_with(
+            name,
+            C::CHAIN,
+            MainnetConsumer::McpPay,
+            context_for,
+            ClassicCaseOptions {
+                restricted: true,
+                require_approval: true,
+                credit,
+                muxed: mux_id.is_some(),
+                mux_id,
+                ..Default::default()
+            },
+        )
+        .await
+    }
     /// Builds the case, or returns the context refusal of `context_for`.
     pub(crate) async fn new(
         name: &str,
@@ -2180,7 +2247,8 @@ impl<C: CheckedChain> ClassicCase<C> {
     /// of the claimable balance the oracle serves and the witness inputs
     /// observe, while the primary keeps the stored intent's amount. Returns
     /// the context refusal or the checked rebuild's refusal.
-    /// Options also select an issued asset and a payment destination with muxed ID 42.
+    /// Options also select an issued asset and a muxed payment destination,
+    /// with ID 42 unless the options name another.
     async fn new_with(
         name: &str,
         chain: Caip2,
@@ -2195,7 +2263,9 @@ impl<C: CheckedChain> ClassicCase<C> {
             oracle_claim_amount,
             credit,
             muxed,
+            mux_id,
             restricted,
+            require_approval,
             witness_optional,
             zero_ledger,
             failing_anchor,
@@ -2278,8 +2348,13 @@ impl<C: CheckedChain> ClassicCase<C> {
             .unwrap()
             .clone();
         rule["match"]["tool"] = toml_edit::value(tools.policy_tool);
-        rule["decision"] = toml_edit::value("allow");
-        rule.remove("ttl_secs");
+        if require_approval {
+            rule["decision"] = toml_edit::value("require_approval");
+            rule["ttl_secs"] = toml_edit::value(3600);
+        } else {
+            rule["decision"] = toml_edit::value("allow");
+            rule.remove("ttl_secs");
+        }
         if restricted {
             let mut outer = rule.clone();
             outer["match"]["tool"] = toml_edit::value("stellar_toolset_invoke");
@@ -2312,7 +2387,7 @@ impl<C: CheckedChain> ClassicCase<C> {
                 ed25519: stellar_strkey::ed25519::PublicKey::from_string(destination.destination())
                     .unwrap()
                     .0,
-                id: 42,
+                id: mux_id.unwrap_or(42),
             }
             .to_string()
             .as_str()
@@ -2550,6 +2625,55 @@ impl<C: CheckedChain> ClassicCase<C> {
             tools.decoder_tool,
         )
         .unwrap();
+        let store = PersistedWindowStore::at_path(f.home().join("classic-window"));
+        crate::keyring::load_or_mint_secret_32(&f.profile().policy_window_state_key_id).unwrap();
+        let (now, approval) = if require_approval {
+            let consent_now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let entry = stellar_agent_core::approval::PendingApproval::new_payment_pending_until(
+                rebuilt.unsigned_envelope_b64.clone(),
+                stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                consent_now,
+                consent_now + 600_000,
+                consent_now,
+                None,
+            )
+            .unwrap();
+            let (inbox, blob) = f.consent(&entry);
+            let blob: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(blob.unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let after_consent = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let witness = verify_approval(
+                &inbox,
+                f.profile(),
+                f.name(),
+                &entry.approval_nonce,
+                &blob,
+                &ApprovalExpectation {
+                    kind: ApprovedKind::Payment,
+                    subject: approval_subject_classic(&rebuilt.unsigned_envelope_b64),
+                },
+                &policy,
+                after_consent,
+            )
+            .unwrap();
+            let now = now.max(after_consent).max(witness.consent_at_ms());
+            clock.set(now);
+            let stored_entry = inbox.get(&entry.approval_nonce).unwrap().clone();
+            let operation = retain(&f, &store, &witness, &stored_entry, None);
+            (
+                now,
+                Some(ClassicApproval {
+                    witness,
+                    nonce: entry.approval_nonce,
+                    operation,
+                }),
+            )
+        } else {
+            (now, None)
+        };
         let decision = evaluate_mainnet(
             &policy,
             EvaluationScope::Classic,
@@ -2568,9 +2692,8 @@ impl<C: CheckedChain> ClassicCase<C> {
             },
         )
         .unwrap();
-        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
-        let store = PersistedWindowStore::at_path(f.home().join("classic-window"));
-        crate::keyring::load_or_mint_secret_32(&f.profile().policy_window_state_key_id).unwrap();
+        let authority =
+            (!require_approval).then(|| MainnetAuthority::from_decision(&decision, None).unwrap());
         Ok(Self {
             f,
             anchor_failure,
@@ -2593,7 +2716,9 @@ impl<C: CheckedChain> ClassicCase<C> {
             operation_tool,
             rebuilt,
             inputs,
+            decision,
             authority,
+            approval,
             store,
         })
     }
@@ -2640,7 +2765,7 @@ impl<C: CheckedChain> ClassicCase<C> {
 
     /// Opens the canonical operation record of the case's stored intent and
     /// prepared bytes under `business_id`.
-    fn open(&self, business_id: &str) -> crate::policy_state::OperationHandle {
+    pub(crate) fn open(&self, business_id: &str) -> crate::policy_state::OperationHandle {
         use crate::policy_state::{BusinessId, OpenOutcome, OpenRequest, OperationRecorder};
         let OpenOutcome::New(handle) =
             OperationRecorder::new(&self.store, self.f.profile(), &mut Rows, "open")
@@ -2660,12 +2785,24 @@ impl<C: CheckedChain> ClassicCase<C> {
         handle
     }
 
+    /// The checked authority of the case: policy authority for an allow policy,
+    /// or approval authority bound to the genuine operator consent for a
+    /// require-approval policy.
+    pub(crate) fn checked_authority(&self) -> MainnetAuthority<'_> {
+        MainnetAuthority::from_decision(
+            &self.decision,
+            self.approval.as_ref().map(|approval| &approval.witness),
+        )
+        .unwrap()
+    }
+
     /// The resolution request of the rebuilt bytes and their witness under
-    /// the case's policy authority, for `operation` when it is `Some`.
-    pub(crate) fn request(
-        &self,
+    /// `authority`, for `operation` when it is `Some`.
+    pub(crate) fn request_with<'a>(
+        &'a self,
+        authority: &'a MainnetAuthority<'a>,
         operation: Option<crate::policy_state::OperationLink>,
-    ) -> TxSignRequest<'_, C> {
+    ) -> TxSignRequest<'a, C> {
         TxSignRequest {
             context: &self.context,
             consumer: self.consumer,
@@ -2676,13 +2813,25 @@ impl<C: CheckedChain> ClassicCase<C> {
             signer: &self.agent,
             policy: &self.policy,
             enablement: &self.enablement,
-            authority: &self.authority,
+            authority,
             audit: audit(&self.f),
             store: &self.store,
             operation,
             restriction: None,
             sac_payment_context: None,
         }
+    }
+
+    /// The resolution request of the rebuilt bytes and their witness under
+    /// the case's policy authority, for `operation` when it is `Some`.
+    pub(crate) fn request(
+        &self,
+        operation: Option<crate::policy_state::OperationLink>,
+    ) -> TxSignRequest<'_, C> {
+        self.request_with(
+            self.authority.as_ref().expect("policy authority"),
+            operation,
+        )
     }
 }
 

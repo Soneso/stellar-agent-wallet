@@ -7,9 +7,13 @@ use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGr
 /// Live toolset grant evidence restricting one classic payment.
 ///
 /// The restriction owns its evidence, so the evidence's locks live as long
-/// as the restriction does: through nonce verification and resolution, then
-/// inside the minted authorization until submission starts, and then in the
-/// submission's scope until it returns after the outcome.
+/// as the restriction does, through nonce verification and resolution. On
+/// Mainnet and protected Testnet it moves into the minted authorization, and
+/// the submit workflow detaches it before the consumption and holds it
+/// through the send, the confirmation, any oracle reads and the awaited
+/// outcome report. An unprotected Testnet submission leaves it with its
+/// caller until the submission returns. The locks do not stop the clock: the
+/// grant's original end is checked where a step relies on it.
 pub struct ToolsetRestriction {
     evidence: Box<dyn ToolsetGrantEvidence>,
 }
@@ -55,10 +59,6 @@ impl ToolsetRestriction {
     /// destination equals the decoded destination exactly, the asset equals
     /// it canonically, and the amount equals it. The grant must not have
     /// expired. `detail` receives the escaped raw toolset and action.
-    #[allow(
-        dead_code,
-        reason = "checked restriction binding precedes protected Testnet execution"
-    )]
     pub(crate) fn bind<C: crate::CheckedChain>(
         &self,
         context: &crate::CheckedWriteContext<C>,

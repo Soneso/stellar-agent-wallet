@@ -13,8 +13,10 @@
 //! grant consumption, send, and confirmation poll. A submission under a
 //! [`SubmitGrant`] uses the grant's actual chain for the probe, every
 //! signature, the bound signer, the hash and the recorded intent. Its anchor
-//! moves into the consumption, and its detached toolset restriction stays
-//! held until the awaited outcome report returns. Checked Testnet grants
+//! moves into the consumption. Its toolset restriction is detached before the
+//! consumption and stays held through the send, the confirmation, any oracle
+//! reads and the awaited outcome report; it drops when the workflow returns
+//! or its future is dropped. Checked Testnet grants
 //! exist in both builds. Mainnet grants are uninhabited without
 //! `mainnet-write`. Public protected-Testnet writes stay latched.
 //!
@@ -1297,7 +1299,10 @@ impl From<SubmitGrant<Testnet>> for RecorderSubmitGrant {
 ///    budget's end.
 ///
 /// The grant's witness anchor transfers into consumption in both builds.
-/// Its detached restriction remains owned until outcome reporting completes.
+/// Its detached restriction, with its toolset grant lease, stays owned through
+/// the send, the confirmation, any oracle reads and the awaited outcome
+/// report, and drops when this call returns or its future is dropped. A
+/// refusal before the record drops it without an outcome report.
 ///
 /// # Negative answers
 ///
@@ -2990,6 +2995,10 @@ fn map_operation_result(op: &OperationResult) -> WalletError {
 #[cfg(test)]
 #[path = "submit_shared_tests.rs"]
 mod shared_tests;
+
+#[cfg(test)]
+#[path = "submit_lease_tests.rs"]
+pub(crate) mod lease_tests;
 
 #[cfg(test)]
 mod tests {
