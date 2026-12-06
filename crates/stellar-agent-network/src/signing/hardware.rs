@@ -167,6 +167,10 @@ pub const TARGETED_LEDGER_STELLAR_APP_VERSION: (u8, u8, u8) = (5, 0, 3);
 /// [`HardwareSigningKey::new`] to provide a custom `Exchange` transport
 /// (primarily for testing).
 ///
+/// The authorized entry claims before calling the signer. A caller that opens
+/// a hardware device before invoking the entry is responsible for that earlier
+/// device access.
+///
 /// # Stability
 ///
 /// `#[non_exhaustive]` because future additions (e.g. a custom HD-path
@@ -355,9 +359,9 @@ impl Signer for HardwareSigningKey {
     ///
     /// The errors of the device's hash-signing command: user refusal, device
     /// not found, wrong app, timeout, blind signing disabled, or an
-    /// unexpected response. A mainnet binding to another key, or an
+    /// unexpected response. An authorized binding to another key, or an
     /// authorization that is not valid after the device returns its key,
-    /// returns `network.mainnet_authorization_refused`.
+    /// returns `network.mainnet_authorization_refused` (or the clock's error).
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
         payload.check_mainnet_binding(self).await?;
         payload.check_mainnet_interval()?;
@@ -381,13 +385,16 @@ impl Signer for HardwareSigningKey {
     ///
     /// # Errors
     ///
-    /// Same variants as [`HardwareSigningKey::sign_tx_payload`], plus
-    /// `network.mainnet_authorization_refused` for a binding to another key.
+    /// Same variants as [`HardwareSigningKey::sign_tx_payload`], including
+    /// `network.mainnet_authorization_refused` (or the clock's error) when an
+    /// authorized binding names another key or its authorization is not valid
+    /// after the device returns its key.
     async fn sign_soroban_address_auth_payload(
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
         payload.check_mainnet_binding(self).await?;
+        payload.check_mainnet_interval()?;
         self.sign_hash(payload.as_bytes(), "soroban-auth-payload")
             .await
     }
@@ -1116,6 +1123,8 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     async fn soroban_mainnet_binding_refuses_another_key() {
         let own_key = [7; 32];
         let mock = MockExchange::with_success(own_key.to_vec());
@@ -1161,6 +1170,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn transaction_mainnet_binding_refuses_another_key() {
         let own_key = [7; 32];
@@ -1247,6 +1257,229 @@ mod tests {
                 assert_eq!(result.unwrap(), [0x5a; 64]);
                 assert_eq!(sign_commands, 1);
             }
+        }
+    }
+
+    /// The device signs a checked Soroban payload only while its
+    /// authorization interval is valid on the trusted clock after the terminal
+    /// key lookup, including behind a forwarding signer that causes a second
+    /// lookup. Raw payloads keep their no-clock contract.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn soroban_signing_rechecks_the_terminal_interval() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use stellar_agent_core::error::WalletStateError;
+        use stellar_agent_soroban_auth::AuthCredentialsVersion;
+
+        use crate::mainnet::MainnetConsumer;
+        use crate::signing::payload::tests::checked_testnet::{
+            TestnetSorobanFixture, native_testnet_sac, signer_pubkey,
+        };
+
+        struct ForwardingHardwareSigner<'a> {
+            inner: &'a HardwareSigningKey,
+            lookups: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl Signer for ForwardingHardwareSigner<'_> {
+            async fn sign_tx_payload(
+                &self,
+                payload: &TxSigningPayload,
+            ) -> Result<[u8; 64], WalletError> {
+                self.inner.sign_tx_payload(payload).await
+            }
+
+            async fn sign_auth_digest(
+                &self,
+                digest: &SmartAccountAuthDigest,
+            ) -> Result<[u8; 64], WalletError> {
+                self.inner.sign_auth_digest(digest).await
+            }
+
+            async fn sign_soroban_address_auth_payload(
+                &self,
+                payload: &SorobanAuthPayload,
+            ) -> Result<[u8; 64], WalletError> {
+                let _ = self.public_key().await?;
+                self.inner.sign_soroban_address_auth_payload(payload).await
+            }
+
+            async fn sign_message(
+                &self,
+                payload: &MessagePayload,
+            ) -> Result<[u8; 64], WalletError> {
+                self.inner.sign_message(payload).await
+            }
+
+            async fn sign_webauthn_assertion(
+                &self,
+                auth_digest: &SmartAccountAuthDigest,
+                credential_id: &[u8],
+            ) -> Result<WebAuthnAssertion, WalletError> {
+                self.inner
+                    .sign_webauthn_assertion(auth_digest, credential_id)
+                    .await
+            }
+
+            async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+                self.lookups.fetch_add(1, Ordering::SeqCst);
+                self.inner.public_key().await
+            }
+        }
+
+        let fixture = TestnetSorobanFixture::new(
+            "hw-soroban-interval",
+            MainnetConsumer::X402Create,
+            false,
+            native_testnet_sac(),
+            43,
+        )
+        .await;
+        let auth = fixture.resolve_intent().await;
+        let preimage = fixture.preimage(AuthCredentialsVersion::V1);
+        let own_key = signer_pubkey();
+        let authorized =
+            SorobanAuthPayload::authorized(&preimage, fixture.consumer, &own_key, auth).unwrap();
+        let issued = fixture.now;
+        let expires = authorized.expires_at_ms_for_test();
+        let payload = authorized.payload_for_test();
+        let clock = Arc::new(fixture.clock);
+
+        for (answered_at_ms, refusal) in [
+            (issued - 1, Some("not_yet_valid")),
+            (expires, Some("expired")),
+            (issued, None),
+            (expires - 1, None),
+        ] {
+            clock.set(issued);
+            let mut mock = MockExchange::empty();
+            for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
+                answer.extend_from_slice(&[0x90, 0x00]);
+                mock.answers.lock().unwrap().push_back(answer);
+            }
+            let device_clock = Arc::clone(&clock);
+            mock.on_exchange = Some(Box::new(move || device_clock.set(answered_at_ms)));
+            let commands = Arc::clone(&mock.commands);
+            let key = key_with_mock(mock);
+            let (warnings, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let result = key.sign_soroban_address_auth_payload(payload).await;
+            let sign_commands = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|command| command.ins == 0x08)
+                .count();
+            if let Some(label) = refusal {
+                assert_eq!(
+                    result.err().map(|error| error.code()),
+                    Some("network.mainnet_authorization_refused"),
+                    "answered at {answered_at_ms}"
+                );
+                assert_eq!(
+                    crate::signing::test_doubles::refused_preconditions(&warnings),
+                    [label]
+                );
+                assert_eq!(sign_commands, 0, "answered at {answered_at_ms}");
+            } else {
+                assert_eq!(result.unwrap(), [0x5a; 64]);
+                assert_eq!(sign_commands, 1);
+            }
+        }
+
+        // Forwarding signer causes two key lookups; the second lookup crosses expiry.
+        {
+            clock.set(issued);
+            let mut mock = MockExchange::empty();
+            for mut answer in [own_key.to_vec(), own_key.to_vec(), vec![0x5a; 64]] {
+                answer.extend_from_slice(&[0x90, 0x00]);
+                mock.answers.lock().unwrap().push_back(answer);
+            }
+            let exchange_count = Arc::new(AtomicUsize::new(0));
+            let count_hook = Arc::clone(&exchange_count);
+            let device_clock = Arc::clone(&clock);
+            mock.on_exchange = Some(Box::new(move || {
+                if count_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                    device_clock.set(expires);
+                }
+            }));
+            let commands = Arc::clone(&mock.commands);
+            let key = key_with_mock(mock);
+            let forwarder = ForwardingHardwareSigner {
+                inner: &key,
+                lookups: AtomicUsize::new(0),
+            };
+            let (warnings, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let err = forwarder
+                .sign_soroban_address_auth_payload(payload)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(
+                crate::signing::test_doubles::refused_preconditions(&warnings),
+                ["expired"]
+            );
+            assert_eq!(forwarder.lookups.load(Ordering::SeqCst), 1);
+            let commands = commands.lock().unwrap();
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| command.ins == 0x02)
+                    .count(),
+                2
+            );
+            assert_eq!(
+                commands
+                    .iter()
+                    .filter(|command| command.ins == 0x08)
+                    .count(),
+                0
+            );
+        }
+
+        // Clock failure refuses bound Soroban signing with zero sign APDU, while raw
+        // Soroban payloads sign without reading the clock.
+        {
+            let _fail = crate::clock::set_clock_error_for_test();
+            let mock = MockExchange::empty();
+            for mut answer in [own_key.to_vec(), vec![0x5a; 64]] {
+                answer.extend_from_slice(&[0x90, 0x00]);
+                mock.answers.lock().unwrap().push_back(answer);
+            }
+            let commands = Arc::clone(&mock.commands);
+            let key = key_with_mock(mock);
+            let err = key
+                .sign_soroban_address_auth_payload(payload)
+                .await
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                WalletError::WalletState(WalletStateError::ClockError { .. })
+            ));
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|command| command.ins == 0x08)
+                    .count(),
+                0
+            );
+
+            let raw = SorobanAuthPayload::from_preimage(&preimage).unwrap();
+            let raw_key = key_with_mock(MockExchange::with_success(vec![0x5a; 64]));
+            assert_eq!(
+                raw_key
+                    .sign_soroban_address_auth_payload(&raw)
+                    .await
+                    .unwrap(),
+                [0x5a; 64]
+            );
         }
     }
 
@@ -1574,5 +1807,196 @@ mod tests {
             strkey.starts_with('G'),
             "public key must encode to a G-strkey, got: {strkey}"
         );
+    }
+
+    /// Checked Testnet transaction and Soroban (V1/V2)
+    /// payloads refuse when forwarded to another hardware key with zero sign
+    /// APDUs (`ins == 0x08`), sign exact digest bytes once under the bound key,
+    /// refuse Tx key lookup crossing expiry with zero sign APDUs, and leave raw
+    /// controls clock-free.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn checked_payload_bindings_reach_terminal_signing() {
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use stellar_agent_soroban_auth::AuthCredentialsVersion;
+
+        use crate::mainnet::MainnetConsumer;
+        use crate::signing::payload::tests::checked_testnet::{
+            TestnetClassicFixture, TestnetSorobanFixture, native_testnet_sac, other_pubkey,
+            signer_pubkey,
+        };
+
+        let bound_pk = signer_pubkey();
+        let other_pk = other_pubkey();
+
+        // 1. Genuine checked Testnet Tx bound payload.
+        let tx_fx = TestnetClassicFixture::new("r7-hw-tx").await;
+        let tx_auth = tx_fx.resolve_ordinary().await;
+        let tx_expires = tx_auth.expires_at_ms();
+        let tx_payload = TxSigningPayload::authorized(&tx_fx.envelope, &tx_auth).unwrap();
+        let tx_clock = Arc::new(tx_fx.clock);
+
+        // Wrong device key -> refuses signer_key_mismatch with 0 sign APDUs.
+        {
+            let mock = MockExchange::with_success(other_pk.to_vec());
+            let commands = Arc::clone(&mock.commands);
+            let hw = key_with_mock(mock);
+            let (warnings, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let err = hw.sign_tx_payload(&tx_payload).await.unwrap_err();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(
+                crate::signing::test_doubles::refused_preconditions(&warnings),
+                ["signer_key_mismatch"]
+            );
+            let cmds = commands.lock().unwrap();
+            assert_eq!(cmds.iter().filter(|c| c.ins == 0x02).count(), 1);
+            assert_eq!(cmds.iter().filter(|c| c.ins == 0x08).count(), 0);
+        }
+
+        // Bound device key -> sends exact digest bytes in ins == 0x08 once.
+        {
+            let mock = MockExchange::empty();
+            for mut ans in [bound_pk.to_vec(), vec![0x5a; 64]] {
+                ans.extend_from_slice(&[0x90, 0x00]);
+                mock.answers.lock().unwrap().push_back(ans);
+            }
+            let commands = Arc::clone(&mock.commands);
+            let hw = key_with_mock(mock);
+            assert_eq!(hw.sign_tx_payload(&tx_payload).await.unwrap(), [0x5a; 64]);
+            let cmds = commands.lock().unwrap();
+            assert_eq!(cmds.iter().filter(|c| c.ins == 0x02).count(), 1);
+            let sign_cmds: Vec<_> = cmds.iter().filter(|c| c.ins == 0x08).collect();
+            assert_eq!(sign_cmds.len(), 1);
+            assert!(sign_cmds[0].data.ends_with(tx_payload.as_bytes()));
+        }
+
+        // Tx key lookup crossing expiry -> refuses expired with 0 sign APDUs.
+        {
+            let mut mock = MockExchange::empty();
+            for mut ans in [bound_pk.to_vec(), vec![0x5a; 64]] {
+                ans.extend_from_slice(&[0x90, 0x00]);
+                mock.answers.lock().unwrap().push_back(ans);
+            }
+            let device_clock = Arc::clone(&tx_clock);
+            mock.on_exchange = Some(Box::new(move || device_clock.set(tx_expires)));
+            let commands = Arc::clone(&mock.commands);
+            let hw = key_with_mock(mock);
+            let (warnings, _guard) =
+                stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+            let err = hw.sign_tx_payload(&tx_payload).await.unwrap_err();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(
+                crate::signing::test_doubles::refused_preconditions(&warnings),
+                ["expired"]
+            );
+            assert_eq!(
+                commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.ins == 0x08)
+                    .count(),
+                0
+            );
+        }
+        drop(tx_clock);
+
+        // 2. Genuine checked Testnet Soroban V1 & V2 bound payloads.
+        for version in [AuthCredentialsVersion::V1, AuthCredentialsVersion::V2] {
+            let s_fx = TestnetSorobanFixture::new(
+                &format!("r7-hw-soroban-{version:?}"),
+                MainnetConsumer::X402Create,
+                false,
+                native_testnet_sac(),
+                if version == AuthCredentialsVersion::V1 {
+                    711
+                } else {
+                    712
+                },
+            )
+            .await;
+            let auth = s_fx.resolve_intent().await;
+            let preimage = s_fx.preimage(version);
+            let wrapped =
+                SorobanAuthPayload::authorized(&preimage, s_fx.consumer, &bound_pk, auth).unwrap();
+            let payload = wrapped.payload_for_test();
+
+            // Wrong device key -> 0 sign APDUs.
+            let mock_wrong = MockExchange::with_success(other_pk.to_vec());
+            let wrong_cmds = Arc::clone(&mock_wrong.commands);
+            let hw_wrong = key_with_mock(mock_wrong);
+            let err = hw_wrong
+                .sign_soroban_address_auth_payload(payload)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(
+                wrong_cmds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|c| c.ins == 0x08)
+                    .count(),
+                0
+            );
+
+            // Matching device key -> exact digest bytes sent once.
+            let mock_ok = MockExchange::empty();
+            for mut ans in [bound_pk.to_vec(), vec![0x6b; 64]] {
+                ans.extend_from_slice(&[0x90, 0x00]);
+                mock_ok.answers.lock().unwrap().push_back(ans);
+            }
+            let ok_cmds = Arc::clone(&mock_ok.commands);
+            let hw_ok = key_with_mock(mock_ok);
+            assert_eq!(
+                hw_ok
+                    .sign_soroban_address_auth_payload(payload)
+                    .await
+                    .unwrap(),
+                [0x6b; 64]
+            );
+            {
+                let cmds = ok_cmds.lock().unwrap();
+                let sign_cmds: Vec<_> = cmds.iter().filter(|c| c.ins == 0x08).collect();
+                assert_eq!(sign_cmds.len(), 1);
+                assert!(sign_cmds[0].data.ends_with(payload.as_bytes()));
+            }
+
+            // 3. Raw controls keep no interval read under a failing clock.
+            {
+                let _fail = crate::clock::set_clock_error_for_test();
+                let raw_tx =
+                    TxSigningPayload::for_envelope(&tx_fx.envelope, TESTNET_PASSPHRASE).unwrap();
+                let hw_raw_tx = key_with_mock(MockExchange::with_success(vec![0x7c; 64]));
+                assert_eq!(
+                    hw_raw_tx.sign_tx_payload(&raw_tx).await.unwrap(),
+                    [0x7c; 64]
+                );
+
+                let raw_soroban = SorobanAuthPayload::from_preimage(&preimage).unwrap();
+                let hw_raw_s = key_with_mock(MockExchange::with_success(vec![0x7d; 64]));
+                assert_eq!(
+                    hw_raw_s
+                        .sign_soroban_address_auth_payload(&raw_soroban)
+                        .await
+                        .unwrap(),
+                    [0x7d; 64]
+                );
+
+                let raw_digest = SmartAccountAuthDigest::new(&preimage, &[1, 2, 3, 4]).unwrap();
+                let hw_raw_d = key_with_mock(MockExchange::with_success(vec![0x7e; 64]));
+                assert_eq!(
+                    hw_raw_d.sign_auth_digest(&raw_digest).await.unwrap(),
+                    [0x7e; 64]
+                );
+
+                let raw_msg = MessagePayload::sep53(b"r7-hw-raw-control");
+                let hw_raw_m = key_with_mock(MockExchange::with_success(vec![0x7f; 64]));
+                assert_eq!(hw_raw_m.sign_message(&raw_msg).await.unwrap(), [0x7f; 64]);
+            }
+        }
     }
 }

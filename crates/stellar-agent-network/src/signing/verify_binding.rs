@@ -45,17 +45,17 @@
 //! Legacy `TxV0` envelopes are refused, matching the signing path.
 
 use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
-use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_xdr::{
-    DecoratedSignature, FeeBumpTransactionInnerTx, Hash, Limits, MuxedAccount, Transaction,
-    TransactionEnvelope, TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    WriteXdr,
+    DecoratedSignature, FeeBumpTransactionInnerTx, MuxedAccount, Transaction, TransactionEnvelope,
+    TransactionSignaturePayloadTaggedTransaction,
 };
 use tokio::time::Instant;
 
+use crate::CheckedChain;
 use crate::account::fetch_account_signers;
 use crate::client::StellarRpcClient;
+use crate::signing::payload::tagged_hash;
 use crate::submit::MAINNET_PASSPHRASE;
 
 /// The `Display` detail used when a legacy V0 envelope reaches a path that
@@ -152,9 +152,6 @@ pub(crate) async fn verify_signature_network_binding(
     let (signers_by_account, latest_ledger) =
         fetch_account_signers(client, &accounts_to_fetch, deadline).await?;
 
-    let endpoint_network_id = network_id(endpoint_passphrase);
-    let mainnet_network_id = network_id(MAINNET_PASSPHRASE);
-
     for group in &groups {
         // The candidate pool for a group is the union of its accounts' signer
         // sets: any of them could have produced any of the group's signatures,
@@ -168,8 +165,8 @@ pub(crate) async fn verify_signature_network_binding(
             }
         }
 
-        let endpoint_hash = payload_hash(&endpoint_network_id, &group.tagged)?;
-        let mainnet_hash = payload_hash(&mainnet_network_id, &group.tagged)?;
+        let endpoint_hash = tagged_hash(&group.tagged, endpoint_passphrase)?;
+        let mainnet_hash = tagged_hash(&group.tagged, MAINNET_PASSPHRASE)?;
 
         for signature in group.signatures {
             verify_one_signature(signature, &candidate_keys, &endpoint_hash, &mainnet_hash)?;
@@ -267,29 +264,6 @@ fn muxed_account_key(muxed: &MuxedAccount) -> [u8; 32] {
     }
 }
 
-/// Returns `SHA-256(passphrase)`, the SEP-23 network id.
-fn network_id(passphrase: &str) -> Hash {
-    Hash(Sha256::digest(passphrase.as_bytes()).into())
-}
-
-/// Rebuilds the SEP-23 signing payload under `network_id` and returns its
-/// SHA-256 hash — the exact bytes an ed25519 signature covers.
-fn payload_hash(
-    network_id: &Hash,
-    tagged: &TransactionSignaturePayloadTaggedTransaction,
-) -> Result<[u8; 32], WalletError> {
-    let payload = TransactionSignaturePayload {
-        network_id: network_id.clone(),
-        tagged_transaction: tagged.clone(),
-    };
-    let bytes = payload.to_xdr(Limits::none()).map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("TransactionSignaturePayload XDR encode failed: {e}"),
-        })
-    })?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
 /// Classifies one decorated signature against the candidate signer keys.
 ///
 /// The hint narrows the candidates to keys whose last four bytes match; a hint
@@ -357,28 +331,29 @@ pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: 
 }
 
 /// Whether one signature on a `Tx` envelope is `signer_key`'s signature over
-/// the transaction's payload on the authorized network.
+/// the transaction's payload on the checked chain `C`.
 ///
-/// The check a checked-chain submit grant adds to
-/// [`verify_signature_network_binding`], which has already accounted for
-/// every signature on the envelope: the grant's signer must be among them.
-/// Only signatures whose hint matches the key are tried. Any other envelope
-/// kind has no such signature.
+/// Derives the payload through the same SEP-23 [`tagged_hash`] helper used by
+/// transaction signing under `C::CHAIN.network_passphrase()`. The check a
+/// checked-chain submit grant adds to [`verify_signature_network_binding`],
+/// which has already accounted for every signature on the envelope: the grant's
+/// signer must be among them. Only signatures whose hint matches the key are
+/// tried. Any other envelope kind has no such signature. Called from the
+/// checked submission workflow (`crate::submit`) for both checked chains.
 ///
 /// # Errors
 ///
 /// [`WalletError::Protocol`] when the payload does not encode.
-pub(crate) fn grant_signer_signed(
+pub(crate) fn grant_signer_signed<C: CheckedChain>(
     envelope: &TransactionEnvelope,
     signer_key: &[u8; 32],
-    network_passphrase: &str,
 ) -> Result<bool, WalletError> {
     let TransactionEnvelope::Tx(v1) = envelope else {
         return Ok(false);
     };
-    let payload = payload_hash(
-        &network_id(network_passphrase),
+    let payload = tagged_hash(
         &TransactionSignaturePayloadTaggedTransaction::Tx(v1.tx.clone()),
+        C::CHAIN.network_passphrase(),
     )?;
     Ok(v1.signatures.iter().any(|signature| {
         signature.hint.0 == signer_key[28..32]
@@ -424,5 +399,352 @@ mod tests {
              on the selected network; rebuild and sign the envelope for that network."
         );
         stellar_agent_test_support::rejected_value::assert_no_marker(&error, "deadbeef");
+    }
+
+    /// Signing and verification share exact SEP-23 domain bytes across
+    /// fixed vectors, same-chain checked signatures, cross-chain
+    /// negatives, outer/inner fee-bump signatures, V0/unsigned/hint/strict-ed25519
+    /// refusals, muxed base keys, earlier-created sponsored sources, and
+    /// generic checked-chain `grant_signer_signed<C>`.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn signing_and_verification_share_exact_domain_bytes() {
+        use std::time::Duration;
+
+        use ed25519_dalek::{Signer as _, SigningKey};
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use stellar_agent_test_support::signed_envelope::{
+            SignedTestEnvelope, public_key_for_seed,
+        };
+        use stellar_xdr::{
+            AccountId, CreateAccountOp, FeeBumpTransaction, FeeBumpTransactionEnvelope,
+            FeeBumpTransactionExt, FeeBumpTransactionInnerTx, Limits, Memo, MuxedAccount,
+            MuxedAccountMed25519, Operation, OperationBody, Preconditions, PublicKey, ReadXdr as _,
+            SequenceNumber, Transaction, TransactionExt, TransactionV0, TransactionV0Envelope,
+            TransactionV0Ext, TransactionV1Envelope, Uint256, VecM,
+        };
+
+        use crate::mainnet::MainnetConsumer;
+        use crate::signing::SoftwareSigningKey;
+        use crate::signing::envelope_signing::attach_signature_authorized;
+        use crate::signing::payload::TxSigningPayload;
+        use crate::signing::payload::tests::TESTNET_SIGNER_SEED;
+        use crate::signing::payload::tests::checked_testnet::TestnetClassicFixture;
+        use crate::submit::bytes_to_hex;
+
+        // Independent literal transaction and fee-bump vectors match tagged_hash directly.
+        const KAT_TX: &str = "fc59ffb4787862170d118466cb791eb39d1b81991409a4c3e2ac3c34bdd1c97d";
+        const KAT_FEE_BUMP: &str =
+            "89ac70849a33bb0e68b6bd431ee3cf8d08c6f8d3dcc54b6f505a604c7c52323c";
+
+        let kat_inner = TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Uint256([0x11; 32])),
+                fee: 100,
+                seq_num: SequenceNumber(4242),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: VecM::default(),
+                ext: TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        };
+        let kat_tx_tagged = TransactionSignaturePayloadTaggedTransaction::Tx(kat_inner.tx.clone());
+        let kat_tx_hash = tagged_hash(&kat_tx_tagged, TESTNET_PASSPHRASE).unwrap();
+        assert_eq!(bytes_to_hex(&kat_tx_hash), KAT_TX);
+        assert_eq!(
+            *TxSigningPayload::for_envelope(
+                &TransactionEnvelope::Tx(kat_inner.clone()),
+                TESTNET_PASSPHRASE
+            )
+            .unwrap()
+            .as_bytes(),
+            kat_tx_hash
+        );
+
+        let kat_fb = FeeBumpTransaction {
+            fee_source: MuxedAccount::Ed25519(Uint256([0x22; 32])),
+            fee: 200,
+            inner_tx: FeeBumpTransactionInnerTx::Tx(kat_inner.clone()),
+            ext: FeeBumpTransactionExt::V0,
+        };
+        let kat_fb_tagged = TransactionSignaturePayloadTaggedTransaction::TxFeeBump(kat_fb.clone());
+        let kat_fb_hash = tagged_hash(&kat_fb_tagged, TESTNET_PASSPHRASE).unwrap();
+        assert_eq!(bytes_to_hex(&kat_fb_hash), KAT_FEE_BUMP);
+        assert_eq!(
+            *TxSigningPayload::for_tagged(&kat_fb_tagged, TESTNET_PASSPHRASE)
+                .unwrap()
+                .as_bytes(),
+            kat_fb_hash
+        );
+
+        // 2. Ordinary outer signatures do not change Tx bytes; fee-bump inner signatures DO change
+        //    outer fee-bump bytes; outer fee-bump signatures do NOT change outer fee-bump bytes.
+        let dummy_sig = DecoratedSignature {
+            hint: SignatureHint([1, 2, 3, 4]),
+            signature: Signature(BytesM::try_from(vec![0xaa; 64]).unwrap()),
+        };
+        let mut inner_with_sig = kat_inner.clone();
+        inner_with_sig.signatures = vec![dummy_sig.clone()].try_into().unwrap();
+        assert_eq!(
+            *TxSigningPayload::for_envelope(
+                &TransactionEnvelope::Tx(inner_with_sig.clone()),
+                TESTNET_PASSPHRASE
+            )
+            .unwrap()
+            .as_bytes(),
+            kat_tx_hash,
+            "outer Tx signatures must not change SEP-23 Tx bytes"
+        );
+        let fb_with_signed_inner = FeeBumpTransaction {
+            inner_tx: FeeBumpTransactionInnerTx::Tx(inner_with_sig),
+            ..kat_fb.clone()
+        };
+        let fb_signed_inner_hash = tagged_hash(
+            &TransactionSignaturePayloadTaggedTransaction::TxFeeBump(fb_with_signed_inner.clone()),
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        assert_ne!(
+            fb_signed_inner_hash, kat_fb_hash,
+            "inner signatures are committed inside TxFeeBump outer payload"
+        );
+        let fb_with_outer_sig = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+            tx: fb_with_signed_inner,
+            signatures: vec![dummy_sig.clone()].try_into().unwrap(),
+        });
+        assert_eq!(
+            *TxSigningPayload::for_envelope(&fb_with_outer_sig, TESTNET_PASSPHRASE)
+                .unwrap()
+                .as_bytes(),
+            fb_signed_inner_hash,
+            "outer fee-bump signatures must not change outer TxFeeBump bytes"
+        );
+
+        // 3. Same-chain real checked Testnet signature passes verify_signature_network_binding and
+        //    grant_signer_signed::<Testnet>, while failing grant_signer_signed::<Mainnet>.
+        let fx = TestnetClassicFixture::new("r6-verify-binding").await;
+        let auth = fx.resolve_ordinary().await;
+        let sw = SoftwareSigningKey::new_from_bytes(TESTNET_SIGNER_SEED);
+        let signed_xdr = attach_signature_authorized(
+            fx.source.envelope_xdr(),
+            &sw,
+            TESTNET_PASSPHRASE,
+            MainnetConsumer::CliPay,
+            &auth,
+        )
+        .await
+        .unwrap();
+        let checked_env =
+            TransactionEnvelope::from_xdr_base64(&signed_xdr, Limits::none()).unwrap();
+        let agent_key = public_key_for_seed(TESTNET_SIGNER_SEED);
+        assert!(grant_signer_signed::<crate::Testnet>(&checked_env, &agent_key).unwrap());
+        assert!(!grant_signer_signed::<crate::Mainnet>(&checked_env, &agent_key).unwrap());
+        assert!(!grant_signer_signed::<crate::Testnet>(&checked_env, &[0x99; 32]).unwrap());
+        assert!(!grant_signer_signed::<crate::Testnet>(&fb_with_outer_sig, &agent_key).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        verify_signature_network_binding(&fx.client, &checked_env, TESTNET_PASSPHRASE, deadline)
+            .await
+            .unwrap();
+
+        // Mainnet-signed envelope triggers EnvelopeSignedForMainnet under Testnet endpoint,
+        // passes grant_signer_signed::<Mainnet>, and fails grant_signer_signed::<Testnet>.
+        let mainnet_signed = SignedTestEnvelope::builder(TESTNET_SIGNER_SEED)
+            .network_passphrase(MAINNET_PASSPHRASE)
+            .build();
+        let mainnet_env =
+            TransactionEnvelope::from_xdr_base64(mainnet_signed.envelope_xdr(), Limits::none())
+                .unwrap();
+        assert!(grant_signer_signed::<crate::Mainnet>(&mainnet_env, &agent_key).unwrap());
+        assert!(!grant_signer_signed::<crate::Testnet>(&mainnet_env, &agent_key).unwrap());
+        let mainnet_err = verify_signature_network_binding(
+            &fx.client,
+            &mainnet_env,
+            TESTNET_PASSPHRASE,
+            deadline,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mainnet_err.code(), "network.envelope_signed_for_mainnet");
+
+        // 4. V0, unsigned Tx, unsigned fee-bump inner/outer, hint collision, wrong key, and
+        //    strict-invalid (non-canonical / small-order) signature errors remain intact.
+        let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
+            tx: TransactionV0 {
+                source_account_ed25519: Uint256([1; 32]),
+                fee: 100,
+                seq_num: SequenceNumber(1),
+                time_bounds: None,
+                memo: Memo::None,
+                operations: VecM::default(),
+                ext: TransactionV0Ext::V0,
+            },
+            signatures: VecM::default(),
+        });
+        assert_eq!(
+            verify_signature_network_binding(&fx.client, &v0, TESTNET_PASSPHRASE, deadline)
+                .await
+                .unwrap_err()
+                .code(),
+            "protocol.xdr_codec_failed"
+        );
+        assert!(!grant_signer_signed::<crate::Testnet>(&v0, &agent_key).unwrap());
+        assert_eq!(
+            verify_signature_network_binding(
+                &fx.client,
+                &fx.envelope,
+                TESTNET_PASSPHRASE,
+                deadline
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "network.envelope_unsigned"
+        );
+        // Fee-bump with outer signature but empty inner signatures -> EnvelopeUnsigned.
+        let fb_missing_inner = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+            tx: kat_fb.clone(),
+            signatures: vec![dummy_sig.clone()].try_into().unwrap(),
+        });
+        assert_eq!(
+            verify_signature_network_binding(
+                &fx.client,
+                &fb_missing_inner,
+                TESTNET_PASSPHRASE,
+                deadline
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "network.envelope_unsigned"
+        );
+        // Fee-bump with inner signature but empty outer signatures -> EnvelopeUnsigned.
+        let fb_missing_outer = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+            tx: FeeBumpTransaction {
+                inner_tx: FeeBumpTransactionInnerTx::Tx(TransactionV1Envelope {
+                    signatures: vec![dummy_sig].try_into().unwrap(),
+                    ..kat_inner
+                }),
+                ..kat_fb
+            },
+            signatures: VecM::default(),
+        });
+        assert_eq!(
+            verify_signature_network_binding(
+                &fx.client,
+                &fb_missing_outer,
+                TESTNET_PASSPHRASE,
+                deadline
+            )
+            .await
+            .unwrap_err()
+            .code(),
+            "network.envelope_unsigned"
+        );
+
+        // Hint collision: colliding wrong key shares last 4 bytes with right key; right key verifies.
+        let right_signing = SigningKey::from_bytes(&TESTNET_SIGNER_SEED);
+        let right_key = right_signing.verifying_key().to_bytes();
+        let mut colliding_key = [0x44u8; 32];
+        colliding_key[28..32].copy_from_slice(&right_key[28..32]);
+        let right_sig_bytes = right_signing.sign(&kat_tx_hash).to_bytes();
+        let right_decorated = DecoratedSignature {
+            hint: SignatureHint(right_key[28..32].try_into().unwrap()),
+            signature: Signature(BytesM::try_from(right_sig_bytes.to_vec()).unwrap()),
+        };
+        verify_one_signature(
+            &right_decorated,
+            &[colliding_key, right_key],
+            &kat_tx_hash,
+            &[0xfe; 32],
+        )
+        .unwrap();
+        // Strict-invalid small-order key (all zeros / identity point) never verifies.
+        assert!(!signature_verifies(&[0u8; 32], &kat_tx_hash, &[0u8; 64]));
+        assert_eq!(
+            verify_one_signature(
+                &DecoratedSignature {
+                    hint: SignatureHint([0, 0, 0, 0]),
+                    signature: Signature(BytesM::try_from(vec![0u8; 64]).unwrap()),
+                },
+                &[[0u8; 32]],
+                &kat_tx_hash,
+                &[0xfe; 32],
+            )
+            .unwrap_err()
+            .code(),
+            "network.envelope_signature_unverifiable"
+        );
+
+        // 5. Muxed base key + earlier-created sponsored source account (CreateAccount followed by
+        //    op with new account as source) verified against mock RPC.
+        let sponsor_signing = SigningKey::from_bytes(&TESTNET_SIGNER_SEED);
+        let sponsor_key = sponsor_signing.verifying_key().to_bytes();
+        let new_account_signing = SigningKey::from_bytes(&[0x55; 32]);
+        let new_account_key = new_account_signing.verifying_key().to_bytes();
+        let sponsored_tx = Transaction {
+            source_account: MuxedAccount::MuxedEd25519(MuxedAccountMed25519 {
+                id: 77,
+                ed25519: Uint256(sponsor_key),
+            }),
+            fee: 200,
+            seq_num: SequenceNumber(2),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![
+                Operation {
+                    source_account: None,
+                    body: OperationBody::CreateAccount(CreateAccountOp {
+                        destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                            new_account_key,
+                        ))),
+                        starting_balance: 10_000_000,
+                    }),
+                },
+                Operation {
+                    source_account: Some(MuxedAccount::Ed25519(Uint256(new_account_key))),
+                    body: OperationBody::EndSponsoringFutureReserves,
+                },
+            ]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        };
+        let sponsored_hash = tagged_hash(
+            &TransactionSignaturePayloadTaggedTransaction::Tx(sponsored_tx.clone()),
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let sponsored_env = TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: sponsored_tx,
+            signatures: vec![
+                DecoratedSignature {
+                    hint: SignatureHint(sponsor_key[28..32].try_into().unwrap()),
+                    signature: Signature(
+                        BytesM::try_from(sponsor_signing.sign(&sponsored_hash).to_bytes().to_vec())
+                            .unwrap(),
+                    ),
+                },
+                DecoratedSignature {
+                    hint: SignatureHint(new_account_key[28..32].try_into().unwrap()),
+                    signature: Signature(
+                        BytesM::try_from(
+                            new_account_signing
+                                .sign(&sponsored_hash)
+                                .to_bytes()
+                                .to_vec(),
+                        )
+                        .unwrap(),
+                    ),
+                },
+            ]
+            .try_into()
+            .unwrap(),
+        });
+        verify_signature_network_binding(&fx.client, &sponsored_env, TESTNET_PASSPHRASE, deadline)
+            .await
+            .unwrap();
     }
 }

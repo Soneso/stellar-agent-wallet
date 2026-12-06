@@ -96,9 +96,10 @@ thread_local! {
 /// environment ceremonies of [`resolve_software_signer_from_env`] plus the
 /// mainnet signers [`mainnet_signer`] constructs.
 ///
-/// An attempt counts when it starts, before it succeeds or fails. The lazy
-/// keyring signer of [`mainnet_signer`] opens its seed only at the
-/// signature, so a counted keyring resolution has read no seed yet.
+/// An attempt counts when it starts, before it succeeds or fails.
+/// The lazy Ledger signer opens its device on its first [`Signer`] method call.
+/// The lazy keyring signer reads its seed during signing; `public_key` returns
+/// the expected key without a keyring read. Construction accesses neither.
 ///
 /// A command test on a current-thread runtime reads it before and after one
 /// command: an unchanged count proves the command refused before it resolved
@@ -550,9 +551,9 @@ impl MainnetSignerChoice {
 
 /// A mainnet signer, constructed after the authorization is minted.
 ///
-/// `handle_failure` is set for the keyring choice only: it records whether
-/// the lazy keyring handle returned an error from a signing call, the one
-/// refusal of the authorized attach that means the signer was unavailable.
+/// `handle_failure` records whether lazy signer acquisition failed inside the
+/// authorized attach: either a keyring handle error or a Ledger device open,
+/// key-read, or key-mismatch error. Both map to `SignerUnavailable`.
 pub(crate) struct MainnetSigner {
     signer: Box<dyn Signer + Send + Sync>,
     handle_failure: Option<Arc<AtomicBool>>,
@@ -565,7 +566,7 @@ impl MainnetSigner {
         self.signer.as_ref()
     }
 
-    /// Whether the keyring handle returned an error; `false` for the Ledger.
+    /// Whether lazy signer acquisition returned an error inside the attach.
     #[must_use]
     pub(crate) fn handle_failed(&self) -> bool {
         self.handle_failure
@@ -577,17 +578,16 @@ impl MainnetSigner {
 /// Constructs the signer `choice` names for the enrolled Agent or FeePayer identity.
 ///
 /// Runs after the authorization is minted. The source must first match the
-/// enrolled evidence. The Ledger is then opened and its key compared with
-/// `source`. The keyring seed is not read here: it is read
-/// inside the signing call, after the authorized attach checked the
-/// authorization.
+/// enrolled evidence. Neither the Ledger nor the keyring seed is accessed
+/// here: the Ledger is opened and checked against `source` on its first
+/// [`Signer`] call after the authorized attach durably claims the
+/// authorization, and the keyring seed is read inside its signing call.
 ///
 /// # Errors
 ///
 /// Refuses a malformed source address or a source that differs from the enrolled
-/// evidence (`auth.enrolled_identity_unusable`) before constructing a signer.
-/// Also returns device errors and `auth.signer_key_mismatch` for the Ledger,
-/// and the refusal of [`lazy_signer_from_keyring`] for the keyring.
+/// evidence (`auth.enrolled_identity_unusable`) before constructing a signer,
+/// and returns the refusal of [`lazy_signer_from_keyring`] for the keyring.
 pub(crate) async fn mainnet_signer(
     profile_name: &str,
     choice: &MainnetSignerChoice,
@@ -618,10 +618,18 @@ pub(crate) async fn mainnet_signer(
     #[cfg(test)]
     MAINNET_SIGNERS.with(|count| count.set(count.get() + 1));
     match choice {
-        MainnetSignerChoice::Ledger { account_index } => Ok(MainnetSigner {
-            signer: ledger_signer(*account_index, source, source_flag).await?,
-            handle_failure: None,
-        }),
+        MainnetSignerChoice::Ledger { account_index } => {
+            let failed = Arc::new(AtomicBool::new(false));
+            Ok(MainnetSigner {
+                signer: Box::new(LazyLedgerSigner::new(
+                    *account_index,
+                    source.to_owned(),
+                    source_flag,
+                    Arc::clone(&failed),
+                )),
+                handle_failure: Some(failed),
+            })
+        }
         MainnetSignerChoice::Keyring => {
             let handle = lazy_signer_from_keyring(enrolled.seed_entry(), source)?;
             let failed = Arc::new(AtomicBool::new(false));
@@ -633,6 +641,95 @@ pub(crate) async fn mainnet_signer(
                 handle_failure: Some(failed),
             })
         }
+    }
+}
+
+/// Lazy Ledger facade for checked runtime signing.
+///
+/// Opens the device through [`ledger_signer`] and caches it on the first
+/// [`Signer`] call, after the authorization is durably claimed. Errors during
+/// opening, key lookup, or key matching (`auth.signer_key_mismatch`) mark
+/// `failed` so the pipeline classifies the refusal as `SignerUnavailable`;
+/// subsequent device refusals during signing (such as user refusal) leave
+/// `failed` unset so the pipeline classifies them as `SignRefused`.
+pub(crate) struct LazyLedgerSigner {
+    account_index: u32,
+    source: String,
+    source_flag: &'static str,
+    inner: tokio::sync::OnceCell<Box<dyn Signer + Send + Sync>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl LazyLedgerSigner {
+    pub(crate) fn new(
+        account_index: u32,
+        source: String,
+        source_flag: &'static str,
+        failed: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            account_index,
+            source,
+            source_flag,
+            inner: tokio::sync::OnceCell::new(),
+            failed,
+        }
+    }
+
+    async fn open_device(&self) -> Result<&(dyn Signer + Send + Sync), WalletError> {
+        let signer = self
+            .inner
+            .get_or_try_init(|| async {
+                ledger_signer(self.account_index, &self.source, self.source_flag).await
+            })
+            .await
+            .inspect_err(|_| {
+                self.failed.store(true, Ordering::SeqCst);
+            })?;
+        Ok(signer.as_ref())
+    }
+}
+
+#[async_trait::async_trait]
+impl Signer for LazyLedgerSigner {
+    async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+        self.open_device().await?.sign_tx_payload(payload).await
+    }
+
+    async fn sign_auth_digest(
+        &self,
+        digest: &SmartAccountAuthDigest,
+    ) -> Result<[u8; 64], WalletError> {
+        self.open_device().await?.sign_auth_digest(digest).await
+    }
+
+    async fn sign_soroban_address_auth_payload(
+        &self,
+        payload: &SorobanAuthPayload,
+    ) -> Result<[u8; 64], WalletError> {
+        self.open_device()
+            .await?
+            .sign_soroban_address_auth_payload(payload)
+            .await
+    }
+
+    async fn sign_message(&self, payload: &MessagePayload) -> Result<[u8; 64], WalletError> {
+        self.open_device().await?.sign_message(payload).await
+    }
+
+    async fn sign_webauthn_assertion(
+        &self,
+        auth_digest: &SmartAccountAuthDigest,
+        credential_id: &[u8],
+    ) -> Result<WebAuthnAssertion, WalletError> {
+        self.open_device()
+            .await?
+            .sign_webauthn_assertion(auth_digest, credential_id)
+            .await
+    }
+
+    async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+        self.open_device().await?.public_key().await
     }
 }
 
@@ -651,9 +748,14 @@ async fn ledger_signer(
         ))
     };
     #[cfg(test)]
-    let (public_key, signer) = match LEDGER_SIGNER_FACTORY.with(|slot| slot.borrow().clone()) {
-        Some(factory) => factory(account_index, source)?,
-        None => device.await?,
+    let (public_key, signer) = {
+        let factory_result = LEDGER_SIGNER_FACTORY
+            .with(|slot| slot.borrow().clone())
+            .map(|factory| factory(account_index, source));
+        match factory_result {
+            Some(result) => result?,
+            None => device.await?,
+        }
     };
     #[cfg(not(test))]
     let (public_key, signer) = device.await?;
@@ -1876,6 +1978,7 @@ mod tests {
             observed.set(observed.get() + 1);
             Ok((key, Box::new(SoftwareSigningKey::new_from_bytes([42; 32]))))
         }));
+        let mut expected_opens = 0;
         for role in [EnrolledRole::Agent, EnrolledRole::FeePayer] {
             let proof = stellar_agent_network::keyring::enrolled_signer(
                 "enrolled", &directory, &profile, role, &key.0, &owner,
@@ -1931,7 +2034,7 @@ mod tests {
                     assert_eq!(calls.get(), factories);
                     assert_eq!(signer_resolutions_on_this_thread(), before);
                 }
-                mainnet_signer(
+                let signer = mainnet_signer(
                     "enrolled",
                     &choice,
                     &proof,
@@ -1940,6 +2043,22 @@ mod tests {
                 )
                 .await
                 .unwrap();
+                assert_eq!(
+                    calls.get(),
+                    expected_opens,
+                    "mainnet_signer must not open the Ledger before first use"
+                );
+                if matches!(choice, MainnetSignerChoice::Ledger { .. }) {
+                    assert_eq!(signer.signer().public_key().await.unwrap(), key);
+                    expected_opens += 1;
+                    assert_eq!(calls.get(), expected_opens);
+                    assert_eq!(signer.signer().public_key().await.unwrap(), key);
+                    assert_eq!(
+                        calls.get(),
+                        expected_opens,
+                        "second call must reuse the cached Ledger signer"
+                    );
+                }
             }
         }
         assert_eq!(calls.get(), 2);
@@ -2101,5 +2220,284 @@ mod tests {
         // Standard testnet admits environment signing under the same policy helper.
         let standard = ProtectionRequirements::derive(Caip2::Testnet, None).unwrap();
         assert!(check_runtime_signer_source(standard, false, Some("ALLOWED")).is_ok());
+    }
+
+    /// Runtime Ledger acquisition through `mainnet_signer` and
+    /// `LazyLedgerSigner` defers opening the device until the first `Signer`
+    /// call, caches the opened handle across calls, classifies open/key/mismatch
+    /// errors as `handle_failed == true` (`SignerUnavailable`), and leaves
+    /// post-open signing refusals as `handle_failed == false` (`SignRefused`).
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn runtime_ledger_acquisition_is_lazy() {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::test_fixtures::{EnrolledPin, enrolled_mainnet_profile};
+        use ed25519_dalek::{Signature as DalekSignature, Verifier as _, VerifyingKey};
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope};
+
+        struct RefusingDevice {
+            key: stellar_strkey::ed25519::PublicKey,
+            sign_calls: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl Signer for RefusingDevice {
+            async fn sign_tx_payload(
+                &self,
+                _payload: &TxSigningPayload,
+            ) -> Result<[u8; 64], WalletError> {
+                self.sign_calls.fetch_add(1, Ordering::SeqCst);
+                Err(WalletError::Auth(AuthError::HardwareUserRefused))
+            }
+
+            async fn sign_auth_digest(
+                &self,
+                _digest: &SmartAccountAuthDigest,
+            ) -> Result<[u8; 64], WalletError> {
+                Err(WalletError::Auth(AuthError::HardwareUserRefused))
+            }
+
+            async fn sign_soroban_address_auth_payload(
+                &self,
+                _payload: &SorobanAuthPayload,
+            ) -> Result<[u8; 64], WalletError> {
+                Err(WalletError::Auth(AuthError::HardwareUserRefused))
+            }
+
+            async fn sign_message(
+                &self,
+                _payload: &MessagePayload,
+            ) -> Result<[u8; 64], WalletError> {
+                Err(WalletError::Auth(AuthError::HardwareUserRefused))
+            }
+
+            async fn sign_webauthn_assertion(
+                &self,
+                _auth_digest: &SmartAccountAuthDigest,
+                _credential_id: &[u8],
+            ) -> Result<WebAuthnAssertion, WalletError> {
+                Err(WalletError::Auth(AuthError::SignerKindMismatch {
+                    signer_kind: "hardware",
+                    requested_primitive: "sign_webauthn_assertion",
+                }))
+            }
+
+            async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+                Ok(self.key)
+            }
+        }
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let profile = enrolled_mainnet_profile(EnrolledPin::Derived);
+        let source = profile.mcp_signer_default.account.clone();
+        let key = stellar_strkey::ed25519::PublicKey::from_string(&source).unwrap();
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[19; 32])
+            .verifying_key()
+            .to_bytes();
+        let directory = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
+        let enrolled = stellar_agent_network::keyring::enrolled_signer(
+            "enrolled",
+            &directory,
+            &profile,
+            EnrolledRole::Agent,
+            &key.0,
+            &owner,
+        )
+        .unwrap();
+
+        let unsigned = SignedTestEnvelope::builder([42; 32])
+            .network_passphrase("Test SDF Network ; September 2015")
+            .unsigned()
+            .build();
+        let envelope =
+            TransactionEnvelope::from_xdr_base64(unsigned.envelope_xdr(), Limits::none()).unwrap();
+        let tx_payload =
+            TxSigningPayload::for_envelope(&envelope, "Test SDF Network ; September 2015").unwrap();
+
+        // 1. Lazy open + single-open cache for pay/claim (`--source`) and create (`--sponsor`).
+        for source_flag in ["--source", "--sponsor"] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let seen_index = Arc::new(Mutex::new(Vec::new()));
+            let opens_cb = Arc::clone(&opens);
+            let idx_cb = Arc::clone(&seen_index);
+            let _factory = set_ledger_signer_factory(std::rc::Rc::new(move |idx, _| {
+                opens_cb.fetch_add(1, Ordering::SeqCst);
+                idx_cb.lock().unwrap().push(idx);
+                Ok((key, Box::new(SoftwareSigningKey::new_from_bytes([42; 32]))))
+            }));
+            let choice = MainnetSignerChoice::Ledger { account_index: 2 };
+            let signer = mainnet_signer("enrolled", &choice, &enrolled, &source, source_flag)
+                .await
+                .unwrap();
+            assert_eq!(opens.load(Ordering::SeqCst), 0, "{source_flag}");
+            assert!(!signer.handle_failed(), "{source_flag}");
+
+            let sig = signer.signer().sign_tx_payload(&tx_payload).await.unwrap();
+            assert_eq!(opens.load(Ordering::SeqCst), 1, "{source_flag}");
+            assert_eq!(*seen_index.lock().unwrap(), [2]);
+            assert!(!signer.handle_failed(), "{source_flag}");
+            VerifyingKey::from_bytes(&key.0)
+                .unwrap()
+                .verify(tx_payload.as_bytes(), &DalekSignature::from_bytes(&sig))
+                .unwrap();
+
+            // Subsequent calls reuse the cached device across every Signer trait method.
+            assert_eq!(signer.signer().public_key().await.unwrap(), key);
+            let _ = signer
+                .signer()
+                .sign_message(&MessagePayload::sep53(b"cached"))
+                .await
+                .unwrap();
+            let _ = signer.signer().sign_tx_payload(&tx_payload).await.unwrap();
+            let preimage = stellar_xdr::HashIdPreimage::SorobanAuthorization(
+                stellar_xdr::HashIdPreimageSorobanAuthorization {
+                    network_id: stellar_xdr::Hash({
+                        use sha2::{Digest as _, Sha256};
+                        Sha256::digest(b"Test SDF Network ; September 2015").into()
+                    }),
+                    nonce: 1,
+                    signature_expiration_ledger: 100,
+                    invocation: stellar_xdr::SorobanAuthorizedInvocation {
+                        function: stellar_xdr::SorobanAuthorizedFunction::ContractFn(
+                            stellar_xdr::InvokeContractArgs {
+                                contract_address: stellar_xdr::ScAddress::Contract(
+                                    stellar_xdr::ContractId(stellar_xdr::Hash([1; 32])),
+                                ),
+                                function_name: stellar_xdr::ScSymbol(
+                                    "transfer".try_into().unwrap(),
+                                ),
+                                args: stellar_xdr::VecM::default(),
+                            },
+                        ),
+                        sub_invocations: stellar_xdr::VecM::default(),
+                    },
+                },
+            );
+            let soroban_payload = SorobanAuthPayload::from_preimage(&preimage).unwrap();
+            let soroban_sig = signer
+                .signer()
+                .sign_soroban_address_auth_payload(&soroban_payload)
+                .await
+                .unwrap();
+            VerifyingKey::from_bytes(&key.0)
+                .unwrap()
+                .verify(
+                    soroban_payload.as_bytes(),
+                    &DalekSignature::from_bytes(&soroban_sig),
+                )
+                .unwrap();
+            let auth_digest = SmartAccountAuthDigest::new(&preimage, &[1, 2, 3, 4]).unwrap();
+            let digest_sig = signer
+                .signer()
+                .sign_auth_digest(&auth_digest)
+                .await
+                .unwrap();
+            VerifyingKey::from_bytes(&key.0)
+                .unwrap()
+                .verify(
+                    auth_digest.as_bytes(),
+                    &DalekSignature::from_bytes(&digest_sig),
+                )
+                .unwrap();
+            let webauthn_err = signer
+                .signer()
+                .sign_webauthn_assertion(&auth_digest, b"cred")
+                .await
+                .unwrap_err();
+            assert_eq!(webauthn_err.code(), "auth.signer_kind_mismatch");
+            assert_eq!(opens.load(Ordering::SeqCst), 1, "{source_flag}");
+        }
+
+        // 2. Mismatched device key: refused on first use naming source_flag, sets handle_failed.
+        let wrong_key = stellar_strkey::ed25519::PublicKey([0x77; 32]);
+        for source_flag in ["--source", "--sponsor"] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let sign_calls = Arc::new(AtomicUsize::new(0));
+            let opens_cb = Arc::clone(&opens);
+            let signs_cb = Arc::clone(&sign_calls);
+            let _factory = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+                opens_cb.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    wrong_key,
+                    Box::new(RefusingDevice {
+                        key: wrong_key,
+                        sign_calls: Arc::clone(&signs_cb),
+                    }),
+                ))
+            }));
+            let choice = MainnetSignerChoice::Ledger { account_index: 0 };
+            let signer = mainnet_signer("enrolled", &choice, &enrolled, &source, source_flag)
+                .await
+                .unwrap();
+            assert_eq!(opens.load(Ordering::SeqCst), 0);
+            let err = signer
+                .signer()
+                .sign_tx_payload(&tx_payload)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "auth.signer_key_mismatch");
+            assert!(err.message().contains(source_flag), "{}", err.message());
+            assert!(signer.handle_failed());
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+            assert_eq!(sign_calls.load(Ordering::SeqCst), 0);
+        }
+
+        // 3. Device open error sets handle_failed; post-open user refusal keeps handle_failed false.
+        {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let opens_cb = Arc::clone(&opens);
+            let _factory = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+                opens_cb.fetch_add(1, Ordering::SeqCst);
+                Err(WalletError::WalletState(WalletStateError::HardwareNotFound))
+            }));
+            let choice = MainnetSignerChoice::Ledger { account_index: 0 };
+            let signer = mainnet_signer("enrolled", &choice, &enrolled, &source, "--source")
+                .await
+                .unwrap();
+            assert_eq!(opens.load(Ordering::SeqCst), 0);
+            let err = signer
+                .signer()
+                .sign_tx_payload(&tx_payload)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "wallet_state.hardware_not_found");
+            assert!(signer.handle_failed());
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+        }
+        {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let sign_calls = Arc::new(AtomicUsize::new(0));
+            let opens_cb = Arc::clone(&opens);
+            let signs_cb = Arc::clone(&sign_calls);
+            let _factory = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+                opens_cb.fetch_add(1, Ordering::SeqCst);
+                Ok((
+                    key,
+                    Box::new(RefusingDevice {
+                        key,
+                        sign_calls: Arc::clone(&signs_cb),
+                    }),
+                ))
+            }));
+            let choice = MainnetSignerChoice::Ledger { account_index: 0 };
+            let signer = mainnet_signer("enrolled", &choice, &enrolled, &source, "--source")
+                .await
+                .unwrap();
+            let err = signer
+                .signer()
+                .sign_tx_payload(&tx_payload)
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), "auth.hardware_user_refused");
+            assert!(
+                !signer.handle_failed(),
+                "post-open user refusal must remain SignRefused, not SignerUnavailable"
+            );
+            assert_eq!(opens.load(Ordering::SeqCst), 1);
+            assert_eq!(sign_calls.load(Ordering::SeqCst), 1);
+        }
     }
 }

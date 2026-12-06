@@ -17,7 +17,8 @@
 //! 5. the authorization mint and the operation attempt, committed as
 //!    `Sending` before any signature: a canonical record mints inside the
 //!    attempt's begin, an envelope record mints, then begins;
-//! 6. the signer, the authorized attach, and the authorized submit.
+//! 6. the signer, the authorized attach, the submission observation, and the
+//!    authorized submit.
 //!
 //! No step before the mint touches a seed or a device, and no refusal there
 //! leaves a record. A refusal after the mint invalidates the open
@@ -326,7 +327,8 @@ enum PipelineStep {
     SignerConstruction,
     /// The authorized attach.
     Attach {
-        /// Whether the lazy keyring handle returned the error.
+        /// Whether lazy signer acquisition (the keyring handle or lazy Ledger
+        /// open/key check) returned the error.
         handle_failed: bool,
     },
     /// The authorized submit.
@@ -340,10 +342,13 @@ enum PipelineStep {
 ///
 /// The steps before the mint invalidate nothing. A refused operation
 /// attempt means signing was refused. A failure of the signer constructor,
-/// or of the keyring handle inside the attach, means the signer was
-/// unavailable; every other attach refusal means signing was refused. A
-/// submit refusal before the pre-send hook is the submit gate's, and one
-/// inside it the hook's. No stage is derived from an error code.
+/// or of lazy signer acquisition (keyring handle or lazy Ledger open/key
+/// check) inside the attach, means the signer was unavailable; every other
+/// attach refusal means signing was refused. Once the authorization is
+/// claimed, invalidation refuses with `NotOpen` and holds stay reserved
+/// until expiry. A submit refusal before the pre-send hook is the submit
+/// gate's, and one inside it the hook's. No stage is derived from an error
+/// code.
 #[must_use]
 fn refusal_stage(step: PipelineStep) -> (RenderStage, Option<InvalidationStage>) {
     match step {
@@ -754,11 +759,38 @@ async fn authorize_and_submit_inner(
             return Err(envelope);
         }
     };
-    // The oracle bound read follows the last refusal before signing and
-    // reuses the post-consent readiness report (from the canonical rebuild or
-    // the fresh envelope post-consent check), so the primary sees no added
-    // request. Its deadline leaves the authorization most of its lifetime. A
-    // failed or late oracle read stores no oracle bound and changes no outcome.
+    before_attach_test::run(name);
+    let signed_xdr = match attach_signature_authorized(
+        unsigned_xdr,
+        signer.signer(),
+        context.network_passphrase(),
+        consumer,
+        &auth,
+    )
+    .await
+    {
+        Ok(signed_xdr) => signed_xdr,
+        Err(e) => {
+            let envelope = refused(
+                PipelineStep::Attach {
+                    handle_failed: signer.handle_failed(),
+                },
+                &e,
+                "",
+                verb,
+                Some(&minted),
+            );
+            let recorder = prepared.bind_authorized(&auth, attempt, Default::default());
+            record_bound_recorder(&recorder);
+            recorder.end_refused_attempt(e.code());
+            return Err(envelope);
+        }
+    };
+    // The oracle bound read runs after authorized signature attachment and
+    // before submission, reusing the post-consent readiness report so the
+    // primary sees no added request. Its deadline leaves the authorization
+    // most of its lifetime. A failed or late oracle read stores no oracle
+    // bound and changes no outcome.
     let observation = stellar_agent_network::policy_state::submission_observation(
         oracle.as_ref(),
         &post_consent_report,
@@ -767,27 +799,6 @@ async fn authorize_and_submit_inner(
     .await;
     let recorder = prepared.bind_authorized(&auth, attempt, observation);
     record_bound_recorder(&recorder);
-    let signed_xdr = attach_signature_authorized(
-        unsigned_xdr,
-        signer.signer(),
-        context.network_passphrase(),
-        consumer,
-        &auth,
-    )
-    .await
-    .map_err(|e| {
-        let envelope = refused(
-            PipelineStep::Attach {
-                handle_failed: signer.handle_failed(),
-            },
-            &e,
-            "",
-            verb,
-            Some(&minted),
-        );
-        recorder.end_refused_attempt(e.code());
-        envelope
-    })?;
 
     let signer_kind = choice.submission_kind();
     record_submission_kind(signer_kind);
@@ -864,6 +875,33 @@ fn record_submission_kind(_kind: stellar_agent_network::SubmissionSignerKind) {}
 /// production does nothing beyond printing the line.
 #[cfg(not(test))]
 fn record_observation_guidance(_line: &str) {}
+
+/// The production hook leaves signature attachment unchanged.
+#[cfg(not(test))]
+mod before_attach_test {
+    pub(super) fn run(_name: &str) {}
+}
+
+#[cfg(test)]
+pub(crate) mod before_attach_test {
+    use std::cell::RefCell;
+    pub(crate) type Hook = Box<dyn FnOnce()>;
+    thread_local! {
+        pub(crate) static HOOK: RefCell<Option<(String, Hook)>> = const { RefCell::new(None) };
+    }
+    pub(super) fn run(name: &str) {
+        let hook = HOOK.with_borrow_mut(|slot| {
+            if slot.as_ref().is_some_and(|(armed, _)| armed == name) {
+                slot.take()
+            } else {
+                None
+            }
+        });
+        if let Some((_, hook)) = hook {
+            hook();
+        }
+    }
+}
 
 /// The production hook leaves consent delivery unchanged.
 #[cfg(not(test))]
@@ -1355,6 +1393,11 @@ mod tests {
             (PipelineStep::Readiness, SignatureWithheld, None),
             (PipelineStep::RecorderPreparation, SignatureWithheld, None),
             (PipelineStep::Resolver, SignatureWithheld, None),
+            (
+                PipelineStep::Attempt,
+                SignatureWithheld,
+                Some(I::SignRefused),
+            ),
             (
                 PipelineStep::SignerConstruction,
                 SignatureWithheld,
@@ -2170,5 +2213,520 @@ mod tests {
             );
             stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(&name);
         }
+    }
+
+    /// Through the CLI `mainnet_signer` Ledger factory seam and
+    /// `attach_signature_authorized` in both builds, claim failures (invalidated,
+    /// store write failure, replay) never open the Ledger; a valid claim opens
+    /// the Ledger only after `claimed_at_ms` is persisted and signs once; and
+    /// a mismatched Ledger after the claim refuses with `auth.signer_key_mismatch`
+    /// naming `--source`/`--sponsor`, sets `handle_failed`, and leaves the
+    /// record Claimed with holds kept (`invalidate_unconsumed` refuses `NotOpen`).
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn claim_failure_never_opens_the_ledger() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use stellar_agent_core::approval::mainnet_fixtures::{
+            ALLOWED_DESTINATION, ENABLEMENT_NONCE, MainnetConsentFixture, set_fixture_oracle,
+        };
+        use stellar_agent_core::asset_id::CanonicalAsset;
+        use stellar_agent_core::cross_check::{CrossCheckValue, ThresholdSet};
+        use stellar_agent_core::envelope_decode::decode_authoritative_args;
+        use stellar_agent_core::mainnet::decision::{
+            EvaluationScope, MainnetDecision, MainnetEvaluationRequest, evaluate_mainnet,
+        };
+        use stellar_agent_core::mainnet::enablement::verify_enablement;
+        use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+        use stellar_agent_core::profile::ProtectionSetting;
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::name::{ProfileNameSource, ResolvedProfileName};
+        use stellar_agent_core::profile::schema::{Profile, signer_identity_entry_ref};
+        use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
+        use stellar_agent_network::cross_check::{
+            AccountObservation, ClassicInputs, DestinationObservation, MemoObservation,
+            PayWitnessInputs, obtain_classic_witness_bound,
+        };
+        use stellar_agent_network::mainnet::authority::MainnetAuthority;
+        use stellar_agent_network::mainnet::resolve::{
+            InvalidationStage, TxSignRequest, invalidate_unconsumed, resolve_tx_sign,
+        };
+        use stellar_agent_network::mainnet::{MainnetConsumer, MainnetPrecondition};
+        use stellar_agent_network::policy_state::PersistedWindowStore;
+        use stellar_agent_network::signing::SoftwareSigningKey;
+        use stellar_agent_network::{MainnetEndpointFlags, NetworkContext};
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::signed_envelope::{
+            SignedTestEnvelope, get_network_result, public_key_for_seed,
+        };
+        use stellar_agent_test_support::webauthn::fixture_authenticator;
+        use wiremock::matchers::{body_partial_json, method};
+
+        use crate::common::signer_ceremony::{
+            MainnetSignerChoice, mainnet_signer, set_ledger_signer_factory,
+        };
+
+        const SEED: [u8; 32] = [0x2a; 32];
+        const PASSPHRASE: &str = "Test SDF Network ; September 2015";
+        const FIXED_NOW: u64 = 1_800_000_000_000;
+
+        let pubkey = public_key_for_seed(SEED);
+        let pubkey_strkey = stellar_strkey::ed25519::PublicKey(pubkey);
+        let label = "cli-ld1-claim-before-ledger";
+        let f = MainnetConsentFixture::with_profile(label, |p| {
+            let audit_path = p.audit_log_path.clone();
+            *p = Profile::builder_testnet_named(
+                label,
+                &format!("stellar-agent-signer-{label}"),
+                &pubkey_strkey.to_string(),
+                "nonce",
+                "default",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example.invalid")
+            .build();
+            p.audit_log_path = audit_path;
+            p.cross_check_threshold_stroops = 0;
+            set_fixture_oracle(p);
+        });
+        let source = SignedTestEnvelope::builder(SEED)
+            .network_passphrase(PASSPHRASE)
+            .time_bounds(0, FIXED_NOW / 1000 + 100)
+            .amount_stroops(10)
+            .sequence(2)
+            .unsigned()
+            .build();
+        let approving =
+            "decision = \"require_approval\"\nallow_opaque_signing = false\nttl_secs = 3600";
+        let raw = f
+            .policy_body(2, &[&fixture_authenticator()])
+            .replace(ALLOWED_DESTINATION, source.destination())
+            .replacen(
+                approving,
+                "decision = \"allow\"\nallow_opaque_signing = false",
+                1,
+            );
+        f.write_signed(&raw);
+        let policy = f.current_policy();
+        let enablement = verify_enablement(
+            &policy,
+            f.name(),
+            ProfileNameSource::Flag,
+            f.profile(),
+            &f.home().join("profiles"),
+            &|_| Ok(ENABLEMENT_NONCE.into()),
+        )
+        .unwrap();
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "getNetwork"}),
+            ))
+            .respond_with(EchoIdResponder::new(get_network_result(PASSPHRASE)))
+            .mount(&server)
+            .await;
+        wiremock::Mock::given(method("POST"))
+            .and(body_partial_json(
+                serde_json::json!({"method": "getLedgerEntries"}),
+            ))
+            .respond_with(EchoIdResponder::new(source.ledger_entries_result()))
+            .mount(&server)
+            .await;
+
+        let context = NetworkContext::testnet_write(
+            f.profile(),
+            &ResolvedProfileName::from_flag(f.name()),
+            &f.home().join("profiles"),
+            MainnetEndpointFlags::default(),
+        )
+        .unwrap()
+        .with_test_transport_routes(&[
+            ("rpc.example.invalid", &server.uri()),
+            ("oracle.example.invalid", &server.uri()),
+        ]);
+        let client = context.primary_client().unwrap();
+
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+        let entry = signer_identity_entry_ref(&f.profile().mcp_signer_default);
+        let record = SignerIdentityRecord::signed_for_test(pubkey, f.name(), f.profile(), &owner);
+        stellar_agent_network::keyring::write_keyring_string(&entry, &record.render().unwrap())
+            .unwrap();
+        let agent = enrolled_signer(
+            f.name(),
+            &f.home().join("profiles"),
+            f.profile(),
+            EnrolledRole::Agent,
+            &pubkey,
+            &owner.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let key_ref = &f.profile().policy_window_state_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &key_ref.service,
+            &key_ref.account,
+        )
+        .unwrap();
+        let store = PersistedWindowStore::at_path(f.home().join("ld1-window"));
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(FIXED_NOW);
+        let source_view =
+            stellar_agent_network::account::fetch_account(&client, source.source(), &[])
+                .await
+                .unwrap();
+        let witness = obtain_classic_witness_bound(
+            context.profile(),
+            &context.network_context(),
+            CrossCheckValue::Amount {
+                asset: &CanonicalAsset::Native,
+                base_units: 10,
+            },
+            ClassicInputs::Pay(PayWitnessInputs {
+                source: AccountObservation::from_view(&source_view).unwrap(),
+                destination: DestinationObservation::from_view(source.destination(), None),
+                memo: MemoObservation::Read(false),
+                trustline: None,
+            }),
+            source.envelope_xdr(),
+            &ThresholdSet::from_profile(f.profile()),
+            "stellar_pay",
+        )
+        .await
+        .unwrap();
+        let mut tool = ToolDescriptor::from_registration(&McpToolRegistration {
+            name: "stellar_pay",
+            destructive_hint: true,
+            read_only_hint: false,
+            chain_id_required: true,
+            value_kind: ToolValueKind::MovesValue,
+        });
+        tool.chain_id = Caip2::Testnet.caip2_str().to_owned();
+        let args = decode_authoritative_args(source.envelope_xdr(), "stellar_pay_commit").unwrap();
+        let decision: MainnetDecision = evaluate_mainnet(
+            &policy,
+            EvaluationScope::Classic,
+            FIXED_NOW,
+            MainnetEvaluationRequest {
+                chain_id: Caip2::Testnet.caip2_str(),
+                tool: &tool,
+                args: &args,
+                profile: context.profile(),
+                value: None,
+                account_view: None,
+                identity_view: None,
+                counterparty_cache: None,
+                sep10_sessions: None,
+                sep45_sessions: None,
+            },
+        )
+        .unwrap();
+        stellar_agent_network::keyring::load_or_mint_secret_32(
+            &f.profile().audit_log_hash_chain_key_id,
+        )
+        .unwrap();
+
+        macro_rules! mint_on {
+            ($target_store:expr) => {{
+                let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+                let audit = audit_readiness(f.profile(), f.name()).unwrap();
+                resolve_tx_sign(TxSignRequest {
+                    context: &context,
+                    consumer: MainnetConsumer::CliPay,
+                    unsigned_envelope_xdr: source.envelope_xdr(),
+                    client: &client,
+                    probe_deadline: Duration::from_secs(5),
+                    witness: witness.witness(),
+                    signer: &agent,
+                    policy: &policy,
+                    enablement: &enablement,
+                    authority: &authority,
+                    audit,
+                    store: $target_store,
+                    operation: None,
+                    restriction: None,
+                    sac_payment_context: None,
+                })
+                .await
+                .unwrap()
+            }};
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        let opens_cb = Arc::clone(&opens);
+        let store_path = store.path().to_path_buf();
+        let claimed_at_open = Arc::new(std::sync::Mutex::new(Vec::<bool>::new()));
+        let claimed_cb = Arc::clone(&claimed_at_open);
+        let profile_for_open = f.profile().clone();
+        let _factory = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+            opens_cb.fetch_add(1, Ordering::SeqCst);
+            let s = PersistedWindowStore::at_path(store_path.clone());
+            let open = s.open_authorizations(&profile_for_open, FIXED_NOW).unwrap();
+            claimed_cb
+                .lock()
+                .unwrap()
+                .push(open.iter().any(|entry| entry.claimed_at_ms.is_some()));
+            Ok((
+                pubkey_strkey,
+                Box::new(SoftwareSigningKey::new_from_bytes(SEED)),
+            ))
+        }));
+
+        let choice = MainnetSignerChoice::Ledger { account_index: 0 };
+
+        // 1. Invalidated authorization refuses at claim with zero Ledger opens.
+        let auth_invalidated = mint_on!(&store);
+        invalidate_unconsumed(
+            &store,
+            &context,
+            auth_invalidated.id(),
+            InvalidationStage::SignRefused,
+        )
+        .unwrap();
+        let signer = mainnet_signer(f.name(), &choice, &agent, source.source(), "--source")
+            .await
+            .unwrap();
+        let err = attach_signature_authorized(
+            source.envelope_xdr(),
+            signer.signer(),
+            PASSPHRASE,
+            MainnetConsumer::CliPay,
+            &auth_invalidated,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code(), "network.mainnet_authorization_refused");
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        assert!(!signer.handle_failed());
+
+        // 2. Unwritable store (claim fails to persist) refuses with zero Ledger opens.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let auth_unwritable = mint_on!(&store);
+            let signer = mainnet_signer(f.name(), &choice, &agent, source.source(), "--source")
+                .await
+                .unwrap();
+            let dir = store.path().parent().unwrap();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            let err = attach_signature_authorized(
+                source.envelope_xdr(),
+                signer.signer(),
+                PASSPHRASE,
+                MainnetConsumer::CliPay,
+                &auth_unwritable,
+            )
+            .await
+            .unwrap_err();
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(err.code(), "network.mainnet_authorization_refused");
+            assert_eq!(opens.load(Ordering::SeqCst), 0);
+            assert!(!signer.handle_failed());
+            invalidate_unconsumed(
+                &store,
+                &context,
+                auth_unwritable.id(),
+                InvalidationStage::SignRefused,
+            )
+            .unwrap();
+        }
+
+        // 3. Valid authorization opens Ledger only after durable claim; replay opens 0 more times.
+        let auth_ok = mint_on!(&store);
+        let signer = mainnet_signer(f.name(), &choice, &agent, source.source(), "--source")
+            .await
+            .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 0);
+        let _signed = attach_signature_authorized(
+            source.envelope_xdr(),
+            signer.signer(),
+            PASSPHRASE,
+            MainnetConsumer::CliPay,
+            &auth_ok,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+        assert_eq!(*claimed_at_open.lock().unwrap(), [true]);
+        assert!(!signer.handle_failed());
+
+        let replay_err = attach_signature_authorized(
+            source.envelope_xdr(),
+            signer.signer(),
+            PASSPHRASE,
+            MainnetConsumer::CliPay,
+            &auth_ok,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(replay_err.code(), "network.mainnet_authorization_refused");
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // 4. Wrong Ledger key after claim refuses naming `--sponsor`, sets handle_failed,
+        //    and leaves the record Claimed so invalidate_unconsumed returns NotOpen.
+        let label_wrong = "cli-ld1-wrong-ledger";
+        let f_wrong = MainnetConsentFixture::with_profile(label_wrong, |p| {
+            let audit_path = p.audit_log_path.clone();
+            *p = Profile::builder_testnet_named(
+                label_wrong,
+                &format!("stellar-agent-signer-{label_wrong}"),
+                &pubkey_strkey.to_string(),
+                "nonce",
+                "default",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example.invalid")
+            .build();
+            p.audit_log_path = audit_path;
+            p.cross_check_threshold_stroops = 0;
+            set_fixture_oracle(p);
+        });
+        let raw_wrong = f_wrong
+            .policy_body(2, &[&fixture_authenticator()])
+            .replace(ALLOWED_DESTINATION, source.destination())
+            .replacen(
+                approving,
+                "decision = \"allow\"\nallow_opaque_signing = false",
+                1,
+            );
+        f_wrong.write_signed(&raw_wrong);
+        let policy_wrong = f_wrong.current_policy();
+        let enablement_wrong = verify_enablement(
+            &policy_wrong,
+            f_wrong.name(),
+            ProfileNameSource::Flag,
+            f_wrong.profile(),
+            &f_wrong.home().join("profiles"),
+            &|_| Ok(ENABLEMENT_NONCE.into()),
+        )
+        .unwrap();
+        let context_wrong = NetworkContext::testnet_write(
+            f_wrong.profile(),
+            &ResolvedProfileName::from_flag(f_wrong.name()),
+            &f_wrong.home().join("profiles"),
+            MainnetEndpointFlags::default(),
+        )
+        .unwrap()
+        .with_test_transport_routes(&[
+            ("rpc.example.invalid", &server.uri()),
+            ("oracle.example.invalid", &server.uri()),
+        ]);
+        let client_wrong = context_wrong.primary_client().unwrap();
+        let entry_wrong = signer_identity_entry_ref(&f_wrong.profile().mcp_signer_default);
+        let record_wrong = SignerIdentityRecord::signed_for_test(
+            pubkey,
+            f_wrong.name(),
+            f_wrong.profile(),
+            &owner,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &entry_wrong,
+            &record_wrong.render().unwrap(),
+        )
+        .unwrap();
+        let agent_wrong = enrolled_signer(
+            f_wrong.name(),
+            &f_wrong.home().join("profiles"),
+            f_wrong.profile(),
+            EnrolledRole::Agent,
+            &pubkey,
+            &owner.verifying_key().to_bytes(),
+        )
+        .unwrap();
+        let key_ref_wrong = &f_wrong.profile().policy_window_state_key_id;
+        stellar_agent_network::keyring::rotate_keyring_secret_32(
+            &key_ref_wrong.service,
+            &key_ref_wrong.account,
+        )
+        .unwrap();
+        let store_wrong = PersistedWindowStore::at_path(f_wrong.home().join("ld1-window-wrong"));
+        stellar_agent_network::keyring::load_or_mint_secret_32(
+            &f_wrong.profile().audit_log_hash_chain_key_id,
+        )
+        .unwrap();
+        let decision_wrong: MainnetDecision = evaluate_mainnet(
+            &policy_wrong,
+            EvaluationScope::Classic,
+            FIXED_NOW,
+            MainnetEvaluationRequest {
+                chain_id: Caip2::Testnet.caip2_str(),
+                tool: &tool,
+                args: &args,
+                profile: context_wrong.profile(),
+                value: None,
+                account_view: None,
+                identity_view: None,
+                counterparty_cache: None,
+                sep10_sessions: None,
+                sep45_sessions: None,
+            },
+        )
+        .unwrap();
+        let wrong_key = stellar_strkey::ed25519::PublicKey([0x77; 32]);
+        let _wrong_factory = set_ledger_signer_factory(std::rc::Rc::new(move |_, _| {
+            Ok((
+                wrong_key,
+                Box::new(SoftwareSigningKey::new_from_bytes([0x77; 32])),
+            ))
+        }));
+        let authority_wrong = MainnetAuthority::from_decision(&decision_wrong, None).unwrap();
+        let audit_wrong = audit_readiness(f_wrong.profile(), f_wrong.name()).unwrap();
+        let auth_wrong = resolve_tx_sign(TxSignRequest {
+            context: &context_wrong,
+            consumer: MainnetConsumer::CliPay,
+            unsigned_envelope_xdr: source.envelope_xdr(),
+            client: &client_wrong,
+            probe_deadline: Duration::from_secs(5),
+            witness: witness.witness(),
+            signer: &agent_wrong,
+            policy: &policy_wrong,
+            enablement: &enablement_wrong,
+            authority: &authority_wrong,
+            audit: audit_wrong,
+            store: &store_wrong,
+            operation: None,
+            restriction: None,
+            sac_payment_context: None,
+        })
+        .await
+        .unwrap();
+        let signer = mainnet_signer(
+            f_wrong.name(),
+            &choice,
+            &agent_wrong,
+            source.source(),
+            "--sponsor",
+        )
+        .await
+        .unwrap();
+        let mismatch = attach_signature_authorized(
+            source.envelope_xdr(),
+            signer.signer(),
+            PASSPHRASE,
+            MainnetConsumer::CliPay,
+            &auth_wrong,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(mismatch.code(), "auth.signer_key_mismatch");
+        assert!(
+            mismatch.message().contains("--sponsor"),
+            "{}",
+            mismatch.message()
+        );
+        assert!(signer.handle_failed());
+        assert!(matches!(
+            invalidate_unconsumed(
+                &store_wrong,
+                &context_wrong,
+                auth_wrong.id(),
+                InvalidationStage::SignerUnavailable
+            ),
+            Err(MainnetAuthorizationError::Refused(
+                MainnetPrecondition::NotOpen
+            ))
+        ));
+        drop(clock);
     }
 }

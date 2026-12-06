@@ -47,14 +47,14 @@ const SDK_PREIMAGE_V1_JSON: &str =
 const SDK_PREIMAGE_V2_JSON: &str =
     include_str!("../../../../../interop/stellar-sdk-v17/fixtures/preimage-v2.json");
 
-const TESTNET_SIGNER_SEED: [u8; 32] = [0x2a; 32];
-const TESTNET_OTHER_SEED: [u8; 32] = [0x3b; 32];
-const TESTNET_EPHEMERAL: [u8; 32] = [0x7e; 32];
-const TESTNET_HOME_DOMAIN: &str = "merchant.example.com";
-const TESTNET_TOKEN: [u8; 32] = [3; 32];
-const TESTNET_FIXED_NOW: u64 = 1_800_000_000_000;
-const TESTNET_NONCE: i64 = -7;
-const TESTNET_EXPIRATION_LEDGER: u32 = 1_060;
+pub(crate) const TESTNET_SIGNER_SEED: [u8; 32] = [0x2a; 32];
+pub(crate) const TESTNET_OTHER_SEED: [u8; 32] = [0x3b; 32];
+pub(crate) const TESTNET_EPHEMERAL: [u8; 32] = [0x7e; 32];
+pub(crate) const TESTNET_HOME_DOMAIN: &str = "merchant.example.com";
+pub(crate) const TESTNET_TOKEN: [u8; 32] = [3; 32];
+pub(crate) const TESTNET_FIXED_NOW: u64 = 1_800_000_000_000;
+pub(crate) const TESTNET_NONCE: i64 = -7;
+pub(crate) const TESTNET_EXPIRATION_LEDGER: u32 = 1_060;
 
 fn kat_inner() -> TransactionV1Envelope {
     TransactionV1Envelope {
@@ -106,7 +106,7 @@ fn tx_v0_envelope() -> TransactionEnvelope {
     })
 }
 
-fn network_id(passphrase: &str) -> [u8; 32] {
+pub(crate) fn network_id(passphrase: &str) -> [u8; 32] {
     Sha256::digest(passphrase.as_bytes()).into()
 }
 
@@ -279,7 +279,7 @@ fn the_message_payload_is_the_sep53_digest() {
 }
 
 /// Shared protected-Testnet fixtures for both-build checked payload tests.
-mod checked_testnet {
+pub(crate) mod checked_testnet {
     use std::time::Duration;
 
     use base64::Engine as _;
@@ -354,15 +354,15 @@ mod checked_testnet {
         }
     }
 
-    pub(super) fn account_of(key: [u8; 32]) -> ScAddress {
+    pub(crate) fn account_of(key: [u8; 32]) -> ScAddress {
         ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key))))
     }
 
-    pub(super) fn signer_pubkey() -> [u8; 32] {
+    pub(crate) fn signer_pubkey() -> [u8; 32] {
         public_key_for_seed(TESTNET_SIGNER_SEED)
     }
 
-    pub(super) fn other_pubkey() -> [u8; 32] {
+    pub(crate) fn other_pubkey() -> [u8; 32] {
         public_key_for_seed(TESTNET_OTHER_SEED)
     }
 
@@ -461,14 +461,14 @@ mod checked_testnet {
         tool
     }
 
-    pub(super) fn native_testnet_sac() -> [u8; 32] {
+    pub(crate) fn native_testnet_sac() -> [u8; 32] {
         let id = CanonicalAsset::Native
             .sac_contract_id(TESTNET_PASSPHRASE)
             .unwrap();
         stellar_strkey::Contract::from_string(&id).unwrap().0
     }
 
-    pub(super) fn transfer_invocation(
+    pub(crate) fn transfer_invocation(
         contract: [u8; 32],
         from: ScAddress,
         to: ScAddress,
@@ -496,26 +496,26 @@ mod checked_testnet {
     /// A genuine checked protected-Testnet classic payment fixture pinned at
     /// [`TESTNET_FIXED_NOW`], yielding ordinary and canonical authorizations
     /// over the exact frozen Testnet transfer envelope.
-    pub(super) struct TestnetClassicFixture {
-        pub(super) f: MainnetConsentFixture,
-        pub(super) source: SignedTestEnvelope,
-        pub(super) envelope: TransactionEnvelope,
-        pub(super) _primary: wiremock::MockServer,
-        pub(super) _oracle: wiremock::MockServer,
-        pub(super) context: CheckedWriteContext<Testnet>,
-        pub(super) client: StellarRpcClient,
-        pub(super) policy: VerifiedPolicy,
-        pub(super) enablement: EnablementRecord,
-        pub(super) agent: EnrolledSigner,
-        pub(super) store: PersistedWindowStore,
-        pub(super) witness: crate::cross_check::CrossCheckOutcome,
-        pub(super) decision: MainnetDecision,
-        pub(super) intent: ClassicIntent,
-        pub(super) clock: TestClockGuard,
+    pub(crate) struct TestnetClassicFixture {
+        pub(crate) f: MainnetConsentFixture,
+        pub(crate) source: SignedTestEnvelope,
+        pub(crate) envelope: TransactionEnvelope,
+        pub(crate) _primary: wiremock::MockServer,
+        pub(crate) _oracle: wiremock::MockServer,
+        pub(crate) context: CheckedWriteContext<Testnet>,
+        pub(crate) client: StellarRpcClient,
+        pub(crate) policy: VerifiedPolicy,
+        pub(crate) enablement: EnablementRecord,
+        pub(crate) agent: EnrolledSigner,
+        pub(crate) store: PersistedWindowStore,
+        pub(crate) witness: crate::cross_check::CrossCheckOutcome,
+        pub(crate) decision: MainnetDecision,
+        pub(crate) intent: ClassicIntent,
+        pub(crate) clock: TestClockGuard,
     }
 
     impl TestnetClassicFixture {
-        pub(super) async fn new(label: &str) -> Self {
+        pub(crate) async fn new(label: &str) -> Self {
             let f = MainnetConsentFixture::with_profile(label, |p| {
                 protect_testnet_profile(label, p);
                 p.cross_check_threshold_stroops = 0;
@@ -632,11 +632,11 @@ mod checked_testnet {
             }
         }
 
-        pub(super) fn authority(&self) -> MainnetAuthority<'_> {
+        pub(crate) fn authority(&self) -> MainnetAuthority<'_> {
             MainnetAuthority::from_decision(&self.decision, None).unwrap()
         }
 
-        pub(super) fn request<'a>(
+        pub(crate) fn request<'a>(
             &'a self,
             authority: &'a MainnetAuthority<'a>,
             operation: Option<OperationLink>,
@@ -660,14 +660,14 @@ mod checked_testnet {
             }
         }
 
-        pub(super) async fn resolve_ordinary(&self) -> Authorization<Testnet, TxUse> {
+        pub(crate) async fn resolve_ordinary(&self) -> Authorization<Testnet, TxUse> {
             let authority = self.authority();
             resolve_tx_sign(self.request(&authority, None))
                 .await
                 .unwrap()
         }
 
-        pub(super) async fn resolve_canonical(
+        pub(crate) async fn resolve_canonical(
             &self,
             business_id: &str,
         ) -> Authorization<Testnet, TxUse> {
@@ -708,38 +708,53 @@ mod checked_testnet {
             auth
         }
 
-        pub(super) fn store_bytes(&self) -> Option<Vec<u8>> {
+        pub(crate) fn store_bytes(&self) -> Option<Vec<u8>> {
             std::fs::read(self.store.path()).ok()
+        }
+
+        pub(crate) fn store_json(&self) -> serde_json::Value {
+            let bytes = self.store_bytes().unwrap();
+            serde_json::from_slice(&bytes[32..]).unwrap()
+        }
+
+        pub(crate) fn invalidate_unused(&self, id: AuthorizationId) {
+            crate::mainnet::resolve::invalidate_unconsumed(
+                &self.store,
+                &self.context,
+                id,
+                crate::mainnet::resolve::InvalidationStage::SignRefused,
+            )
+            .unwrap();
         }
     }
 
     /// Protected-testnet Soroban intent fixture for both consumers, approval
     /// and policy authorities, and native SAC or non-native token contracts.
     /// Authenticated cases mint and consume a real message authorization.
-    pub(super) struct TestnetSorobanFixture {
-        pub(super) f: MainnetConsentFixture,
-        pub(super) _server: wiremock::MockServer,
-        pub(super) context: CheckedWriteContext<Testnet>,
-        pub(super) client: StellarRpcClient,
-        pub(super) policy: VerifiedPolicy,
-        pub(super) enablement: EnablementRecord,
-        pub(super) agent: EnrolledSigner,
-        pub(super) store: PersistedWindowStore,
-        pub(super) root: SorobanAuthorizedInvocation,
-        pub(super) consumer: MainnetConsumer,
-        pub(super) use_approval: bool,
-        pub(super) proof: ApprovalWitness,
-        pub(super) decision: MainnetDecision,
-        pub(super) link: OperationLink,
-        pub(super) receipt: Option<MessageUseReceipt<Testnet>>,
-        pub(super) nonce: i64,
-        pub(super) expiration_ledger: u32,
-        pub(super) clock: TestClockGuard,
-        pub(super) now: u64,
+    pub(crate) struct TestnetSorobanFixture {
+        pub(crate) f: MainnetConsentFixture,
+        pub(crate) _server: wiremock::MockServer,
+        pub(crate) context: CheckedWriteContext<Testnet>,
+        pub(crate) client: StellarRpcClient,
+        pub(crate) policy: VerifiedPolicy,
+        pub(crate) enablement: EnablementRecord,
+        pub(crate) agent: EnrolledSigner,
+        pub(crate) store: PersistedWindowStore,
+        pub(crate) root: SorobanAuthorizedInvocation,
+        pub(crate) consumer: MainnetConsumer,
+        pub(crate) use_approval: bool,
+        pub(crate) proof: ApprovalWitness,
+        pub(crate) decision: MainnetDecision,
+        pub(crate) link: OperationLink,
+        pub(crate) receipt: Option<MessageUseReceipt<Testnet>>,
+        pub(crate) nonce: i64,
+        pub(crate) expiration_ledger: u32,
+        pub(crate) clock: TestClockGuard,
+        pub(crate) now: u64,
     }
 
     impl TestnetSorobanFixture {
-        pub(super) async fn new(
+        pub(crate) async fn new(
             label: &str,
             consumer: MainnetConsumer,
             use_approval: bool,
@@ -952,12 +967,12 @@ mod checked_testnet {
             fixture
         }
 
-        pub(super) fn authority(&self) -> MainnetAuthority<'_> {
+        pub(crate) fn authority(&self) -> MainnetAuthority<'_> {
             let witness = self.use_approval.then_some(&self.proof);
             MainnetAuthority::from_decision(&self.decision, witness).unwrap()
         }
 
-        pub(super) fn intent(&self) -> ResolveSorobanIntent<'_> {
+        pub(crate) fn intent(&self) -> ResolveSorobanIntent<'_> {
             ResolveSorobanIntent {
                 consumer: self.consumer,
                 root_invocation: &self.root,
@@ -965,7 +980,7 @@ mod checked_testnet {
             }
         }
 
-        pub(super) fn message_facts(&self) -> MessageFacts {
+        pub(crate) fn message_facts(&self) -> MessageFacts {
             MessageFacts {
                 domain: MessageDomain {
                     home_domain: TESTNET_HOME_DOMAIN.to_owned(),
@@ -979,7 +994,7 @@ mod checked_testnet {
 
         /// Mints and consumes a real testnet message authorization to produce a
         /// `MessageUseReceipt<Testnet>`.
-        pub(super) fn produce_message_receipt(&self) -> MessageUseReceipt<Testnet> {
+        pub(crate) fn produce_message_receipt(&self) -> MessageUseReceipt<Testnet> {
             let intent = self.intent();
             let facts = self.message_facts();
             let authority = self.authority();
@@ -999,7 +1014,7 @@ mod checked_testnet {
             consume_message_sign(&self.context, auth, &self.store).unwrap()
         }
 
-        pub(super) async fn resolve_intent(&self) -> Authorization<Testnet, IntentUse> {
+        pub(crate) async fn resolve_intent(&self) -> Authorization<Testnet, IntentUse> {
             let intent = self.intent();
             let authority = self.authority();
             resolve_soroban_intent(SorobanIntentRequest {
@@ -1023,7 +1038,7 @@ mod checked_testnet {
             .unwrap()
         }
 
-        pub(super) fn preimage(&self, version: AuthCredentialsVersion) -> HashIdPreimage {
+        pub(crate) fn preimage(&self, version: AuthCredentialsVersion) -> HashIdPreimage {
             build_auth_preimage(
                 version,
                 network_id(TESTNET_PASSPHRASE),
@@ -1034,7 +1049,7 @@ mod checked_testnet {
             )
         }
 
-        pub(super) fn invalidate_unused(&self, id: AuthorizationId) {
+        pub(crate) fn invalidate_unused(&self, id: AuthorizationId) {
             crate::mainnet::resolve::invalidate_unconsumed(
                 &self.store,
                 &self.context,
@@ -1044,11 +1059,11 @@ mod checked_testnet {
             .unwrap();
         }
 
-        pub(super) fn store_bytes(&self) -> Vec<u8> {
+        pub(crate) fn store_bytes(&self) -> Vec<u8> {
             std::fs::read(self.store.path()).unwrap()
         }
 
-        pub(super) fn store_json(&self) -> serde_json::Value {
+        pub(crate) fn store_json(&self) -> serde_json::Value {
             let bytes = self.store_bytes();
             serde_json::from_slice(&bytes[32..]).unwrap()
         }
@@ -1402,7 +1417,7 @@ async fn checked_transaction_payload_uses_capability_chain() {
         );
         assert_eq!(
             payload.binding,
-            Some(AuthorizedTxBinding {
+            Some(AuthorizedBinding {
                 signer: auth.signer_public_key(),
                 issued_at_ms: auth.issued_at_ms(),
                 expires_at_ms: auth.expires_at_ms(),
@@ -1598,7 +1613,7 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
             assert_eq!(*wrapper.payload.as_bytes(), expected_hash, "{case_label}");
             // The inner payload retains `Some(bound_key)` on testnet in both builds.
             assert_eq!(
-                wrapper.payload.authorized_signer,
+                wrapper.payload.binding.map(|b| b.signer),
                 Some(agent_key),
                 "{case_label}"
             );
@@ -2745,7 +2760,8 @@ fn assert_payload_constructors_have_no_signing_primitives() {
                     continue;
                 }
                 let ty_name = impl_type_name(item_impl);
-                let is_mainnet_sign_impl = ty_name.as_deref() == Some("MainnetSorobanAuthPayload");
+                let is_authorized_soroban_impl =
+                    ty_name.as_deref() == Some("AuthorizedSorobanAuthPayload");
                 for impl_item in &item_impl.items {
                     if let syn::ImplItem::Fn(method) = impl_item {
                         if has_cfg_test(&method.attrs) {
@@ -2764,10 +2780,9 @@ fn assert_payload_constructors_have_no_signing_primitives() {
                             };
                             scanner.visit_impl_item_fn(method);
                             violations.extend(scanner.hits);
-                        } else if is_mainnet_sign_impl {
-                            let scope = full_name.as_deref().unwrap_or("MainnetSorobanAuthPayload");
+                        } else if is_authorized_soroban_impl && method_name == "sign" {
                             let mut scanner = ForbiddenScanner {
-                                scope,
+                                scope: "AuthorizedSorobanAuthPayload::sign",
                                 forbidden: direct_crypto_forbidden,
                                 hits: Vec::new(),
                             };
@@ -3250,6 +3265,1096 @@ async fn payload_migration_preserves_predecessor_authority() {
     assert_eq!(latch_err.code(), "profile.protected_writes_unavailable");
 }
 
+/// Counts typed transaction and Soroban calls before delegating to a device.
+pub(crate) struct CountedDevice {
+    pub(crate) device: crate::signing::HardwareSigningKey,
+    pub(crate) calls: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl Signer for CountedDevice {
+    async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.device.sign_tx_payload(payload).await
+    }
+
+    async fn sign_soroban_address_auth_payload(
+        &self,
+        payload: &SorobanAuthPayload,
+    ) -> Result<[u8; 64], WalletError> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.device.sign_soroban_address_auth_payload(payload).await
+    }
+
+    async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+        unreachable!("authorized entry must not read the signer key")
+    }
+
+    async fn sign_auth_digest(&self, _: &SmartAccountAuthDigest) -> Result<[u8; 64], WalletError> {
+        unreachable!()
+    }
+
+    async fn sign_message(&self, _: &MessagePayload) -> Result<[u8; 64], WalletError> {
+        unreachable!()
+    }
+
+    async fn sign_webauthn_assertion(
+        &self,
+        _: &SmartAccountAuthDigest,
+        _: &[u8],
+    ) -> Result<crate::signing::WebAuthnAssertion, WalletError> {
+        unreachable!()
+    }
+}
+
+/// Minimal mock `stellar_ledger::Exchange` for both-build `HardwareSigningKey`
+/// checked-signing tests.
+pub(crate) struct ScriptedLedgerExchange {
+    answers: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    ins_seen: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    stall: bool,
+}
+
+impl ScriptedLedgerExchange {
+    pub(crate) fn from_answers(
+        answers: Vec<Vec<u8>>,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let ins_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut queue = std::collections::VecDeque::new();
+        for mut answer in answers {
+            answer.extend_from_slice(&[0x90, 0x00]);
+            queue.push_back(answer);
+        }
+        (
+            Self {
+                answers: std::sync::Mutex::new(queue),
+                ins_seen: std::sync::Arc::clone(&ins_seen),
+                stall: false,
+            },
+            ins_seen,
+        )
+    }
+
+    pub(crate) fn retcode_after_key(
+        key: [u8; 32],
+        retcode: u16,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let ins_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut queue = std::collections::VecDeque::new();
+        let mut first = key.to_vec();
+        first.extend_from_slice(&[0x90, 0x00]);
+        queue.push_back(first);
+        queue.push_back(retcode.to_be_bytes().to_vec());
+        // A second attempt can reach signing instead of exhausting the script at key lookup.
+        let mut retry_key = key.to_vec();
+        retry_key.extend_from_slice(&[0x90, 0x00]);
+        queue.push_back(retry_key);
+        queue.push_back(retcode.to_be_bytes().to_vec());
+        (
+            Self {
+                answers: std::sync::Mutex::new(queue),
+                ins_seen: std::sync::Arc::clone(&ins_seen),
+                stall: false,
+            },
+            ins_seen,
+        )
+    }
+
+    pub(crate) fn stalling() -> (Self, std::sync::Arc<std::sync::Mutex<Vec<u8>>>) {
+        let ins_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        (
+            Self {
+                answers: std::sync::Mutex::new(std::collections::VecDeque::new()),
+                ins_seen: std::sync::Arc::clone(&ins_seen),
+                stall: true,
+            },
+            ins_seen,
+        )
+    }
+}
+
+#[async_trait::async_trait]
+impl stellar_ledger::Exchange for ScriptedLedgerExchange {
+    type Error = std::io::Error;
+    type AnswerType = Vec<u8>;
+
+    async fn exchange<I>(
+        &self,
+        command: &ledger_apdu::APDUCommand<I>,
+    ) -> Result<ledger_apdu::APDUAnswer<Self::AnswerType>, Self::Error>
+    where
+        I: std::ops::Deref<Target = [u8]> + Send + Sync,
+    {
+        self.ins_seen.lock().unwrap().push(command.ins);
+        if self.stall {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            return Err(std::io::Error::other("stalled"));
+        }
+        let raw = self
+            .answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .ok_or_else(|| std::io::Error::other("device disconnected"))?;
+        ledger_apdu::APDUAnswer::from_answer(raw).map_err(|_| std::io::Error::other("short apdu"))
+    }
+}
+
+/// Checked Testnet transaction and Soroban payloads execute through public
+/// entries and return same-chain ownership in both builds, while Mainnet alias
+/// inference type-checks without constructing a Mainnet value.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_signing_uses_the_owned_chain() {
+    use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
+    use stellar_xdr::ReadXdr as _;
+
+    use crate::Testnet;
+    use crate::mainnet::authorization::{
+        MainnetSignedSorobanIntent, MainnetTxSignAuthorization, SignedSorobanIntent,
+    };
+    use crate::signing::envelope_signing::attach_signature_authorized;
+
+    // Compile-positive Mainnet alias inference in both builds without runtime Mainnet values.
+    async fn _mainnet_inferred_aliases(
+        xdr: &str,
+        tx_auth: &MainnetTxSignAuthorization,
+        soroban_payload: MainnetSorobanAuthPayload,
+        signer: &(dyn Signer + Send + Sync),
+    ) {
+        let _: Result<String, WalletError> = attach_signature_authorized(
+            xdr,
+            signer,
+            MAINNET_PASSPHRASE,
+            MainnetConsumer::CliPay,
+            tx_auth,
+        )
+        .await;
+        let _: Result<([u8; 64], MainnetSignedSorobanIntent), AuthorizedPayloadError> =
+            soroban_payload.sign(signer).await;
+    }
+
+    // 1. Checked Testnet Tx via public attach_signature_authorized.
+    let tx_fx = checked_testnet::TestnetClassicFixture::new("r1-checked-tx").await;
+    let tx_auth = tx_fx.resolve_ordinary().await;
+    let signer = crate::signing::SoftwareSigningKey::new_from_bytes(TESTNET_SIGNER_SEED);
+    let signed_xdr = attach_signature_authorized(
+        tx_fx.source.envelope_xdr(),
+        &signer,
+        TESTNET_PASSPHRASE,
+        MainnetConsumer::CliPay,
+        &tx_auth,
+    )
+    .await
+    .unwrap();
+    let TransactionEnvelope::Tx(v1) =
+        TransactionEnvelope::from_xdr_base64(&signed_xdr, Limits::none()).unwrap()
+    else {
+        panic!("expected V1 Tx envelope");
+    };
+    assert_eq!(v1.signatures.len(), 1);
+    let agent_key = checked_testnet::signer_pubkey();
+    assert_eq!(v1.signatures[0].hint.0, agent_key[28..32]);
+    let expected_tx_hash = TxSigningPayload::for_envelope(&tx_fx.envelope, TESTNET_PASSPHRASE)
+        .unwrap()
+        .as_bytes()
+        .to_owned();
+    let sig_bytes: [u8; 64] = v1.signatures[0].signature.0.as_slice().try_into().unwrap();
+    VerifyingKey::from_bytes(&agent_key)
+        .unwrap()
+        .verify_strict(&expected_tx_hash, &DalekSignature::from_bytes(&sig_bytes))
+        .unwrap();
+
+    // 2. Checked Testnet Soroban V1 & V2 via public AuthorizedSorobanAuthPayload<Testnet>::sign.
+    for version in [AuthCredentialsVersion::V1, AuthCredentialsVersion::V2] {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            &format!("r1-checked-soroban-{version:?}"),
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            if version == AuthCredentialsVersion::V1 {
+                101
+            } else {
+                102
+            },
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let preimage = fx.preimage(version);
+        let wrapper: AuthorizedSorobanAuthPayload<Testnet> =
+            SorobanAuthPayload::authorized(&preimage, fx.consumer, &agent_key, auth).unwrap();
+        let (sig, signed_intent): ([u8; 64], Authorization<Testnet, SignedSorobanIntent>) =
+            wrapper.sign(&signer).await.unwrap();
+        assert_eq!(signed_intent.id(), id);
+        let expected_hash: [u8; 32] =
+            Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
+        VerifyingKey::from_bytes(&agent_key)
+            .unwrap()
+            .verify_strict(&expected_hash, &DalekSignature::from_bytes(&sig))
+            .unwrap();
+    }
+}
+
+/// Durable claim precedes all Soroban signer calls on checked Testnet V1/V2;
+/// invalidated, repeated, write-failed, and expired cases make zero signer calls;
+/// wrong key after claim leaves claimed spend and zero sign primitive invocations.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_soroban_claim_precedes_all_signer_calls() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ObservingSigner {
+        inner: crate::signing::SoftwareSigningKey,
+        store_path: std::path::PathBuf,
+        profile: stellar_agent_core::profile::Profile,
+        now_ms: u64,
+        pk_calls: AtomicUsize,
+        sign_calls: AtomicUsize,
+        saw_claimed: std::sync::Mutex<Vec<bool>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Signer for ObservingSigner {
+        async fn sign_tx_payload(&self, p: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+            self.inner.sign_tx_payload(p).await
+        }
+        async fn sign_auth_digest(
+            &self,
+            d: &SmartAccountAuthDigest,
+        ) -> Result<[u8; 64], WalletError> {
+            self.inner.sign_auth_digest(d).await
+        }
+        async fn sign_soroban_address_auth_payload(
+            &self,
+            p: &SorobanAuthPayload,
+        ) -> Result<[u8; 64], WalletError> {
+            self.sign_calls.fetch_add(1, Ordering::SeqCst);
+            let store = crate::policy_state::PersistedWindowStore::at_path(self.store_path.clone());
+            let open = store
+                .open_authorizations(&self.profile, self.now_ms)
+                .unwrap();
+            self.saw_claimed
+                .lock()
+                .unwrap()
+                .push(open.iter().any(|entry| entry.claimed_at_ms.is_some()));
+            self.inner.sign_soroban_address_auth_payload(p).await
+        }
+        async fn sign_message(&self, p: &MessagePayload) -> Result<[u8; 64], WalletError> {
+            self.inner.sign_message(p).await
+        }
+        async fn sign_webauthn_assertion(
+            &self,
+            d: &SmartAccountAuthDigest,
+            id: &[u8],
+        ) -> Result<crate::signing::WebAuthnAssertion, WalletError> {
+            self.inner.sign_webauthn_assertion(d, id).await
+        }
+        async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+            self.pk_calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.public_key().await
+        }
+    }
+
+    let agent_key = checked_testnet::signer_pubkey();
+    let other_key = checked_testnet::other_pubkey();
+
+    // 1. Valid callback observes Claimed already persisted on V1 & V2 with 0 public_key calls.
+    for version in [AuthCredentialsVersion::V1, AuthCredentialsVersion::V2] {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            &format!("r3-soroban-ok-{version:?}"),
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            if version == AuthCredentialsVersion::V1 {
+                201
+            } else {
+                202
+            },
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let payload =
+            SorobanAuthPayload::authorized(&fx.preimage(version), fx.consumer, &agent_key, auth)
+                .unwrap();
+        let signer = ObservingSigner {
+            inner: crate::signing::SoftwareSigningKey::new_from_bytes(TESTNET_SIGNER_SEED),
+            store_path: fx.store.path().to_path_buf(),
+            profile: fx.f.profile().clone(),
+            now_ms: fx.now,
+            pk_calls: AtomicUsize::new(0),
+            sign_calls: AtomicUsize::new(0),
+            saw_claimed: std::sync::Mutex::new(Vec::new()),
+        };
+        let _ = payload.sign(&signer).await.unwrap();
+        assert_eq!(signer.pk_calls.load(Ordering::SeqCst), 0, "{version:?}");
+        assert_eq!(signer.sign_calls.load(Ordering::SeqCst), 1, "{version:?}");
+        assert_eq!(*signer.saw_claimed.lock().unwrap(), [true], "{version:?}");
+    }
+
+    // 2. Invalidated authorization + wrong-key signer makes 0 calls.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r3-soroban-invalidated",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            203,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        fx.invalidate_unused(id);
+        let wrong_signer = crate::signing::test_doubles::CountingSigner::new(TESTNET_OTHER_SEED);
+        assert!(matches!(
+            payload.sign(&wrong_signer).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::NotOpen)
+            ))
+        ));
+        assert_eq!(wrong_signer.public_key_calls(), 0);
+        assert_eq!(wrong_signer.sign_calls(), 0);
+    }
+
+    // 3. Write-failed claim + wrong-key signer makes 0 calls and leaves record Open.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r3-soroban-write-fail",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            204,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V2),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let wrong_signer = crate::signing::test_doubles::CountingSigner::new(TESTNET_OTHER_SEED);
+        let armed = crate::policy_state::store::fail_store_writes();
+        assert!(matches!(
+            payload.sign(&wrong_signer).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::StoreUnavailable)
+            ))
+        ));
+        drop(armed);
+        assert_eq!(wrong_signer.public_key_calls(), 0);
+        assert_eq!(wrong_signer.sign_calls(), 0);
+        let open = fx
+            .store
+            .open_authorizations(fx.f.profile(), fx.now)
+            .unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, id);
+        assert!(open[0].claimed_at_ms.is_none());
+    }
+
+    // 4. Expired authorization + refusing device refuses Expired before claim with 0 device calls.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r3-soroban-expired",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            205,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let expires = auth.expires_at_ms();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        fx.clock.set(expires);
+        let (exchange, ins_seen) = ScriptedLedgerExchange::retcode_after_key(agent_key, 0x6985);
+        let device = crate::signing::HardwareSigningKey::new(exchange);
+        assert!(matches!(
+            payload.sign(&device).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::Expired)
+            ))
+        ));
+        assert!(ins_seen.lock().unwrap().is_empty());
+        assert!(fx.store_json()["authorizations"][0]["state"] == "open");
+    }
+
+    // 4b. Expired + invalidated authorization refuses Expired before touching the claim store.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r3-soroban-expired-invalidated",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            207,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let expires = auth.expires_at_ms();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        fx.invalidate_unused(id);
+        fx.clock.set(expires);
+        let (exchange, ins_seen) = ScriptedLedgerExchange::retcode_after_key(agent_key, 0x6985);
+        let device = crate::signing::HardwareSigningKey::new(exchange);
+        assert!(matches!(
+            payload.sign(&device).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::Expired)
+            ))
+        ));
+        assert!(ins_seen.lock().unwrap().is_empty());
+    }
+
+    // 5. Wrong hardware key after successful claim leaves Claimed spend and 0 sign APDUs.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r3-soroban-wrong-hw",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            206,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V2),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let (exchange, ins_seen) = ScriptedLedgerExchange::from_answers(vec![other_key.to_vec()]);
+        let device = crate::signing::HardwareSigningKey::new(exchange);
+        let (warnings, _guard) =
+            stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+        let err = payload.sign(&device).await.unwrap_err();
+        assert!(matches!(
+            &err,
+            AuthorizedPayloadError::Wallet(e) if e.code() == "network.mainnet_authorization_refused"
+        ));
+        assert_eq!(
+            crate::signing::test_doubles::refused_preconditions(&warnings),
+            ["signer_key_mismatch"]
+        );
+        let seen = Arc::clone(&ins_seen);
+        assert_eq!(seen.lock().unwrap().as_slice(), &[0x02]);
+        assert_eq!(fx.store_json()["authorizations"][0]["state"], "claimed");
+        assert!(matches!(
+            crate::mainnet::resolve::invalidate_unconsumed(
+                &fx.store,
+                &fx.context,
+                id,
+                crate::mainnet::resolve::InvalidationStage::SignerUnavailable
+            ),
+            Err(MainnetAuthorizationError::Refused(P::NotOpen))
+        ));
+    }
+}
+
+/// Soroban user refusal, device error, timeout, bad response, and a
+/// cancelled post-claim future produce no signed intent and leave claimed spend
+/// durable across store reopen; competing claim against the same store record
+/// refuses `NotOpen`.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_soroban_attempt_is_single_use_after_refusal() {
+    let agent_key = checked_testnet::signer_pubkey();
+
+    // 1. Hardware user refusal (0x6985), device error (empty queue -> disconnect),
+    //    timeout (stalling exchange), and bad response (short 12-byte sig).
+    let cases = [
+        ("r4-soroban-refused", 301_i64, "auth.hardware_user_refused"),
+        (
+            "r4-soroban-dev-err",
+            302_i64,
+            "wallet_state.hardware_not_found",
+        ),
+        (
+            "r4-soroban-timeout",
+            303_i64,
+            "wallet_state.hardware_timeout",
+        ),
+        ("r4-soroban-bad-resp", 304_i64, "internal.unexpected_state"),
+    ];
+    for (label, nonce, expected_code) in cases {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            label,
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            nonce,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let (device, ins_seen) = match label {
+            "r4-soroban-refused" => {
+                let (ex, seen) = ScriptedLedgerExchange::retcode_after_key(agent_key, 0x6985);
+                (crate::signing::HardwareSigningKey::new(ex), seen)
+            }
+            "r4-soroban-dev-err" => {
+                let (ex, seen) = ScriptedLedgerExchange::from_answers(vec![]);
+                (crate::signing::HardwareSigningKey::new(ex), seen)
+            }
+            "r4-soroban-timeout" => {
+                let (ex, seen) = ScriptedLedgerExchange::stalling();
+                (
+                    crate::signing::HardwareSigningKey::new(ex)
+                        .with_timeout(std::time::Duration::from_millis(10)),
+                    seen,
+                )
+            }
+            _ => {
+                let (ex, seen) = ScriptedLedgerExchange::from_answers(vec![
+                    agent_key.to_vec(),
+                    vec![0x5a; 12],
+                    agent_key.to_vec(),
+                    vec![0x5a; 12],
+                ]);
+                (crate::signing::HardwareSigningKey::new(ex), seen)
+            }
+        };
+        let device = CountedDevice {
+            device,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let holds_before = fx.store_json()["holds"].clone();
+        let err = payload.sign(&device).await.unwrap_err();
+        assert_eq!(err.report("test").code(), expected_code, "{label}");
+        assert_eq!(
+            device.calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{label}: initial typed signing calls"
+        );
+        let expected_commands: &[u8] = match label {
+            "r4-soroban-refused" | "r4-soroban-bad-resp" => &[0x02, 0x08],
+            _ => &[0x02],
+        };
+        assert_eq!(
+            ins_seen.lock().unwrap().as_slice(),
+            expected_commands,
+            "{label}: initial device commands"
+        );
+        assert_eq!(fx.store_json()["holds"], holds_before, "{label}: holds");
+        assert_eq!(
+            fx.store_json()["authorizations"][0]["state"],
+            "claimed",
+            "{label}"
+        );
+        let reopened =
+            crate::policy_state::PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+        let open = reopened
+            .open_authorizations(fx.f.profile(), fx.now)
+            .unwrap();
+        assert_eq!(open.len(), 1, "{label}");
+        assert_eq!(open[0].id, id, "{label}");
+        assert!(open[0].claimed_at_ms.is_some(), "{label}");
+        assert!(matches!(
+            crate::mainnet::resolve::invalidate_unconsumed(
+                &reopened,
+                &fx.context,
+                id,
+                crate::mainnet::resolve::InvalidationStage::SignRefused
+            ),
+            Err(MainnetAuthorizationError::Refused(P::NotOpen))
+        ));
+    }
+
+    // 2. Cancelled post-claim future leaves record durably Claimed; store-level competing claim refuses.
+    {
+        struct BlockingSigner {
+            entered: tokio::sync::Notify,
+            gate: tokio::sync::Notify,
+        }
+
+        #[async_trait::async_trait]
+        impl Signer for BlockingSigner {
+            async fn sign_tx_payload(&self, _: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+                unreachable!()
+            }
+            async fn sign_auth_digest(
+                &self,
+                _: &SmartAccountAuthDigest,
+            ) -> Result<[u8; 64], WalletError> {
+                unreachable!()
+            }
+            async fn sign_soroban_address_auth_payload(
+                &self,
+                _: &SorobanAuthPayload,
+            ) -> Result<[u8; 64], WalletError> {
+                self.entered.notify_one();
+                self.gate.notified().await;
+                Ok([0; 64])
+            }
+            async fn sign_message(&self, _: &MessagePayload) -> Result<[u8; 64], WalletError> {
+                unreachable!()
+            }
+            async fn sign_webauthn_assertion(
+                &self,
+                _: &SmartAccountAuthDigest,
+                _: &[u8],
+            ) -> Result<crate::signing::WebAuthnAssertion, WalletError> {
+                unreachable!()
+            }
+            async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+                Ok(stellar_strkey::ed25519::PublicKey(
+                    checked_testnet::signer_pubkey(),
+                ))
+            }
+        }
+
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r4-soroban-cancel",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            305,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let id = auth.id();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V2),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let signer = std::sync::Arc::new(BlockingSigner {
+            entered: tokio::sync::Notify::new(),
+            gate: tokio::sync::Notify::new(),
+        });
+        let signer_ref = std::sync::Arc::clone(&signer);
+        {
+            let fut = payload.sign(signer_ref.as_ref());
+            tokio::pin!(fut);
+            tokio::select! {
+                _ = &mut fut => panic!("blocking signer must not finish"),
+                () = signer.entered.notified() => {}
+            }
+        }
+        assert_eq!(fx.store_json()["authorizations"][0]["state"], "claimed");
+        let reopened =
+            crate::policy_state::PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+        assert!(matches!(
+            crate::mainnet::resolve::invalidate_unconsumed(
+                &reopened,
+                &fx.context,
+                id,
+                crate::mainnet::resolve::InvalidationStage::SignRefused
+            ),
+            Err(MainnetAuthorizationError::Refused(P::NotOpen))
+        ));
+    }
+}
+
+/// Software and mock hardware Soroban signatures match independent bytes;
+/// wrong-key custom signer, corrupted, other-domain, and other-chain signatures
+/// refuse `SignatureInvalid`; pre-issue and at-expiry refuse before claim;
+/// post-sign expiry and clock failure discard results; late+corrupt yields
+/// `Expired` first; claimed holds remain intact.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_soroban_results_require_fresh_valid_signatures() {
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    struct CustomSorobanSigner<F: Fn(&SorobanAuthPayload) -> [u8; 64] + Send + Sync> {
+        produce: F,
+    }
+
+    #[async_trait::async_trait]
+    impl<F: Fn(&SorobanAuthPayload) -> [u8; 64] + Send + Sync> Signer for CustomSorobanSigner<F> {
+        async fn sign_tx_payload(&self, _: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
+            unreachable!()
+        }
+        async fn sign_auth_digest(
+            &self,
+            _: &SmartAccountAuthDigest,
+        ) -> Result<[u8; 64], WalletError> {
+            unreachable!()
+        }
+        async fn sign_soroban_address_auth_payload(
+            &self,
+            p: &SorobanAuthPayload,
+        ) -> Result<[u8; 64], WalletError> {
+            Ok((self.produce)(p))
+        }
+        async fn sign_message(&self, _: &MessagePayload) -> Result<[u8; 64], WalletError> {
+            unreachable!()
+        }
+        async fn sign_webauthn_assertion(
+            &self,
+            _: &SmartAccountAuthDigest,
+            _: &[u8],
+        ) -> Result<crate::signing::WebAuthnAssertion, WalletError> {
+            unreachable!()
+        }
+        async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
+            unreachable!("wrapper must not call public_key")
+        }
+    }
+
+    let agent_key = checked_testnet::signer_pubkey();
+    let agent_dalek = SigningKey::from_bytes(&TESTNET_SIGNER_SEED);
+    let other_dalek = SigningKey::from_bytes(&TESTNET_OTHER_SEED);
+
+    // 1. Software & mock hardware success at exact boundaries (issued and expires - 1).
+    for (label, nonce, use_hw, at_end_minus_one) in [
+        ("r5-soroban-sw-start", 401_i64, false, false),
+        ("r5-soroban-hw-end", 402_i64, true, true),
+    ] {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            label,
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            nonce,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let expires = auth.expires_at_ms();
+        let preimage = fx.preimage(AuthCredentialsVersion::V1);
+        let expected_hash: [u8; 32] =
+            Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
+        let expected_sig = agent_dalek.sign(&expected_hash).to_bytes();
+        let payload =
+            SorobanAuthPayload::authorized(&preimage, fx.consumer, &agent_key, auth).unwrap();
+        if at_end_minus_one {
+            fx.clock.set(expires - 1);
+        }
+        let (sig, _signed) = if use_hw {
+            let (ex, ins_seen) = ScriptedLedgerExchange::from_answers(vec![
+                agent_key.to_vec(),
+                expected_sig.to_vec(),
+            ]);
+            let hw = crate::signing::HardwareSigningKey::new(ex);
+            let res = payload.sign(&hw).await.unwrap();
+            assert_eq!(ins_seen.lock().unwrap().as_slice(), &[0x02, 0x08]);
+            res
+        } else {
+            let sw = crate::signing::SoftwareSigningKey::new_from_bytes(TESTNET_SIGNER_SEED);
+            payload.sign(&sw).await.unwrap()
+        };
+        assert_eq!(sig, expected_sig, "{label}");
+    }
+
+    // 2. Pre-issue refuses NotYetValid before claim (0 signer calls).
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r5-soroban-pre-issue",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            403,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        fx.clock.set(fx.now - 1);
+        let signer = crate::signing::test_doubles::CountingSigner::new(TESTNET_SIGNER_SEED);
+        assert!(matches!(
+            payload.sign(&signer).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::NotYetValid)
+            ))
+        ));
+        assert_eq!(signer.key_accesses(), 0);
+        assert_eq!(fx.store_json()["authorizations"][0]["state"], "open");
+    }
+
+    // 3. Wrong-key custom signer, corrupted sig, other-domain sig, other-chain sig all refuse SignatureInvalid.
+    for kind in ["wrong_key", "corrupt", "other_domain", "other_chain"] {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            &format!("r5-soroban-bad-{kind}"),
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            410 + match kind {
+                "wrong_key" => 1,
+                "corrupt" => 2,
+                "other_domain" => 3,
+                _ => 4,
+            },
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let preimage = fx.preimage(AuthCredentialsVersion::V2);
+        let payload =
+            SorobanAuthPayload::authorized(&preimage, fx.consumer, &agent_key, auth).unwrap();
+        let other_chain_preimage = stellar_agent_soroban_auth::build_auth_preimage(
+            AuthCredentialsVersion::V2,
+            network_id(MAINNET_PASSPHRASE),
+            fx.nonce,
+            fx.expiration_ledger,
+            &checked_testnet::account_of(agent_key),
+            fx.root.clone(),
+        );
+        let other_chain_hash: [u8; 32] =
+            Sha256::digest(other_chain_preimage.to_xdr(Limits::none()).unwrap()).into();
+        let agent_ref = &agent_dalek;
+        let other_ref = &other_dalek;
+        let custom = CustomSorobanSigner {
+            produce: move |p: &SorobanAuthPayload| match kind {
+                "wrong_key" => other_ref.sign(p.as_bytes()).to_bytes(),
+                "corrupt" => {
+                    let mut sig = agent_ref.sign(p.as_bytes()).to_bytes();
+                    sig[0] ^= 0xff;
+                    sig
+                }
+                "other_domain" => {
+                    let msg = MessagePayload::sep53(p.as_bytes());
+                    agent_ref.sign(msg.as_bytes()).to_bytes()
+                }
+                _ => agent_ref.sign(&other_chain_hash).to_bytes(),
+            },
+        };
+        assert!(
+            matches!(
+                payload.sign(&custom).await,
+                Err(AuthorizedPayloadError::Refused(
+                    MainnetAuthorizationError::Refused(P::SignatureInvalid)
+                ))
+            ),
+            "{kind}"
+        );
+        assert_eq!(
+            fx.store_json()["authorizations"][0]["state"],
+            "claimed",
+            "{kind}"
+        );
+    }
+
+    // 4. Late+corrupt yields Expired first; post-sign clock error yields ClockError; both preserve Claimed.
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r5-soroban-late-corrupt",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            420,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let expires = auth.expires_at_ms();
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let clock = &fx.clock;
+        let agent_ref = &agent_dalek;
+        let late_corrupt = CustomSorobanSigner {
+            produce: move |p: &SorobanAuthPayload| {
+                clock.set(expires);
+                let mut sig = agent_ref.sign(p.as_bytes()).to_bytes();
+                sig[0] ^= 0xff;
+                sig
+            },
+        };
+        assert!(matches!(
+            payload.sign(&late_corrupt).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::Expired)
+            ))
+        ));
+        assert_eq!(fx.store_json()["authorizations"][0]["state"], "claimed");
+    }
+    {
+        let fx = checked_testnet::TestnetSorobanFixture::new(
+            "r5-soroban-post-clock-err",
+            MainnetConsumer::X402Create,
+            false,
+            checked_testnet::native_testnet_sac(),
+            421,
+        )
+        .await;
+        let auth = fx.resolve_intent().await;
+        let payload = SorobanAuthPayload::authorized(
+            &fx.preimage(AuthCredentialsVersion::V1),
+            fx.consumer,
+            &agent_key,
+            auth,
+        )
+        .unwrap();
+        let clock_slot: std::sync::Mutex<Option<crate::clock::TestClockGuard>> =
+            std::sync::Mutex::new(None);
+        let clock_err_signer = CustomSorobanSigner {
+            produce: |p: &SorobanAuthPayload| {
+                *clock_slot.lock().unwrap() = Some(crate::clock::set_clock_error_for_test());
+                agent_dalek.sign(p.as_bytes()).to_bytes()
+            },
+        };
+        let err = payload.sign(&clock_err_signer).await.unwrap_err();
+        drop(clock_slot);
+        assert!(matches!(
+            err,
+            AuthorizedPayloadError::Wallet(WalletError::WalletState(
+                stellar_agent_core::error::WalletStateError::ClockError { .. }
+            ))
+        ));
+        assert_eq!(fx.store_json()["authorizations"][0]["state"], "claimed");
+    }
+}
+
+/// Checked signing enforces intent, receipt, and payload ownership boundaries:
+/// foreign network/signer/consumer/entry facts refuse before signer use,
+/// construction leaves the store Open with zero signing, X402Authenticated
+/// retains its message receipt owner, and chain/signer checks precede
+/// clock reads.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn checked_signing_preserves_predecessor_boundaries() {
+    let agent_key = checked_testnet::signer_pubkey();
+    let other_key = checked_testnet::other_pubkey();
+
+    // X402Authenticated with real MessageUseReceipt<Testnet>: construction leaves
+    //    store Open, preserves exact entry facts, and executes through public sign().
+    let auth_fx = checked_testnet::TestnetSorobanFixture::new(
+        "r8-x402-auth",
+        MainnetConsumer::X402Authenticated,
+        true,
+        checked_testnet::native_testnet_sac(),
+        501,
+    )
+    .await;
+    assert!(auth_fx.receipt.is_some());
+    let auth = auth_fx.resolve_intent().await;
+    let id = auth.id();
+    assert_eq!(
+        auth.check_entry(auth_fx.nonce, auth_fx.expiration_ledger),
+        Ok(())
+    );
+    assert_eq!(
+        auth.check_entry(auth_fx.nonce + 1, auth_fx.expiration_ledger),
+        Err(MainnetAuthorizationError::Refused(P::EntryNonce))
+    );
+    let store_before = auth_fx.store_bytes();
+    let preimage = auth_fx.preimage(AuthCredentialsVersion::V2);
+    let wrapper =
+        SorobanAuthPayload::authorized(&preimage, auth_fx.consumer, &agent_key, auth).unwrap();
+    assert_eq!(
+        auth_fx.store_bytes(),
+        store_before,
+        "payload construction must leave the store Open and untouched"
+    );
+    let signer = crate::signing::test_doubles::CountingSigner::new(TESTNET_SIGNER_SEED);
+    let (sig, signed) = wrapper.sign(&signer).await.unwrap();
+    assert_eq!(signer.public_key_calls(), 0);
+    assert_eq!(signer.sign_calls(), 1);
+    let expected_hash: [u8; 32] = Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
+    assert!(signature_verifies(&agent_key, &expected_hash, &sig));
+    assert_eq!(signed.id(), id);
+
+    // 2. Wrong network, wrong signer, wrong consumer, wrong nonce all refuse BEFORE signer use,
+    //    and chain/signer checks precede clock reads under a failing clock.
+    let fx2 = checked_testnet::TestnetSorobanFixture::new(
+        "r8-predecessor-refusals",
+        MainnetConsumer::X402Create,
+        false,
+        checked_testnet::native_testnet_sac(),
+        502,
+    )
+    .await;
+    let auth2 = fx2.resolve_intent().await;
+    let id2 = auth2.id();
+    let mainnet_preimage = stellar_agent_soroban_auth::build_auth_preimage(
+        AuthCredentialsVersion::V1,
+        network_id(MAINNET_PASSPHRASE),
+        fx2.nonce,
+        fx2.expiration_ledger,
+        &checked_testnet::account_of(agent_key),
+        fx2.root.clone(),
+    );
+    {
+        let _fail = crate::clock::set_clock_error_for_test();
+        assert!(matches!(
+            SorobanAuthPayload::authorized(&mainnet_preimage, fx2.consumer, &agent_key, auth2),
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::ChainMismatch)
+            ))
+        ));
+    }
+    fx2.clock.set(fx2.now);
+    fx2.invalidate_unused(id2);
+
+    let auth3 = fx2.resolve_intent().await;
+    let id3 = auth3.id();
+    {
+        let _fail = crate::clock::set_clock_error_for_test();
+        assert!(matches!(
+            SorobanAuthPayload::authorized(
+                &fx2.preimage(AuthCredentialsVersion::V1),
+                fx2.consumer,
+                &other_key,
+                auth3,
+            ),
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::SignerKeyMismatch)
+            ))
+        ));
+    }
+    fx2.clock.set(fx2.now);
+    fx2.invalidate_unused(id3);
+
+    // 3. TxSigningPayload::authorized alone leaves store Open and performs zero signing.
+    let tx_fx = checked_testnet::TestnetClassicFixture::new("r8-tx-open").await;
+    let tx_auth = tx_fx.resolve_ordinary().await;
+    let tx_store_before = tx_fx.store_bytes();
+    let tx_payload = TxSigningPayload::authorized(&tx_fx.envelope, &tx_auth).unwrap();
+    assert_eq!(tx_fx.store_bytes(), tx_store_before);
+    assert_eq!(tx_payload.binding.map(|b| b.signer), Some(agent_key));
+    assert_eq!(tx_fx.store_json()["authorizations"][0]["state"], "open");
+}
+
 #[cfg(feature = "mainnet-write")]
 mod authorized {
     use std::sync::{Arc, Mutex};
@@ -3496,9 +4601,9 @@ mod authorized {
     }
 
     /// The approved preimage, of either type, yields a payload whose one
-    /// signing call asks for the public key, then signs once, returns a
-    /// signature over `SHA-256` of the preimage's XDR, and hands back the
-    /// signed intent of the same authorization.
+    /// signing call claims first with no separate `public_key` read, then signs
+    /// once, returns a signature over `SHA-256` of the preimage's XDR, and
+    /// hands back the signed intent of the same authorization.
     #[tokio::test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -3522,7 +4627,7 @@ mod authorized {
             let signer = CountingSigner::new(SIGNER_SEED);
             let (signature, signed) = payload.sign(&signer).await.unwrap();
 
-            assert_eq!(signer.public_key_calls(), 1, "{version:?}");
+            assert_eq!(signer.public_key_calls(), 0, "{version:?}");
             assert_eq!(signer.sign_calls(), 1, "{version:?}");
             assert!(signed.id() == id, "{version:?}");
             let hash: [u8; 32] = Sha256::digest(preimage.to_xdr(Limits::none()).unwrap()).into();
@@ -3708,9 +4813,10 @@ mod authorized {
         }
     }
 
-    /// The signing call refuses a signer whose key is not the
-    /// authorization's after one public-key call and before any
-    /// signature.
+    /// The signing call claims first with no separate `public_key` read on
+    /// `signer`, then hands the bound payload to `signer`: a signer backed by
+    /// another key refuses at the terminal binding check while the durable
+    /// record stays Claimed.
     #[tokio::test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -3718,24 +4824,65 @@ mod authorized {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let _clock = set_now_ms_for_test(NOW);
-        let case = Case::new();
+        let f = fixtures::LedgerFixture::new("wrong-soroban-signer", NOW);
+        let auth = f.mint_soroban(&invocation("transfer"), NONCE, EXPIRATION_LEDGER, 70);
+        let id = auth.id();
         let payload = SorobanAuthPayload::authorized(
             &approved(AuthCredentialsVersion::V1),
             MainnetConsumer::X402Create,
             &agent(),
-            case.soroban(),
+            auth,
         )
         .unwrap();
         let signer = CountingSigner::new(OTHER_SEED);
-        match payload.sign(&signer).await {
-            Err(AuthorizedPayloadError::Refused(MainnetAuthorizationError::Refused(
-                P::SignerKeyMismatch,
-            ))) => {}
-            other => panic!("expected the signer key refusal, got {other:?}"),
-        }
-        assert_eq!(signer.public_key_calls(), 1);
-        assert_eq!(signer.sign_calls(), 0);
+        let (warnings, _guard) =
+            stellar_agent_test_support::WarningCapture::capture(Some("stellar_agent_network"));
+        let result = payload.sign(&signer).await;
+        assert!(
+            matches!(
+                &result,
+                Err(AuthorizedPayloadError::Wallet(error))
+                    if error.code() == "network.mainnet_authorization_refused"
+            ),
+            "expected terminal signer key refusal, got {result:?}"
+        );
+        assert_eq!(
+            crate::signing::test_doubles::refused_preconditions(&warnings),
+            ["signer_key_mismatch"]
+        );
+        assert_eq!(signer.public_key_calls(), 0);
+        assert_eq!(signer.sign_calls(), 1);
+        f.assert_claimed_holds(id, 70);
+
+        // A FeePayer-role Soroban authorization refuses SignerRoleMismatch before claim with 0 calls.
+        let f_role = fixtures::LedgerFixture::new("wrong-soroban-role", NOW);
+        let mut wrong_role =
+            f_role.mint_soroban(&invocation("transfer"), NONCE + 1, EXPIRATION_LEDGER, 10);
+        wrong_role.header.signer.role = SignerRole::FeePayer;
+        let role_id = wrong_role.id();
+        let role_preimage = mainnet_preimage(
+            AuthCredentialsVersion::V1,
+            &account_of(agent()),
+            NONCE + 1,
+            EXPIRATION_LEDGER,
+            "transfer",
+        );
+        let role_payload = SorobanAuthPayload::authorized(
+            &role_preimage,
+            MainnetConsumer::X402Create,
+            &agent(),
+            wrong_role,
+        )
+        .unwrap();
+        let role_signer = CountingSigner::new(SIGNER_SEED);
+        assert!(matches!(
+            role_payload.sign(&role_signer).await,
+            Err(AuthorizedPayloadError::Refused(
+                MainnetAuthorizationError::Refused(P::SignerRoleMismatch)
+            ))
+        ));
+        assert_eq!(role_signer.key_accesses(), 0);
+        assert!(f_role.is_open(role_id));
     }
 
     struct ForwardingSigner {
@@ -3928,7 +5075,7 @@ mod authorized {
                 MainnetAuthorizationError::Refused(P::Expired)
             ))
         ));
-        assert_eq!(signer.public_key_calls(), 1);
+        assert_eq!(signer.public_key_calls(), 0);
         assert_eq!(signer.sign_calls(), 0);
     }
 
@@ -3992,6 +5139,7 @@ mod authorized {
             ))
         ));
         drop(armed);
+        assert_eq!(signer.public_key_calls(), 0);
         assert_eq!(signer.sign_calls(), 0);
         assert!(f.is_open(id));
     }
@@ -4282,7 +5430,7 @@ mod authorized {
                 "{version:?}"
             );
             assert_eq!(
-                as_generic.payload.authorized_signer,
+                as_generic.payload.binding.map(|b| b.signer),
                 Some(agent_key),
                 "{version:?}"
             );
@@ -4307,7 +5455,7 @@ mod authorized {
             verifying
                 .verify_strict(&digest_bytes, &DalekSignature::from_bytes(&sig))
                 .unwrap();
-            assert_eq!(signer.public_key_calls(), 1);
+            assert_eq!(signer.public_key_calls(), 0);
             assert_eq!(signer.sign_calls(), 1);
         }
     }

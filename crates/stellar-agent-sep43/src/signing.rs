@@ -276,10 +276,13 @@ async fn sign_soroban_auth_entry_inner(
 ///    `check_preimage_against_authorization` for type, network, chain,
 ///    address, consumer, expiry, invocation digest, nonce, and signature
 ///    expiration ledger.
-/// 3. `MainnetSorobanAuthPayload::sign`: the signer's reported public key
-///    must be the authorization's agent signer, which is the only call on the
-///    signer before it signs, and the signature must verify under that key
-///    over the payload before it is returned.
+/// 3. `AuthorizedSorobanAuthPayload::sign` (aliased as
+///    `MainnetSorobanAuthPayload::sign`): checks that the authorization binds
+///    an agent signer role and is fresh on the trusted clock, durably claims
+///    the authorization before any call on the signer, makes the single
+///    signing call with no separate `public_key` read, rechecks freshness, and
+///    verifies the returned signature against the authorization's bound signer
+///    key over the payload before returning.
 ///
 /// Exists only in builds with the `mainnet-write` feature.
 ///

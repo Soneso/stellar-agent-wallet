@@ -4710,6 +4710,8 @@ pub(crate) mod tests {
         }
 
         /// A Ledger key mismatch names the flag that supplies the account.
+        /// Under lazy Ledger acquisition after the claim, the record stays
+        /// Claimed with holds kept.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn signer_key_mismatch_names_sponsor() {
@@ -4728,6 +4730,14 @@ pub(crate) mod tests {
                      The signature was withheld and nothing was sent.",
                     fixture.agent.g
                 )
+            );
+            let body = fixture.window_body();
+            let auths = body["authorizations"].as_array().unwrap();
+            assert_eq!(auths.len(), 1, "{body}");
+            assert_eq!(auths[0]["state"], "claimed", "{body}");
+            assert!(
+                !body["holds"].as_array().unwrap().is_empty(),
+                "post-claim mismatch must keep holds: {body}"
             );
             assert!(fixture.sent_envelopes().await.is_empty());
         }
@@ -4759,7 +4769,8 @@ pub(crate) mod tests {
             assert!(fixture.primary_methods().await.is_empty());
         }
 
-        /// Ledger order: the device is opened after the mint.
+        /// Ledger order: the device is opened after the durable claim and
+        /// signs directly without a separate `public_key` call.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
         async fn the_ledger_is_opened_after_the_mint() {
@@ -4786,10 +4797,12 @@ pub(crate) mod tests {
                 open[0][0].consumer,
                 stellar_agent_network::mainnet::MainnetConsumer::CliCreateAccount
             );
-            assert_eq!(
-                *calls.lock().unwrap(),
-                ["construct", "public_key", "sign_tx_payload"]
+            assert!(
+                open[0][0].claimed_at_ms.is_some(),
+                "Ledger must open after the authorization is durably claimed: {:?}",
+                open[0][0]
             );
+            assert_eq!(*calls.lock().unwrap(), ["construct", "sign_tx_payload"]);
         }
 
         /// The margin at which the 2 XLM starting balance alone passes the

@@ -853,11 +853,7 @@ fn every_seed_and_ledger_resolver_checks_enrollment() {
             "ledger_signer",
             [1, 0, 0, 0, 0],
         ),
-        (
-            "common/signer_ceremony.rs",
-            "mainnet_signer",
-            [1, 0, 0, 0, 0],
-        ),
+        ("common/signer_ceremony.rs", "open_device", [1, 0, 0, 0, 0]),
         (
             "common/signer_ceremony.rs",
             "resolve_deployer_keypair",

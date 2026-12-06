@@ -15,14 +15,13 @@ The wallet's own signing paths sign mainnet payloads only under mainnet
 authorization. The signing primitives this crate exports enforce it too: every
 `Signer`, `KeyringSignHandle` included, takes a typed payload from
 `signing::payload`. Raw payload constructors refuse mainnet while keeping
-standard testnet, Futurenet, and custom network compatibility. Checked
-transaction and Soroban payload constructors bind the authorization's checked
-chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as
-its mainnet alias). Checked protected-Testnet payload and opaque Soroban wrapper
-construction work in both builds; authorized Soroban signing remains specialized
-to `MainnetSorobanAuthPayload`. A mainnet transaction or Soroban authorization
-payload exists only under a mainnet authorization, which cannot be produced
-without `mainnet-write`. Code running as the same OS user with access to a
+standard testnet, Futurenet, and custom network compatibility. Checked transaction and Soroban payload construction and signing
+(`attach_signature_authorized` and `AuthorizedSorobanAuthPayload<C>::sign`,
+with `MainnetSorobanAuthPayload` as the mainnet alias) work for checked
+protected Testnet in both builds, claiming authority before any signer call and
+verifying returned signatures before returning. A mainnet transaction or
+Soroban authorization payload exists only under a mainnet authorization, which
+cannot be produced without `mainnet-write`. Code running as the same OS user with access to a
 keyring entry can read its seed directly. The keyring entry is the custody
 boundary. Ordinary submission refuses the declared mainnet passphrase or known
 mainnet host before RPC. The authorized entry points accept only a sealed

@@ -1187,6 +1187,11 @@ impl<C: CheckedChain, U: AuthorizationUse> Authorization<C, U> {
 }
 
 impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorization<C, U> {
+    /// The issue time in Unix milliseconds.
+    pub(crate) fn issued_at_ms(&self) -> u64 {
+        self.header.issued_at_ms
+    }
+
     /// The expiry in Unix milliseconds.
     #[must_use]
     pub fn expires_at_ms(&self) -> u64 {
@@ -1446,11 +1451,6 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
         &self,
     ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
         &self.payload.entries
-    }
-
-    /// The issue time in Unix milliseconds.
-    pub(crate) fn issued_at_ms(&self) -> u64 {
-        self.header.issued_at_ms
     }
 
     pub(crate) fn claim(&self) -> Result<(), MainnetAuthorizationError> {

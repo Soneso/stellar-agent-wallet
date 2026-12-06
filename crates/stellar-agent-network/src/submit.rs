@@ -1111,11 +1111,7 @@ where
             let local_hash_bytes = tx_hash_bytes(&tx_hash_hex)?;
 
             if let Some((SubmitGrant::Tx(authorization), _)) = &authorized {
-                if !grant_signer_signed(
-                    envelope,
-                    &authorization.signer_public_key(),
-                    network_passphrase,
-                )? {
+                if !grant_signer_signed::<C>(envelope, &authorization.signer_public_key())? {
                     return Err(AuthorizedPathError::Refused(
                         MainnetPrecondition::SignerKeyMismatch,
                     )
