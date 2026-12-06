@@ -1,4 +1,4 @@
-//! Identity and storage checks; private receipts below are not consumed evidence.
+//! Identity and storage checks with production message receipts.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -241,9 +241,11 @@ pub(super) fn classic_identity<C: CheckedChain>(context: &CheckedWriteContext<C>
     }
 }
 
-#[test]
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-fn specialized_request_identity_is_actual_chain_bound() {
+async fn specialized_request_identity_is_actual_chain_bound() {
     inputs(|context, store, request, minted, audit, present| {
         let mut header = assemble(context, store, request, minted, audit, present).unwrap();
         receipt_context(context, &header).unwrap();
@@ -254,9 +256,11 @@ fn specialized_request_identity_is_actual_chain_bound() {
         refusal(receipt_context(context, &header), P::ChainMismatch);
         header.chain = Caip2::Testnet;
         receipt_context(context, &header).unwrap();
-        let receipt = crate::mainnet::message::tests::storage_receipt(header, message_facts());
-        specialized_identity(context, &receipt);
     });
+    let p =
+        super::soroban_tests::Payment::new("message-identity", MainnetConsumer::X402Authenticated)
+            .await;
+    specialized_identity(&p.context, p.receipt.as_ref().unwrap());
 }
 
 fn specialized_identity(
@@ -417,25 +421,12 @@ fn resolver_continuation_types_keep_chain_and_ownership() {
         assert_eq!(header.enablement_nonce_digest, [63; 32]);
         assert_eq!(header.witness_subject, present.then_some([64; 32]));
         assert_eq!(header.bindings_digest, [54; 32]);
-        let facts = message_facts();
-        let receipt = crate::mainnet::message::tests::storage_receipt(header, facts.clone());
-        assert_eq!(receipt.id(), AuthorizationId::from_bytes([51; 32]));
-        assert_eq!(receipt.home_domain(), facts.domain.home_domain);
-        assert_eq!(receipt.content_digest(), facts.content_digest);
-        assert_eq!(receipt.ephemeral_public_key(), facts.ephemeral_public_key);
-        assert_eq!(
-            format!("{receipt:?}"),
-            format!(
-                "MessageUseReceipt {{ domain: Soroban, id: {:?}, home_domain: \"merchant.example\", .. }}",
-                AuthorizationId::from_bytes([51; 32])
-            )
-        );
         assert_eq!(
             weak.strong_count(),
             before,
             "moves retain exactly one audit lease"
         );
-        drop(receipt);
+        drop(header);
         assert_eq!(
             weak.strong_count(),
             before - 1,

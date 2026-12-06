@@ -1386,9 +1386,8 @@ defaulting to Mainnet. Their context retains checked configuration identity;
 envelopes, invocation facts and supplied proofs remain proposed work.
 Construction performs no admission, endpoint probe, clock read or signing.
 Intent and message receipts retain the same chain parameter and one-use ownership.
-Classic and Soroban intent requests resolve on both checked chains, and intent
-consumption produces intent receipts on both; only concrete mainnet execution
-resolves message requests and produces message receipts.
+Classic, Soroban intent and message requests resolve on both checked chains.
+Intent and message consumption produce receipts on both checked chains.
 Classic transaction resolution and minting accept either checked chain.
 Shared resolver admission and final checks accept protected Testnet contexts in both builds.
 Descriptors retain their tool names and flags and use the checked actual chain,
@@ -1439,8 +1438,10 @@ One `Authorization<C, U>` owns this Header and the sealed use's payload.
 The eight uses retain distinct types, with shared unsigned and signed Soroban payload storage.
 Existing mainnet names are aliases of their corresponding specializations.
 The stored Mainnet marker makes authority uninhabited without mainnet writes.
-Testnet storage, observations and authorization checks work in both builds, with no public authorization factory.
-Checked classic submission accepts protected Testnet through the library in both builds; public protected Testnet writes remain latched.
+Checked classic submission accepts protected Testnet through the library in both builds.
+Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
+Construction stays private, with no public raw authorization factory.
+Current public authorized message execution remains Mainnet-only; public protected-Testnet writes remain latched.
 Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
 Signed Soroban exposes only identity and redacted Debug output.
 Its consuming transition relinquishes signing authority and need not produce a signature.
@@ -2724,24 +2725,32 @@ while its approval can still be presented; open and claimed records are not
 pruned. An approval nonce stays single use while its approval can be presented,
 through pruning and through a window state reset.
 
+Checked message mint, consume and receipt validation bind the actual chain.
+Protected Testnet is available at this library boundary in both builds, while the public authorized SEP-10 route remains Mainnet-only.
+
 `resolve_message_sign` reads the clock before checking both consumers, verified policy and enablement,
 intent network, approval binding and lifetime, audit readiness, and enablement agreement before
 minting. The Message record binds the home domain, web-auth domain, server key,
-challenge digest, ephemeral key, policy, enablement, and approval. It reserves
+challenge digest, ephemeral key, policy, enablement, and captured policy or approval authority. It reserves
 no value. The Message authorization is consumed before the SEP-10 signature.
 `consume_message_sign` consumes the authorization and returns
 `MessageUseReceipt`. The receipt carries the bound facts and owns the audit
-lease.
+lease. Borrowed challenge validation checks both network IDs, the retained chain,
+consumer, lifetime, content, key, domains and exact G client account.
+It neither signs nor consumes another durable use. Prepared SEP-10 state moves
+into completion; the owned receipt moves into payment proofs afterward.
+Continuation checks the receipt's profile, chain and claim-store path before RPC.
 
 The authenticated payment continues its used Message record with one Soroban
 intent. The intent permits one payload-release child under the same approval.
 The payment intent is consumed before the signed simulation. The submit
 authorization is consumed before payload release.
 
-A minted Message record is open. Successful consumption makes it used. Refused
-consumption attempts invalidation. An already settled record stays settled. If
-cleanup fails, the record remains open until expiry. The cleanup warning retains
-the primary refusal.
+A successful consume makes the Message record Used.
+A profile, chain or claim-store mismatch returns before audit access, store consumption or cleanup.
+After ownership admission, UnknownAuthorization skips cleanup entirely.
+Other refusals attempt shared invalidation: a settled record stays settled and legitimate expiry maintenance may commit.
+Cleanup failure never replaces the primary refusal.
 
 The authorized SEP-10 completion refuses an unreadable clock and verifies its own
 signature before submission. Its precondition labels for these refusals are
@@ -3299,7 +3308,8 @@ The authenticated payment then continues the used message record. A later
 revocation refuses it with `approval_revoked`, at the resolver and at the
 mint's continuation check under the window lock, so no payment authorization
 is minted after the revocation. The message authorization minted before the
-revocation keeps its lifetime. Every other check still runs, expiry and a
+revocation keeps its lifetime, but its consumption checks revocation under the
+window lock and refuses with `approval_revoked`. Every other check still runs, expiry and a
 released payload included, and the mint caps the payment at the record bound. On the
 operation route the handle names the identity: a raw mint carrying
 `approval_operation`, or an `operation` link to another operation, refuses
@@ -3747,7 +3757,11 @@ entry with `error_code` and `home_domain`. A failed SEP-10 exchange also logs
 Message authorization refusals log the `path` `resolve_message_sign`,
 `consume_message_sign`, `prepare_ephemeral_auth`, or
 `complete_ephemeral_auth_authorized`. Their message-specific preconditions are
-`message_use_mismatch` and `message_client_account`, and a reused approval
+`message_use_mismatch` and `message_client_account`. Message consumption also
+refuses an unequal claim-store path with `store_mismatch`. Profile, chain and
+store admission refusals log one primary warning and no cleanup warning.
+UnknownAuthorization likewise skips cleanup; cleanup-eligible errors can add a
+separate cleanup-failure warning. A reused approval
 nonce logs `approval_nonce_reused`. A failed invalidation after a payment or
 release refusal logs `authorization cleanup refused; primary failure retained`
 with the invalidation stage, a `settled` flag, and the error code. The tool
@@ -3759,7 +3773,7 @@ switching networks. A retry needs fresh preparation and approval. Unknown
 submission outcomes require reconciliation instead.
 
 The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
-Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`, and public protected Testnet execution remains latched. Message execution remains a concrete Mainnet path.
+Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`, and public protected Testnet execution remains latched. Message resolution, consumption and receipt validation support the same checked chains; public authorized SEP-10 execution remains a concrete Mainnet path.
 The checked rebuild entries derive profile, actual passphrase and policy scope from one context. MCP reuses its catch-up account and prepared fee, then clips only the deadline before obtaining one final-byte witness. Canonical begin compares the supplied unsigned-text digest with pending authority before any durable write. Authenticated intent inspection and witness anchors are available in both builds; neither grants authority independently.
 Canonical toolset commits select the routed commit and preparation floors plus the `stellar_toolset_invoke` floor, and pass the same observed view to the outer evaluation.
 With a floor source, singleton binding refuses a restricted request; composed binding requires a successfully checked MCP payment restriction.
@@ -3773,6 +3787,7 @@ The original grant end caps authorization lifetime and the canonical deadline; r
 Native SAC reservations use the context's actual passphrase and reject negative native amounts with `policy.accounting_invalid`.
 Invalidation releases only an open, unexpired, unclaimed record's own holds.
 Claimed obligations remain retained, and refused-message cleanup preserves the primary refusal.
+The inherited `store_mismatch` label retains the generic authorization-refusal wire code.
 
 ### Injected views fail closed when absent
 

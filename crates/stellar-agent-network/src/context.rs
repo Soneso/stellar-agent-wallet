@@ -440,11 +440,6 @@ impl MainnetWriteContext {
             flags,
         )
     }
-
-    #[cfg(not(feature = "mainnet-write"))]
-    pub(crate) fn absurd(&self) -> ! {
-        match self._chain {}
-    }
 }
 
 impl<C: CheckedChain> CheckedWriteContext<C> {

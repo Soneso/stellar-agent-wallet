@@ -24,8 +24,8 @@
 //!   same-chain continuation ownership. Shared identity comparisons retain the
 //!   transaction's unmuxed source restriction and the operation source's account
 //!   key equality. Classic resolution and Soroban intent resolution, use and
-//!   release run on both checked chains; message execution stays a concrete
-//!   mainnet engine, and the public protected Testnet workflows stay latched.
+//!   release, message resolution, consumption and receipt validation run on both
+//!   checked chains. Public protected Testnet workflows stay latched.
 //!   Accounting, restriction and unused-record invalidation checks share checked chains.
 //! - [`restriction`]: the live toolset grant evidence a restricted classic
 //!   payment binds to its checked profile, chain and protection requirements.
@@ -49,6 +49,8 @@ pub mod message;
 pub(crate) mod mint;
 pub(crate) mod refusal;
 pub mod resolve;
+#[cfg(test)]
+mod resolve_message_tests;
 pub mod restriction;
 pub mod soroban;
 #[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]

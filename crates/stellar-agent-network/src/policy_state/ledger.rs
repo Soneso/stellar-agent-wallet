@@ -3026,7 +3026,8 @@ impl PersistedWindowStore {
     /// the record. The policy pin, read under the same lock, must still equal the
     /// record's policy. The binding must match the domain's consumption and facts.
     /// The payload release of an x402 submission then refuses while the record
-    /// of its approval is revoked.
+    /// of its approval is revoked. Message consumption also checks its
+    /// approval's revocation before marking the message used.
     /// Both supported chains use this storage transition in either build;
     /// invalid profile passphrases refuse before filesystem and key effects.
     ///
@@ -3113,10 +3114,12 @@ impl PersistedWindowStore {
             pin::compare(&lock, &scope, auth.policy_sequence, &auth.policy_digest)
                 .map_err(pin_refusal)?;
             check_consumption(&wire, auth, binding)?;
-            // The release returns the signed payload, so a revoked approval
-            // refuses it. Its used parent keeps its spend and consent.
-            if auth.domain == AuthorizationDomain::X402Submit
-                && let Some(nonce) = &auth.approval_nonce
+            // Message use and signed-payload release refuse a revoked approval.
+            // Any used parent keeps its spend and consent.
+            if matches!(
+                auth.domain,
+                AuthorizationDomain::Message | AuthorizationDomain::X402Submit
+            ) && let Some(nonce) = &auth.approval_nonce
             {
                 check(
                     !super::approvals::is_revoked(&wire, nonce),

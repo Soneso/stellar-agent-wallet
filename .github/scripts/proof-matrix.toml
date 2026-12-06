@@ -221,6 +221,30 @@
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_continuation_consumes_once_without_cross_chain_release (both; transport fixture requires loopback)
 # stellar-agent-network / lib / mainnet::resolve::soroban_tests::soroban_migration_keeps_public_and_backend_barriers (both)
 #
+# Checked message library evidence in both builds, separate from public execution cells.
+# These tests do not activate public protected-Testnet message or session routes.
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_entries_are_checked_chain_typed (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_mint_binds_actual_chain_and_scoped_authority (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_consume_checks_identity_before_audit_and_cleanup (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_challenge_binds_network_key_domains_and_expiry (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_receipt_is_single_use_across_restart_and_continuation (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::authenticated_intent_names_its_message_parent (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::authenticated_intent_without_receipt_refuses (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::create_intent_with_receipt_refuses (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::authenticated_intent_plain_subject_refuses (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::authenticated_intent_other_receipt_domain_refuses (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::authenticated_intent_evaluates_the_authenticated_rule (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::policy_authority_refuses_a_scope_mismatch (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::captured_approval_end_bounds_message (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::missing_record_refuses_with_its_own_precondition (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_branch_state_matrix (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_mint_without_identity_refuses (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::used_parent_payment_refuses_after_revocation (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_mint_leaves_the_operation_waiting (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::second_message_mint_refuses_reuse (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::resolve_message_tests::message_receipt_owner_precedes_continuation_requests (both; fixture requires loopback)
+# stellar-agent-network / lib / mainnet::message::tests::message_challenge_rejects_a_corrupted_header_chain (both; fixture requires loopback)
+#
 # Mainnet resolver evidence with mainnet-write enabled:
 # stellar-agent-network / lib / mainnet::resolve::tests::resolver_mainnet_compatibility_and_order_are_preserved (feature-on)
 # stellar-agent-network / lib / mainnet::resolve::tests::message_consumers_precede_policy_and_network (feature-on)
