@@ -2367,7 +2367,7 @@ for workflow in (TESTNET, ".github/workflows/install-surface.yml", ".github/work
     CASES.append((f"{workflow} named permissions", "workflow-permissions", "no top-level permissions", [
         (workflow, "\npermissions:\n", "\nremoved-permissions:\n", 1)]))
 CASES.append(("testnet checkout credentials", "checkout-credentials", "persist-credentials", [
-    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 8)]))
+    (TESTNET, "          persist-credentials: false\n", "          persist-credentials: true\n", 9)]))
 CASES.append(("testnet config run input", "run-inputs", "run: reads", [
     (TESTNET, '          elif [ "$MAINNET_WRITE" = true ]; then',
      '          elif [ "${{ inputs.mainnet_write }}" = true ]; then', 1)]))
@@ -2396,7 +2396,7 @@ WALLET_TOOLCHAIN_CASES = [
     ("ci toolchain on stable", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace('"1.100.0"', "stable"), 1)]),
     ("testnet toolchain differs", "with.toolchain", [
-        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 5)]),
+        (TESTNET, TOOLCHAIN_LINE, TOOLCHAIN_LINE.replace("1.100.0", "1.99.0"), 6)]),
     ("toolchain input absent", "with.toolchain", [
         (CI, CI_FMT_TOOLCHAIN, CI_FMT_TOOLCHAIN.replace(TOOLCHAIN_LINE, ""), 1)]),
     ("mixed-case toolchain action differs", "with.toolchain", [
@@ -5681,6 +5681,10 @@ ACCEPTANCE_CONFIG = live_text(TESTNET, re.compile(r'^  config:\n.*?(?=^  accepta
                               'acceptance configuration job')
 ACCEPTANCE_PROVIDER = live_text(TESTNET, re.compile(r'^  provider-execution:\n.*?(?=^  platform-build:)', re.M | re.S),
                                 'acceptance provider execution')
+ACCEPTANCE_PROVIDER_STEP = live_text(TESTNET, re.compile(r'^      - name: Execute provider preflight\n.*?(?=^      - )', re.M | re.S),
+                                     'credentialed provider step')
+ACCEPTANCE_ORACLE_STEP = live_text(TESTNET, re.compile(r'^      - name: Execute oracle outcome acceptance\n.*?(?=^      - )', re.M | re.S),
+                                   'credentialed oracle step')
 ACCEPTANCE_COMPARISON = '          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1\n'
 ACCEPTANCE_VALIDATED = '          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}\n'
 ACCEPTANCE_ENV = '          TESTNET_ACCEPTANCE_TLS_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}\n'
@@ -5705,21 +5709,30 @@ for label, block, changed in (
         ('mapping', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace(ACCEPTANCE_ENV, '')),
         ('early output', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('        run: |\n', '        run: |\n          echo early=bad >> "$GITHUB_OUTPUT"\n')),
         ('config environment', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('  config:\n', '  config:\n    environment: testnet\n')),
-        ('needs', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('needs: [config, acceptance-2, provider-build]', 'needs: [acceptance-2, provider-build]')),
-        ('validated mapping', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_VALIDATED, '')),
-        ('comparison', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_COMPARISON, '')),
+        ('needs', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('needs: [config, acceptance-2, provider-build, oracle-build]', 'needs: [acceptance-2, provider-build, oracle-build]')),
+        ('validated mapping', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_VALIDATED, '')),
+        ('comparison', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_COMPARISON, '')),
         ('seventh index', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('        env:\n', '        env:\n          OTHER: ${{ secrets[vars.TESTNET_ACCEPTANCE_OTHER_SECRET_REF] }}\n')),
         ('execution environment', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('environment: ${{ needs.config.outputs.environment }}', 'environment: testnet')),
         ('config reads secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('        env:\n', '        env:\n          TOKEN: ${{ secrets.READ_TOKEN }}\n')),
         ('config passes secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('  config:\n', '  config:\n    secrets: inherit\n')),
-        ('late comparison', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_COMPARISON, '').replace('          bash .github/scripts/run-provider-preflight.sh\n', '          bash .github/scripts/run-provider-preflight.sh\n' + ACCEPTANCE_COMPARISON)),
-        ('wrong validated mapping', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(ACCEPTANCE_VALIDATED, ACCEPTANCE_VALIDATED.replace('needs.config.outputs.primary_secret_ref', 'vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF'))),
+        ('late comparison', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_COMPARISON, '').replace('          bash .github/scripts/run-provider-preflight.sh\n', '          bash .github/scripts/run-provider-preflight.sh\n' + ACCEPTANCE_COMPARISON)),
+        ('wrong validated mapping', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_VALIDATED, ACCEPTANCE_VALIDATED.replace('needs.config.outputs.primary_secret_ref', 'vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF'))),
 ):
     owner = 'config' if block == ACCEPTANCE_CONFIG else 'provider-execution'
     case = ('acceptance config ' + label, 'acceptance-config',
             f'testnet.yml:{owner}: acceptance-config: {ACCEPTANCE_DIAGNOSTICS[label]}',
             [(TESTNET, block, changed, 1)])
     CASES.append(case + (1,))
+for label, changed in (
+        ('validated mapping', ACCEPTANCE_ORACLE_STEP.replace(ACCEPTANCE_VALIDATED, '')),
+        ('comparison', ACCEPTANCE_ORACLE_STEP.replace(ACCEPTANCE_COMPARISON, '')),
+        ('late comparison', ACCEPTANCE_ORACLE_STEP.replace(ACCEPTANCE_COMPARISON, '').replace('          bash .github/scripts/run-oracle-outcome.sh\n', '          bash .github/scripts/run-oracle-outcome.sh\n' + ACCEPTANCE_COMPARISON)),
+        ('wrong validated mapping', ACCEPTANCE_ORACLE_STEP.replace(ACCEPTANCE_VALIDATED, ACCEPTANCE_VALIDATED.replace('needs.config.outputs.primary_secret_ref', 'vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF'))),
+):
+    CASES.append(('acceptance oracle ' + label, 'acceptance-config',
+                  'testnet.yml:provider-execution: acceptance-config: ' + ACCEPTANCE_DIAGNOSTICS[label],
+                  [(TESTNET, ACCEPTANCE_ORACLE_STEP, changed, 1)], 1))
 for label, marker in (('extra signing mention', '  config:\n'), ('build signing mention', '  provider-build:\n')):
     CASES.append(('acceptance config ' + label, 'signing-env',
                   f'testnet.yml:{marker.strip()[:-1]}: signing-env: references release-signing', [
@@ -5737,7 +5750,9 @@ for key, condition, labels in (
         ('comparison', 'comparison not in execution.splitlines() or execution.index(comparison) > execution.find("bash .github/scripts/")', ['comparison', 'late comparison']),
 ):
     MUTATIONS['acceptance-config-' + key] = ('if ' + condition + ':', 'if False:',
-                                            ['acceptance config ' + label for label in labels])
+                                            ['acceptance config ' + label for label in labels]
+                                            + (['acceptance oracle ' + label for label in labels]
+                                               if key in ('validated', 'comparison') else []))
 MUTATIONS['acceptance-config-whole-exception'] = ('dumped = yaml.safe_dump(scan_job)', 'dumped = ""',
                                                  ['acceptance config extra signing mention'])
 MUTATIONS['acceptance-config-signing-scope'] = ('if "release-signing" in dumped.lower():',
@@ -5763,11 +5778,11 @@ CASES.append(('acceptance config other mode guard', 'signing-env',
                   (TESTNET, '  provider-build:\n', '  extra-guard:\n    runs-on: ubuntu-24.04\n    steps:\n      - id: mode\n        run: |\n' + ACCEPTANCE_GUARD_TEXT + '  provider-build:\n', 1)]))
 PASSING.append(('acceptance config scalar needs passes', [
     (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
-        'needs: [config, acceptance-2, provider-build]', 'needs: config'), 1)]))
+        'needs: [config, acceptance-2, provider-build, oracle-build]', 'needs: config'), 1)]))
 CASES.append(('acceptance config wrong scalar needs', 'acceptance-config',
               'testnet.yml:provider-execution: acceptance-config: environment must come from the required config job', [
                   (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(
-                      'needs: [config, acceptance-2, provider-build]', 'needs: notconfig'), 1)], 1))
+                      'needs: [config, acceptance-2, provider-build, oracle-build]', 'needs: notconfig'), 1)], 1))
 CASES.append(('acceptance config malformed expression', 'signing-env',
               'testnet.yml:provider-execution: signing-env: references an APPLE_ secret or unrestricted secrets context', [
                   (TESTNET, ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace(

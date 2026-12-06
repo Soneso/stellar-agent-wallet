@@ -1017,8 +1017,8 @@ if "workflow" in selected:
                     "        run: bash .github/scripts/install-packages.sh "
                     "libudev-dev pkg-config libnss3-tools gnome-keyring dbus\n")
     assert text.count(installation) == 2, "legacy jobs retain their bounded merged package set"
-    assert text.count("run: bash .github/scripts/install-packages.sh ") == 7
-    assert text.count("run: bash .github/scripts/install-packages.sh libudev-dev pkg-config\n") == 3
+    assert text.count("run: bash .github/scripts/install-packages.sh ") == 8
+    assert text.count("run: bash .github/scripts/install-packages.sh libudev-dev pkg-config\n") == 4
     assert text.count("run: bash .github/scripts/install-packages.sh gnome-keyring dbus\n") == 1
     assert text.count("run: bash .github/scripts/install-packages.sh libnss3-tools gnome-keyring dbus\n") == 1
     assert not any("apt-get" in line for line in text.splitlines() if not line.lstrip().startswith("#"))
@@ -1089,7 +1089,7 @@ if "workflow" in selected:
     guard = "github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')"
     assert f"    if: {guard}\n" in config
     assert re.findall(r"^  ([a-z0-9-]+):$", text.split('\njobs:\n', 1)[1], re.M) == [
-        "config", "acceptance-1", "acceptance-2", "provider-build", "provider-execution",
+        "config", "acceptance-1", "acceptance-2", "provider-build", "oracle-build", "provider-execution",
         "platform-build", "platform-execution", "browser-build", "browser-execution", "acceptance-complete"]
     jobs = re.findall(r"^  (acceptance-[12]):\n(.*?)(?=^  [a-z].*:\n|\Z)", text, re.M | re.S)
     assert [name for name, _ in jobs] == ["acceptance-1", "acceptance-2"]
@@ -1180,7 +1180,27 @@ if "workflow" in selected:
         assert 'environment' not in build and 'secrets' not in str(build)
         assert execute['environment'] == '${{ needs.config.outputs.environment }}'
         assert 'provider-build' in execute['needs'] and 'acceptance-2' in execute['needs']
-        assert execute['if'] == "${{ !cancelled() && needs.provider-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) }}"
+        assert execute['if'] == "${{ !cancelled() && needs.provider-build.result == 'success' && needs.oracle-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) }}"
+        assert 'oracle-build' in execute['needs']
+        oracle_target = 'oracle_outcome_testnet_acceptance'
+        oracle_live = (root / f'crates/stellar-agent-network/tests/{oracle_target}.rs').read_text()
+        assert 'confirm_oracle_failure_for_test' in oracle_live and '#[ignore]' not in oracle_live
+        network_cargo = (root / 'crates/stellar-agent-network/Cargo.toml').read_text()
+        assert f'name = "{oracle_target}"\nrequired-features = ["testnet-acceptance", "test-hooks"]' in network_cargo
+        assert f'"stellar-agent-network testnet-acceptance,test-hooks {oracle_target}"' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
+        oracle_build = jobs['oracle-build']
+        assert 'environment' not in oracle_build and 'secrets' not in str(oracle_build)
+        oracle_build_step = next(step for step in oracle_build['steps'] if step.get('name') == 'Build oracle outcome acceptance')
+        assert ' --build-oracle-outcome' in oracle_build_step['run'] and 'SHARE' not in oracle_build_step['env']
+        oracle_run = next(step for step in execute['steps'] if step.get('name') == 'Execute oracle outcome acceptance')
+        assert 'run-oracle-outcome.sh' in oracle_run['run'] and 'run-testnet-acceptance.sh' not in oracle_run['run']
+        assert 'SHARE' not in oracle_run['env']
+        assert oracle_run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}'
+        for role in ('PRIMARY', 'ORACLE'):
+            assert oracle_run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_CREDENTIAL'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF] }}'
+        oracle_download = [step for step in execute['steps'] if 'download-artifact@' in step.get('uses', '')
+                           and step['with']['name'].startswith('oracle-outcome-')]
+        assert [step['with'] for step in oracle_download] == [{'name': 'oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}', 'path': '${{ runner.temp }}/oracle-outcome'}]
         build_step = next(step for step in build['steps'] if step.get('name') == 'Build provider preflight')
         assert ' --build-provider-preflight' in build_step['run']
         assert build_step['env']['SHARE'] == '2/2'
@@ -1215,14 +1235,15 @@ if "workflow" in selected:
         assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF'] == '${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}'
         assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF] }}'
         assert 'testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
-        for job, packages in [('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus'),
+        for job, packages in [('oracle-build', 'libudev-dev pkg-config'),
+                              ('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus'),
                               ('browser-build', 'libudev-dev pkg-config'), ('browser-execution', 'libnss3-tools gnome-keyring dbus')]:
             calls = [step for step in jobs[job]['steps'] if 'install-packages.sh' in step.get('run', '')]
             assert len(calls) == 1 and calls[0]['timeout-minutes'] == 5
             assert calls[0]['run'] == 'bash .github/scripts/install-packages.sh ' + packages
 
         complete = jobs['acceptance-complete']
-        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution', 'platform-build', 'platform-execution', 'browser-build', 'browser-execution'}
+        assert set(complete['needs']) == {'config', 'acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build', 'provider-execution', 'platform-build', 'platform-execution', 'browser-build', 'browser-execution'}
         assert complete['if'] == f"always() && ({jobs['config']['if']})"
         for event, switch, ref in itertools.product(
                 ['schedule', 'workflow_dispatch'], ['on', 'off'], ['refs/heads/main', 'refs/heads/next']):
@@ -1238,14 +1259,15 @@ if "workflow" in selected:
                      for name, job in jobs.items()
                      if any(keyring in step.get('env', {}) for step in job.get('steps', []))}
         assert forwarded == {name: ["${{ inputs.keyring || 'headless' }}"] for name in (
-            'acceptance-1', 'acceptance-2', 'provider-build', 'provider-execution')} | {name: ['platform'] for name in ('platform-build', 'platform-execution', 'browser-build', 'browser-execution')}, forwarded
+            'acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build')} | {
+            'provider-execution': ["${{ inputs.keyring || 'headless' }}"] * 2} | {name: ['platform'] for name in ('platform-build', 'platform-execution', 'browser-build', 'browser-execution')}, forwarded
         assert 'default: headless' in text
         completion = complete['steps'][0]['run']
-        for results, expected in [('success,' * 8 + 'success', 0), ('success,' * 7 + 'success', 1), ('success,' * 8 + 'failure', 1), ('success,' * 8 + 'skipped', 1), ('success,' * 8 + 'cancelled', 1)]:
+        for results, expected in [('success,' * 9 + 'success', 0), ('success,' * 8 + 'success', 1), ('success,' * 9 + 'failure', 1), ('success,' * 9 + 'skipped', 1), ('success,' * 9 + 'cancelled', 1)]:
             result = subprocess.run(['bash'], input=completion, env={**os.environ, 'RESULTS': results}, text=True, capture_output=True)
             assert result.returncode == expected, results
         runner = root / '.github/scripts/run-provider-preflight.sh'
-        for path in (runner, root / '.github/scripts/run-testnet-acceptance.sh'):
+        for path in (runner, root / '.github/scripts/run-oracle-outcome.sh', root / '.github/scripts/run-testnet-acceptance.sh'):
             assert '\n. "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"\n' in path.read_text(), 'attempt helper must have a literal repository path'
         closure = runner.read_text() + (root / '.github/scripts/run-testnet-attempt.sh').read_text()
         assert not re.search(r'\bcargo\s+(test|build|check)|rust-toolchain|install-packages', closure)
@@ -2172,7 +2194,7 @@ selection_case() {
     read -r crate _ target <<< "${SUITES[$index]}"
     if [ -n "$share" ] && [ "$((index % ${share#*/}))" -ne "$((${share%/*} - 1))" ]; then continue; fi
     [[ "$crate/$target" == *"$filter"* ]] || continue
-    if [ -n "$delegation" ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then continue; fi
+    if [ -n "$delegation" ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance || "$target" = oracle_outcome_testnet_acceptance ]]; then continue; fi
     if [[ "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then needs_platform=1; fi
     expected="${expected}${target} "
     count=$((count + 1))
@@ -2218,6 +2240,10 @@ for state in off on; do
   selection_case '' provider_preflight_testnet_acceptance 0 "$state"
   selection_case 1/2 provider_preflight_testnet_acceptance 0 "$state"
   selection_case 2/2 provider_preflight_testnet_acceptance 0 "$state"
+  selection_case '' oracle_outcome_testnet_acceptance 0 "$state"
+  selection_case 1/2 oracle_outcome_testnet_acceptance 0 "$state"
+  selection_case 2/2 oracle_outcome_testnet_acceptance 0 "$state"
+  selection_case 1/2 oracle_outcome_testnet_acceptance 0 "$state" --delegate-provider-preflight
 done
 # The first registered target belongs only to share 1/2.
 read -r _ _ first_target <<< "${SUITES[0]}"
@@ -2376,6 +2402,7 @@ stellar-agent-approval-remote rule_proposal_remote_browser_testnet_acceptance fi
 stellar-agent-cli provider_preflight_testnet_acceptance no-keyring
 stellar-agent-cli platform_provisioning_testnet_acceptance native-capable
 stellar-agent-cli browser_origin_testnet_acceptance native-capable
+stellar-agent-network oracle_outcome_testnet_acceptance no-keyring
 MATRIX
 )
 while read -r crate target expected; do

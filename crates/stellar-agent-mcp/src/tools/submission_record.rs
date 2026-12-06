@@ -415,7 +415,9 @@ pub(crate) async fn sign_and_submit_classic(
         })?;
         // The oracle confirms a negative answer of the primary endpoint after
         // the send; a stored oracle URL off the signed oracle host, or a
-        // client that cannot be built, refuses before the signer loads.
+        // client that cannot be built, refuses before the signer loads. The
+        // submit path checks the client against the grant's signed oracle
+        // scope again before any oracle request.
         let oracle = guard
             .context
             .oracle_client(guard.enablement)

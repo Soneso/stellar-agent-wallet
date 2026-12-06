@@ -136,6 +136,7 @@ workspace = true
 optional = true
 
 [dev-dependencies]
+toml = { workspace = true }
 # Path-only self-reference: enables this crate's own test helpers for its
 # integration tests, which build window-store fixtures at explicit paths.
 # Naming no version, it is stripped from the published manifest.
@@ -185,6 +186,10 @@ required-features = ["testnet-acceptance"]
 [[test]]
 name = "fee_bump_idempotent_testnet"
 required-features = ["testnet-acceptance"]
+
+[[test]]
+name = "oracle_outcome_testnet_acceptance"
+required-features = ["testnet-acceptance", "test-hooks"]
 
 [lints]
 workspace = true

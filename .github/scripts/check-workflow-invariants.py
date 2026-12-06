@@ -1324,6 +1324,9 @@ INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)'
  ('testnet.yml', 'provider-build'): {'name': 'Install libudev (Linux hidapi)',
                                    'timeout-minutes': 5,
                                    'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
+ ('testnet.yml', 'oracle-build'): {'name': 'Install libudev (Linux hidapi)',
+                                 'timeout-minutes': 5,
+                                 'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config'},
  ('testnet.yml', 'acceptance-1'): {'name': 'Install libudev (Linux hidapi)',
                                    'timeout-minutes': 5,
                                    'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config '

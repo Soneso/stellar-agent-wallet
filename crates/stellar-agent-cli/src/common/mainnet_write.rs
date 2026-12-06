@@ -526,7 +526,8 @@ async fn authorize_and_submit_inner(
     // The oracle confirms a negative answer of the primary endpoint after the
     // send. A stored oracle URL off the signed oracle host, or one whose
     // client cannot be built, is refused here, before anything is confirmed,
-    // recorded or signed.
+    // recorded or signed. The submit path checks the client against the
+    // grant's signed oracle scope again before any oracle request.
     let oracle = context
         .oracle_client(&policy.enablement)
         .map_err(|e| Envelope::<()>::err(&e))?;

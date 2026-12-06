@@ -31,6 +31,7 @@ landed = [
   "key-scope-signer-binding",
   "local-consent-admission",
   "operation-provenance-storage",
+  "oracle-outcome-verification",
   "passkey-chain-verification",
   "policy-views-floors",
   "pre-send-recorder-core",
@@ -445,6 +446,18 @@ sequences = [["from_xdr_base64", "pre_send_authorized", "send_and_confirm"]]
 reason = "submit_authorized_transaction_and_wait stays only as a checked delegating wrapper when API compatibility needs it."
 
 [[donor]]
+key = "submit-oracle-confirmation"
+summary = "The mainnet-only oracle confirmation of a submission's FAILED answer."
+owner = "oracle-outcome-verification"
+deletes = "oracle-outcome-verification"
+kind = "remove"
+spans = ["crates/stellar-agent-network/src/submit.rs:1878-1941"]
+symbols = ["oracle_failed_answer", "oracle_failed_record"]
+scope = ["crates/stellar-agent-network/src/submit.rs"]
+absent = ["fn oracle_failed_answer", "fn oracle_failed_record"]
+single = "usable_oracle_failure"
+
+[[donor]]
 key = "mcp-recorder-preparation"
 summary = "The MCP recorder preparation duplicate."
 owner = "recorder-execution-binding"
@@ -502,7 +515,7 @@ symbols = ["now_ms", "host_clock_unix", "approval_gc_now_unix_ms", "approval_now
 scope = ["crates/stellar-agent-network/src/policy_state/store.rs"]
 retain = ["fn now_ms"]
 delegates_to = "crate::clock::now_ms"
-reason = "The store adapter preserves WindowStoreError rendering and delegates to the shared clock. Reserved clock, fee and endpoint bodies keep their contextual rendering and actual-network rules until oracle-outcome-verification."
+reason = "Final verdicts at oracle-outcome-verification, one per span in order. Delegated to their owner: mainnet/clock.rs:1-125 moved into the owner crate::clock; enabled::now and the store adapter now_ms call crate::clock::now_ms, the adapter keeping WindowStoreError rendering; check_classic_fee_cap_signed calls select_signed_classic_fee_cap; check_endpoint_url calls check_endpoint_url_for_requirements. Retained as distinct helpers: host_clock_unix reads raw host seconds without the authorization-clock override; approval_gc_now_unix_ms renders ApprovalFailure::ClockError; approval_now_unix_ms and policy_now_ms live in core below the network clock, with ApprovalError and WalletLifecycleError rendering and policy test seams; presence::now_ms renders PresenceUnavailable; execute::fee_per_op is a default-fee fallback; total_init_fee bounds channel-count arithmetic with PoolError; effective_classic_fee_cap is the minimum owner the signed selection calls; fee_bound takes raw caps and an explicit fee and refuses two absent caps on every chain; is_loopback_endpoint tests url hosts for loopback; check_rpc_credential_endpoint applies credential-role rules; validate_rpc_url_inner keeps RpcUrlError and its flagged loopback set; validate_friendbot_url_inner keeps the friendbot host allow-list; EndpointUrlFlag::parse_ref keeps the CLI flag check and usage refusal; secondary_override keeps the non-overlayable refusal and MCP rendering; parse_https_url keeps strict HTTPS with MppError; validate_https_url keeps stellar.toml home-domain rules with CounterpartyError. No span is deleted."
 
 [[donor]]
 key = "profile-builders"

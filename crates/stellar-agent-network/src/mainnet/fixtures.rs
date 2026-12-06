@@ -235,6 +235,8 @@ pub(crate) fn mainnet_marker() -> crate::Mainnet {
 /// A header with every fact valid at `now`: the mainnet chain, the
 /// `CliPay` consumer, `endpoint`, the fixture's agent signer, an audit proof
 /// over `facts` of `writer`, issued at `now` and expiring after [`TTL_MS`].
+/// Its oracle scope copies the claim profile's oracle host and is absent
+/// when the profile names no oracle.
 pub(crate) fn header(
     claim: ClaimTarget,
     profile: &str,
@@ -243,7 +245,14 @@ pub(crate) fn header(
     facts: VerifiedTipFacts,
     now: u64,
 ) -> Header<crate::Mainnet> {
+    let oracle_scope = claim.profile.oracle_provider_url.as_ref().map(|url| {
+        crate::mainnet::authorization::OracleScope::new(
+            claim.profile.protection_requirements(),
+            stellar_agent_core::mainnet::enablement::normalize_endpoint_host(url.as_str()).unwrap(),
+        )
+    });
     Header {
+        oracle_scope,
         chain_marker: mainnet_marker(),
         operation: None,
         intent_digest: None,
@@ -570,17 +579,50 @@ impl LedgerFixture {
 
     /// A fixture whose stores are fresh at `now`.
     pub(crate) fn new(label: &str, now: u64) -> Self {
+        Self::with_profile(label, now, |builder| builder)
+    }
+
+    /// [`Self::new`] over a profile whose primary endpoint
+    /// `https://rpc.example.invalid` and oracle endpoint
+    /// `https://oracle.example.invalid` carry attested independent provider
+    /// records, so its minted headers capture that oracle host.
+    pub(crate) fn with_oracle(label: &str, now: u64) -> Self {
+        use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
+        Self::with_profile(label, now, |builder| {
+            builder
+                .rpc_url("https://rpc.example.invalid")
+                .primary_provider(PrimaryProviderRecord::new(
+                    "Fixture primary operator",
+                    "rpc.example.invalid",
+                ))
+                .oracle_provider_url(url::Url::parse("https://oracle.example.invalid").unwrap())
+                .oracle_provider(ProviderRecord::new(
+                    "Fixture oracle operator",
+                    "oracle.example.invalid",
+                    true,
+                ))
+        })
+    }
+
+    /// [`Self::new`] over the fixture's mainnet profile after `edit`.
+    pub(crate) fn with_profile(
+        label: &str,
+        now: u64,
+        edit: impl FnOnce(
+            stellar_agent_core::profile::schema::ProfileBuilder,
+        ) -> stellar_agent_core::profile::schema::ProfileBuilder,
+    ) -> Self {
         let clock = set_now_ms_for_test(now);
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let mut profile = Profile::builder_mainnet_named(
+        let mut profile = edit(Profile::builder_mainnet_named(
             label,
             "https://rpc.example",
             "fixture-signer",
             &account(SIGNER_SEED),
             "fixture-nonce",
             "nonce",
-        )
+        ))
         .build();
         profile.audit_log_path = dir.path().join("audit.jsonl");
         let name = stellar_agent_core::profile::name::profile_name_for_approval(&profile);

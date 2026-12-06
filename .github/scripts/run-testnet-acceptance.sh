@@ -74,6 +74,12 @@
 # on a host other than the primary's, for the ledger witness and cross-RPC
 # check. Such a suite fails when the manifest is unset or invalid.
 #
+# The oracle outcome suite (oracle_outcome_testnet_acceptance) reads the
+# manifest's primary and oracle roles and their credential slots. Under
+# --delegate-provider-preflight both shares delegate it, with the provider,
+# platform and browser targets, to a credentialed execution of the binary
+# that --build-oracle-outcome builds without credentials.
+#
 # The multicall suites deploy the vendored router themselves. The library
 # suite (smart_account_multicall_testnet_acceptance) also reads an optional
 # override: STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS names a deployed
@@ -295,6 +301,7 @@ suite_storage() {
     stellar-agent-x402-identity/sep10_gate_testnet_acceptance) echo no-keyring ;;
     stellar-agent-network/fee_bump_testnet) echo no-keyring ;;
     stellar-agent-network/fee_bump_idempotent_testnet) echo no-keyring ;;
+    stellar-agent-network/oracle_outcome_testnet_acceptance) echo no-keyring ;;
     stellar-agent-pool/pool_testnet_init) echo fixture ;;
     stellar-agent-pool/pool_concurrent_testnet) echo fixture ;;
     stellar-agent-pool/load_testnet) echo fixture ;;
@@ -441,6 +448,7 @@ SUITES=(
   "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance"
   "stellar-agent-cli testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance"
+  "stellar-agent-network testnet-acceptance,test-hooks oracle_outcome_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.
@@ -609,6 +617,33 @@ shutil.copy2(binaries[0], root / "provider-preflight")
 PYBUILD
 }
 
+# Builds the selected oracle outcome target without any acceptance credentials.
+build_oracle_outcome() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no features
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = oracle_outcome_testnet_acceptance ] || continue
+    features=$(suite_features "$crate" "$feature" "$target") || return 3
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = oracle_outcome_testnet_acceptance ] || return 3
+  mkdir -p "$ORACLE_ARTIFACT" || return 3
+  printf '%s\n' "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" "$target" > "$ORACLE_ARTIFACT/metadata"
+  [ "$selected" = yes ] || return 0
+  cargo test -p stellar-agent-network --no-default-features --features "$features" --test oracle_outcome_testnet_acceptance --no-run --message-format=json > "$ORACLE_ARTIFACT/build.jsonl" || return 3
+  python3 - "$ORACLE_ARTIFACT" <<'PYBUILD'
+import json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+rows = [json.loads(line) for line in (root / "build.jsonl").read_text().splitlines()]
+binaries = [row["executable"] for row in rows if row.get("executable") and row.get("target", {}).get("name") == "oracle_outcome_testnet_acceptance"]
+if len(binaries) != 1:
+    raise SystemExit("oracle outcome executable missing or ambiguous")
+shutil.copy2(binaries[0], root / "oracle-outcome")
+PYBUILD
+}
+
 # One integration-only no-run build yields the matching CLI and harness.
 build_platform_provisioning() {
   check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
@@ -705,6 +740,9 @@ main() {
   if [ -n "${PROVIDER_ARTIFACT-}" ]; then
     PROVIDER_ARTIFACT=$(absolutize_path "$PROVIDER_ARTIFACT")
   fi
+  if [ -n "${ORACLE_ARTIFACT-}" ]; then
+    ORACLE_ARTIFACT=$(absolutize_path "$ORACLE_ARTIFACT")
+  fi
   if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
     STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
   fi
@@ -727,6 +765,7 @@ main() {
     '') ;;
     --delegate-provider-preflight) delegated=1 ;;
     --build-provider-preflight) build_provider_preflight; return $? ;;
+    --build-oracle-outcome) build_oracle_outcome; return $? ;;
     --build-platform-provisioning) build_platform_provisioning; return $? ;;
     --build-browser-origin) build_browser_origin; return $? ;;
     *) echo 'error: unknown acceptance execution mode' >&2; return 2 ;;
@@ -752,7 +791,7 @@ main() {
     in_share "$index" || continue
     read -r crate feature target <<< "${SUITES[$index]}"
     [[ "$crate/$target" == *"$FILTER"* ]] || continue
-    if [ "$target" != platform_provisioning_testnet_acceptance ] && [ "$target" != browser_origin_testnet_acceptance ] && { [ "$target" != provider_preflight_testnet_acceptance ] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
+    if [ "$target" != platform_provisioning_testnet_acceptance ] && [ "$target" != browser_origin_testnet_acceptance ] && { [[ "$target" != provider_preflight_testnet_acceptance && "$target" != oracle_outcome_testnet_acceptance ]] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
     if [[ "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]] && [ "$delegated" -eq 0 ] && [ "${STELLAR_AGENT_TEST_KEYRING-headless}" != platform ]; then
       echo 'error: selected protected acceptance requires platform storage' >&2
       return 2
@@ -780,7 +819,7 @@ main() {
     if [ -n "$FILTER" ] && [[ "$suite" != *"$FILTER"* ]]; then
       continue
     fi
-    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]]; then
+    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance || "$target" = oracle_outcome_testnet_acceptance ]]; then
       echo "delegated: $suite (credentialed prebuilt execution required)"
       continue
     fi

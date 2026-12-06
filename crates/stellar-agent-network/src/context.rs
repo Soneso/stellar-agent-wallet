@@ -145,7 +145,9 @@ impl NetworkContext {
     /// routed client, and every other oracle the profile's credential-bound
     /// client. No request is sent.
     ///
-    /// On mainnet the submit path consults this oracle about a primary `FAILED` confirmation, while retaining the reservation.
+    /// This client serves reads only. Authorized submission takes its oracle
+    /// from [`CheckedWriteContext::oracle_client`], whose signed-host check it
+    /// repeats against the grant before any oracle request.
     /// Outcome recovery checks primary and oracle evidence for authenticated classic attempts through the committed recovery driver.
     /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
     ///
@@ -599,9 +601,12 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
     /// Builds a write-evidence client for the stored profile's oracle endpoint.
     /// No request is sent.
     ///
-    /// The mainnet submit path consults this oracle about a `FAILED`
-    /// confirmation of the primary endpoint. The reservation stands whatever
-    /// the oracle answers.
+    /// The authorized submit path, on Mainnet and protected Testnet, consults
+    /// this oracle about a `FAILED` confirmation of the primary endpoint. It
+    /// checks the client again against the grant's signed oracle host and the
+    /// profile's provider rules before any oracle request. The reservation
+    /// stands whatever the oracle answers. Public protected-Testnet writes
+    /// stay latched.
     ///
     /// The stored oracle URL must name the owner-signed oracle host of
     /// `enablement`, normalized as the enablement normalizes it. The enablement

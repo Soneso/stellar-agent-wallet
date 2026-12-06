@@ -4473,6 +4473,45 @@ pub(crate) mod tests {
             assert!(fixture.sent_envelopes().await.is_empty());
         }
 
+        /// Mainnet `trustline` through the shared submission workflow: a
+        /// primary `FAILED` the oracle confirms for the requested hash exits
+        /// with the oracle's failure after one send and one oracle lookup.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn mainnet_trustline_failure_the_oracle_confirms_exits_with_its_code() {
+            let fixture = Spec::new("mainnet-trustline-oracle-failed")
+                .primary(ledger(true, 0).with_script(|method, _, _| {
+                    (method == "getTransaction").then(|| {
+                        serde_json::json!({"status": "FAILED", "latestLedger": 1006,
+                            "oldestLedger": 1, "resultXdr": "AAAAAAAAAGT////7AAAAAA=="})
+                    })
+                }))
+                .oracle(ledger(true, 0).with_script(|method, _, body| {
+                    (method == "getTransaction").then(|| {
+                        serde_json::json!({"status": "FAILED", "txHash": body["params"]["hash"],
+                            "latestLedger": 1006, "oldestLedger": 1,
+                            "resultXdr": "AAAAAAAAAGT////3AAAAAA=="})
+                    })
+                }))
+                .build()
+                .await;
+
+            let run = run(&fixture, &mainnet_args(&fixture)).await;
+
+            assert_eq!(run.code, 1, "{}", run.envelope);
+            assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+            assert_eq!(
+                fixture
+                    .oracle_methods()
+                    .await
+                    .iter()
+                    .filter(|method| *method == "getTransaction")
+                    .count(),
+                1
+            );
+        }
+
         /// Mainnet `trustline` echoes the run's `business_id` on success.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]

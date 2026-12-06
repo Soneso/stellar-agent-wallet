@@ -351,9 +351,41 @@ jobs:
           path: ${{ runner.temp }}/provider-preflight/
           if-no-files-found: error
 
+  oracle-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build oracle outcome acceptance
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          ORACLE_ARTIFACT: ${{ runner.temp }}/oracle-outcome
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-oracle-outcome
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-outcome/
+          if-no-files-found: error
+
   provider-execution:
-    needs: [config, acceptance-2, provider-build]
-    if: ${{ !cancelled() && needs.provider-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) }}
+    needs: [config, acceptance-2, provider-build, oracle-build]
+    if: ${{ !cancelled() && needs.provider-build.result == 'success' && needs.oracle-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) }}
     runs-on: ubuntu-24.04
     environment: ${{ needs.config.outputs.environment }}
     steps:
@@ -395,6 +427,46 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
           chmod u+x "$PROVIDER_ARTIFACT/provider-preflight" 2>/dev/null || true
           bash .github/scripts/run-provider-preflight.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-outcome
+      - name: Execute oracle outcome acceptance
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          VALIDATED_SECONDARY_SECRET_REF: ${{ needs.config.outputs.secondary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          ORACLE_ARTIFACT: ${{ runner.temp }}/oracle-outcome
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/oracle-attempts
+        run: |
+          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          chmod u+x "$ORACLE_ARTIFACT/oracle-outcome" 2>/dev/null || true
+          bash .github/scripts/run-oracle-outcome.sh
+      - name: Retain oracle outcome attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-attempts/
+          if-no-files-found: warn
       - name: Retain provider attempts
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -602,7 +674,7 @@ jobs:
           if-no-files-found: warn
 
   acceptance-complete:
-    needs: [config, acceptance-1, acceptance-2, provider-build, provider-execution, platform-build, platform-execution, browser-build, browser-execution]
+    needs: [config, acceptance-1, acceptance-2, provider-build, oracle-build, provider-execution, platform-build, platform-execution, browser-build, browser-execution]
     if: always() && (github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main'))
     runs-on: ubuntu-24.04
     steps:
@@ -610,4 +682,4 @@ jobs:
         env:
           RESULTS: ${{ join(needs.*.result, ',') }}
         run: |
-          [[ "$RESULTS" =~ ^success,success,success,success,success,success,success,success,success$ ]]
+          [[ "$RESULTS" =~ ^success,success,success,success,success,success,success,success,success,success$ ]]
