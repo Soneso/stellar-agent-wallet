@@ -58,8 +58,10 @@ pub struct Sep7TxParams {
     /// explicit operator approval step.
     pub xdr_canonical: String,
 
-    /// SEP-11 replacement field references, validated for identifier balance
-    /// (i.e. the identifiers on the left of `;` equal those on the right).
+    /// SEP-11 replacement field references with exactly one `;` separating two
+    /// nonempty sections of nonempty comma-separated entries. Each entry contains
+    /// `:`; field references and identifiers are nonempty. Both sections contain
+    /// the same identifier set.
     pub replace: Option<String>,
 
     /// Callback destination — parsed and surface the `url:` prefix stripped.
@@ -532,16 +534,67 @@ fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
     Ok(canonical)
 }
 
-/// Validates the SEP-11 `replace` field: identifiers on both sides of `;`
-/// must be balanced (the same set must appear on each side).
+#[derive(Clone, Copy)]
+enum ReplaceSection {
+    FieldRefs,
+    Hints,
+}
+
+/// Parses one comma-separated section of a SEP-11 `replace` value into its
+/// identifier set, rejecting empty sections, empty entries, missing colons, and
+/// empty field-reference or identifier parts.
+fn parse_replace_section(
+    section: &str,
+    kind: ReplaceSection,
+) -> Result<std::collections::HashSet<&str>, Sep7Error> {
+    if section.is_empty() {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "replace",
+            detail: "replace sections must not be empty".to_owned(),
+        });
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for entry in section.split(',') {
+        if entry.is_empty() {
+            return Err(Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "replace entries must not be empty".to_owned(),
+            });
+        }
+        let (lhs, rhs) = entry
+            .split_once(':')
+            .ok_or_else(|| Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "each replace entry must contain ':'".to_owned(),
+            })?;
+        let id = match kind {
+            ReplaceSection::FieldRefs => rhs,
+            ReplaceSection::Hints => lhs,
+        };
+        if lhs.is_empty() || id.is_empty() {
+            return Err(Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "replace field references and identifiers must not be empty".to_owned(),
+            });
+        }
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
+/// Validates the SEP-11 `replace` field: exactly one `;` separates two nonempty
+/// sections of nonempty comma-separated entries. Each entry contains `:`;
+/// field references and identifiers are nonempty. Both sections contain the
+/// same identifier set.
 ///
 /// Per `sep-0007.md`.
 fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
     // Format: `field1:id1,field2:id2;id1:hint1,id2:hint2`
-    // Two sections separated by `;`.
+    // Two sections separated by exactly one `;`.
     let (fields_section, hints_section) = match replace.split_once(';') {
-        Some((l, r)) => (l, r),
-        None => {
+        Some((l, r)) if !r.contains(';') => (l, r),
+        _ => {
             return Err(Sep7Error::InvalidParamValue {
                 param: "replace",
                 detail: "must contain exactly one ';' separating field-refs from hints".to_owned(),
@@ -549,19 +602,8 @@ fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
         }
     };
 
-    // Extract identifiers from the left side (field:id pairs).
-    let left_ids: std::collections::HashSet<&str> = fields_section
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|pair| pair.split_once(':').map(|(_, id)| id))
-        .collect();
-
-    // Extract identifiers from the right side (id:hint pairs).
-    let right_ids: std::collections::HashSet<&str> = hints_section
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|pair| pair.split_once(':').map(|(id, _)| id))
-        .collect();
+    let left_ids = parse_replace_section(fields_section, ReplaceSection::FieldRefs)?;
+    let right_ids = parse_replace_section(hints_section, ReplaceSection::Hints)?;
 
     if left_ids != right_ids {
         return Err(Sep7Error::InvalidParamValue {
