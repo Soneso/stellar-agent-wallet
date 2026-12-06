@@ -8,7 +8,7 @@ for build configuration, admitted operations, and exclusions.
 
 This document describes the cryptographic primitives behind the Stellar Agent Wallet guardrail spine: the approval attestation, the hash-chained audit log, the wallet unlock window, the nonce scheme, the V1 policy evaluator, and the smart-account auth digest. It is written for a maintainer or security reviewer who needs the byte-level detail, not the operator-facing model. For the model itself see [Concepts](../concepts.md); for how the crates fit together see [Architecture](architecture.md).
 
-The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
+The CLI and MCP server share attestation, audit, nonce, policy, and auth-digest primitives. The unlock window protects CLI `--secret-env` seeds. MCP signs through keyring handles without `Wallet::unlock`. Testnet is the default. Mainnet operation admission depends on build configuration and installation setup. Policy evaluation, sealed authorization, signing checks, and submit checks are independent boundaries. The wallet's own signing paths sign mainnet payloads only under mainnet authorization. The library signers enforce it too: every `Signer`, the public keyring handle included, signs a mainnet transaction or Soroban authorization payload only under a mainnet authorization. Raw payload constructors refuse mainnet; checked transaction and Soroban payload constructors bind their authorization's actual chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias). Authorized Soroban wrapper signing remains specialized to mainnet, and public protected-testnet execution remains latched. Code running as the same OS user with access to a keyring entry can read its seed directly. The keyring entry is the custody boundary. Ordinary submission refuses the declared mainnet passphrase or known mainnet host before RPC. Authorized consumers bind each action to its endpoint, signer, policy, authority, audit state, and window reservation. CLI Allow uses policy authority without a passkey ceremony. CLI RequireApproval uses verified passkey consent. Both retain setup, signed policy minimums, and sealed authorization.
 
 ## Offline contract payment API
 
@@ -1486,20 +1486,35 @@ sealed authority before signing. Endpoint identity binds the originating client,
 network, and protocol. Transaction authority binds the envelope and signer.
 Signing checks authority before key access. After checking the signer key,
 it durably claims the authorization under the window-state lock before asking
-for a signature. The lock is released before the signer runs. The transaction
-payload carries the authorization's issue time and expiry. The keyring,
-software, and hardware signers check them on a fresh mainnet clock after the
-secret read or the device's key answer and immediately before signing. An
-authorization that ends during that key access produces no signature and
-refuses with `network.mainnet_authorization_refused` (`expired` or
+for a signature. The lock is released before the signer runs.
+Checked transaction payload construction (`TxSigningPayload::authorized`) refuses
+fee bumps as `BindingMismatch` and checks the stored chain against `C::CHAIN`.
+It then hashes under `C::CHAIN.network_passphrase()`, refuses `TxV0` as an XDR
+codec error, and checks `check_tx_hash`. It retains the authorization's agent
+key and validity interval without reading the clock, signers, or storage.
+The keyring, software, and hardware signers check that key and interval on a
+fresh clock after the secret read or the device's key answer and immediately
+before signing. An authorization that ends during that key access produces no
+signature and refuses with `network.mainnet_authorization_refused` (`expired` or
 `not_yet_valid`). Signing checks freshness again after the signer returns and
 discards a late signature.
-A Soroban authorization payload carries only the agent key, not the interval.
-`MainnetSorobanAuthPayload::sign` runs `check_not_expired` on a fresh mainnet
-clock before the claim and after the signature, not inside the signer. A
-Soroban authorization that ends during the key read therefore produces a
-signature, which the second check discards inside the process before it is
-returned.
+Checked Soroban payload construction (`SorobanAuthPayload::authorized`) checks
+envelope type 9 or 10 (`BindingMismatch`) first. It then checks the preimage
+network id against `C::CHAIN` and checks the stored chain (`ChainNotMainnet` on
+mainnet, `ChainMismatch` on testnet). Next it checks any type 10 address
+(`PreimageAddress`), `expected_signer` (`SignerKeyMismatch`), the trusted clock
+(`wallet.clock_error`), and the full preimage checker. Construction returns an
+opaque `AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as
+its mainnet alias. The wrapper provides redacted chain-named `Debug` output,
+exposes no public inner payload, digest, or authorization accessor, and retains
+the bound agent key on its inner payload in both builds.
+Checked testnet payload construction works in both builds without a public
+signing method on the testnet wrapper. `MainnetSorobanAuthPayload::sign` remains
+specialized to mainnet and runs `check_not_expired` before the claim and after
+the signature, not inside the signer. A Soroban authorization that ends during
+the key read therefore produces a signature, which the second check discards
+before returning. Without `mainnet-write`, the `Mainnet` marker is empty, so no
+`MainnetSorobanAuthPayload` value can exist.
 The signature must verify before it is returned. A refusal after the claim keeps
 its spend counted, because a local record cannot withdraw a produced signature.
 After a post-claim signer failure, an identical authorization request refuses while the claimed record remains live.

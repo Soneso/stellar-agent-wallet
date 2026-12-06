@@ -1797,6 +1797,10 @@ pub(super) mod tests {
         }
         let _: fn(super::super::message::MessageUseReceipt) -> ! =
             message_receipt_mainnet_not_constructible_off;
+        fn payload_mainnet_not_constructible_off(p: crate::MainnetSorobanAuthPayload) -> ! {
+            authorization_mainnet_not_constructible_off(p.into_authorization_for_test())
+        }
+        let _: fn(crate::MainnetSorobanAuthPayload) -> ! = payload_mainnet_not_constructible_off;
     }
 
     pub(in crate::mainnet) mod typed_header {

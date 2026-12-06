@@ -268,12 +268,13 @@ async fn sign_soroban_auth_entry_inner(
 /// input and preimage checks, in this order:
 ///
 /// 1. The checks 1 to 4 of [`sign_soroban_auth_entry`].
-/// 2. `SorobanAuthPayload::authorized`, which takes the authorization: a
-///    type 10 preimage must be bound to the authorization's signer;
-///    `expected_signer` must be the authorization's signer; and the preimage
-///    must be the one `authorization` covers, for `consumer`, on the mainnet
-///    clock: the chain, the consuming verb, the expiry, the intent digest of
-///    the preimage's invocation, and the entry's nonce and signature
+/// 2. `SorobanAuthPayload::authorized`, which takes the authorization by
+///    value. It checks envelope type 9 or 10, the checked chain's network id,
+///    and the authorization's stored chain first. It then checks the type 10
+///    address against the authorization's signer, `expected_signer` against
+///    that signer, and the trusted clock. Finally it delegates to
+///    `check_preimage_against_authorization` for type, network, chain,
+///    address, consumer, expiry, invocation digest, nonce, and signature
 ///    expiration ledger.
 /// 3. `MainnetSorobanAuthPayload::sign`: the signer's reported public key
 ///    must be the authorization's agent signer, which is the only call on the

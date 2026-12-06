@@ -44,10 +44,11 @@
 //! # Typed payloads
 //!
 //! Every ed25519 method of [`Signer`] takes a payload type of the
-//! [`payload`] module, never raw bytes. The constructors of those types refuse
-//! mainnet; a mainnet transaction or Soroban authorization payload is built
-//! only under a mainnet authorization. See the [`payload`] module for the
-//! domains and the compile-time contract.
+//! [`payload`] module, never raw bytes. The public raw constructors refuse
+//! mainnet. Authorized transaction and Soroban payload construction binds the
+//! checked chain of an authorization, while execution remains specialized to
+//! mainnet and public protected-testnet execution remains latched. See the
+//! [`payload`] module for the domains and the compile-time contract.
 
 pub mod envelope_signing;
 pub mod hardware;
@@ -63,8 +64,8 @@ pub mod wallet;
 
 pub use hardware::HardwareSigningKey;
 pub use payload::{
-    AuthorizedPayloadError, MainnetSorobanAuthPayload, MessagePayload, SmartAccountAuthDigest,
-    SorobanAuthPayload, TxSigningPayload,
+    AuthorizedPayloadError, AuthorizedSorobanAuthPayload, MainnetSorobanAuthPayload,
+    MessagePayload, SmartAccountAuthDigest, SorobanAuthPayload, TxSigningPayload,
 };
 pub use software::SoftwareSigningKey;
 
@@ -86,8 +87,8 @@ use stellar_agent_core::error::WalletError;
 ///
 /// Each ed25519 method takes the payload type of its domain from the
 /// [`payload`] module. The types are distinct, so a payload of one domain
-/// cannot reach the method of another, and their constructors refuse mainnet
-/// unless a mainnet authorization produced the payload. Every method is
+/// cannot reach the method of another. Raw constructors refuse mainnet, and
+/// checked-chain constructors require a sealed authorization. Every method is
 /// required, so each implementation states what it does for each domain.
 ///
 /// # Errors
@@ -117,8 +118,9 @@ pub trait Signer: Send + Sync {
     /// `payload` is `SHA-256(network_id ‖ TransactionSignaturePayloadTaggedTransaction)`
     /// of a V1 `Tx` or a `TxFeeBump`, built by
     /// [`TxSigningPayload::for_envelope`] or [`TxSigningPayload::for_tagged`]
-    /// for a network other than mainnet, or by the crate's authorized
-    /// transaction signing under a mainnet transaction authorization.
+    /// for a network other than mainnet, or by this crate's checked
+    /// transaction payload constructor under a checked transaction
+    /// authorization.
     ///
     /// The signing call sites:
     ///
@@ -127,8 +129,8 @@ pub trait Signer: Send + Sync {
     ///   `ClassicOpBuilder::build_and_sign_multi`, and SEP-43
     ///   `signTransaction` (`stellar_agent_sep43::signing::sign_classic_transaction`).
     ///   Its mainnet sibling `envelope_signing::attach_signature_authorized`
-    ///   signs under a transaction authorization after the authorization's
-    ///   checks.
+    ///   signs under a mainnet transaction authorization after the
+    ///   authorization's checks.
     /// - `fee_bump::build_and_sign_fee_bump`: the outer payload of a fee bump
     ///   (`TransactionSignaturePayloadTaggedTransaction::TxFeeBump`, CAP-0015),
     ///   built around the signed inner transaction after its fee source is
@@ -136,7 +138,7 @@ pub trait Signer: Send + Sync {
     ///
     /// A hardware signer in blind-signing mode signs the 32 bytes it receives;
     /// the payload type is what ties them to a transaction. The keyring,
-    /// software, and hardware signers refuse a mainnet payload bound to
+    /// software, and hardware signers refuse an authorized payload bound to
     /// another signer key with `network.mainnet_authorization_refused`.
     ///
     /// # Errors
@@ -190,11 +192,14 @@ pub trait Signer: Send + Sync {
     ///   10, CAP-71) for `SorobanCredentials::AddressV2`.
     ///
     /// It is built by [`SorobanAuthPayload::from_preimage`] for a network
-    /// other than mainnet, or inside a [`MainnetSorobanAuthPayload`] under a
-    /// mainnet Soroban intent authorization. A mainnet payload is borrowed
-    /// only during the wrapper's consuming call and binds the authorization's
-    /// agent signer key. The keyring, software, and hardware implementations
-    /// refuse a binding to another key with `network.mainnet_authorization_refused`.
+    /// other than mainnet, or inside an [`AuthorizedSorobanAuthPayload`] under
+    /// a checked Soroban intent authorization. Both checked chains construct
+    /// the opaque wrapper, while [`MainnetSorobanAuthPayload::sign`] remains
+    /// specialized to mainnet. A mainnet payload is borrowed only during that
+    /// consuming call, and an authorized payload binds the authorization's
+    /// agent signer key on either chain. The keyring, software, and hardware
+    /// implementations refuse a binding to another key with
+    /// `network.mainnet_authorization_refused`.
     ///
     /// The signing call sites:
     ///
@@ -215,7 +220,7 @@ pub trait Signer: Send + Sync {
     /// # Errors
     ///
     /// Same variants as [`Signer::sign_tx_payload`], plus
-    /// `network.mainnet_authorization_refused` for a mainnet binding to
+    /// `network.mainnet_authorization_refused` for an authorized binding to
     /// another signer key.
     async fn sign_soroban_address_auth_payload(
         &self,
