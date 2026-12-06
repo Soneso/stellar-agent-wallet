@@ -194,11 +194,14 @@ fn start(profile: &Profile) -> WalletServer {
     .expect("an enabled mainnet profile starts")
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
+#[serial(mainnet_clock)]
 #[serial]
 async fn public_mainnet_payment_uses_shared_submission_and_preserves_receipt_identity() {
     use serde_json::{Value, json};
-    use stellar_agent_test_support::{SubmissionEchoResponder, signed_envelope::*};
+    use stellar_agent_test_support::{
+        SubmissionEchoResponder, rpc_request_count, signed_envelope::*,
+    };
     use wiremock::{Mock, MockServer, Respond as _, matchers::method};
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = StellarAgentHomeGuard::new(home.path());
@@ -210,14 +213,21 @@ async fn public_mainnet_payment_uses_shared_submission_and_preserves_receipt_ide
     let destination = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
     let source = agent_g();
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    // Canonical commit refreshes the deadline. Identity equality requires
+    // the same authorization time and policy interval as preparation.
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+    let _wall = stellar_agent_core::timefmt::test_clock::install(std::sync::Arc::new(
+        stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+    ));
     let ledger = ledger_entries_result_for(&[&source, destination]);
-    for server in [&primary, &oracle] {
+    for (server, is_oracle) in [(&primary, false), (&oracle, true)] {
         let ledger = ledger.clone();
         Mock::given(method("POST")).respond_with(move |request: &wiremock::Request| {
             let body: Value = serde_json::from_slice(&request.body).unwrap();
             let result = match body["method"].as_str().unwrap() {
                 "getNetwork" => get_network_result(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE),
                 "getHealth" => json!({"status":"healthy", "latestLedger":100, "oldestLedger":1, "ledgerRetentionWindow":99}),
+                "getLatestLedger" if is_oracle => json!({"id":"ab".repeat(32), "sequence":100, "protocolVersion":27}),
                 "getLedgers" => json!({"latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string(), "oldestLedger":1, "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":[]}),
                 "getLedgerEntries" => { let mut result = ledger.clone(); result["entries"].as_array_mut().unwrap().retain(|e| body["params"]["keys"].as_array().unwrap().contains(&e["key"])); result },
                 "sendTransaction" => json!({"hash":"", "status":"PENDING", "latestLedger":100, "latestLedgerCloseTime":(now/1000).to_string()}),
@@ -241,11 +251,18 @@ async fn public_mainnet_payment_uses_shared_submission_and_preserves_receipt_ide
     let prepared: Value =
         serde_json::from_str(&prepared.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(prepared["ok"], true, "{prepared}");
+    for endpoint in [&primary, &oracle] {
+        assert_eq!(rpc_request_count(endpoint, "getLatestLedger").await, 0);
+    }
     let data = &prepared["data"];
     let committed = server.call_stellar_pay_commit(args(json!({"chain_id":"stellar:mainnet", "business_id":"shared-submit", "memo_text":"submit", "source":source, "destination":destination, "asset":"native", "amount_in_stroops":"10", "nonce":data["nonce"], "expires_at_unix_ms":data["expires_at_unix_ms"], "envelope_xdr":data["envelope_xdr"]}))).await.unwrap();
     let committed: Value =
         serde_json::from_str(&committed.content[0].as_text().unwrap().text).unwrap();
     assert_eq!(committed["ok"], true, "{committed}");
+    // Authorized submission reads optional recovery provenance from its
+    // bound oracle once, after preparation and before signing.
+    assert_eq!(rpc_request_count(&primary, "getLatestLedger").await, 0);
+    assert_eq!(rpc_request_count(&oracle, "getLatestLedger").await, 1);
     let requests: Vec<Value> = primary
         .received_requests()
         .await

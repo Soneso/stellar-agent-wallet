@@ -392,6 +392,8 @@ async fn mcp_unresolved_pair_refuses_before_signing() {
                 run = run.envelope_route();
             }
             let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            // Policy decisions must stay valid against the pinned authorization clock after restart.
+            let _wall = frozen_wallet_clock(base_ms);
             let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
 
             // Prepare B BEFORE A submits, advancing clock by 5s so B gets a distinct max_time.
