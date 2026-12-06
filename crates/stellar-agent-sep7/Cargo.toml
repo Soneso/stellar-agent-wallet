@@ -52,3 +52,6 @@ rand_core = { workspace = true }
 [[test]]
 name = "sep7_testnet_acceptance"
 required-features = ["testnet-acceptance"]
+
+[lints]
+workspace = true

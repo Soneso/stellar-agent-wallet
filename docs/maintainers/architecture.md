@@ -34,7 +34,7 @@ The CLI package depends on the MCP library. No library depends on the CLI packag
 
 ## Workspace lints
 
-Every crate except `stellar-agent-sep7` inherits `[workspace.lints]` through `[lints] workspace = true`.
+Every crate inherits `[workspace.lints]` through `[lints] workspace = true`.
 
 ```toml
 [workspace.lints.rust]
