@@ -29,6 +29,12 @@ use crate::error::Sep7Error;
 /// Per `sep-0007.md`.
 const MSG_MAX_CHARS: usize = 300;
 
+/// Maximum `MEMO_TEXT` length in UTF-8 bytes, the size of the XDR memo text field.
+const MEMO_TEXT_MAX_BYTES: usize = 28;
+
+/// Decoded length in bytes of a `MEMO_HASH` or `MEMO_RETURN` value, the size of an XDR `Hash`.
+const MEMO_HASH_BYTES: usize = 32;
+
 /// Maximum allowed `chain` nesting depth.
 ///
 /// Per `sep-0007.md`.
@@ -924,11 +930,11 @@ fn validate_memo_coherence(
 fn validate_memo_value(value: &str, memo_type: &MemoType) -> Result<(), Sep7Error> {
     match memo_type {
         MemoType::MemoText => {
-            if value.len() > 28 {
+            if value.len() > MEMO_TEXT_MAX_BYTES {
                 return Err(Sep7Error::InvalidParamValue {
                     param: "memo",
                     detail: format!(
-                        "MEMO_TEXT length {} exceeds maximum of 28 UTF-8 bytes",
+                        "MEMO_TEXT length {} exceeds maximum of {MEMO_TEXT_MAX_BYTES} UTF-8 bytes",
                         value.len()
                     ),
                 });
@@ -950,33 +956,32 @@ fn validate_memo_value(value: &str, memo_type: &MemoType) -> Result<(), Sep7Erro
                 })?;
             Ok(())
         }
-        MemoType::MemoHash | MemoType::MemoReturn => {
-            use base64::Engine as _;
-
-            let label = match memo_type {
-                MemoType::MemoHash => "MEMO_HASH",
-                MemoType::MemoReturn => "MEMO_RETURN",
-                _ => unreachable!(),
-            };
-            let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-                .decode(value)
-                .or_else(|_| base64::engine::general_purpose::STANDARD.decode(value))
-                .map_err(|_| Sep7Error::InvalidParamValue {
-                    param: "memo",
-                    detail: format!("{label} must be valid base64 or base64url"),
-                })?;
-            if bytes.len() != 32 {
-                return Err(Sep7Error::InvalidParamValue {
-                    param: "memo",
-                    detail: format!(
-                        "{label} must decode to exactly 32 bytes; got {}",
-                        bytes.len()
-                    ),
-                });
-            }
-            Ok(())
-        }
+        MemoType::MemoHash => validate_memo_hash(value, "MEMO_HASH"),
+        MemoType::MemoReturn => validate_memo_hash(value, "MEMO_RETURN"),
     }
+}
+
+/// Validates a base64 or base64url `MEMO_HASH` or `MEMO_RETURN` value; `label` names the memo type in the diagnostic.
+fn validate_memo_hash(value: &str, label: &str) -> Result<(), Sep7Error> {
+    use base64::Engine as _;
+
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(value))
+        .map_err(|_| Sep7Error::InvalidParamValue {
+            param: "memo",
+            detail: format!("{label} must be valid base64 or base64url"),
+        })?;
+    if bytes.len() != MEMO_HASH_BYTES {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "memo",
+            detail: format!(
+                "{label} must decode to exactly {MEMO_HASH_BYTES} bytes; got {}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

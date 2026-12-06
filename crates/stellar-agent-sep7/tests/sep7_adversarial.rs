@@ -48,6 +48,7 @@ use stellar_agent_sep7::{
     preview::{build_preview, inspect_callback},
     verify::SignatureStatus,
 };
+use stellar_agent_test_support::rejected_value::assert_no_marker;
 
 #[cfg(feature = "test-helpers")]
 use ed25519_dalek::{Signer, SigningKey};
@@ -975,7 +976,7 @@ fn invariant_parse_verify_only_no_auto_actions() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Memo value validation boundaries (#1009)
+// Memo value validation boundaries
 // ─────────────────────────────────────────────────────────────────────────────
 
 const VALID_DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
@@ -1001,18 +1002,11 @@ fn memo_text_byte_boundaries() {
     let uri =
         format!("web+stellar:pay?destination={VALID_DEST}&memo={bad_ascii}&memo_type=MEMO_TEXT");
     let err = parse_sep7_uri(&uri).unwrap_err();
-    match err {
-        Sep7Error::InvalidParamValue {
-            param: "memo",
-            ref detail,
-        } => {
-            assert!(
-                !detail.contains(&bad_ascii),
-                "diagnostic must not leak rejected memo: {detail}"
-            );
-        }
-        other => panic!("expected InvalidParamValue for memo, got: {other:?}"),
-    }
+    assert!(
+        matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
+        "expected InvalidParamValue for memo, got: {err:?}"
+    );
+    assert_no_marker(&err, &bad_ascii);
 
     // 28 UTF-8 bytes of 2-byte characters (14 x "é" = 28 bytes): accepted.
     let ok_utf8_encoded = "%C3%A9".repeat(14);
@@ -1025,6 +1019,7 @@ fn memo_text_byte_boundaries() {
 
     // 29 UTF-8 bytes (14 x "é" + "a" = 29 bytes, 15 chars): rejected.
     let bad_utf8_encoded = format!("{}a", "%C3%A9".repeat(14));
+    let bad_utf8_decoded = format!("{}a", "é".repeat(14));
     let uri = format!(
         "web+stellar:pay?destination={VALID_DEST}&memo={bad_utf8_encoded}&memo_type=MEMO_TEXT"
     );
@@ -1033,10 +1028,14 @@ fn memo_text_byte_boundaries() {
         matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
         "29 UTF-8 bytes of multibyte text must be rejected, got: {err:?}"
     );
+    assert_no_marker(&err, &bad_utf8_decoded);
 }
 
 #[test]
 fn memo_id_numeric_boundaries() {
+    const SYNTAX_DETAIL: &str = "MEMO_ID must be a non-empty unsigned ASCII decimal integer";
+    const OVERFLOW_DETAIL: &str = "MEMO_ID exceeds maximum u64 value (18446744073709551615)";
+
     for valid in ["0", "18446744073709551615"] {
         let uri =
             format!("web+stellar:pay?destination={VALID_DEST}&memo={valid}&memo_type=MEMO_ID");
@@ -1046,29 +1045,32 @@ fn memo_id_numeric_boundaries() {
     }
 
     let invalid_cases = [
-        ("18446744073709551616", "u64::MAX + 1"),
-        ("-1", "negative integer"),
-        ("%2B1", "leading plus sign"),
-        ("%20123", "leading whitespace"),
-        ("123%20", "trailing whitespace"),
-        ("1.5", "fraction"),
-        ("abc", "non-numeric"),
-        ("", "empty"),
+        (
+            "18446744073709551616",
+            "18446744073709551616",
+            "u64::MAX + 1",
+            OVERFLOW_DETAIL,
+        ),
+        ("-1", "-1", "negative integer", SYNTAX_DETAIL),
+        ("%2B1", "+1", "leading plus sign", SYNTAX_DETAIL),
+        ("%20123", " 123", "leading whitespace", SYNTAX_DETAIL),
+        ("123%20", "123 ", "trailing whitespace", SYNTAX_DETAIL),
+        ("1.5", "1.5", "fraction", SYNTAX_DETAIL),
+        ("abc", "abc", "non-numeric", SYNTAX_DETAIL),
+        ("", "", "empty", SYNTAX_DETAIL),
     ];
-    for (raw, label) in invalid_cases {
+    for (raw, decoded, label, expected_detail) in invalid_cases {
         let uri = format!("web+stellar:pay?destination={VALID_DEST}&memo={raw}&memo_type=MEMO_ID");
         let err = parse_sep7_uri(&uri).unwrap_err();
-        match err {
+        match &err {
             Sep7Error::InvalidParamValue {
                 param: "memo",
-                ref detail,
+                detail,
             } => {
-                if !raw.is_empty() && !raw.contains('%') {
-                    assert!(
-                        !detail.contains(raw),
-                        "diagnostic for {label} must not leak rejected value: {detail}"
-                    );
+                if decoded.chars().count() >= 2 {
+                    assert_no_marker(&err, decoded);
                 }
+                assert_eq!(detail, expected_detail, "MEMO_ID ({label}) detail mismatch");
             }
             other => panic!("MEMO_ID ({label}) must fail with InvalidParamValue, got: {other:?}"),
         }
@@ -1077,29 +1079,34 @@ fn memo_id_numeric_boundaries() {
 
 #[test]
 fn memo_hash_and_return_lengths() {
-    use base64::Engine as _;
-
     for memo_type in ["MEMO_HASH", "MEMO_RETURN"] {
         // Invalid base64.
+        let invalid_b64 = "NOT_VALID_BASE64!!!";
         let uri = format!(
-            "web+stellar:pay?destination={VALID_DEST}&memo=NOT_VALID_BASE64!!!&memo_type={memo_type}"
+            "web+stellar:pay?destination={VALID_DEST}&memo={invalid_b64}&memo_type={memo_type}"
         );
         let err = parse_sep7_uri(&uri).unwrap_err();
         assert!(
             matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
             "{memo_type} invalid base64 must fail, got: {err:?}"
         );
+        assert_no_marker(&err, invalid_b64);
 
         // Decoded lengths 31 and 33 must fail in both base64url and standard base64.
         for bad_len in [31usize, 33usize] {
-            let bytes = vec![0xABu8; bad_len];
+            let bytes = vec![0xFBu8; bad_len];
             let url_enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
-            let std_enc = base64::engine::general_purpose::STANDARD
-                .encode(&bytes)
+            let std_raw = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            assert!(std_raw.contains('+') && std_raw.contains('/'));
+            assert_ne!(std_raw, url_enc);
+            let std_enc = std_raw
                 .replace('+', "%2B")
                 .replace('/', "%2F")
                 .replace('=', "%3D");
-            for (kind, encoded) in [("base64url", url_enc), ("standard", std_enc)] {
+            for (kind, encoded, decoded) in [
+                ("base64url", url_enc.clone(), url_enc),
+                ("standard", std_enc, std_raw),
+            ] {
                 let uri = format!(
                     "web+stellar:pay?destination={VALID_DEST}&memo={encoded}&memo_type={memo_type}"
                 );
@@ -1108,18 +1115,18 @@ fn memo_hash_and_return_lengths() {
                     matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
                     "{memo_type} {kind} {bad_len} bytes must fail, got: {err:?}"
                 );
+                assert_no_marker(&err, &decoded);
             }
         }
 
         // Decoded length 32 must succeed in both base64url and standard base64 (with %2B for '+').
         // Choose bytes whose standard base64 contains '+' and '/'.
         let mut bytes32 = [0xFBu8; 32];
-        bytes32[0] = 0xFB;
         bytes32[1] = 0xEF;
         bytes32[2] = 0xBE;
         let url_ok = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes32);
         let std_raw = base64::engine::general_purpose::STANDARD.encode(bytes32);
-        assert!(std_raw.contains('+') || std_raw.contains('/'));
+        assert!(std_raw.contains('+') && std_raw.contains('/'));
         let std_ok = std_raw
             .replace('+', "%2B")
             .replace('/', "%2F")
