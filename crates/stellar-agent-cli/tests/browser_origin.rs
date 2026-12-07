@@ -18,13 +18,13 @@ use acceptance::{
         HostPrerequisites, IsolatedControlReport, LIVE_TEST_NAME, OFFLINE_EVIDENCE,
         OWNER_REJECTION_MAP, PageConsentObservation, PeerProbeReport, READINESS_CHILD,
         READINESS_PREFIX, ReadinessObservation, ReadinessRunner, RejectAndCancelReport, Route,
-        SeededSubject, StaleListenerReport, TLS_BUNDLE, TLS_REFERENCE, TlsFiles,
-        TrustAndAdmissionReport, WORKER,
+        SeededSubject, StaleListenerReport, TlsFiles, TrustAndAdmissionReport, WORKER,
     },
     consent::{
         self, ConsentSurface, ConsentTarget, ContentionHolder, QueuedRecovery,
         credential_fingerprint,
     },
+    ephemeral::{self, GeneratedTls, Identities},
     platform::{self, Adapter, ChildContext, Inputs, Secrets},
     providers::{self, ClientFactory, Environment, Refusal},
 };
@@ -104,34 +104,13 @@ impl<T, E> RefusalResult<E> for Result<T, E> {
     }
 }
 
-struct BrowserEnv {
-    reference: Option<String>,
-    bundle: String,
-    bundle_reads: Cell<usize>,
-}
-impl Environment for BrowserEnv {
-    fn get(&self, name: &str) -> Result<String, std::env::VarError> {
-        match name {
-            TLS_REFERENCE => self.reference.clone().ok_or(std::env::VarError::NotPresent),
-            TLS_BUNDLE => {
-                self.bundle_reads.set(self.bundle_reads.get() + 1);
-                Ok(self.bundle.clone())
-            }
-            _ => Err(std::env::VarError::NotPresent),
-        }
-    }
-    fn present(&self, name: &str) -> bool {
-        name == TLS_BUNDLE || (name == TLS_REFERENCE && self.reference.is_some())
-    }
-}
-
 fn browser_manifest() -> providers::Manifest {
     serde_json::from_value(json!({
         "schema": 1, "environment": "offline", "configuration": "revision-1",
         "chain": "stellar:testnet", "pairwise_independent": true,
         "platform": {"reference": "linux-secret-service-session-v1", "no_secret": true, "secret_refs": []},
         "remote": {"origin": "https://approve.example.invalid:8443", "rp": "approve.example.invalid",
-            "reference": "runner-loopback-v1", "tls": {"reference": "pem-bundle-v1", "no_secret": false, "secret_refs": ["TLS_REFERENCE"]}},
+            "reference": "runner-loopback-v1", "tls": {"reference": "generated-per-run-v1", "no_secret": true, "secret_refs": []}},
         "primary": {"url": "https://primary.example.invalid", "host": "primary.example.invalid", "operator": "primary", "authentication": {"mode": "public"}},
         "secondary": {"url": "https://secondary.example.invalid", "host": "secondary.example.invalid", "operator": "secondary", "independent_of_primary": true, "authentication": {"mode": "public"}},
         "oracle": {"url": "https://oracle.example.invalid", "host": "oracle.example.invalid", "operator": "oracle", "independent_of_primary": true, "authentication": {"mode": "public"}}
@@ -139,38 +118,18 @@ fn browser_manifest() -> providers::Manifest {
     .unwrap()
 }
 
-fn browser_env(leaf: &PinnedLeaf) -> BrowserEnv {
-    BrowserEnv {
-        reference: Some("TLS_REFERENCE".into()),
-        bundle: json!({
-            "version": 1,
-            "chain_pem": leaf.chain_pem(),
-            "key_pem": leaf.key_pem,
-            "ca_pem": leaf.issuer_pem
-        })
-        .to_string(),
-        bundle_reads: Cell::new(0),
-    }
+/// The approval origin's material as the parent generates it.
+fn generated_tls() -> GeneratedTls {
+    GeneratedTls::generate("approve.example.invalid").unwrap()
+}
+
+/// The fixed identities offline ceremonies and profiles expect.
+fn fixed_identities() -> Identities {
+    Identities::from_bytes([11; 32], [12; 32])
 }
 
 fn binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_stellar-agent"))
-}
-
-fn owner_seed_strkey() -> String {
-    stellar_strkey::ed25519::PrivateKey([11; 32])
-        .as_unredacted()
-        .to_string()
-        .as_str()
-        .to_owned()
-}
-
-fn signer_seed_strkey() -> String {
-    stellar_strkey::ed25519::PrivateKey([12; 32])
-        .as_unredacted()
-        .to_string()
-        .as_str()
-        .to_owned()
 }
 
 fn signer_public_strkey() -> String {
@@ -200,9 +159,9 @@ fn full_manifest_toml() -> String {
          rp = 'approve.example.invalid'\n\
          reference = 'runner-loopback-v1'\n\
          [remote.tls]\n\
-         reference = 'pem-bundle-v1'\n\
-         no_secret = false\n\
-         secret_refs = ['OFFLINE_TLS']\n\
+         reference = 'generated-per-run-v1'\n\
+         no_secret = true\n\
+         secret_refs = []\n\
          [primary]\n\
          url = 'https://primary.example.invalid/rpc'\n\
          host = 'primary.example.invalid'\n\
@@ -227,24 +186,21 @@ fn full_manifest_toml() -> String {
     )
 }
 
-fn signed_platform_toml(pin_hex: &str, preexisting_export: Option<&str>) -> String {
+fn signed_platform_toml(preexisting_export: Option<&str>) -> String {
     let export_line = preexisting_export
         .map(|json_str| format!("approval_export = '{json_str}'\n"))
         .unwrap_or_default();
     format!(
-        "schema = 1\n\
+        "schema = 2\n\
          environment = 'offline-maintained'\n\
          configuration = 'offline-revision-1'\n\
          setup = '{}'\n\
          no_unlock_secret = true\n\
          prefix = 'acceptance-browser'\n\
-         owner_secret_ref = 'OFFLINE_OWNER'\n\
-         signer_secret_ref = 'OFFLINE_SIGNER'\n\
          {export_line}\
          rp_id = 'approve.example.invalid'\n\
          origin_mode = 'signed'\n\
          approval_origin = 'https://approve.example.invalid:8443'\n\
-         approval_cert_spki_sha256 = '{pin_hex}'\n\
          preset = 'api-day'\n\
          asset = 'XLM'\n\
          tolerated_loss = '2'\n\
@@ -260,20 +216,14 @@ fn signed_platform_toml(pin_hex: &str, preexisting_export: Option<&str>) -> Stri
 struct FullEnv {
     values: BTreeMap<String, OsString>,
     secret_reads: Cell<usize>,
-    tls_bundle_reads: Cell<usize>,
 }
 
 impl FullEnv {
-    fn new(leaf: &PinnedLeaf, include_tls: bool) -> Self {
-        let pin_hex = hex::encode(leaf.pin);
-        let mut values: BTreeMap<String, OsString> = [
+    fn new() -> Self {
+        let values: BTreeMap<String, OsString> = [
             (providers::MANIFEST, full_manifest_toml()),
             (providers::ENVIRONMENT, "offline-maintained".into()),
-            (platform::PLATFORM, signed_platform_toml(&pin_hex, None)),
-            (platform::OWNER.0, "OFFLINE_OWNER".into()),
-            (platform::SIGNER.0, "OFFLINE_SIGNER".into()),
-            (platform::OWNER.1, owner_seed_strkey()),
-            (platform::SIGNER.1, signer_seed_strkey()),
+            (platform::PLATFORM, signed_platform_toml(None)),
             ("STELLAR_AGENT_TEST_KEYRING", "platform".into()),
             (
                 "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
@@ -288,24 +238,9 @@ impl FullEnv {
         .into_iter()
         .map(|(k, v)| (k.into(), v.into()))
         .collect();
-        if include_tls {
-            values.insert(TLS_REFERENCE.into(), "OFFLINE_TLS".into());
-            values.insert(
-                TLS_BUNDLE.into(),
-                json!({
-                    "version": 1,
-                    "chain_pem": leaf.chain_pem(),
-                    "key_pem": leaf.key_pem,
-                    "ca_pem": leaf.issuer_pem,
-                })
-                .to_string()
-                .into(),
-            );
-        }
         Self {
             values,
             secret_reads: Cell::new(0),
-            tls_bundle_reads: Cell::new(0),
         }
     }
 
@@ -324,9 +259,6 @@ impl Environment for FullEnv {
     fn get(&self, name: &str) -> Result<String, std::env::VarError> {
         if name.ends_with("_SEED") || name.ends_with("_CREDENTIAL") {
             self.secret_reads.set(self.secret_reads.get() + 1);
-        }
-        if name == TLS_BUNDLE {
-            self.tls_bundle_reads.set(self.tls_bundle_reads.get() + 1);
         }
         self.values
             .get(name)
@@ -566,7 +498,7 @@ fn offline_provision_profile(name: &str) {
     loader::save_to_dir(name, &profile, &loader::default_profile_dir().unwrap()).unwrap();
 
     put_keyring(&profile.policy_owner_key_id, &owner_pub);
-    put_keyring(&profile.mcp_signer_default, &signer_seed_strkey());
+    put_keyring(&profile.mcp_signer_default, &fixed_identities().signer);
     put_keyring(
         &stellar_agent_core::profile::schema::signer_identity_entry_ref(
             &profile.mcp_signer_default,
@@ -641,10 +573,16 @@ struct OfflineWorkerAdapter {
     transport: String,
     profiles: RefCell<Vec<String>>,
     cancelled: Cell<bool>,
+    fail_identities: bool,
+    approval_pin: [u8; 32],
 }
 
 impl Adapter for OfflineWorkerAdapter {
     fn initialize(&self) -> Result<(), Refusal> {
+        assert!(
+            !self.fail_identities,
+            "no native initialization without identities"
+        );
         keyring_core::set_default_store(self.store.clone());
         Ok(())
     }
@@ -679,6 +617,12 @@ impl Adapter for OfflineWorkerAdapter {
     fn cancelled(&self) -> bool {
         self.cancelled.get()
     }
+    fn generate_identities(&self) -> Result<Identities, Refusal> {
+        if self.fail_identities {
+            return Err(ephemeral::refused("identities", "random_unavailable"));
+        }
+        Ok(fixed_identities())
+    }
     fn invoke(
         &self,
         context: &ChildContext<'_>,
@@ -705,6 +649,21 @@ impl Adapter for OfflineWorkerAdapter {
                 input,
             )?;
             return Ok(serde_json::Value::Null);
+        }
+        if stage == "initial_sign" && self.profiles.borrow().len() == 2 {
+            let name = self.profiles.borrow().last().unwrap().clone();
+            let policy = std::fs::read_to_string(
+                loader::default_policy_dir()
+                    .unwrap()
+                    .join(format!("{name}.toml")),
+            )
+            .unwrap();
+            let body: toml_edit::DocumentMut = policy.parse().unwrap();
+            assert_eq!(
+                body["protections"]["approval_cert_spki_sha256"].as_str(),
+                Some(hex::encode(self.approval_pin).as_str()),
+                "policy pin before initial_sign"
+            );
         }
         if stage == "audit_key" {
             let name = self.profiles.borrow().last().unwrap().clone();
@@ -1137,13 +1096,12 @@ impl BrowserSessionDriver for OfflineDriver {
             if self.panic_on_stage == Some(label) {
                 panic!("simulated offline stage unwind");
             }
-            // Validate real CLI command construction & TLS stripping for every consent surface.
+            // Validate real CLI command construction for every consent surface: no
+            // stored-material slot and no pin slot reaches a consent child.
             let cmd = consent::consent_command(adapter, context, profile_name, surface)?;
-            assert!(
-                cmd.get_envs()
-                    .find(|(k, _)| *k == TLS_BUNDLE)
-                    .is_none_or(|(_, v)| v.is_none())
-            );
+            assert!(cmd.get_envs().all(|(k, v)| v.is_none()
+                || (!ephemeral::RETIRED_SLOTS.iter().any(|slot| k == *slot)
+                    && k != ephemeral::PIN_SLOT)));
             // One-shot surfaces finish UV-off cancellation, acquire fresh readiness, and start
             // a fresh eligible ceremony before UV-on consent.
             if matches!(
@@ -1427,11 +1385,11 @@ impl BrowserSessionDriver for OfflineDriver {
 // Existing helper-level tests (retained and strengthened)
 // ─────────────────────────────────────────────────────────────────────────────
 
-#[test]
-fn browser_runner_route_refuses_metadata_before_reading_secrets() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let mut env = browser_env(&leaf);
-    let route = Route::validate(&browser_manifest(), &env, leaf.pin).unwrap();
+#[tokio::test]
+async fn browser_runner_route_refuses_metadata_before_reading_secrets() {
+    let tls = generated_tls();
+    let leaf = tls.leaf();
+    let route = Route::validate(&browser_manifest(), leaf.pin).unwrap();
     assert_eq!(route.bind.to_string(), "127.0.0.1:8443");
     assert_eq!(route.environment, "offline");
     assert_eq!(route.configuration, "revision-1");
@@ -1474,7 +1432,7 @@ fn browser_runner_route_refuses_metadata_before_reading_secrets() {
             "origin_mismatch",
         ),
         (
-            |m| m.remote.tls.no_secret = true,
+            |m| m.remote.tls.reference = "pem-bundle-v1".into(),
             "tls_setup",
             "unsupported",
         ),
@@ -1484,111 +1442,83 @@ fn browser_runner_route_refuses_metadata_before_reading_secrets() {
             "unsupported",
         ),
         (
-            |m| m.remote.tls.secret_refs.clear(),
-            "tls_reference",
-            "mismatch",
+            |m| m.remote.tls.no_secret = false,
+            "tls_setup",
+            "unsupported",
         ),
         (
-            |m| m.remote.tls.secret_refs.push("EXTRA".into()),
-            "tls_reference",
-            "mismatch",
+            |m| m.remote.tls.secret_refs.push("STORED_TLS".into()),
+            "tls_setup",
+            "unsupported",
         ),
         (
-            |m| m.remote.tls.secret_refs[0] = "OTHER".into(),
-            "tls_reference",
-            "mismatch",
+            |m| {
+                m.remote.tls.reference = "pem-bundle-v1".into();
+                m.remote.tls.no_secret = false;
+                m.remote.tls.secret_refs.push("STORED_TLS".into());
+            },
+            "tls_setup",
+            "unsupported",
         ),
     ];
     for (change, field, category) in cases {
         let mut manifest = browser_manifest();
         change(&mut manifest);
         assert_eq!(
-            Route::validate(&manifest, &env, leaf.pin).refusal(),
+            Route::validate(&manifest, leaf.pin).refusal(),
             browser::refused(field, category)
         );
-        assert_eq!(env.bundle_reads.get(), 0);
     }
-    env.reference = None;
-    assert_eq!(
-        Route::validate(&browser_manifest(), &env, leaf.pin).refusal(),
-        browser::refused("tls_reference", "missing_or_non_unicode")
-    );
-    env.reference = Some(" ".into());
-    assert_eq!(
-        Route::validate(&browser_manifest(), &env, leaf.pin).refusal(),
-        browser::refused("tls_reference", "empty")
-    );
-    assert_eq!(env.bundle_reads.get(), 0);
-}
-
-#[test]
-fn browser_tls_bundle_requires_the_pinned_pair_and_strict_schema() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let mut env = browser_env(&leaf);
-    let route = Route::validate(&browser_manifest(), &env, leaf.pin).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env).unwrap();
-    assert_eq!(bundle.ca(), Some(leaf.issuer_pem.as_bytes()));
-    let valid = env.bundle.clone();
-    for (text, category) in [
-        (String::new(), "empty"),
-        ("{".into(), "invalid_schema"),
-        ("x".repeat(262_145), "too_large"),
-        (
-            valid.replacen("\"version\":1", "\"version\":2", 1),
-            "unsupported_version",
-        ),
-        (valid.replacen("{", "{\"extra\":true,", 1), "invalid_schema"),
-        (valid.replacen("{", "{\"version\":1,", 1), "invalid_schema"),
-    ] {
-        env.bundle = text;
+    for local in [false, true] {
+        let mut env = FullEnv::new();
+        env.edit(providers::MANIFEST, "approve.example.invalid", "127.0.0.1");
+        if local {
+            env.put(
+                platform::PLATFORM,
+                &signed_platform_toml(None)
+                    .replace("origin_mode = 'signed'", "origin_mode = 'local'")
+                    .replace("rp_id = 'approve.example.invalid'", "rp_id = 'localhost'")
+                    .replace(
+                        "approval_origin = 'https://approve.example.invalid:8443'\n",
+                        "",
+                    ),
+            );
+        } else {
+            env.edit(providers::MANIFEST, "generated-per-run-v1", "pem-bundle-v1");
+        }
+        let factory = OfflineFactory::default();
         assert_eq!(
-            browser::TlsBundle::read(&route, &env).refusal(),
-            browser::refused("tls_bundle", category)
+            browser::stage_attempt(&env, &factory, &MockHost::valid(leaf), binary(), true)
+                .await
+                .refusal(),
+            if local {
+                browser::refused("origin_mode", "signed_required")
+            } else {
+                browser::refused("tls_setup", "unsupported")
+            }
         );
+        assert_eq!(env.secret_reads.get(), 0);
+        assert!(factory.calls.borrow().is_empty());
     }
-    env.bundle = valid.clone();
-    let wrong = Route::validate(&browser_manifest(), &env, [1; 32]).unwrap();
-    assert_eq!(
-        browser::TlsBundle::read(&wrong, &env).refusal(),
-        browser::refused("tls_bundle", "pair_or_pin_invalid")
-    );
-    let other = signed_origin_test_leaf("approve.example.invalid");
-    let mut value: serde_json::Value = serde_json::from_str(&valid).unwrap();
-    value["key_pem"] = other.key_pem.into();
-    env.bundle = value.to_string();
-    assert_eq!(
-        browser::TlsBundle::read(&route, &env).refusal(),
-        browser::refused("tls_bundle", "pair_or_pin_invalid")
-    );
-    // Optional ca_pem must be strictly valid PEM if present (empty/malformed fails).
-    for bad_ca in [
-        "",
-        "not-a-pem",
-        "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
-    ] {
-        let mut bad = serde_json::from_str::<serde_json::Value>(&valid).unwrap();
-        bad["ca_pem"] = bad_ca.into();
-        env.bundle = bad.to_string();
-        assert_eq!(
-            browser::TlsBundle::read(&route, &env).refusal(),
-            browser::refused("tls_bundle", "ca_invalid")
-        );
+    // A present retired TLS slot refuses in public parsing, before any generation.
+    for slot in &ephemeral::RETIRED_SLOTS[4..] {
+        for value in ["stored-sentinel", ""] {
+            let mut env = FullEnv::new();
+            env.put(slot, value);
+            let error = browser::stage_attempt(
+                &env,
+                &OfflineFactory::default(),
+                &MockHost::valid(leaf),
+                binary(),
+                true,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(error, ephemeral::refused("retired_slot", "present"));
+            assert_eq!(env.secret_reads.get(), 0);
+        }
     }
-    value = serde_json::from_str(&valid).unwrap();
-    value["ca_pem"] = serde_json::Value::Null;
-    env.bundle = value.to_string();
-    assert_eq!(
-        browser::TlsBundle::read(&route, &env).refusal(),
-        browser::refused("tls_bundle", "invalid_schema")
-    );
-    value.as_object_mut().unwrap().remove("ca_pem");
-    env.bundle = value.to_string();
-    assert!(
-        browser::TlsBundle::read(&route, &env)
-            .unwrap()
-            .ca()
-            .is_none()
-    );
 }
 
 #[test]
@@ -1596,13 +1526,44 @@ fn browser_tls_bundle_requires_the_pinned_pair_and_strict_schema() {
 #[cfg(unix)]
 fn browser_tls_files_are_private_fresh_and_removed() {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env = browser_env(&leaf);
-    let route = Route::validate(&browser_manifest(), &env, leaf.pin).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env).unwrap();
+    let first = generated_tls();
+    let second = generated_tls();
+    assert_ne!(
+        first.leaf().issuer_pem.as_bytes(),
+        second.leaf().issuer_pem.as_bytes()
+    );
+    assert_ne!(
+        first.leaf().key_pem.as_bytes(),
+        second.leaf().key_pem.as_bytes()
+    );
+    assert_ne!(first.pin(), second.pin());
+    browser::Pair::check(
+        first.leaf().chain_pem().as_bytes(),
+        first.leaf().key_pem.as_bytes(),
+        Some(first.leaf().issuer_pem.as_bytes()),
+        &first.pin(),
+    )
+    .unwrap();
+    assert_eq!(
+        browser::Pair::check(
+            first.leaf().chain_pem().as_bytes(),
+            first.leaf().key_pem.as_bytes(),
+            Some(first.leaf().issuer_pem.as_bytes()),
+            &second.pin()
+        )
+        .refusal(),
+        browser::refused("tls_bundle", "pair_or_pin_invalid")
+    );
+    assert_eq!(
+        GeneratedTls::generate("bad host").refusal(),
+        ephemeral::refused("tls", "generation_failed")
+    );
+    let tls = first;
+    let leaf = tls.leaf();
+    let route = Route::validate(&browser_manifest(), leaf.pin).unwrap();
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("attempt");
-    let files = TlsFiles::create(&path, &bundle).unwrap();
+    let files = TlsFiles::create(&path, &tls).unwrap();
     assert_eq!(
         std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1634,13 +1595,13 @@ fn browser_tls_files_are_private_fresh_and_removed() {
         Some(path.join("key.pem").as_path())
     );
     assert_eq!(
-        TlsFiles::create(&path, &bundle).refusal(),
+        TlsFiles::create(&path, &tls).refusal(),
         browser::refused("tls_directory", "fresh_required")
     );
     let alias = temp.path().join("alias");
     symlink(&path, &alias).unwrap();
-    assert!(TlsFiles::create(&alias, &bundle).is_err());
-    assert!(TlsFiles::create(&alias.join("nested"), &bundle).is_err());
+    assert!(TlsFiles::create(&alias, &tls).is_err());
+    assert!(TlsFiles::create(&alias.join("nested"), &tls).is_err());
     assert!(TlsFiles::write_new(&alias, b"replacement").is_err());
     assert_eq!(
         std::fs::read(path.join("chain.pem")).unwrap(),
@@ -1648,10 +1609,10 @@ fn browser_tls_files_are_private_fresh_and_removed() {
     );
     files.close().unwrap();
     assert!(!path.exists());
-    let files = TlsFiles::create(&path, &bundle).unwrap();
+    let files = TlsFiles::create(&path, &tls).unwrap();
     drop(files);
     assert!(!path.exists());
-    let files = TlsFiles::create(&path, &bundle).unwrap();
+    let files = TlsFiles::create(&path, &tls).unwrap();
     std::fs::rename(&path, temp.path().join("preserved")).unwrap();
     std::fs::write(&path, b"preexisting replacement").unwrap();
     assert_eq!(
@@ -1660,37 +1621,27 @@ fn browser_tls_files_are_private_fresh_and_removed() {
     );
     assert_eq!(std::fs::read(&path).unwrap(), b"preexisting replacement");
     assert_eq!(
-        TlsFiles::create(&path.join("nested"), &bundle).refusal(),
+        TlsFiles::create(&path.join("nested"), &tls).refusal(),
         browser::refused("tls_directory", "parent_invalid")
     );
     assert_eq!(
-        TlsFiles::create(&temp.path().join("absent/nested"), &bundle).refusal(),
+        TlsFiles::create(&temp.path().join("absent/nested"), &tls).refusal(),
         browser::refused("tls_directory", "parent_unavailable")
     );
-    let mut command = Command::new("unused");
-    command
-        .env(TLS_REFERENCE, "sentinel")
-        .env(TLS_BUNDLE, "sentinel");
-    browser::strip_tls_environment(&mut command);
-    for name in [TLS_REFERENCE, TLS_BUNDLE] {
-        assert_eq!(
-            command.get_envs().find(|(key, _)| *key == name).unwrap().1,
-            None
-        );
-    }
 }
 
 #[tokio::test]
 async fn browser_runner_listener_refuses_a_port_collision() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let first = ControlledPages::start("127.0.0.1:0".parse().unwrap(), &leaf, "owned".into())
+    let tls = generated_tls();
+    let leaf = tls.leaf();
+    let first = ControlledPages::start("127.0.0.1:0".parse().unwrap(), leaf, "owned".into())
         .await
         .unwrap();
     let address = first.address();
-    let second = ControlledPages::start(address, &leaf, "must not bind".into()).await;
+    let second = ControlledPages::start(address, leaf, "must not bind".into()).await;
     assert_eq!(second.refusal().to_string(), "control_bind_failed");
     first.shutdown().await.unwrap();
-    let next = ControlledPages::start(address, &leaf, "new attempt".into())
+    let next = ControlledPages::start(address, leaf, "new attempt".into())
         .await
         .unwrap();
     next.shutdown().await.unwrap();
@@ -1890,19 +1841,19 @@ fn browser_seeded_payment_preserves_envelopes_and_propagates_failures() {
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_inputs_bind_the_provisioned_attempt() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env).unwrap();
+    let tls = generated_tls();
+    let leaf = tls.leaf();
+    let env = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&env, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
     assert_eq!(env.secret_reads.get(), 0);
-    assert_eq!(env.tls_bundle_reads.get(), 0);
     assert_eq!(route.pin(), leaf.pin);
     assert_eq!(
         route.origin.as_str(),
         "https://approve.example.invalid:8443"
     );
 
-    // Platform origin/RP/mode mismatches refuse before reading TLS secrets.
+    // Platform origin/RP/mode mismatches refuse before opening worker TLS files.
     for (old, new, field, category) in [
         (
             "origin_mode = 'signed'",
@@ -1917,96 +1868,99 @@ async fn browser_inputs_bind_the_provisioned_attempt() {
             "platform_mismatch",
         ),
     ] {
-        let mut bad_env = FullEnv::new(&leaf, true);
+        let mut bad_env = FullEnv::new();
         if old.contains("origin_mode") {
             bad_env.put(
                 platform::PLATFORM,
-                &signed_platform_toml(&hex::encode(leaf.pin), None)
+                &signed_platform_toml(None)
                     .replace("origin_mode = 'signed'", "origin_mode = 'local'")
                     .replace("rp_id = 'approve.example.invalid'", "rp_id = 'localhost'")
                     .replace(
-                        &format!("approval_origin = 'https://approve.example.invalid:8443'\napproval_cert_spki_sha256 = '{}'\n", hex::encode(leaf.pin)),
+                        "approval_origin = 'https://approve.example.invalid:8443'\n",
                         "",
                     ),
             );
         } else {
             bad_env.edit(platform::PLATFORM, old, new);
         }
-        let bad_inputs = Inputs::read_for_browser(&bad_env, binary(), true).unwrap();
+        // A local origin takes no pin.
+        let pin = if old.contains("origin_mode") {
+            None
+        } else {
+            Some(leaf.pin)
+        };
+        let bad_inputs = Inputs::read_for_browser(&bad_env, binary(), true, pin).unwrap();
         assert_eq!(
-            Route::validate_for_platform(&bad_inputs, &bad_env).refusal(),
+            Route::validate_for_platform(&bad_inputs).refusal(),
             browser::refused(field, category),
             "{old}"
         );
-        assert_eq!(bad_env.tls_bundle_reads.get(), 0);
     }
 
     // Mismatched inherited environment/configuration refuses before secrets or host checks.
-    let mut mismatch_env = FullEnv::new(&leaf, true);
+    let mut mismatch_env = FullEnv::new();
     mismatch_env.edit(platform::PLATFORM, "offline-revision-1", "stale-revision");
-    assert!(Inputs::read_for_browser(&mismatch_env, binary(), true).is_err());
+    assert!(Inputs::read_for_browser(&mismatch_env, binary(), true, Some(leaf.pin)).is_err());
     assert_eq!(mismatch_env.secret_reads.get(), 0);
-    assert_eq!(mismatch_env.tls_bundle_reads.get(), 0);
 
     // Host prerequisite checks: OS, certutil, Chromium, and system CA bundle.
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let facts = browser::validate_host_prerequisites(&host, &env, Some(leaf.issuer_pem.as_bytes()))
         .unwrap();
     assert_eq!(facts.chromium_version, "Chromium 150.0.0.0 offline");
 
-    let mut non_linux = MockHost::valid(&leaf);
+    let mut non_linux = MockHost::valid(leaf);
     non_linux.os = "macos";
     assert_eq!(
         browser::validate_host_prerequisites(&non_linux, &env, None).refusal(),
         browser::refused("host", "linux_nss_required")
     );
 
-    let mut no_certutil = MockHost::valid(&leaf);
+    let mut no_certutil = MockHost::valid(leaf);
     no_certutil.certutil = None;
     assert_eq!(
         browser::validate_host_prerequisites(&no_certutil, &env, None).refusal(),
         browser::refused("host", "certutil_missing")
     );
 
-    let mut no_chromium = MockHost::valid(&leaf);
+    let mut no_chromium = MockHost::valid(leaf);
     no_chromium.chromium = Err(("host", "chromium_missing"));
     assert_eq!(
         browser::validate_host_prerequisites(&no_chromium, &env, None).refusal(),
         browser::refused("host", "chromium_missing")
     );
 
-    let mut empty_ver = MockHost::valid(&leaf);
+    let mut empty_ver = MockHost::valid(leaf);
     empty_ver.chromium = Ok((PathBuf::from("/usr/bin/chromium"), "   ".into()));
     assert_eq!(
         browser::validate_host_prerequisites(&empty_ver, &env, None).refusal(),
         browser::refused("host", "chromium_version_missing")
     );
 
-    let mut bad_trust = MockHost::valid(&leaf);
+    let mut bad_trust = MockHost::valid(leaf);
     bad_trust.trust_fail = true;
     assert_eq!(
         browser::validate_host_prerequisites(&bad_trust, &env, None).refusal(),
         browser::refused("host", "system_ca_unusable")
     );
 
-    // Worker file open refuses inherited TLS slots, bad pin, or corrupted ca.pem.
-    let bundle = browser::TlsBundle::read(&route, &env).unwrap();
+    // Worker file open refuses an inherited stored-material slot, bad pin, or corrupted ca.pem.
     let dir = tempfile::tempdir().unwrap();
     let tls_path = dir.path().join("tls");
-    let files = TlsFiles::create(&tls_path, &bundle).unwrap();
+    let files = TlsFiles::create(&tls_path, &tls).unwrap();
+    let mut slotted = FullEnv::new();
+    slotted.put(ephemeral::RETIRED_SLOTS[5], "stored-bundle-sentinel");
     assert_eq!(
-        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
-        browser::refused("tls_environment", "slots_not_stripped")
+        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &slotted).refusal(),
+        ephemeral::refused("retired_slot", "present")
     );
-    let stripped_env = FullEnv::new(&leaf, false);
-    let (opened, ca) =
-        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &stripped_env).unwrap();
+    let (opened, ca) = TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).unwrap();
     assert!(ca.is_some());
     assert_eq!(opened.chain_path(), tls_path.join("chain.pem"));
     assert_eq!(opened.key_path(), tls_path.join("key.pem"));
     assert_eq!(opened.ca_path(), Some(tls_path.join("ca.pem")));
     assert_eq!(
-        TlsFiles::open_worker_files(files.directory(), &[0x99; 32], &stripped_env).refusal(),
+        TlsFiles::open_worker_files(files.directory(), &[0x99; 32], &env).refusal(),
         browser::refused("tls_bundle", "pair_or_pin_invalid")
     );
     #[cfg(unix)]
@@ -2014,29 +1968,248 @@ async fn browser_inputs_bind_the_provisioned_attempt() {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(files.key_path(), std::fs::Permissions::from_mode(0o644)).unwrap();
         assert_eq!(
-            TlsFiles::open_worker_files(files.directory(), &leaf.pin, &stripped_env).refusal(),
+            TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_file", "permissions_invalid")
         );
         std::fs::set_permissions(files.key_path(), std::fs::Permissions::from_mode(0o600)).unwrap();
         std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o755))
             .unwrap();
         assert_eq!(
-            TlsFiles::open_worker_files(files.directory(), &leaf.pin, &stripped_env).refusal(),
+            TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
             browser::refused("tls_directory", "permissions_invalid")
         );
         std::fs::set_permissions(files.directory(), std::fs::Permissions::from_mode(0o700))
             .unwrap();
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(files.directory(), &alias).unwrap();
+        assert_eq!(
+            TlsFiles::open_worker_files(&alias, &leaf.pin, &env).refusal(),
+            browser::refused("tls_directory", "invalid")
+        );
+        let moved = dir.path().join("moved-key.pem");
+        std::fs::rename(files.key_path(), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, files.key_path()).unwrap();
+        assert_eq!(
+            TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
+            browser::refused("tls_file", "invalid")
+        );
+        std::fs::remove_file(files.key_path()).unwrap();
+        std::fs::rename(&moved, files.key_path()).unwrap();
     }
+    let other = generated_tls();
+    std::fs::write(files.key_path(), other.leaf().key_pem.as_bytes()).unwrap();
+    assert_eq!(
+        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
+        browser::refused("tls_bundle", "pair_or_pin_invalid")
+    );
+    std::fs::write(files.key_path(), tls.leaf().key_pem.as_bytes()).unwrap();
+    std::fs::write(files.ca_path().unwrap(), "not-a-pem").unwrap();
+    assert_eq!(
+        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env).refusal(),
+        browser::refused("tls_bundle", "ca_invalid")
+    );
+    std::fs::remove_file(files.ca_path().unwrap()).unwrap();
+    assert!(
+        TlsFiles::open_worker_files(files.directory(), &leaf.pin, &env)
+            .unwrap()
+            .1
+            .is_none()
+    );
     files.close().unwrap();
+    let rpc = mock_rpc().await;
+    let factory = OfflineFactory {
+        transport: Some(rpc.uri()),
+        calls: RefCell::new(Vec::new()),
+    };
+    let roots = tempfile::tempdir().unwrap();
+    let _roots = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+        "TMPDIR",
+        Some(roots.path().as_os_str()),
+    );
+    let (root, files, staged_route) = browser::stage_attempt(&env, &factory, &host, binary(), true)
+        .await
+        .unwrap();
+    let (_, ca) =
+        TlsFiles::open_worker_files(files.directory(), &staged_route.pin(), &env).unwrap();
+    assert!(ca.is_some());
+    assert_ne!(staged_route.pin(), leaf.pin);
+    let chromium_tmp = root.paths().chromium_tmp_dir();
+    #[cfg(unix)]
+    assert_eq!(chromium_tmp.parent(), Some(Path::new("/tmp")));
+    assert!(std::fs::read_dir(&chromium_tmp).unwrap().next().is_none());
+    drop(files);
+    drop(root);
+    assert!(!chromium_tmp.exists());
+    for (slot, old, new, expected) in [
+        (
+            ephemeral::PIN_SLOT,
+            "",
+            "ab",
+            ephemeral::refused("approval_pin", "internal_slot_present"),
+        ),
+        (
+            platform::PLATFORM,
+            "offline-revision-1",
+            "stale",
+            platform::refused("configuration", "identity_mismatch"),
+        ),
+        (
+            platform::PLATFORM,
+            "8443",
+            "9443",
+            browser::refused("origin", "platform_mismatch"),
+        ),
+        (
+            providers::MANIFEST,
+            "runner-loopback-v1",
+            "unsupported",
+            browser::refused("route", "unsupported"),
+        ),
+        (
+            providers::MANIFEST,
+            "generated-per-run-v1",
+            "pem-bundle-v1",
+            browser::refused("tls_setup", "unsupported"),
+        ),
+    ] {
+        let mut invalid = FullEnv::new();
+        if slot == ephemeral::PIN_SLOT {
+            invalid.put(slot, new);
+        } else {
+            invalid.edit(slot, old, new);
+        }
+        let factory = OfflineFactory::default();
+        let error = browser::stage_attempt(&invalid, &factory, &host, binary(), true)
+            .await
+            .refusal();
+        assert_eq!(error, expected, "{slot}: {old}");
+        assert_eq!(invalid.secret_reads.get(), 0);
+        assert!(
+            factory.calls.borrow().is_empty(),
+            "validation before provider preflight"
+        );
+    }
+    assert!(std::fs::read_dir(roots.path()).unwrap().next().is_none());
+    // An identity generation failure stops the worker before native initialization.
+    let home = StateSandbox::temporary().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
+    let timeline = Arc::new(Mutex::new(Vec::new()));
+    let adapter = OfflineWorkerAdapter {
+        store: Arc::new(OfflineStore {
+            inner: keyring_core::mock::Store::new().unwrap(),
+            delete_events: timeline.clone(),
+        }),
+        transport: rpc.uri(),
+        profiles: RefCell::new(Vec::new()),
+        cancelled: Cell::new(false),
+        fail_identities: true,
+        approval_pin: tls.pin(),
+    };
+    let revision = Command::new("git")
+        .args(["log", "-1", "--format=%H"])
+        .output()
+        .unwrap();
+    assert!(revision.status.success());
+    let revision = String::from_utf8(revision.stdout).unwrap();
+    let worker_browser = browser::OwnedAttemptRoot::browser().unwrap();
+    for (old, new, pin, field) in [
+        ("offline-revision-1", "stale", tls.pin(), "configuration"),
+        ("8443", "9443", tls.pin(), "origin"),
+        ("8443", "8443", [0; 32], "tls_bundle"),
+    ] {
+        let mut worker = FullEnv::new();
+        worker.edit(platform::PLATFORM, old, new);
+        worker.put("EXPECTED_REVISION", revision.trim());
+        worker.put(WORKER, "validate-only");
+        worker.put(
+            browser::CHROMIUM_TMP,
+            worker_browser.paths().chromium_tmp_dir().to_str().unwrap(),
+        );
+        worker.put(ephemeral::PIN_SLOT, &hex::encode(pin));
+        worker.put(browser::TLS_DIR, tls_files.directory().to_str().unwrap());
+        let factory = OfflineFactory::default();
+        let error = browser::entry::<OfflineDriver, _>(
+            &worker,
+            &factory,
+            &adapter,
+            &host,
+            &binary(),
+            true,
+            |_, _, _, _| panic!("validation starts no browser"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.field, field);
+        assert_eq!(worker.secret_reads.get(), 0);
+        assert!(
+            factory.calls.borrow().is_empty(),
+            "worker checks before provider preflight"
+        );
+    }
+    #[cfg(unix)]
+    for (path, mode) in [None, Some("/tmp/sa-missing00000")]
+        .into_iter()
+        .flat_map(|path| ["validate-only", "fresh-owned-home"].map(|mode| (path, mode)))
+    {
+        let attempt = browser::OwnedAttemptRoot::browser().unwrap();
+        let _worker_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(attempt.paths().home());
+        let mut worker = FullEnv::new();
+        worker.put(
+            browser::ATTEMPT_ROOT,
+            attempt.paths().root().to_str().unwrap(),
+        );
+        worker.put("EXPECTED_REVISION", revision.trim());
+        worker.put(WORKER, mode);
+        if let Some(path) = path {
+            worker.put(browser::CHROMIUM_TMP, path);
+        }
+        let error = browser::entry::<OfflineDriver, _>(
+            &worker,
+            &factory,
+            &adapter,
+            &host,
+            &binary(),
+            true,
+            |_, _, _, _| panic!("invalid Chromium directory must refuse before browser launch"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.field, "chromium_tmp");
+    }
+    let error = browser::run_attempt(
+        &env,
+        &factory,
+        &adapter,
+        &host,
+        &OfflineReadiness::new(timeline.clone()),
+        &OfflineDriver::new(timeline.clone()),
+        binary(),
+        true,
+        home.path(),
+        tls_files,
+        Some(tls.leaf().issuer_pem.as_bytes()),
+        &route,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        (error.role, error.field, error.category),
+        ("material", "identities", "random_unavailable")
+    );
+    assert!(!error.cleanup_failed);
+    assert!(timeline.lock().unwrap().is_empty(), "no stage ran");
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_origin_requires_both_trust_and_signed_admission() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env).unwrap();
+    let tls = generated_tls();
+    let leaf = tls.leaf();
+    let env = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&env, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
 
     // Independent backend dial target preserves non-loopback host & distinct port
     // without rewriting signed SNI or HTTP Host authority.
@@ -2117,31 +2290,6 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
     );
     listener.shutdown().await.unwrap();
 
-    // TrustAndAdmissionReport refuses when any control is false.
-    let good_trust = TrustAndAdmissionReport {
-        positive_trusted_loaded: true,
-        untrusted_chain_with_valid_pin_refused_tls: true,
-        pin_mismatch_with_trusted_cert_refused_prebind: true,
-        prebind_refusal_started_no_browser: true,
-        independent_backend_port_preserved: true,
-    };
-    good_trust.validate().unwrap();
-    for field in 0..5 {
-        let mut bad = good_trust.clone();
-        match field {
-            0 => bad.positive_trusted_loaded = false,
-            1 => bad.untrusted_chain_with_valid_pin_refused_tls = false,
-            2 => bad.pin_mismatch_with_trusted_cert_refused_prebind = false,
-            3 => bad.prebind_refusal_started_no_browser = false,
-            4 => bad.independent_backend_port_preserved = false,
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            bad.validate().refusal(),
-            browser::refused("trust_and_admission", "incomplete")
-        );
-    }
-
     // IsolatedControlReport rejects unproduced assertions, wrong error codes,
     // missing isolation, or control credentials leaked into the live policy.
     let live_policy = fixture.current_policy();
@@ -2197,6 +2345,8 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
     });
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -2206,15 +2356,13 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let mut driver = OfflineDriver::new(timeline.clone());
     driver.fail_stage = Some("trust_and_admission");
-    let bundle = browser::TlsBundle::read(&route, &env).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
     let err = browser::run_attempt(
-        &stripped,
+        &env,
         &factory,
         &adapter,
         &host,
@@ -2234,12 +2382,61 @@ async fn browser_origin_requires_both_trust_and_signed_admission() {
         ("trust_and_admission", "prebind_refused")
     );
     assert!(!timeline.lock().unwrap().contains(&"enroll_signed".into()));
+    {
+        use stellar_agent_approval_remote::enroll_listener::{
+            SignedEnrollmentConfig, start_signed_enrollment,
+        };
+        let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(attempt.paths().home());
+        let files = TlsFiles::create(&attempt.tls_dir(), &tls).unwrap();
+        let mut route = route.clone();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut profile = Profile::builder_testnet_named(
+            "wrong-pin-test",
+            "stellar-agent-signer-wrong-pin-test",
+            "default",
+            "stellar-agent-nonce-wrong-pin-test",
+            "default",
+        )
+        .protections(stellar_agent_core::profile::protections::ProtectionSetting::MainnetEquivalent)
+        .build();
+        route.bind.set_port(port);
+        files.configure(&mut profile, &route).unwrap();
+        let start = |pin, wrong_pin: bool| {
+            start_signed_enrollment(
+                SignedEnrollmentConfig::new(
+                    "wrong-pin-test",
+                    profile.clone(),
+                    route.origin.clone(),
+                    pin,
+                    std::time::Duration::from_secs(60),
+                ),
+                move |_| assert!(!wrong_pin, "no bootstrap code before binding"),
+            )
+        };
+        let mut flipped = tls.pin();
+        flipped[0] ^= 0x01;
+        assert!(
+            start(flipped, true).await.is_err(),
+            "a flipped pin refuses before binding"
+        );
+        std::net::TcpListener::bind(("127.0.0.1", port)).expect("the port stays free");
+        let handle = start(tls.pin(), false).await.unwrap();
+        assert_eq!(handle.local_addr().port(), port);
+        drop(handle);
+        drop(files);
+    }
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_enrollment_supplies_the_signed_credential() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let local_auth = TestAuthenticator::from_seed([0x51; 32], vec![0x61; 16]);
     let signed_auth = TestAuthenticator::from_seed([0x52; 32], vec![0x62; 16]);
     let preexisting_auth = fixture_authenticator();
@@ -2251,18 +2448,18 @@ async fn browser_enrollment_supplies_the_signed_credential() {
     })
     .to_string();
 
-    let mut env = FullEnv::new(&leaf, true);
+    let mut env = FullEnv::new();
     env.put(
         platform::PLATFORM,
-        &signed_platform_toml(&hex::encode(leaf.pin), Some(&export_json)),
+        &signed_platform_toml(Some(&export_json)),
     );
-    let mut inputs = Inputs::read_for_browser(&env, binary(), true).unwrap();
+    let mut inputs = Inputs::read_for_browser(&env, binary(), true, Some(leaf.pin)).unwrap();
     assert!(inputs.supplied_credential().is_none());
     assert_eq!(
         inputs.preexisting_export_id(),
         Some(preexisting_auth.credential_id_b64url().as_str())
     );
-    let route = Route::validate_for_platform(&inputs, &env).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
 
     // Localhost substitution, wrong mode, wrong surface, and preexisting reuse all refuse.
     let valid_enrolled = EnrolledCredential {
@@ -2338,6 +2535,8 @@ async fn browser_enrollment_supplies_the_signed_credential() {
     });
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -2347,13 +2546,12 @@ async fn browser_enrollment_supplies_the_signed_credential() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let mut driver = OfflineDriver::new(timeline.clone());
     driver.substitute_local_for_remote = true;
-    let bundle = browser::TlsBundle::read(&route, &env).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
+    let stripped = FullEnv::new();
     let err = browser::run_attempt(
         &stripped,
         &factory,
@@ -2397,6 +2595,8 @@ async fn browser_consent_requires_verified_delivery() {
         delete_events: Arc::new(Mutex::new(Vec::new())),
     });
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: [0; 32],
         store,
         transport: "http://127.0.0.1:9".into(),
         profiles: RefCell::new(Vec::new()),
@@ -2462,28 +2662,23 @@ async fn browser_consent_requires_verified_delivery() {
     }
 
     // 2. Readiness child command selects exact single live test, sets marker, strips secrets.
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env_with_tls = FullEnv::new(&leaf, true);
-    let _poison_tls = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-        TLS_BUNDLE,
-        Some(std::ffi::OsStr::new("must-be-stripped")),
-    );
-    let _poison_ref = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-        TLS_REFERENCE,
-        Some(std::ffi::OsStr::new("must-be-stripped")),
-    );
-    let _poison_owner = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-        platform::OWNER.1,
-        Some(std::ffi::OsStr::new("must-be-stripped")),
-    );
-    let _poison_signer = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-        platform::SIGNER.1,
-        Some(std::ffi::OsStr::new("must-be-stripped")),
-    );
-    let _poison_worker = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
-        WORKER,
-        Some(std::ffi::OsStr::new("fresh-owned-home")),
-    );
+    let mut env_with_tls = FullEnv::new();
+    for slot in ephemeral::RETIRED_SLOTS
+        .iter()
+        .chain([&ephemeral::PIN_SLOT])
+    {
+        env_with_tls.put(slot, "must-be-stripped");
+    }
+    let _poison: Vec<_> = ephemeral::RETIRED_SLOTS
+        .iter()
+        .chain([&ephemeral::PIN_SLOT, &WORKER])
+        .map(|slot| {
+            stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                slot,
+                Some(std::ffi::OsStr::new("must-be-stripped")),
+            )
+        })
+        .collect();
     let rc_cmd =
         browser::readiness_child_command(&binary(), &context, "p1", &env_with_tls).unwrap();
     let rc_args: Vec<_> = rc_cmd
@@ -2507,13 +2702,10 @@ async fn browser_consent_requires_verified_delivery() {
         env_map.get(READINESS_CHILD).and_then(|v| v.as_deref()),
         Some("1")
     );
-    for stripped in [
-        TLS_BUNDLE,
-        TLS_REFERENCE,
-        platform::OWNER.1,
-        platform::SIGNER.1,
-        WORKER,
-    ] {
+    for stripped in ephemeral::RETIRED_SLOTS
+        .into_iter()
+        .chain([ephemeral::PIN_SLOT, WORKER])
+    {
         assert_eq!(
             env_map.get(stripped).and_then(|v| v.as_deref()),
             None,
@@ -2522,7 +2714,7 @@ async fn browser_consent_requires_verified_delivery() {
     }
 
     // Readiness child branch refuses wrong marker or present secret slots without spawning.
-    let mut bad_marker_env = FullEnv::new(&leaf, false);
+    let mut bad_marker_env = FullEnv::new();
     bad_marker_env.put(READINESS_CHILD, "0");
     assert_eq!(
         browser::run_readiness_child_branch(&bad_marker_env, &adapter, &binary(), true)
@@ -2531,27 +2723,13 @@ async fn browser_consent_requires_verified_delivery() {
             .category,
         "marker_invalid"
     );
-    for forbidden_slot in [
-        TLS_BUNDLE,
-        TLS_REFERENCE,
-        platform::OWNER.1,
-        platform::SIGNER.1,
+    for forbidden_slot in ephemeral::RETIRED_SLOTS.into_iter().chain([
+        ephemeral::PIN_SLOT,
         providers::SLOTS[0].1,
         providers::SLOTS[1].1,
         providers::SLOTS[2].1,
-    ] {
-        let mut isolated_slot_env = FullEnv::new(&leaf, false);
-        for clear in [
-            TLS_BUNDLE,
-            TLS_REFERENCE,
-            platform::OWNER.1,
-            platform::SIGNER.1,
-            providers::SLOTS[0].1,
-            providers::SLOTS[1].1,
-            providers::SLOTS[2].1,
-        ] {
-            isolated_slot_env.values.remove(clear);
-        }
+    ]) {
+        let mut isolated_slot_env = FullEnv::new();
         isolated_slot_env.put(READINESS_CHILD, "1");
         isolated_slot_env.put(forbidden_slot, "secret-present");
         assert_eq!(
@@ -2559,7 +2737,11 @@ async fn browser_consent_requires_verified_delivery() {
                 .await
                 .refusal()
                 .category,
-            "secret_slots_present",
+            if forbidden_slot == ephemeral::PIN_SLOT {
+                "pin_slot_present"
+            } else {
+                "secret_slots_present"
+            },
             "readiness child must refuse isolated forbidden slot {forbidden_slot}"
         );
     }
@@ -2764,55 +2946,72 @@ fn browser_owner_rejection_map_names_existing_tests() {
 #[serial_test::serial]
 async fn browser_rejections_leave_no_new_authority() {
     browser_owner_rejection_map_names_existing_tests();
-    // Mandatory rejection reports refuse any incomplete control.
-    let good_ef = EnrollmentFailuresReport {
-        cancel_exported_none: true,
-        wrong_confirmation_refused: true,
-        reused_bootstrap_refused: true,
-        expired_bootstrap_refused: true,
-        exhausted_code_attempts_refused: true,
-        bad_registration_wrong_challenge_refused: true,
-        bad_registration_wrong_origin_refused: true,
-        bad_registration_wrong_rp_refused: true,
-        bad_registration_missing_uv_refused: true,
-        no_policy_written: true,
-    };
-    good_ef.validate().unwrap();
-    for field in 0..10 {
-        let mut ef = good_ef.clone();
-        match field {
-            0 => ef.cancel_exported_none = false,
-            1 => ef.wrong_confirmation_refused = false,
-            2 => ef.reused_bootstrap_refused = false,
-            3 => ef.expired_bootstrap_refused = false,
-            4 => ef.exhausted_code_attempts_refused = false,
-            5 => ef.bad_registration_wrong_challenge_refused = false,
-            6 => ef.bad_registration_wrong_origin_refused = false,
-            7 => ef.bad_registration_wrong_rp_refused = false,
-            8 => ef.bad_registration_missing_uv_refused = false,
-            9 => ef.no_policy_written = false,
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            ef.validate().refusal(),
-            browser::refused("enrollment_failures", "incomplete"),
-            "field {field}"
-        );
+    // Pin every fixed refusal code and first-false field order across reports.
+    macro_rules! check_report {
+        ($report:ident, $name:literal, $( $field:ident => $code:literal ),+ $(,)?) => {{
+            let good = $report { $( $field: true, )+ };
+            good.validate().unwrap();
+            let cases: &[(&str, fn(&mut $report))] = &[
+                $( ($code, |report| report.$field = false), )+
+            ];
+            for (index, &(code, set_false)) in cases.iter().enumerate() {
+                assert!(code.len() <= 96);
+                assert!(code.bytes().all(|byte| byte.is_ascii_lowercase() || byte == b'_'));
+                let mut bad = good.clone();
+                set_false(&mut bad);
+                assert_eq!(bad.validate().refusal(), browser::refused($name, code));
+                // Later failures must never hide this first false check.
+                for &(_, later) in &cases[index + 1..] {
+                    later(&mut bad);
+                }
+                assert_eq!(bad.validate().refusal(), browser::refused($name, code));
+            }
+        }};
     }
-
-    let mut ar = AssertionReuseReport {
-        replayed_assertion_refused: true,
-        no_duplicate_authority: true,
-    };
-    ar.validate().unwrap();
-    ar.no_duplicate_authority = false;
-    assert_eq!(
-        ar.validate().refusal(),
-        browser::refused("assertion_reuse", "incomplete")
+    check_report!(
+        EnrollmentFailuresReport, "enrollment_failures",
+        cancel_exported_none => "cancel_exported_none",
+        wrong_confirmation_refused => "wrong_confirmation_refused",
+        reused_bootstrap_refused => "reused_bootstrap_refused",
+        expired_bootstrap_refused => "expired_bootstrap_refused",
+        exhausted_code_attempts_refused => "exhausted_code_attempts_refused",
+        bad_registration_wrong_challenge_refused => "bad_registration_wrong_challenge_refused",
+        bad_registration_wrong_origin_refused => "bad_registration_wrong_origin_refused",
+        bad_registration_wrong_rp_refused => "bad_registration_wrong_rp_refused",
+        bad_registration_missing_uv_refused => "bad_registration_missing_uv_refused",
+        no_policy_written => "no_policy_written",
+    );
+    check_report!(
+        TrustAndAdmissionReport, "trust_and_admission",
+        positive_trusted_loaded => "positive_trusted_loaded",
+        untrusted_chain_with_valid_pin_refused_tls => "untrusted_chain_with_valid_pin_refused_tls",
+        pin_mismatch_with_trusted_cert_refused_prebind => "pin_mismatch_with_trusted_cert_refused_prebind",
+        prebind_refusal_started_no_browser => "prebind_refusal_started_no_browser",
+        independent_backend_port_preserved => "independent_backend_port_preserved",
+    );
+    check_report!(
+        RejectAndCancelReport, "reject_and_cancel",
+        cookie_only_reject_refused => "cookie_only_reject_refused",
+        authenticated_reject_recorded_no_consent => "authenticated_reject_recorded_no_consent",
+        oneshot_cancel_no_fabricated_reject_or_consent => "oneshot_cancel_no_fabricated_reject_or_consent",
+        yes_flag_refused_without_consent => "yes_flag_refused_without_consent",
+    );
+    check_report!(
+        StaleListenerReport, "stale_listener",
+        same_pin_resign_refused_stale_listener => "same_pin_resign_refused_stale_listener",
+        changed_pin_returned_redacted_404 => "changed_pin_returned_redacted_not_found",
+        profile_drift_invalidated_listener => "profile_drift_invalidated_listener",
+        restarted_listener_succeeded => "restarted_listener_succeeded",
+    );
+    check_report!(
+        AssertionReuseReport, "assertion_reuse",
+        replayed_assertion_refused => "replayed_assertion_refused",
+        no_duplicate_authority => "no_duplicate_authority",
     );
 
     // Failing a mandatory rejection stage in run_attempt stops later stages & withholds evidence.
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
@@ -2823,6 +3022,8 @@ async fn browser_rejections_leave_no_new_authority() {
     });
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -2832,16 +3033,14 @@ async fn browser_rejections_leave_no_new_authority() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let mut driver = OfflineDriver::new(timeline.clone());
     driver.fail_stage = Some("assertion_reuse");
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
     let err = browser::run_attempt(
         &stripped,
         &factory,
@@ -2887,29 +3086,58 @@ fn browser_authenticated_reject_and_oneshot_cancel() {
         true,
     )
     .unwrap();
-    // Unapproved pending entry satisfies cancel (no consent), NOT terminal reject.
-    consent::verify_no_consent_recorded(
-        &profile,
-        fixture.name(),
-        &fixture.store_path(),
-        &subject.entry.approval_nonce,
-    )
-    .unwrap();
+    let pending_path = fixture.store_path();
+    let nonce = &subject.entry.approval_nonce;
+    let verify_reject = |path: &Path| {
+        consent::verify_rejected_without_consent(&profile, fixture.name(), path, nonce)
+    };
+    let invalid = || consent::refused("rejection", "terminal_state_invalid");
+    // Neither an undecided entry nor a missing tombstone proves rejection.
+    consent::verify_no_consent_recorded(&profile, fixture.name(), &pending_path, nonce).unwrap();
+    assert_eq!(verify_reject(&pending_path).refusal(), invalid());
     assert_eq!(
-        consent::verify_rejected_without_consent(
-            &profile,
-            fixture.name(),
-            &fixture.store_path(),
-            &subject.entry.approval_nonce,
-        )
-        .refusal(),
-        consent::refused("rejection", "terminal_state_invalid")
+        verify_reject(&fixture.home().join("empty-pending.toml")).refusal(),
+        invalid()
     );
 
-    // Revoking the durable record satisfies verify_rejected_without_consent with 0 attested audit rows.
+    // Use the same persisting operation as Decision::Reject, then reopen the stores.
+    let mut pending = PendingApprovalStore::open(pending_path.clone()).unwrap();
+    assert!(
+        pending
+            .reject(
+                nonce,
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                DEMO_TTL_MS
+            )
+            .unwrap()
+    );
+    drop(pending);
+    verify_reject(&pending_path).unwrap();
+
+    // A rejection cannot coexist with an attested audit row.
+    let mut writer = approval_fixture::seed_writer(&profile, fixture.name()).unwrap();
+    writer
+        .write_entry(
+            stellar_agent_core::audit_log::AuditEntry::new_approval_attested(
+                "PaymentSimulated",
+                "stellar_pay_commit",
+                None,
+                nonce,
+                "cli",
+                "reject-test",
+            ),
+        )
+        .unwrap();
+    drop(writer);
+    assert_eq!(
+        verify_reject(&pending_path).refusal(),
+        consent::refused("rejection", "unexpected_audit_row")
+    );
+
+    // Revocation is a different decision, even when a rejection tombstone exists.
     let window = PersistedWindowStore::for_profile(fixture.name());
     let view = ApprovalStatus::new(&window, &profile)
-        .find_by_nonce(&subject.entry.approval_nonce)
+        .find_by_nonce(nonce)
         .unwrap()
         .unwrap();
     let mut writer = approval_fixture::seed_writer(&profile, fixture.name()).unwrap();
@@ -2917,13 +3145,59 @@ fn browser_authenticated_reject_and_oneshot_cancel() {
         .revoke(view.record.id)
         .unwrap();
     drop(writer);
-    consent::verify_rejected_without_consent(
-        &profile,
+    assert_eq!(verify_reject(&pending_path).refusal(), invalid());
+
+    // A real consent must still refuse, including after its inbox proof is removed.
+    let consented = consent::build_and_seed_payment(
         fixture.name(),
-        &fixture.store_path(),
-        &subject.entry.approval_nonce,
+        &profile,
+        &policy,
+        &pending_path,
+        DEMO_DESTINATION,
+        DEMO_AMOUNT_STROOPS,
+        DEMO_TTL_MS,
+        true,
     )
     .unwrap();
+    let origin = MainnetConsentFixture::origin();
+    let auth = fixture_authenticator();
+    let credential_id = auth.credential_id_b64url();
+    let target = consented.target(&origin, None, &credential_id);
+    attest_and_commit_offline(
+        &profile,
+        fixture.name(),
+        &pending_path,
+        &policy,
+        &target,
+        &origin,
+        &auth,
+        1,
+        false,
+    );
+    let verify_consented = || {
+        consent::verify_rejected_without_consent(
+            &profile,
+            fixture.name(),
+            &pending_path,
+            &consented.entry.approval_nonce,
+        )
+    };
+    assert_eq!(
+        verify_consented().refusal(),
+        consent::refused("rejection", "unexpected_attestation")
+    );
+    let mut pending = PendingApprovalStore::open(pending_path.clone()).unwrap();
+    assert!(
+        pending
+            .reject(
+                &consented.entry.approval_nonce,
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                DEMO_TTL_MS,
+            )
+            .unwrap()
+    );
+    drop(pending);
+    assert_eq!(verify_consented().refusal(), invalid());
 
     // One-shot JSON envelope parser distinguishes ok/attested/queued vs presence_required refusal.
     let refused_json = json!({
@@ -2937,58 +3211,14 @@ fn browser_authenticated_reject_and_oneshot_cancel() {
         parsed.error_code.as_deref(),
         Some("approval.presence_required")
     );
-
-    // RejectAndCancelReport fails if any of the 4 controls is false.
-    let good = RejectAndCancelReport {
-        cookie_only_reject_refused: true,
-        authenticated_reject_recorded_no_consent: true,
-        oneshot_cancel_no_fabricated_reject_or_consent: true,
-        yes_flag_refused_without_consent: true,
-    };
-    good.validate().unwrap();
-    for i in 0..4 {
-        let mut bad = good.clone();
-        match i {
-            0 => bad.cookie_only_reject_refused = false,
-            1 => bad.authenticated_reject_recorded_no_consent = false,
-            2 => bad.oneshot_cancel_no_fabricated_reject_or_consent = false,
-            3 => bad.yes_flag_refused_without_consent = false,
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            bad.validate().refusal(),
-            browser::refused("reject_and_cancel", "incomplete")
-        );
-    }
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_stale_listener_requires_restart() {
-    let good = StaleListenerReport {
-        same_pin_resign_refused_stale_listener: true,
-        changed_pin_returned_redacted_404: true,
-        profile_drift_invalidated_listener: true,
-        restarted_listener_succeeded: true,
-    };
-    good.validate().unwrap();
-    for i in 0..4 {
-        let mut bad = good.clone();
-        match i {
-            0 => bad.same_pin_resign_refused_stale_listener = false,
-            1 => bad.changed_pin_returned_redacted_404 = false,
-            2 => bad.profile_drift_invalidated_listener = false,
-            3 => bad.restarted_listener_succeeded = false,
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            bad.validate().refusal(),
-            browser::refused("stale_listener", "incomplete")
-        );
-    }
-
     // Stale-listener failure prevents post-change readiness and final evidence.
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
@@ -2999,6 +3229,8 @@ async fn browser_stale_listener_requires_restart() {
     });
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -3008,16 +3240,14 @@ async fn browser_stale_listener_requires_restart() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let mut driver = OfflineDriver::new(timeline.clone());
     driver.fail_stage = Some("stale_listener");
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
     let err = browser::run_attempt(
         &stripped,
         &factory,
@@ -3124,7 +3354,8 @@ async fn browser_delivery_failure_recovers_once() {
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_policy_expiry_stops_later_stages() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
@@ -3135,6 +3366,8 @@ async fn browser_policy_expiry_stops_later_stages() {
     });
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -3144,17 +3377,15 @@ async fn browser_policy_expiry_stops_later_stages() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let mut driver = OfflineDriver::new(timeline.clone());
     // Expire the policy between completed stages (after signed inbox consent, before one-shot).
     driver.expire_policy_on_check = Some(8);
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
     let err = browser::run_attempt(
         &stripped,
         &factory,
@@ -3310,7 +3541,8 @@ fn browser_driver_and_prebuilt_target_are_mandatory() {
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_attempt_evidence_and_cleanup_are_owned() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let _store_guard = DefaultStoreGuard::cleared();
 
@@ -3331,14 +3563,14 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
     let tls_path = home.path().join("tls");
-    let tls_files = TlsFiles::create(&tls_path, &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let tls_files = TlsFiles::create(&tls_path, &tls).unwrap();
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store: store.clone(),
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -3348,7 +3580,7 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let driver = OfflineDriver::new(timeline.clone());
 
@@ -3409,12 +3641,13 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
 
     // Sentinel secret redaction across raw, base64, url-safe, hex, and JSON forms.
     let rendered = serde_json::to_string(&evidence).unwrap();
-    let owner_seed = owner_seed_strkey();
-    let signer_seed = signer_seed_strkey();
-    let bundle_json = env_tls.get(TLS_BUNDLE).unwrap();
+    let identities = fixed_identities();
+    let owner_seed = identities.owner;
+    let signer_seed = identities.signer;
+    let chain = String::from_utf8(tls.leaf().chain_pem().as_bytes().to_vec()).unwrap();
     assert!(!browser::contains_secret_or_encoded(
         &rendered,
-        &[&owner_seed, &signer_seed, &leaf.key_pem, &bundle_json],
+        &[&owner_seed, &signer_seed, &leaf.key_pem, &chain],
     ));
     assert!(browser::contains_secret_or_encoded(
         &base64::engine::general_purpose::STANDARD.encode(owner_seed.as_bytes()),
@@ -3424,10 +3657,12 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
     // 2. Cleanup failure prevents complete evidence even when all stages succeed.
     let home2 = StateSandbox::temporary().unwrap();
     let _home2 = stellar_agent_test_support::StellarAgentHomeGuard::new(home2.path());
-    let tls2 = TlsFiles::create(&home2.path().join("tls"), &bundle).unwrap();
+    let tls2 = TlsFiles::create(&home2.path().join("tls"), &tls).unwrap();
     let mut driver_fail_cleanup = OfflineDriver::new(Arc::new(Mutex::new(Vec::new())));
     driver_fail_cleanup.fail_cleanup = true;
     let adapter2 = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store: store.clone(),
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -3462,11 +3697,13 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
     // 3. Stage panic/unwind is caught, still stops/cleans up, and returns distinct attempt IDs.
     let home3 = StateSandbox::temporary().unwrap();
     let _home3 = stellar_agent_test_support::StellarAgentHomeGuard::new(home3.path());
-    let tls3 = TlsFiles::create(&home3.path().join("tls"), &bundle).unwrap();
+    let tls3 = TlsFiles::create(&home3.path().join("tls"), &tls).unwrap();
     let unwind_timeline = Arc::new(Mutex::new(Vec::new()));
     let mut driver_unwind = OfflineDriver::new(unwind_timeline.clone());
     driver_unwind.panic_on_stage = Some("consent_signed_inbox");
     let adapter3 = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -3562,9 +3799,11 @@ fn browser_nss_import_imports_every_certificate_in_combined_ca_pem() {
              if [ \"$mode\" = init ]; then\n\
                : > \"$db/cert9.db\"\n\
              elif [ \"$mode\" = add ]; then\n\
+               cat \"$input\" >> '{}.pem'\n\
                count=$(grep -c 'BEGIN CERTIFICATE' \"$input\")\n\
                printf 'add:%s\\n' \"$count\" >> '{}'\n\
              fi\n",
+            log_path.display(),
             log_path.display(),
             log_path.display()
         );
@@ -3583,6 +3822,31 @@ fn browser_nss_import_imports_every_certificate_in_combined_ca_pem() {
             std::fs::read_dir(&tmp_dir).unwrap().next().is_none(),
             "split CA temp files must be removed after import"
         );
+        let generated = generated_tls();
+        assert_ne!(
+            generated.leaf().issuer_pem.as_bytes(),
+            first.issuer_pem.as_bytes()
+        );
+        assert_ne!(
+            generated.leaf().issuer_pem.as_bytes(),
+            second.issuer_pem.as_bytes()
+        );
+        let imports = log_path.with_extension("log.pem");
+        for (name, ca) in [
+            ("positive", generated.leaf().issuer_pem.as_bytes()),
+            ("control", first.issuer_pem.as_bytes()),
+        ] {
+            std::fs::write(&imports, b"").unwrap();
+            std::fs::write(&ca_path, ca).unwrap();
+            let home = root.path().join(name);
+            std::fs::create_dir_all(&home).unwrap();
+            browser::initialize_nss_home(&stub_path, &home, &tmp_dir, Some(&ca_path)).unwrap();
+            assert_eq!(
+                std::fs::read(&imports).unwrap(),
+                [ca, ca].concat(),
+                "each NSS profile imports only its own issuer"
+            );
+        }
     }
 }
 
@@ -3594,13 +3858,15 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     use stellar_agent_test_support::env_guard::ScopedEnvVar;
 
     const CREDENTIAL_SENTINELS: &[(&str, &str)] = &[
-        (platform::OWNER.1, "sentinel-owner-seed-value"),
-        (platform::SIGNER.1, "sentinel-signer-seed-value"),
+        (platform::OWNER_SEED, "sentinel-owner-seed-value"),
+        (platform::SIGNER_SEED, "sentinel-signer-seed-value"),
+        (ephemeral::RETIRED_SLOTS[0], "sentinel-owner-ref-value"),
+        (ephemeral::RETIRED_SLOTS[2], "sentinel-signer-ref-value"),
         (providers::SLOTS[0].1, "sentinel-primary-cred-value"),
         (providers::SLOTS[1].1, "sentinel-secondary-cred-value"),
         (providers::SLOTS[2].1, "sentinel-oracle-cred-value"),
-        (TLS_REFERENCE, "sentinel-tls-ref-value"),
-        (TLS_BUNDLE, "sentinel-tls-bundle-value"),
+        (ephemeral::RETIRED_SLOTS[4], "sentinel-tls-ref-value"),
+        (ephemeral::RETIRED_SLOTS[5], "sentinel-tls-bundle-value"),
         ("AMBIENT_UNALLOWLISTED_SENTINEL", "sentinel-ambient-value"),
     ];
 
@@ -3711,6 +3977,11 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         &std::fs::read_to_string(&certutil_env_log).unwrap(),
         &[],
     );
+    assert!(
+        std::fs::read_to_string(&certutil_env_log)
+            .unwrap()
+            .contains(&format!("TMPDIR={}\n", tmp_dir.display()))
+    );
 
     // 3. Readiness child via browser::readiness_child_command.
     let home = StateSandbox::temporary().unwrap();
@@ -3727,13 +3998,9 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         home: home.path(),
         session: "unix:path=/offline/bus",
     };
-    let mut ready_cmd = browser::readiness_child_command(
-        &fake_readiness,
-        &context,
-        "prof",
-        &FullEnv::new(&leaf, true),
-    )
-    .unwrap();
+    let mut ready_cmd =
+        browser::readiness_child_command(&fake_readiness, &context, "prof", &FullEnv::new())
+            .unwrap();
     assert!(ready_cmd.status().unwrap().success());
     assert_clean(
         "readiness_child",
@@ -3759,6 +4026,8 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         delete_events: Arc::new(Mutex::new(Vec::new())),
     });
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: [0; 32],
         store,
         transport: "http://127.0.0.1:1".into(),
         profiles: RefCell::new(Vec::new()),
@@ -3801,13 +4070,15 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     std::fs::set_permissions(&fake_browser_bin, std::fs::Permissions::from_mode(0o700)).unwrap();
     let profile_dir = root.path().join("browser-profile");
     std::fs::create_dir_all(&profile_dir).unwrap();
-    let launcher_path = root.path().join("launch-chromium");
+    let browser_attempt = browser::OwnedAttemptRoot::browser().unwrap();
+    let chromium_tmp = browser_attempt.paths().chromium_tmp_dir();
+    let launcher_path = tmp_dir.join("launch-chromium");
     let launcher = browser::write_chromium_clean_env_launcher(
         &launcher_path,
         &fake_browser_bin,
         &nss_home,
         &profile_dir,
-        &tmp_dir,
+        &chromium_tmp,
     )
     .unwrap();
     let status = std::process::Command::new(&launcher)
@@ -3822,8 +4093,8 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         "Chromium must receive attempt-owned NSS HOME:\n{chromium_captured}"
     );
     assert!(
-        chromium_captured.contains(&format!("TMPDIR={}", tmp_dir.display())),
-        "Chromium must receive attempt-owned TMPDIR:\n{chromium_captured}"
+        chromium_captured.contains(&format!("TMPDIR={}", chromium_tmp.display())),
+        "Chromium must receive its short attempt-owned TMPDIR:\n{chromium_captured}"
     );
     assert_eq!(
         std::fs::read_to_string(&chromium_args_log).unwrap(),
@@ -3861,14 +4132,14 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
     );
     let mut owner_cmd =
         browser::native_cli_command(&fake_prov, home.path(), "offline-grant").unwrap();
-    owner_cmd.env(platform::OWNER.1, "only-owner-seed");
+    owner_cmd.env(platform::OWNER_SEED, "only-owner-seed");
     assert!(owner_cmd.status().unwrap().success());
     let owner_captured = std::fs::read_to_string(&prov_env_log).unwrap();
-    assert!(owner_captured.contains(&format!("{}=only-owner-seed", platform::OWNER.1)));
+    assert!(owner_captured.contains(&format!("{}=only-owner-seed", platform::OWNER_SEED)));
     assert_clean(
         "provisioning_cli_owner_only",
         &owner_captured,
-        &[platform::OWNER.1],
+        &[platform::OWNER_SEED],
     );
 
     // 7. kill helper via browser::kill_command.
@@ -3911,8 +4182,9 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         &fake_readiness,
         home.path(),
         &root.path().join("tls"),
-        root.path(),
-        &FullEnv::new(&leaf, true),
+        browser_attempt.paths(),
+        &[0xab; 32],
+        &FullEnv::new(),
     );
     assert!(session_cmd.status().unwrap().success());
     let session_captured = std::fs::read_to_string(&session_env_log).unwrap();
@@ -3920,38 +4192,51 @@ fn browser_spawned_executables_receive_cleared_allowlisted_environments() {
         "browser_session_launcher",
         &session_captured,
         &[
-            platform::OWNER.1,
-            platform::SIGNER.1,
             providers::SLOTS[0].1,
             providers::SLOTS[1].1,
             providers::SLOTS[2].1,
         ],
     );
     assert!(
+        session_captured.contains(&format!("{}={}\n", ephemeral::PIN_SLOT, "ab".repeat(32))),
+        "session launcher must pass the generated pin"
+    );
+    assert!(
         session_captured.contains(&format!(
             "{}={}",
             browser::ATTEMPT_ROOT,
-            root.path().display()
+            browser_attempt.paths().root().display()
         )),
         "session launcher must pass attempt root"
+    );
+    assert!(
+        session_captured.contains(&format!(
+            "{}={}\n",
+            browser::CHROMIUM_TMP,
+            chromium_tmp.display()
+        )),
+        "session launcher must pass the parent-owned Chromium directory"
+    );
+    assert!(
+        std::fs::read_dir(&chromium_tmp).unwrap().next().is_none(),
+        "NSS, launcher and credential material must stay inside the attempt root"
     );
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_teardown_failure_retains_state_and_preserves_primary_failure() {
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let factory = OfflineFactory {
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let host = MockHost::valid(leaf);
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
 
     // Case A: all stages succeed, but driver termination fails -> cleanup_failed=true,
     // teardown error reported, and NO owned state (TLS dir or keyring entries) deleted.
@@ -3964,10 +4249,12 @@ async fn browser_teardown_failure_retains_state_and_preserves_primary_failure() 
         delete_events: delete_events_a.clone(),
     });
     let tls_a_path = home_a.path().join("tls");
-    let tls_a = TlsFiles::create(&tls_a_path, &bundle).unwrap();
+    let tls_a = TlsFiles::create(&tls_a_path, &tls).unwrap();
     let mut driver_a = OfflineDriver::new(Arc::new(Mutex::new(Vec::new())));
     driver_a.fail_cleanup = true;
     let adapter_a = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store: store_a,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -4020,11 +4307,13 @@ async fn browser_teardown_failure_retains_state_and_preserves_primary_failure() 
         delete_events: delete_events_b.clone(),
     });
     let tls_b_path = home_b.path().join("tls");
-    let tls_b = TlsFiles::create(&tls_b_path, &bundle).unwrap();
+    let tls_b = TlsFiles::create(&tls_b_path, &tls).unwrap();
     let mut driver_b = OfflineDriver::new(Arc::new(Mutex::new(Vec::new())));
     driver_b.fail_stage = Some("assertion_reuse");
     driver_b.fail_cleanup = true;
     let adapter_b = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store: store_b,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -4068,7 +4357,8 @@ async fn browser_teardown_failure_retains_state_and_preserves_primary_failure() 
 
 #[test]
 fn browser_owned_paths_live_under_attempt_root_and_clean_up() {
-    let attempt_root = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt_root = browser::OwnedAttemptRoot::browser().unwrap();
+    let chromium_tmp = attempt_root.paths().chromium_tmp_dir();
     let root_path = attempt_root.paths().root().to_path_buf();
     let home_path = attempt_root.paths().home().to_path_buf();
     let runtime_path = attempt_root.paths().runtime().to_path_buf();
@@ -4146,13 +4436,151 @@ fn browser_owned_paths_live_under_attempt_root_and_clean_up() {
         runtime_path,
         home_path,
         root_path,
+        chromium_tmp.clone(),
     ] {
+        let remained = path.exists();
+        if remained && path == chromium_tmp {
+            std::fs::remove_dir_all(&path).unwrap();
+        }
         assert!(
-            !path.exists(),
+            !remained,
             "owned attempt path must be removed at cleanup: {}",
             path.display()
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+#[serial_test::serial]
+fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    let base = tempfile::tempdir().unwrap();
+    let long_base = base.path().join("long-attempt-base-".repeat(10));
+    std::fs::create_dir(&long_base).unwrap();
+    let generic = browser::OwnedAttemptRoot::temporary().unwrap();
+    assert_eq!(
+        generic.paths().chromium_tmp_dir(),
+        generic.paths().tmp_dir()
+    );
+    let owner = browser::OwnedAttemptRoot::browser().unwrap();
+    let directory = owner.paths().chromium_tmp_dir();
+    let root = owner.paths().root().to_path_buf();
+    // Project any root-relative path onto a long base without changing process-wide
+    // TMPDIR: unrelated tests may create temporary files concurrently.
+    let projected_tmp = directory
+        .strip_prefix(&root)
+        .map(|relative| long_base.join(relative))
+        .unwrap_or_else(|_| directory.clone());
+    for suffix in [
+        "org.chromium.Chromium.XXXXXX/SingletonSocket",
+        "com.google.Chrome.XXXXXX/SingletonSocket",
+    ] {
+        assert!(long_base.join("runtime/tmp").join(suffix).as_os_str().len() > 107);
+        assert!(
+            projected_tmp.join(suffix).as_os_str().len() < 107,
+            "Chromium SingletonSocket must fit AF_UNIX even with a long attempt base"
+        );
+    }
+    assert_eq!(directory.parent(), Some(Path::new("/tmp")));
+    assert!(!directory.starts_with(&root));
+    let meta = std::fs::symlink_metadata(&directory).unwrap();
+    assert_eq!(meta.mode() & 0o7777, 0o700);
+    let uid = stellar_agent_core::approval::process_uid_for_attestation().unwrap();
+    assert_eq!(meta.uid().to_string(), uid);
+    let validate = |directory: &Path| {
+        let mut env = FullEnv::new();
+        env.put(browser::CHROMIUM_TMP, directory.to_str().unwrap());
+        browser::AttemptPaths::chromium_tmp_from_env(&env)
+    };
+    assert_eq!(validate(&directory).unwrap(), directory);
+    assert_eq!(
+        browser::AttemptPaths::validate_chromium_tmp(&directory, "foreign-owner").unwrap_err(),
+        browser::refused("chromium_tmp", "invalid")
+    );
+    for mode in [0o755, 0o600, 0o1700] {
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(mode)).unwrap();
+        let result = validate(&directory);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            browser::refused("chromium_tmp", "invalid")
+        );
+    }
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    for name in [
+        format!("bad-{}", &id[..12]),
+        format!("sa-{}", &id[..3]),
+        format!("sa-g{}", &id[..11]),
+        format!("sa-A{}", &id[..11]),
+    ] {
+        let invalid = Path::new("/tmp").join(name);
+        assert!(!invalid.exists());
+        std::fs::rename(&directory, &invalid).unwrap();
+        let result = validate(&invalid);
+        std::fs::rename(&invalid, &directory).unwrap();
+        assert_eq!(
+            result.unwrap_err(),
+            browser::refused("chromium_tmp", "invalid")
+        );
+    }
+    assert_eq!(
+        validate(owner.paths().root()).unwrap_err(),
+        browser::refused("chromium_tmp", "invalid")
+    );
+    let outside = long_base.join(directory.file_name().unwrap());
+    std::fs::rename(&directory, &outside).unwrap();
+    let result = validate(&outside);
+    std::fs::rename(&outside, &directory).unwrap();
+    assert_eq!(
+        result.unwrap_err(),
+        browser::refused("chromium_tmp", "invalid")
+    );
+    // Keep the original inode so parent cleanup can verify its identity.
+    let saved = long_base.join("original-chromium-tmp");
+    std::fs::rename(&directory, &saved).unwrap();
+    for suffix in ["/", "//", "/.", "/../missing"] {
+        let invalid = PathBuf::from(format!("{}{suffix}", directory.display()));
+        assert_eq!(
+            validate(&invalid).unwrap_err(),
+            browser::refused("chromium_tmp", "invalid")
+        );
+    }
+    assert_eq!(
+        validate(&directory).unwrap_err(),
+        browser::refused("chromium_tmp", "unavailable")
+    );
+    std::fs::write(&directory, b"not a directory").unwrap();
+    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        validate(&directory).unwrap_err(),
+        browser::refused("chromium_tmp", "invalid")
+    );
+    std::fs::remove_file(&directory).unwrap();
+    std::os::unix::fs::symlink(&root, &directory).unwrap();
+    let mut symlink_results = vec![validate(&directory)];
+    for suffix in ["/", "//", "/."] {
+        let invalid = PathBuf::from(format!("{}{suffix}", directory.display()));
+        symlink_results.push(validate(&invalid));
+    }
+    std::fs::remove_file(&directory).unwrap();
+    std::fs::rename(&saved, &directory).unwrap();
+    for result in symlink_results {
+        assert_eq!(
+            result.unwrap_err(),
+            browser::refused("chromium_tmp", "invalid")
+        );
+    }
+    drop(owner);
+    let removed = !directory.exists() && !root.exists();
+    if directory.exists() {
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+    if root.exists() {
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(removed, "Drop must remove both owned directories");
 }
 
 #[tokio::test]
@@ -4192,9 +4620,12 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
             profile_dir: &'a Path,
             _nss_home: &'a Path,
             _tmp_dir: &'a Path,
+            _chromium_tmp_dir: &'a Path,
         ) -> Pin<Box<dyn Future<Output = Result<(Self::Process, Self::Handler), Refusal>> + 'a>>
         {
             Box::pin(async move {
+                #[cfg(unix)]
+                assert_eq!(_chromium_tmp_dir.parent(), Some(Path::new("/tmp")));
                 std::fs::write(profile_dir.join("marker"), b"profile").unwrap();
                 self.events.lock().unwrap().push("launch_process".into());
                 Ok((1, 2))
@@ -4311,7 +4742,7 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
 
     // 1. Failing launch step AFTER launch_process (open_page fails) terminates process & handler
     //    before removing profile/NSS dirs, and reports primary failure with cleanup_failed=false.
-    let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt = browser::OwnedAttemptRoot::browser().unwrap();
     let backend = ScriptedBackend {
         fail_open_page: true,
         ..Default::default()
@@ -4333,7 +4764,7 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
             "join_handler",
         ]
     );
-    // Only runtime/tmp remains; profile & NSS dirs were deleted after termination.
+    // Only tmp remains in runtime; profile & NSS dirs were deleted after termination.
     let entries: Vec<_> = std::fs::read_dir(attempt.paths().runtime())
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -4343,7 +4774,7 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
 
     // 2. Failing launch step (install_scripts fails) + failing wait_process during rollback:
     //    primary failure preserved, cleanup_failed=true, and profile/NSS dirs NOT deleted!
-    let attempt2 = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt2 = browser::OwnedAttemptRoot::browser().unwrap();
     let backend2 = ScriptedBackend {
         fail_install_scripts: true,
         fail_wait: true,
@@ -4373,12 +4804,19 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
         "NSS dir must NOT be deleted when rollback wait fails: {entries2:?}"
     );
     let root2 = attempt2.paths().root().to_path_buf();
+    let short2 = attempt2.paths().chromium_tmp_dir();
     assert!(attempt2.remove_now().unwrap_err().cleanup_failed);
     assert!(root2.exists());
+    assert!(
+        short2.exists(),
+        "Chromium directory must survive failed teardown"
+    );
+    #[cfg(unix)]
+    std::fs::remove_dir_all(short2).unwrap();
     std::fs::remove_dir_all(root2).unwrap();
 
     // A close failure retains state even when fallback termination succeeds.
-    let attempt3 = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt3 = browser::OwnedAttemptRoot::browser().unwrap();
     let backend3 = ScriptedBackend {
         fail_close: true,
         ..Default::default()
@@ -4391,7 +4829,14 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
     let nss3 = managed3.nss_home_path().unwrap().to_path_buf();
     assert!(profile3.starts_with(attempt3.paths().root()));
     assert!(nss3.starts_with(attempt3.paths().root()));
-    let close_err = managed3.close_and_join().await.unwrap_err();
+    let mut slot3 = Some(managed3);
+    let close_err = browser::reset_browser_for_enrollment(&mut slot3)
+        .await
+        .unwrap_err();
+    assert!(
+        slot3.is_none(),
+        "failed reset must not reuse the old browser"
+    );
     assert_eq!(
         close_err,
         browser::refused("browser", "close_failed").teardown()
@@ -4406,12 +4851,19 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
             .contains(&"kill_process".into())
     );
     let root3 = attempt3.paths().root().to_path_buf();
+    let short3 = attempt3.paths().chromium_tmp_dir();
     assert!(attempt3.remove_now().unwrap_err().cleanup_failed);
     assert!(root3.exists());
+    assert!(
+        short3.exists(),
+        "Chromium directory must survive failed teardown"
+    );
+    #[cfg(unix)]
+    std::fs::remove_dir_all(short3).unwrap();
     std::fs::remove_dir_all(root3).unwrap();
 
     // 4. Successful launch, then join_handler fails -> error propagates AND state is NOT deleted!
-    let attempt4 = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt4 = browser::OwnedAttemptRoot::browser().unwrap();
     let backend4 = ScriptedBackend {
         fail_join: true,
         ..Default::default()
@@ -4436,12 +4888,19 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
         "NSS dir must NOT be deleted when handler join fails"
     );
     let root4 = attempt4.paths().root().to_path_buf();
+    let short4 = attempt4.paths().chromium_tmp_dir();
     assert!(attempt4.remove_now().unwrap_err().cleanup_failed);
     assert!(root4.exists());
+    assert!(
+        short4.exists(),
+        "Chromium directory must survive failed teardown"
+    );
+    #[cfg(unix)]
+    std::fs::remove_dir_all(short4).unwrap();
     std::fs::remove_dir_all(root4).unwrap();
 
     // 5. Successful launch, then close fails AND kill fails -> error propagates AND state is NOT deleted!
-    let attempt5 = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt5 = browser::OwnedAttemptRoot::browser().unwrap();
     let backend5 = ScriptedBackend {
         fail_close: true,
         fail_kill: true,
@@ -4464,9 +4923,69 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
     );
     assert!(nss5.exists(), "NSS dir must NOT be deleted when kill fails");
     let root5 = attempt5.paths().root().to_path_buf();
+    let short5 = attempt5.paths().chromium_tmp_dir();
     assert!(attempt5.remove_now().unwrap_err().cleanup_failed);
     assert!(root5.exists());
+    assert!(
+        short5.exists(),
+        "Chromium directory must survive failed teardown"
+    );
+    #[cfg(unix)]
+    std::fs::remove_dir_all(short5).unwrap();
     std::fs::remove_dir_all(root5).unwrap();
+
+    // Positive enrollment discards all negative-control state before a fresh launch.
+    let attempt6 = browser::OwnedAttemptRoot::browser().unwrap();
+    let backend6 = ScriptedBackend::default();
+    let mut slot6 = None;
+    browser::reset_browser_for_enrollment::<ScriptedBackend>(&mut slot6)
+        .await
+        .unwrap();
+    assert!(backend6.events.lock().unwrap().is_empty());
+    slot6 = Some(
+        browser::ManagedBrowser::launch(backend6.clone(), attempt6.paths(), None)
+            .await
+            .ok()
+            .unwrap(),
+    );
+    let previous = slot6.as_ref().unwrap();
+    let profile6 = previous.profile_dir_path().unwrap().to_path_buf();
+    let nss6 = previous.nss_home_path().unwrap().to_path_buf();
+    backend6.events.lock().unwrap().clear();
+    browser::reset_browser_for_enrollment(&mut slot6)
+        .await
+        .unwrap();
+    assert!(
+        slot6.is_none(),
+        "reset must discard the previous page and authenticator"
+    );
+    assert!(!profile6.exists(), "reset must remove cookies and storage");
+    assert!(!nss6.exists());
+    assert_eq!(
+        *backend6.events.lock().unwrap(),
+        vec!["close_process", "wait_process", "join_handler"]
+    );
+    let fresh = browser::ManagedBrowser::launch(backend6.clone(), attempt6.paths(), None)
+        .await
+        .ok()
+        .unwrap();
+    assert_ne!(fresh.profile_dir_path().unwrap(), profile6);
+    assert_ne!(fresh.nss_home_path().unwrap(), nss6);
+    assert_eq!(
+        *backend6.events.lock().unwrap(),
+        vec![
+            "close_process",
+            "wait_process",
+            "join_handler",
+            "prepare_nss",
+            "launch_process",
+            "open_page",
+            "install_scripts",
+            "add_authenticator",
+        ]
+    );
+    fresh.close_and_join().await.unwrap();
+    attempt6.remove_now().unwrap();
 }
 
 #[test]
@@ -4527,6 +5046,58 @@ fn browser_chromium_connection_keeps_certificate_errors_fatal() {
     );
 }
 
+#[tokio::test]
+async fn browser_wait_reports_the_call_site_code() {
+    use std::time::Duration;
+
+    let mut seen = std::collections::BTreeSet::new();
+    for step in browser::BrowserWaitStep::ALL {
+        let code = step.code();
+        assert!(seen.insert(code), "wait codes must be distinct: {code}");
+        assert!(!code.is_empty() && code.len() <= 96);
+        assert!(code.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        for value in [
+            Ok(serde_json::json!("private page contents")),
+            Ok(serde_json::Value::Null),
+            Err(browser::refused("browser", "eval_failed")),
+        ] {
+            let mut value = Some(value);
+            let err = browser::wait_for_browser_str(
+                || std::future::ready(value.take().unwrap()),
+                "ready",
+                Duration::ZERO,
+                code,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, browser::refused("browser", code));
+        }
+    }
+    browser::wait_for_browser_str(
+        || std::future::ready(Ok(serde_json::json!("ready"))),
+        "ready",
+        Duration::ZERO,
+        "wait_already_ready",
+    )
+    .await
+    .unwrap();
+    let mut observations = [
+        Err(browser::refused("browser", "eval_failed")),
+        Ok(serde_json::json!("loading")),
+        Ok(serde_json::json!("ready")),
+    ]
+    .into_iter();
+    browser::wait_for_browser_str(
+        || std::future::ready(observations.next().unwrap()),
+        "ready",
+        Duration::from_secs(5),
+        "wait_eventually_ready",
+    )
+    .await
+    .unwrap();
+    assert!(observations.next().is_none());
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn browser_launch_timeout_terminates_and_reaps_started_process() {
@@ -4580,7 +5151,7 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
 #[tokio::test]
 async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     use std::os::unix::fs::PermissionsExt as _;
-    let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+    let attempt = browser::OwnedAttemptRoot::browser().unwrap();
     let executable = attempt.paths().root().join("chromium-fixture");
     let rules = "MAP control.invalid 127.0.0.1";
     let args_file = attempt.paths().root().join("arguments");
@@ -4588,7 +5159,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     let staged = attempt.paths().root().join("staged-handoff");
     let source = format!(
         "#!/bin/sh\n[ \"$TMPDIR\" = '{}' ] || exit 31\nprintf '%s\\n' \"$@\" > '{}'\n[ ! -e '{staged}' ] || mv '{staged}' '{handoff}'\nexec sleep 30\n",
-        attempt.paths().tmp_dir().display(),
+        attempt.paths().chromium_tmp_dir().display(),
         args_file.display(),
         staged = staged.display(),
         handoff = handoff.display()
@@ -4600,10 +5171,12 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     // The 100 ms launches below can reap it before its first line: macOS can delay the first
     // exec of a new script past 100 ms.
     std::fs::write(&staged, "1234\n/wrong/path").unwrap();
-    let recorded = browser::launch_chromium(
+    let recorded = browser::launch_chromium_in_attempt(
         &executable,
         attempt.paths().home(),
+        attempt.paths().home(),
         &attempt.paths().tmp_dir(),
+        &attempt.paths().chromium_tmp_dir(),
         Some(rules),
         std::time::Duration::from_secs(30),
     )
@@ -4621,7 +5194,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
         let result = browser::launch_chromium(
             &executable,
             attempt.paths().home(),
-            &attempt.paths().tmp_dir(),
+            &attempt.paths().chromium_tmp_dir(),
             Some(rules),
             std::time::Duration::from_millis(100),
         )
@@ -4641,6 +5214,13 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
             .any(|arg| arg == format!("--user-data-dir={}", attempt.paths().home().display()))
     );
     assert!(args.lines().any(|arg| arg == "--remote-debugging-port=0"));
+    assert!(
+        std::fs::read_dir(attempt.paths().chromium_tmp_dir())
+            .unwrap()
+            .next()
+            .is_none(),
+        "launcher scripts must remain in runtime/tmp"
+    );
     std::fs::remove_file(handoff).unwrap();
     std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     let exited = browser::launch_chromium(
@@ -4669,7 +5249,45 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
 
 #[test]
 fn browser_cleanup_failure_retains_sibling_directories_and_root() {
-    let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+    // A post-mkdir metadata fault must preserve the primary refusal and expose
+    // cleanup failure. If the short directory has disappeared, cleanup can succeed.
+    #[cfg(unix)]
+    for remove_before_capture in [false, true] {
+        let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
+        let paths = attempt.paths().clone();
+        let mut captured = None;
+        let result = attempt.with_chromium_tmp(|directory| {
+            assert!(directory.is_dir(), "inject only after exclusive creation");
+            captured = Some(directory.to_path_buf());
+            if remove_before_capture {
+                std::fs::remove_dir(directory).unwrap();
+            }
+            Err(std::io::Error::other("injected metadata fault"))
+        });
+        let short = captured.expect("metadata capture must run");
+        let retained = (short.exists(), paths.root().exists());
+        // Remove retained test state before checking the result, including under probes.
+        if short.exists() {
+            std::fs::remove_dir_all(&short).unwrap();
+        }
+        if paths.root().exists() {
+            std::fs::remove_dir_all(paths.root()).unwrap();
+        }
+        let error = result
+            .err()
+            .expect("metadata fault must refuse the attempt");
+        let mut expected = browser::refused("chromium_tmp", "unavailable");
+        expected.cleanup_failed = !remove_before_capture;
+        assert_eq!(
+            error, expected,
+            "caller must see primary and cleanup status"
+        );
+        assert_eq!(paths.cleanup_failed(), !remove_before_capture);
+        assert_eq!(retained, (!remove_before_capture, !remove_before_capture));
+    }
+
+    let attempt = browser::OwnedAttemptRoot::browser().unwrap();
+    let chromium_tmp = attempt.paths().chromium_tmp_dir();
     let paths = attempt.paths().clone();
     let first = paths.create_private_dir("first-").unwrap();
     let second = paths.create_private_dir("second-").unwrap();
@@ -4689,7 +5307,121 @@ fn browser_cleanup_failure_retains_sibling_directories_and_root() {
     drop(attempt);
     assert!(paths.root().exists(), "root Drop deleted retained state");
     assert!(first_path.exists());
+    assert!(
+        chromium_tmp.exists(),
+        "Chromium state must survive cleanup failure"
+    );
+    #[cfg(unix)]
+    std::fs::remove_dir_all(chromium_tmp).unwrap();
     std::fs::remove_dir_all(paths.root()).unwrap();
+
+    #[cfg(unix)]
+    for failure in [
+        "termination",
+        "chromium-removal",
+        "root-removal",
+        "flag",
+        "absent",
+        "symlink",
+        "replacement",
+        "permissions",
+        "drop",
+    ] {
+        let mut attempt = browser::OwnedAttemptRoot::browser().unwrap();
+        let paths = attempt.paths().clone();
+        let short = paths.chromium_tmp_dir();
+        match failure {
+            "termination" => {
+                attempt.retain_on_failed_termination();
+                drop(attempt);
+                assert!(short.exists() && paths.root().exists());
+            }
+            "chromium-removal" => {
+                std::fs::remove_dir(&short).unwrap();
+                std::fs::write(&short, b"block directory removal").unwrap();
+                let result = attempt.remove_now();
+                let root_remains = paths.root().exists();
+                std::fs::remove_file(&short).unwrap();
+                let error = result.unwrap_err();
+                assert_eq!(error.category, "chromium_tmp_remove_failed");
+                assert!(error.cleanup_failed && root_remains);
+                assert!(paths.cleanup_failed());
+            }
+            "absent" => {
+                std::fs::remove_dir(&short).unwrap();
+                attempt.remove_now().unwrap();
+                assert!(!paths.cleanup_failed());
+                assert!(!paths.root().exists());
+            }
+            "permissions" => {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o755)).unwrap();
+                let result = attempt.remove_now();
+                let retained = short.exists() && paths.root().exists();
+                std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700)).unwrap();
+                assert_eq!(result.unwrap_err().category, "chromium_tmp_remove_failed");
+                assert!(retained && paths.cleanup_failed());
+            }
+            "symlink" | "replacement" | "drop" => {
+                use std::os::unix::fs::PermissionsExt as _;
+                let saved = paths.root().join("original-short");
+                std::fs::rename(&short, &saved).unwrap();
+                if failure == "symlink" {
+                    std::os::unix::fs::symlink(&saved, &short).unwrap();
+                } else {
+                    std::fs::create_dir(&short).unwrap();
+                    std::fs::set_permissions(&short, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                }
+                let result = if failure == "drop" {
+                    drop(attempt);
+                    None
+                } else {
+                    Some(attempt.remove_now())
+                };
+                let retained =
+                    short.symlink_metadata().is_ok() && saved.is_dir() && paths.root().exists();
+                if failure == "symlink" && short.symlink_metadata().is_ok() {
+                    std::fs::remove_file(&short).unwrap();
+                } else if short.exists() {
+                    std::fs::remove_dir(&short).unwrap();
+                }
+                if let Some(result) = result {
+                    assert_eq!(result.unwrap_err().category, "chromium_tmp_remove_failed");
+                }
+                assert!(
+                    retained,
+                    "cleanup must retain a replaced directory and the attempt"
+                );
+                assert!(
+                    paths.cleanup_failed(),
+                    "cleanup failure must reach shared state"
+                );
+            }
+            "root-removal" => {
+                std::fs::remove_dir_all(paths.root()).unwrap();
+                std::fs::write(paths.root(), b"block root removal").unwrap();
+                let error = attempt.remove_now().unwrap_err();
+                assert_eq!(error.category, "attempt_root_remove_failed");
+                assert!(error.cleanup_failed && paths.cleanup_failed());
+                std::fs::remove_file(paths.root()).unwrap();
+            }
+            _ => {
+                paths.record_cleanup_failure();
+                assert_eq!(
+                    attempt.remove_now().unwrap_err().category,
+                    "termination_unconfirmed"
+                );
+                assert!(short.exists() && paths.root().exists());
+            }
+        }
+        if short.exists() {
+            std::fs::remove_dir_all(short).unwrap();
+        }
+        if paths.root().exists() {
+            std::fs::remove_dir_all(paths.root()).unwrap();
+        }
+    }
 }
 
 #[test]
@@ -5226,8 +5958,7 @@ async fn browser_oneshot_uv_off_cancel_closes_ceremony_and_requires_fresh_ceremo
     };
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let readiness = OfflineReadiness::new(timeline.clone());
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env = FullEnv::new(&leaf, false);
+    let env = FullEnv::new();
     let home = StateSandbox::temporary().unwrap();
     let context = ChildContext {
         binary: &binary(),
@@ -5471,13 +6202,14 @@ async fn browser_consent_origin_binds_to_handoff_not_enrollment_port() {
         delete_events: Arc::new(Mutex::new(Vec::new())),
     });
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: [0; 32],
         store,
         transport: "http://127.0.0.1:9".into(),
         profiles: RefCell::new(Vec::new()),
         cancelled: Cell::new(false),
     };
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
-    let env = FullEnv::new(&leaf, false);
+    let env = FullEnv::new();
     let cred_id = fixture_authenticator().credential_id_b64url();
 
     let inbox_subject = consent::build_and_seed_payment(
@@ -5559,13 +6291,14 @@ async fn browser_registration_rejection_authenticates_and_asserts_exact_error() 
 
     let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(attempt.paths().home());
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let cert_path = attempt.paths().runtime().join("enroll-chain.pem");
     let key_path = attempt.paths().runtime().join("enroll-key.pem");
     TlsFiles::write_new(&cert_path, leaf.chain_pem().as_bytes()).unwrap();
     TlsFiles::write_new(&key_path, leaf.key_pem.as_bytes()).unwrap();
 
-    let origin = Route::validate(&browser_manifest(), &browser_env(&leaf), leaf.pin)
+    let origin = Route::validate(&browser_manifest(), leaf.pin)
         .unwrap()
         .origin;
     let mut profile = Profile::builder_testnet_named(
@@ -6003,7 +6736,8 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
 
     // Part B: full run_attempt exercises local inbox consent AND requires a fresh readiness check
     // immediately before EVERY consent child (including fresh one-shot and restarted stale listener).
-    let leaf = signed_origin_test_leaf("approve.example.invalid");
+    let tls = generated_tls();
+    let leaf = tls.leaf();
     let rpc = mock_rpc().await;
     let _store_guard = DefaultStoreGuard::cleared();
     let store = Arc::new(OfflineStore {
@@ -6013,13 +6747,13 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
     let timeline = Arc::new(Mutex::new(Vec::new()));
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-    let env_tls = FullEnv::new(&leaf, true);
-    let inputs = Inputs::read_for_browser(&env_tls, binary(), true).unwrap();
-    let route = Route::validate_for_platform(&inputs, &env_tls).unwrap();
-    let bundle = browser::TlsBundle::read(&route, &env_tls).unwrap();
-    let tls_files = TlsFiles::create(&home.path().join("tls"), &bundle).unwrap();
-    let stripped = FullEnv::new(&leaf, false);
+    let stripped = FullEnv::new();
+    let inputs = Inputs::read_for_browser(&stripped, binary(), true, Some(leaf.pin)).unwrap();
+    let route = Route::validate_for_platform(&inputs).unwrap();
+    let tls_files = TlsFiles::create(&home.path().join("tls"), &tls).unwrap();
     let adapter = OfflineWorkerAdapter {
+        fail_identities: false,
+        approval_pin: tls.pin(),
         store,
         transport: rpc.uri(),
         profiles: RefCell::new(Vec::new()),
@@ -6029,7 +6763,7 @@ async fn browser_rendered_page_matches_authoritative_pending_state_and_readiness
         transport: Some(rpc.uri()),
         calls: RefCell::new(Vec::new()),
     };
-    let host = MockHost::valid(&leaf);
+    let host = MockHost::valid(leaf);
     let readiness = OfflineReadiness::new(timeline.clone());
     let driver = OfflineDriver::new(timeline.clone());
 

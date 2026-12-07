@@ -51,13 +51,19 @@ pub(crate) struct Refusal {
     pub(crate) cleanup_failed: bool,
 }
 
-fn refusal(role: &'static str, field: &'static str, category: &'static str) -> Refusal {
-    Refusal {
-        role,
-        field,
-        category,
-        cleanup_failed: false,
+impl Refusal {
+    pub(crate) fn new(role: &'static str, field: &'static str, category: &'static str) -> Self {
+        Self {
+            role,
+            field,
+            category,
+            cleanup_failed: false,
+        }
     }
+}
+
+fn refusal(role: &'static str, field: &'static str, category: &'static str) -> Refusal {
+    Refusal::new(role, field, category)
 }
 
 pub(crate) trait Environment {

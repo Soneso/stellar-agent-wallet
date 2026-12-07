@@ -14,10 +14,8 @@ clear_execution_environment() {
   while IFS= read -r name; do
     case "$name" in
       PATH|LANG|LC_ALL|LC_CTYPE|LD_LIBRARY_PATH|EXPECTED_REVISION|MAINNET_WRITE|SHARE|FILTER|TESTNET_ATTEMPT_DIR|BUNDLE_TARGET|BUNDLE_HARNESS|BUNDLE_LABEL|STELLAR_AGENT_ACCEPTANCE_BUNDLE) ;;
-      HOME|USER|LOGNAME|SSL_CERT_FILE|CHROMIUM|CHROME|FONTCONFIG_FILE|FONTCONFIG_PATH|RUST_LOG|RUST_BACKTRACE|STELLAR_AGENT_HOME|STELLAR_AGENT_TEST_KEYRING|STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING|STELLAR_AGENT_ACCEPTANCE_CLI|STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT|STELLAR_AGENT_ACCEPTANCE_PROVIDERS|STELLAR_AGENT_ACCEPTANCE_PLATFORM|STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_OWNER_SEED|STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED|STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL|ACCEPTANCE_BROWSER_TLS_DIR|ACCEPTANCE_BROWSER_ATTEMPT_ROOT)
+      HOME|USER|LOGNAME|SSL_CERT_FILE|CHROMIUM|CHROME|FONTCONFIG_FILE|FONTCONFIG_PATH|RUST_LOG|RUST_BACKTRACE|STELLAR_AGENT_HOME|STELLAR_AGENT_TEST_KEYRING|STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING|STELLAR_AGENT_ACCEPTANCE_CLI|STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT|STELLAR_AGENT_ACCEPTANCE_PROVIDERS|STELLAR_AGENT_ACCEPTANCE_PLATFORM|STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL|STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL|ACCEPTANCE_BROWSER_TLS_DIR|ACCEPTANCE_BROWSER_ATTEMPT_ROOT|ACCEPTANCE_BROWSER_CHROMIUM_TMP|ACCEPTANCE_APPROVAL_PIN)
         if [ "$role" = auxiliary ]; then unset "$name"; fi ;;
-      STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF|STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE)
-        if [ "$role" != harness ]; then unset "$name"; fi ;;
       TMPDIR) ;;
       *) unset "$name" ;;
     esac
@@ -38,6 +36,25 @@ run_harness() (
   clear_execution_environment harness
   "$@"
 )
+
+# Stored TLS, owner and signer slots. The harness generates that material per
+# attempt, so a present slot fails the entrance instead of being dropped.
+RETIRED_ACCEPTANCE_SLOTS=(
+  STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF STELLAR_AGENT_ACCEPTANCE_OWNER_SEED
+  STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED
+  STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE
+)
+
+retired_slot_present() {
+  local slot
+  for slot in "${RETIRED_ACCEPTANCE_SLOTS[@]}"; do
+    if [ "${!slot+x}" = x ]; then
+      echo "retired acceptance slot present: $slot" >&2
+      return 0
+    fi
+  done
+  return 1
+}
 
 absolutize_path() {
   case "$1" in
@@ -152,22 +169,19 @@ try:
         'STELLAR_AGENT_ACCEPTANCE_BUNDLE', 'STELLAR_AGENT_ACCEPTANCE_CLI',
         'STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT', 'STELLAR_AGENT_ACCEPTANCE_PROVIDERS',
         'STELLAR_AGENT_ACCEPTANCE_PLATFORM',
-        'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED',
-        'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED',
         'STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL',
         'STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL',
         'STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL',
-        'ACCEPTANCE_BROWSER_TLS_DIR', 'ACCEPTANCE_BROWSER_ATTEMPT_ROOT',
+        'ACCEPTANCE_BROWSER_TLS_DIR', 'ACCEPTANCE_BROWSER_ATTEMPT_ROOT', 'ACCEPTANCE_APPROVAL_PIN',
     )
+    if strip_tls == '1':
+        worker_extra_allowlist += ('ACCEPTANCE_BROWSER_CHROMIUM_TMP',)
     daemon_env = {key: os.environ[key] for key in daemon_allowlist if key in os.environ}
     worker_base = {
         key: os.environ[key]
         for key in (*daemon_allowlist, *worker_extra_allowlist)
         if key in os.environ
     }
-    if strip_tls == '1':
-        worker_base.pop('STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF', None)
-        worker_base.pop('STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE', None)
     platform_home = os.environ.get('STELLAR_AGENT_HOME')
     attempt_root = os.environ.get('ACCEPTANCE_BROWSER_ATTEMPT_ROOT') if strip_tls == '1' else str(pathlib.Path(platform_home).parent) if platform_home else None
     if not attempt_root:
@@ -234,34 +248,24 @@ try:
         GNOME_KEYRING_CONTROL=str(control),
     )
     daemon = subprocess.Popen(
-        ['gnome-keyring-daemon', '--foreground', '--components=secrets', '--control-directory', str(control)],
+        ['gnome-keyring-daemon', '--foreground', '--unlock', '--components=secrets', '--control-directory', str(control)],
         env=keyring_env,
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    # Fresh per-attempt randomness exists only in this process and daemon stdin.
+    unlock = secrets.token_urlsafe(48).encode()
+    try:
+        daemon.stdin.write(unlock)
+        daemon.stdin.close()
+    finally:
+        del unlock
     deadline = time.monotonic() + 15
     while not (control / 'control').exists():
         if cancelled or daemon.poll() is not None or time.monotonic() >= deadline:
             raise RuntimeError('session unavailable')
         time.sleep(0.05)
-    # Fresh per-attempt randomness exists only in this process and daemon stdin.
-    unlock = secrets.token_urlsafe(48).encode()
-    try:
-        worker = subprocess.Popen(
-            ['gnome-keyring-daemon', '--unlock', '--control-directory', str(control)],
-            env=keyring_env,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if cancelled:
-            raise RuntimeError('session cancelled')
-        worker.communicate(input=unlock, timeout=15)
-    finally:
-        del unlock
-    if worker.returncode or cancelled:
-        raise RuntimeError('session unavailable')
     env = dict(
         worker_base,
         DBUS_SESSION_BUS_ADDRESS=address,
@@ -427,6 +431,7 @@ platform_prebuilt() {
   [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ && "${MAINNET_WRITE-}" =~ ^(off|on)$ ]] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   [[ "${SHARE+x}" = x && "${FILTER+x}" = x && "$SHARE" =~ ^([1-9][0-9]*/[1-9][0-9]*)?$ && "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ ]] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ] && [ -n "${TESTNET_ATTEMPT_DIR-}" ] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
+  ! retired_slot_present || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_BUNDLE
   local checked=0
   verify_bundle_manifest platform_provisioning_testnet_acceptance platform-provisioning platform || checked=$?
@@ -434,7 +439,7 @@ platform_prebuilt() {
   [ "$checked" -eq 0 ] || { platform_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
   export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
-  unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_PLATFORM_WORKER
+  unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_PLATFORM_WORKER ACCEPTANCE_APPROVAL_PIN ACCEPTANCE_BROWSER_CHROMIUM_TMP
   # Empty CI slots represent absent bindings. Nonempty public-role bindings refuse.
   local role kind slot
   for role in PRIMARY SECONDARY ORACLE; do
@@ -486,6 +491,7 @@ browser_prebuilt() {
   [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ && "${MAINNET_WRITE-}" =~ ^(off|on)$ ]] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
   [[ "${SHARE+x}" = x && "${FILTER+x}" = x && "$SHARE" =~ ^([1-9][0-9]*/[1-9][0-9]*)?$ && "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ ]] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
   [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ] && [ -n "${TESTNET_ATTEMPT_DIR-}" ] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
+  ! retired_slot_present || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_BUNDLE
   local checked=0
   verify_bundle_manifest browser_origin_testnet_acceptance browser-origin browser || checked=$?
@@ -493,7 +499,7 @@ browser_prebuilt() {
   [ "$checked" -eq 0 ] || { browser_prerequisite_failure "${1-}" || return 1; return 1; }
   export STELLAR_AGENT_ACCEPTANCE_CLI="$STELLAR_AGENT_ACCEPTANCE_BUNDLE/stellar-agent"
   export STELLAR_AGENT_TEST_KEYRING=platform STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
-  unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_BROWSER_WORKER ACCEPTANCE_BROWSER_TLS_DIR ACCEPTANCE_BROWSER_ATTEMPT_ROOT ACCEPTANCE_BROWSER_READINESS_CHILD ACCEPTANCE_BROWSER_READINESS_PROFILE
+  unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY ACCEPTANCE_BROWSER_WORKER ACCEPTANCE_BROWSER_TLS_DIR ACCEPTANCE_BROWSER_ATTEMPT_ROOT ACCEPTANCE_BROWSER_CHROMIUM_TMP ACCEPTANCE_BROWSER_READINESS_CHILD ACCEPTANCE_BROWSER_READINESS_PROFILE ACCEPTANCE_APPROVAL_PIN
   # Empty CI slots represent absent bindings. Nonempty public-role bindings refuse.
   local role kind slot
   for role in PRIMARY SECONDARY ORACLE; do

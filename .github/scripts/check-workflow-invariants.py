@@ -65,7 +65,7 @@ The check fails when any of these holds:
 - ``acceptance-config``: testnet config lacks its pinned guard or repository
   reference mappings, has an environment or secrets, or writes outputs before
   the guard. Execution environments require config; secret indices use only
-  its six references, with checked mappings and comparisons before execution.
+  its three references, with checked mappings and comparisons before execution.
 - ``checkout-credentials``: an ``actions/checkout`` step lacks
   ``persist-credentials: false``.
 - ``run-inputs``: a ``run:`` block holds an expression that reads ``inputs.``.
@@ -525,14 +525,14 @@ WASM_FULL_MODE = "rebuild-vendored-wasm.sh --repo-root"
 FOREIGN_ARTIFACT_INPUTS = ("run-id", "github-token", "repository")
 COMPOSITE = pathlib.PurePosixPath(".github/actions/macos-sign-notarize")
 SIGNING_JOBS = {("release.yml", "sign-macos"), ("notarize-smoke.yml", "sign")}
-ACCEPTANCE_ROLES = ("PRIMARY", "SECONDARY", "ORACLE", "OWNER", "SIGNER", "TLS")
+ACCEPTANCE_ROLES = ("PRIMARY", "SECONDARY", "ORACLE")
 ACCEPTANCE_CONFIG_GUARD = '''[[ "$ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || { echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: invalid name' >&2; exit 1; }
 shopt -s nocasematch
 if [[ "$ACCEPTANCE_ENVIRONMENT" == release-signing ]]; then
   echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: names the signing environment' >&2; exit 1
 fi
 shopt -u nocasematch
-for role in PRIMARY SECONDARY ORACLE OWNER SIGNER TLS; do
+for role in PRIMARY SECONDARY ORACLE; do
   reference="TESTNET_ACCEPTANCE_${role}_SECRET_REF"
   value="${!reference}"
   shopt -s nocasematch
@@ -1870,8 +1870,10 @@ class Checker:
                 self.report(where, "credential-order",
                             f"guard step {step.get('name', 'without a name')!r} turns off errexit")
 
-    def check_acceptance_config(self, jobs):
+    def check_acceptance_config(self, doc, jobs):
         rule = "acceptance-config"
+        if "ACCEPTANCE_BROWSER_CHROMIUM_TMP" in yaml.safe_dump(doc):
+            self.report("testnet.yml", rule, "Chromium temporary directory must come from the attempt parent")
         config = jobs.get("config", {})
         mode = next((step for step in config.get("steps", []) if step.get("id") == "mode"), {})
         run = mode.get("run", "")
@@ -1904,7 +1906,7 @@ class Checker:
                 if job["environment"] != "${{ needs.config.outputs.environment }}" or "config" not in (needs if isinstance(needs, list) else [needs]):
                     self.report(where, rule, "environment must come from the required config job")
             if any(name not in allowed for name in indices(job, ("jobs", job_id))):
-                self.report(where, rule, "secret index is not one of the six guarded references")
+                self.report(where, rule, "secret index is not one of the three guarded references")
             for step in job.get("steps", []):
                 for name in indices(step, ("jobs", job_id, "steps", "<step>")):
                     if name not in allowed:
@@ -3699,7 +3701,7 @@ class Checker:
         if workflow == REHEARSAL_WORKFLOW:
             self.check_rehearsal_credentials(workflow, doc, jobs)
         if workflow == "testnet.yml":
-            self.check_acceptance_config(jobs)
+            self.check_acceptance_config(doc, jobs)
         for job_id, job in jobs.items():
             self.check_job(workflow, doc, job_id, job)
 

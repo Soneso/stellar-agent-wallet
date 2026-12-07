@@ -68,9 +68,6 @@ jobs:
       primary_secret_ref: ${{ steps.mode.outputs.primary_secret_ref }}
       secondary_secret_ref: ${{ steps.mode.outputs.secondary_secret_ref }}
       oracle_secret_ref: ${{ steps.mode.outputs.oracle_secret_ref }}
-      owner_secret_ref: ${{ steps.mode.outputs.owner_secret_ref }}
-      signer_secret_ref: ${{ steps.mode.outputs.signer_secret_ref }}
-      tls_secret_ref: ${{ steps.mode.outputs.tls_secret_ref }}
     steps:
       - name: Select feature state
         id: mode
@@ -79,9 +76,6 @@ jobs:
           TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
           TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
           TESTNET_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
-          TESTNET_ACCEPTANCE_OWNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF }}
-          TESTNET_ACCEPTANCE_SIGNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF }}
-          TESTNET_ACCEPTANCE_TLS_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}
           EVENT_NAME: ${{ github.event_name }}
           MAINNET_WRITE: ${{ inputs.mainnet_write }}
         run: |
@@ -91,7 +85,7 @@ jobs:
             echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: names the signing environment' >&2; exit 1
           fi
           shopt -u nocasematch
-          for role in PRIMARY SECONDARY ORACLE OWNER SIGNER TLS; do
+          for role in PRIMARY SECONDARY ORACLE; do
             reference="TESTNET_ACCEPTANCE_${role}_SECRET_REF"
             value="${!reference}"
             shopt -s nocasematch
@@ -107,9 +101,6 @@ jobs:
             echo "primary_secret_ref=$TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF"
             echo "secondary_secret_ref=$TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF"
             echo "oracle_secret_ref=$TESTNET_ACCEPTANCE_ORACLE_SECRET_REF"
-            echo "owner_secret_ref=$TESTNET_ACCEPTANCE_OWNER_SECRET_REF"
-            echo "signer_secret_ref=$TESTNET_ACCEPTANCE_SIGNER_SECRET_REF"
-            echo "tls_secret_ref=$TESTNET_ACCEPTANCE_TLS_SECRET_REF"
             echo "environment=$ACCEPTANCE_ENVIRONMENT"
           } >> "$GITHUB_OUTPUT"
           if [ "$EVENT_NAME" = schedule ]; then
@@ -196,7 +187,7 @@ jobs:
           FILTER: ${{ inputs.filter }}
           MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
         run: |
           dbus-run-session -- bash -c '
             gnome-keyring-daemon --components=secrets --daemonize --unlock <<< "ci-headless-keyring-password"
@@ -294,7 +285,7 @@ jobs:
           FILTER: ${{ inputs.filter }}
           MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
         run: |
           dbus-run-session -- bash -c '
             gnome-keyring-daemon --components=secrets --daemonize --unlock <<< "ci-headless-keyring-password"
@@ -405,7 +396,7 @@ jobs:
           FILTER: ${{ inputs.filter }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
           VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
@@ -438,7 +429,7 @@ jobs:
           FILTER: ${{ inputs.filter }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
           VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
@@ -534,14 +525,8 @@ jobs:
           # Protected provisioning always uses its own ephemeral platform session.
           STELLAR_AGENT_TEST_KEYRING: platform
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
-          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM }}
-          STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF }}
-          VALIDATED_OWNER_SECRET_REF: ${{ needs.config.outputs.owner_secret_ref }}
-          STELLAR_AGENT_ACCEPTANCE_OWNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF] }}
-          STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF }}
-          VALIDATED_SIGNER_SECRET_REF: ${{ needs.config.outputs.signer_secret_ref }}
-          STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
           VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
@@ -554,8 +539,6 @@ jobs:
           STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/platform-provisioning
           TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/platform-attempts
         run: |
-          [[ "$STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF" == "$VALIDATED_OWNER_SECRET_REF" ]] || exit 1
-          [[ "$STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF" == "$VALIDATED_SIGNER_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
@@ -569,7 +552,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: platform-attempts-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/platform-attempts/
+          path: |
+            ${{ runner.temp }}/platform-attempts/
+            !${{ runner.temp }}/platform-attempts/**/sa-att-*/**
           if-no-files-found: warn
 
   browser-build:
@@ -631,14 +616,8 @@ jobs:
           # Protected browser-origin acceptance always uses its own ephemeral platform session.
           STELLAR_AGENT_TEST_KEYRING: platform
           STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
-          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}
-          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM }}
-          STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF }}
-          VALIDATED_OWNER_SECRET_REF: ${{ needs.config.outputs.owner_secret_ref }}
-          STELLAR_AGENT_ACCEPTANCE_OWNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF] }}
-          STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF }}
-          VALIDATED_SIGNER_SECRET_REF: ${{ needs.config.outputs.signer_secret_ref }}
-          STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
           VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
           STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
@@ -648,18 +627,12 @@ jobs:
           STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
           VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
           STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
-          STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}
-          VALIDATED_TLS_SECRET_REF: ${{ needs.config.outputs.tls_secret_ref }}
-          STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE: ${{ secrets[vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF] }}
           STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/browser-origin
           TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/browser-attempts
         run: |
-          [[ "$STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF" == "$VALIDATED_OWNER_SECRET_REF" ]] || exit 1
-          [[ "$STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF" == "$VALIDATED_SIGNER_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
-          [[ "$STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF" == "$VALIDATED_TLS_SECRET_REF" ]] || exit 1
           [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^2/2$ ]] || exit 1
           [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
           [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
@@ -670,7 +643,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: browser-attempts-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/browser-attempts/
+          path: |
+            ${{ runner.temp }}/browser-attempts/
+            !${{ runner.temp }}/browser-attempts/**/sa-att-*/**
           if-no-files-found: warn
 
   acceptance-complete:

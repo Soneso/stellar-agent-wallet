@@ -61,14 +61,20 @@ import tempfile
 import time
 
 root = Path.cwd()
+
+# Stored-material slots that the harness refuses when present.
+RETIRED_SLOTS = (
+    'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED',
+    'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED',
+    'STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE',
+)
 def auxiliary_environment_case():
     import shutil
     with tempfile.TemporaryDirectory() as temporary:
         base = Path(temporary)
         sentinels = {key: 'sentinel-' + key for key in (
-            'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED', 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED',
             'STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL', 'STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL',
-            'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL', 'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE',
+            'STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL', 'ACCEPTANCE_APPROVAL_PIN', 'ACCEPTANCE_BROWSER_CHROMIUM_TMP',
             'AMBIENT_UNALLOWLISTED_SENTINEL')}
         commands = ('mkdir', 'tee', 'grep', 'tail', 'sed', 'awk', 'mktemp', 'sleep', 'cat', 'rm', 'python3')
         tools = base / 'tools'
@@ -93,6 +99,15 @@ def auxiliary_environment_case():
                 env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'], TESTNET_ATTEMPT_DIR=str(base), **sentinels),
                 text=True, capture_output=True)
             assert result.returncode == 0, (name, result)
+        result = subprocess.run(['bash', '-euc', '. "$1"; run_harness /usr/bin/env', 'harness', str(script)],
+            env={'PATH': os.environ['PATH'], 'TESTNET_ATTEMPT_DIR': str(base),
+                 'ACCEPTANCE_APPROVAL_PIN': 'ef' * 32,
+                 'ACCEPTANCE_BROWSER_CHROMIUM_TMP': '/tmp/sa-0123456789ab', **{slot: 'retired-sentinel' for slot in RETIRED_SLOTS}},
+            text=True, capture_output=True)
+        assert result.returncode == 0, result
+        assert 'ACCEPTANCE_APPROVAL_PIN=' + 'ef' * 32 in result.stdout, 'harness lost the generated pin'
+        assert 'ACCEPTANCE_BROWSER_CHROMIUM_TMP=/tmp/sa-0123456789ab' in result.stdout, 'harness lost the parent-owned directory'
+        assert not any(slot + '=' in result.stdout for slot in RETIRED_SLOTS), 'harness inherited a retired slot'
         # Sourcing uses builtins; an executable dirname must never run.
         dirname = tools / 'dirname'
         dirname.write_text('#!/bin/sh\nexit 99\n')
@@ -108,7 +123,7 @@ def auxiliary_environment_case():
             artifact = base / (variant + '-bundle')
             artifact.mkdir()
             harness = artifact / harness_name
-            harness.write_text('#!/bin/sh\nprintf "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;\\n"\nexit 1\n')
+            harness.write_text('#!/bin/sh\n[ -z "${ACCEPTANCE_BROWSER_CHROMIUM_TMP+x}" ] || { echo inherited-directory; exit 1; }\n[ -z "${ACCEPTANCE_APPROVAL_PIN+x}" ] || { echo inherited-pin; exit 1; }\nprintf "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured;\\n"\nexit 1\n')
             harness.chmod(0o700)
             child = artifact / 'stellar-agent'
             child.write_bytes(harness.read_bytes())
@@ -124,7 +139,22 @@ def auxiliary_environment_case():
                     RETRY_COOLDOWN='0', BROWSER_RETRY_COOLDOWN='0', **sentinels),
                 text=True, capture_output=True)
             assert result.returncode == 1, (variant, result)
+            assert 'inherited-pin' not in result.stdout + result.stderr, 'parent must discard an ambient pin'
+            assert 'inherited-directory' not in result.stdout + result.stderr, 'parent must discard an ambient Chromium directory'
             assert len(list(records.glob(target + '.attempt-*.status'))) == (2 if variant == 'platform' else 3)
+            # A present stored-material slot fails the entrance before any harness attempt.
+            for slot in RETIRED_SLOTS:
+                refused_records = base / (variant + '-refused-' + slot.lower())
+                result = subprocess.run(['bash', str(script), '--' + variant + '-prebuilt'],
+                    env=dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
+                        STELLAR_AGENT_ACCEPTANCE_BUNDLE=str(artifact), TESTNET_ATTEMPT_DIR=str(refused_records),
+                        EXPECTED_REVISION='a' * 40, MAINNET_WRITE='off', SHARE='', FILTER='',
+                        RETRY_COOLDOWN='0', BROWSER_RETRY_COOLDOWN='0', **{slot: ''}, **sentinels),
+                    text=True, capture_output=True)
+                assert result.returncode == 1, (variant, slot, result)
+                assert f'retired acceptance slot present: {slot}' in result.stderr, (variant, slot, result.stderr)
+                logs = list(refused_records.glob(target + '.attempt-*.log'))
+                assert len(logs) == 1 and 'prebuilt prerequisite failed' in logs[0].read_text(), (variant, slot)
         assert not violations.exists(), 'a production auxiliary call inherited credentials'
         assert set(calls.read_text().splitlines()) == set(commands), 'production auxiliary census is incomplete'
     print('ok aux-environments')
@@ -148,10 +178,9 @@ def session_contract_cases(root_only=False):
                 executable.touch()
                 env = {'PATH': os.environ['PATH'], 'STELLAR_AGENT_HOME': str(home),
                     'ACCEPTANCE_BROWSER_ATTEMPT_ROOT': str(attempt), 'TMPDIR': str(base),
-                    'STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF': 'owner-ref',
-                    'STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF': 'signer-ref',
-                    'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED': 'owner-sentinel',
-                    'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED': 'signer-sentinel'}
+                    'ACCEPTANCE_APPROVAL_PIN': 'ef' * 32,
+                    'ACCEPTANCE_BROWSER_CHROMIUM_TMP': '/tmp/sa-0123456789ab',
+                    **{slot: 'retired-sentinel' for slot in RETIRED_SLOTS}}
                 selected_root = attempt
                 if failure == 'missing': env.pop('ACCEPTANCE_BROWSER_ATTEMPT_ROOT')
                 if failure == 'system':
@@ -188,16 +217,29 @@ def session_contract_cases(root_only=False):
                         child_env = kwargs['env']
                         assert Path(child_env['TMPDIR']).is_relative_to(selected_root)
                         assert child_env['TMPDIR'] != str(base)
+                        # Both workers get the pin;
+                        # no child gets a seed or a stored-material slot.
+                        assert not set(RETIRED_SLOTS) & set(child_env), 'a stored-material slot reached a child'
                         if command[0] == str(executable):
                             assert not list(home.iterdir()), 'session storage polluted the fresh wallet home'
-                            assert child_env.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'owner-ref', 'owner reference missing'
-                            assert child_env.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'signer-ref', 'signer reference missing'
+                            assert child_env.get('ACCEPTANCE_APPROVAL_PIN') == 'ef' * 32, 'pin missing at a worker'
+                            expected_tmp = '/tmp/sa-0123456789ab' if variant == 'browser' else None
+                            assert child_env.get('ACCEPTANCE_BROWSER_CHROMIUM_TMP') == expected_tmp, 'Chromium directory must reach only the browser worker'
                             self.role = 'validation' if child_env[worker_slot] == 'validate-only' else 'worker'
                         else:
-                            assert 'STELLAR_AGENT_ACCEPTANCE_OWNER_SEED' not in child_env
-                            assert 'STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED' not in child_env
-                            self.role = 'bus' if command[0] == 'dbus-daemon' else 'unlock' if '--unlock' in command else 'daemon'
-                            if self.role == 'daemon': (Path(child_env['GNOME_KEYRING_CONTROL']) / 'control').touch()
+                            assert 'ACCEPTANCE_APPROVAL_PIN' not in child_env, 'pin reached a session service'
+                            assert 'ACCEPTANCE_BROWSER_CHROMIUM_TMP' not in child_env, 'Chromium directory reached a session service'
+                            self.role = 'bus' if command[0] == 'dbus-daemon' else 'daemon'
+                            if self.role == 'daemon':
+                                assert '--foreground' in command and '--unlock' in command
+                                class Password(io.BytesIO):
+                                    def close(self):
+                                        value = self.getvalue().decode()
+                                        assert len(value) >= 48
+                                        assert value not in str(command) and value not in str(child_env)
+                                        (Path(child_env['GNOME_KEYRING_CONTROL']) / 'control').touch()
+                                        super().close()
+                                self.stdin = Password()
                         events.append(self.role)
                         self.returncode = None
                         self.stdout = Output(b'unix:path=offline\n')
@@ -231,7 +273,7 @@ def session_contract_cases(root_only=False):
                     assert status == 1 and not events, (variant, failure, status, events)
                 else:
                     assert status == (3 if failure == 'cancel-marker' else 1 if failure == 'cancel' else 7), (variant, failure, status)
-                    assert events == ['validation', 'bus', 'daemon', 'unlock', 'worker']
+                    assert events == ['validation', 'bus', 'daemon', 'worker']
                     assert owners and not owners[0]._finalizer.alive, 'implicit session finalizer remains armed'
                     assert Path(owners[0].name).exists() == (failure not in ('none', 'cancel')), (variant, failure)
                     assert (selected_root / 'session-cleanup-failed').exists() == (failure not in ('none', 'cancel', 'cancel-marker'))
@@ -294,7 +336,8 @@ if session_cases:
                 f"CASE_NAME = {name!r}\n"
                 f"REAL_BUS = {real_bus!r}\n"
                 f"READY_PATH = {str(ready)!r}\n"
-                f"DAEMON_FORBIDDEN = {sorted(sentinel_creds.keys())!r}\n"
+                f"DAEMON_FORBIDDEN = {sorted([*sentinel_creds.keys(), 'ACCEPTANCE_APPROVAL_PIN'])!r}\n"
+                f"RETIRED = {RETIRED_SLOTS!r}\n"
                 "def record(**row):\n"
                 "    with open(EVENTS_PATH, 'a') as output:\n"
                 "        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')\n"
@@ -322,19 +365,16 @@ os.execv(REAL_BUS, [REAL_BUS, *sys.argv[1:]])
             daemon.write_text('#!/usr/bin/env python3\n' + common + """
 assert_no_forbidden(DAEMON_FORBIDDEN)
 control = pathlib.Path(os.environ['GNOME_KEYRING_CONTROL'])
-if '--unlock' in sys.argv:
-    record(role='unlock')
+if '--foreground' in sys.argv:
+    record(role='keyring', control=str(control))
     live_bus()
+    assert '--unlock' in sys.argv and '--components=secrets' in sys.argv
+    if CASE_NAME == 'session-daemon-failure': sys.exit(1)
     value = sys.stdin.buffer.read()
     assert len(value) >= 48
     assert value.decode() not in str(sys.argv) and value.decode() not in str(dict(os.environ))
     record(unlock_stdin=True)
     if CASE_NAME == 'session-unlock-failure': sys.exit(1)
-else:
-    record(role='keyring', control=str(control))
-    live_bus()
-    assert '--foreground' in sys.argv and '--components=secrets' in sys.argv
-    if CASE_NAME == 'session-daemon-failure': sys.exit(1)
     def stopped(signum, frame):
         live_bus()
         rows = [json.loads(line) for line in pathlib.Path(EVENTS_PATH).read_text().splitlines()]
@@ -358,9 +398,8 @@ else:
 """)
             worker = base / 'session-harness'
             worker.write_text('#!/usr/bin/env python3\n' + common + """
-assert_no_forbidden(['AMBIENT_UNALLOWLISTED_SENTINEL'])
-assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'session-owner-ref', 'owner reference missing at platform validation'
-assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'session-signer-ref', 'signer reference missing at platform validation'
+assert_no_forbidden(['AMBIENT_UNALLOWLISTED_SENTINEL', *RETIRED])
+assert os.environ.get('ACCEPTANCE_APPROVAL_PIN') == 'ab' * 32, 'pin missing at a platform worker'
 if os.environ['ACCEPTANCE_PLATFORM_WORKER'] == 'validate-only':
     record(role='validation')
     if CASE_NAME != 'session-validation-marker':
@@ -397,7 +436,7 @@ else:
                 path.chmod(0o700)
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                        TMPDIR=tempfile.gettempdir(), STELLAR_AGENT_HOME=str(home), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
-                       **sentinel_creds)
+                       ACCEPTANCE_APPROVAL_PIN='ab' * 32, **sentinel_creds)
             started = time.monotonic()
             process = subprocess.Popen(['bash', 'run-testnet-attempt.sh', '--platform-session', str(worker)],
                                        cwd=root / '.github/scripts', env=env, text=True,
@@ -424,8 +463,10 @@ else:
                     assert roles == ['validation'], 'validation must precede bus and keyring allocation'
                 elif name.startswith('session-bus-'):
                     assert roles == ['validation', 'bus'], 'bus failure must precede keyring startup'
-                elif name == 'session-daemon-failure':
-                    assert roles == ['validation', 'bus', 'keyring'], 'daemon failure must precede unlock'
+                elif name in ('session-daemon-failure', 'session-unlock-failure'):
+                    assert roles == ['validation', 'bus', 'keyring'], 'daemon failure must precede worker'
+                    if name == 'session-unlock-failure':
+                        assert sum(row.get('unlock_stdin', False) for row in rows) == 1
                 else:
                     assert sum(row.get('unlock_stdin', False) for row in rows) == 1
                     if name in ('session-daemon-exit', 'session-daemon-exit-worker'):
@@ -435,20 +476,17 @@ else:
                         assert 'session cleanup_failed=true' not in stderr, 'an exit before teardown is not a cleanup failure'
                     else:
                         assert any(row.get('keyring_stopped_with_live_bus') for row in rows), 'bus must outlive keyring teardown'
-                    if name == 'session-unlock-failure':
-                        assert 'worker' not in roles, 'unlock failure must precede worker'
+                    assert roles == ['validation', 'bus', 'keyring', 'worker']
+                    session = next(row for row in rows if row.get('role') == 'worker')
+                    identity = (session['bus'], session['control'])
+                    assert identity not in sessions, 'each attempt needs a distinct bus and keyring directory'
+                    sessions.add(identity)
+                    assert any(row.get('worker_cleaned_with_live_bus') for row in rows), 'worker cleanup needs live services'
+                    if name in ('session-term', 'session-int', 'session-hup'):
+                        assert any(row.get('worker_term') for row in rows), 'signal must reach worker'
                     else:
-                        assert roles == ['validation', 'bus', 'keyring', 'unlock', 'worker']
-                        session = next(row for row in rows if row.get('role') == 'worker')
-                        identity = (session['bus'], session['control'])
-                        assert identity not in sessions, 'each attempt needs a distinct bus and keyring directory'
-                        sessions.add(identity)
-                        assert any(row.get('worker_cleaned_with_live_bus') for row in rows), 'worker cleanup needs live services'
-                        if name in ('session-term', 'session-int', 'session-hup'):
-                            assert any(row.get('worker_term') for row in rows), 'signal must reach worker'
-                        else:
-                            assert 'offline-session-only' in stdout
-                        assert 'protected-testnet-platform-ready' not in stdout
+                        assert 'offline-session-only' in stdout
+                    assert 'protected-testnet-platform-ready' not in stdout
                 for pid in {process.pid, *(row['pid'] for row in rows)}:
                     try:
                         os.kill(pid, 0)
@@ -477,7 +515,11 @@ else:
                         break
             print('ok ' + name)
     if 'session-normal' in session_cases:
-        with tempfile.TemporaryDirectory() as temporary:
+        import contextlib
+        with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as cleanup:
+            chromium_tmp = '/tmp/sa-' + os.urandom(6).hex()
+            os.mkdir(chromium_tmp, 0o700)
+            cleanup.callback(os.rmdir, chromium_tmp)
             base = Path(temporary)
             tools = base / 'tools'
             tools.mkdir()
@@ -504,7 +546,9 @@ else:
                 f"EVENTS_PATH = {str(events)!r}\n"
                 f"REAL_BUS = {real_bus!r}\n"
                 f"ATTEMPT_ROOT = pathlib.Path({str(attempt_root)!r}).resolve()\n"
-                f"DAEMON_FORBIDDEN = {sorted(browser_sentinels.keys())!r}\n"
+                f"CHROMIUM_TMP = {chromium_tmp!r}\n"
+                f"DAEMON_FORBIDDEN = {sorted([*browser_sentinels.keys(), 'ACCEPTANCE_APPROVAL_PIN', 'ACCEPTANCE_BROWSER_CHROMIUM_TMP'])!r}\n"
+                f"RETIRED = {RETIRED_SLOTS!r}\n"
                 "def record(**row):\n"
                 "    with open(EVENTS_PATH, 'a') as output:\n"
                 "        output.write(json.dumps(dict(row, pid=os.getpid(), parent=os.getppid())) + '\\n')\n"
@@ -528,22 +572,24 @@ os.execv(REAL_BUS, [REAL_BUS, *sys.argv[1:]])
 assert_no_forbidden(DAEMON_FORBIDDEN)
 control = pathlib.Path(os.environ['GNOME_KEYRING_CONTROL'])
 assert ATTEMPT_ROOT in control.resolve().parents, (control, ATTEMPT_ROOT)
-if '--unlock' in sys.argv:
-    record(role='unlock')
-    live_bus()
-    assert len(sys.stdin.buffer.read()) >= 48
-else:
+if '--foreground' in sys.argv:
     record(role='keyring', control=str(control))
     live_bus()
+    assert '--unlock' in sys.argv and '--components=secrets' in sys.argv
+    value = sys.stdin.buffer.read()
+    assert len(value) >= 48
+    assert value.decode() not in str(sys.argv) and value.decode() not in str(dict(os.environ))
     signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))
     (control / 'control').touch()
     time.sleep(30)
 """)
             worker = base / 'browser-session-harness'
             worker.write_text('#!/usr/bin/env python3\n' + common + """
-assert_no_forbidden(['STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF', 'STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE', 'AMBIENT_UNALLOWLISTED_SENTINEL'])
-assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF') == 'session-owner-ref', 'owner reference missing at browser validation'
-assert os.environ.get('STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF') == 'session-signer-ref', 'signer reference missing at browser validation'
+assert_no_forbidden(['AMBIENT_UNALLOWLISTED_SENTINEL', *RETIRED])
+assert os.environ.get('ACCEPTANCE_APPROVAL_PIN') == 'cd' * 32, 'pin missing at a browser worker'
+assert os.environ.get('ACCEPTANCE_BROWSER_CHROMIUM_TMP') == CHROMIUM_TMP, 'Chromium directory missing at a browser worker'
+assert pathlib.Path(CHROMIUM_TMP).stat().st_mode & 0o7777 == 0o700
+assert os.environ['TMPDIR'] != CHROMIUM_TMP, 'only Chromium may use its short directory'
 if os.environ['ACCEPTANCE_BROWSER_WORKER'] == 'validate-only':
     record(role='validation')
     print('browser-prerequisites-validated')
@@ -558,7 +604,9 @@ else:
             env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ['PATH'],
                        TMPDIR=tempfile.gettempdir(), DBUS_SESSION_BUS_ADDRESS='unix:path=/nonexistent-ambient-bus',
                        ACCEPTANCE_BROWSER_ATTEMPT_ROOT=str(attempt_root),
+                       ACCEPTANCE_BROWSER_CHROMIUM_TMP=chromium_tmp,
                        STELLAR_AGENT_HOME=str(browser_home),
+                       ACCEPTANCE_APPROVAL_PIN='cd' * 32,
                        **browser_sentinels)
             process = subprocess.Popen(['bash', 'run-testnet-attempt.sh', '--browser-session', str(worker)],
                                        cwd=root / '.github/scripts', env=env, text=True,
@@ -567,9 +615,11 @@ else:
                 stdout, stderr = process.communicate(timeout=25)
                 assert process.returncode == 0, (process.returncode, stdout, stderr)
                 rows = [json.loads(line) for line in events.read_text().splitlines()]
-                assert [row['role'] for row in rows if 'role' in row] == ['validation', 'bus', 'keyring', 'unlock', 'worker']
+                assert [row['role'] for row in rows if 'role' in row] == ['validation', 'bus', 'keyring', 'worker']
                 assert all(row['parent'] == process.pid for row in rows)
                 assert 'offline-browser-session-only' in stdout
+                assert Path(chromium_tmp).is_dir(), 'the parent owns Chromium directory cleanup'
+                assert not list(Path(chromium_tmp).iterdir()), 'session material escaped into Chromium TMPDIR'
                 assert 'secret-bundle-must-strip' not in stdout + stderr
                 for row in rows:
                     if 'control' in row:
@@ -1032,7 +1082,7 @@ if "workflow" in selected:
     script = config.split("        run: |\n", 1)[1]
     script = "\n".join(line[10:] for line in script.splitlines())
     assert "${{ inputs." not in script and "GITHUB_" + "ENV" not in script
-    roles = ('PRIMARY', 'SECONDARY', 'ORACLE', 'OWNER', 'SIGNER', 'TLS')
+    roles = ('PRIMARY', 'SECONDARY', 'ORACLE')
     references = {f'TESTNET_ACCEPTANCE_{role}_SECRET_REF': '' for role in roles}
     def run_config(environment, refs):
         with tempfile.TemporaryDirectory() as temp:
@@ -1093,7 +1143,7 @@ if "workflow" in selected:
         "platform-build", "platform-execution", "browser-build", "browser-execution", "acceptance-complete"]
     jobs = re.findall(r"^  (acceptance-[12]):\n(.*?)(?=^  [a-z].*:\n|\Z)", text, re.M | re.S)
     assert [name for name, _ in jobs] == ["acceptance-1", "acceptance-2"]
-    manifest_line = "          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}"
+    manifest_line = "          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}"
     assert all(manifest_line in body for _, body in jobs), "secondary manifest in both shares"
     old_names = ["TESTNET_" + "SECONDARY_RPC_URL", "STELLAR_AGENT_TESTNET_" + "SECONDARY_RPC_URL"]
     for path in (".github/workflows/testnet.yml", ".github/scripts/run-testnet-acceptance.sh",
@@ -1195,7 +1245,7 @@ if "workflow" in selected:
         oracle_run = next(step for step in execute['steps'] if step.get('name') == 'Execute oracle outcome acceptance')
         assert 'run-oracle-outcome.sh' in oracle_run['run'] and 'run-testnet-acceptance.sh' not in oracle_run['run']
         assert 'SHARE' not in oracle_run['env']
-        assert oracle_run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}'
+        assert oracle_run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}'
         for role in ('PRIMARY', 'ORACLE'):
             assert oracle_run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_CREDENTIAL'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF] }}'
         oracle_download = [step for step in execute['steps'] if 'download-artifact@' in step.get('uses', '')
@@ -1206,7 +1256,7 @@ if "workflow" in selected:
         assert build_step['env']['SHARE'] == '2/2'
         run = next(step for step in execute['steps'] if step.get('name') == 'Execute provider preflight')
         assert 'run-provider-preflight.sh' in run['run'] and 'run-testnet-acceptance.sh' not in run['run']
-        assert run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS }}'
+        assert run['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}'
         for role in ('PRIMARY', 'SECONDARY', 'ORACLE'):
             assert run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_SECRET_REF'] == '${{ vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF }}'
             assert run['env'][f'STELLAR_AGENT_ACCEPTANCE_{role}_CREDENTIAL'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_' + role + '_SECRET_REF] }}'
@@ -1231,9 +1281,17 @@ if "workflow" in selected:
         assert set(browser_run['needs']) == {'config', 'acceptance-2', 'provider-execution', 'platform-execution', 'browser-build'}
         assert 'run-testnet-attempt.sh --browser-prebuilt' in str(browser_run)
         assert not any(word in str(browser_run) for word in ('rust-toolchain', 'rust-cache', 'cargo ', 'run-testnet-acceptance.sh'))
+        # Each attempt generates its TLS, owner and signer material.
         browser_step = next(step for step in browser_run['steps'] if step.get('name') == 'Execute protected browser origin')
-        assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF'] == '${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}'
-        assert browser_step['env']['STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE'] == '${{ secrets[vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF] }}'
+        platform_step = next(step for step in platform_run['steps'] if step.get('name') == 'Execute protected provisioning')
+        for step in (browser_step, platform_step):
+            assert step['env']['STELLAR_AGENT_ACCEPTANCE_PROVIDERS'] == '${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}'
+            assert step['env']['STELLAR_AGENT_ACCEPTANCE_PLATFORM'] == '${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}'
+            assert not set(RETIRED_SLOTS) & set(step['env']), step['env']
+            assert not re.search(r'TESTNET_ACCEPTANCE_(OWNER|SIGNER|TLS)_SECRET_REF', str(step)), step
+        for job, name in ((platform_run, 'platform'), (browser_run, 'browser')):
+            upload = next(step for step in job['steps'] if step.get('name') == f'Retain {name} attempts')
+            assert '!${{ runner.temp }}/' + name + '-attempts/**/sa-att-*/**' in upload['with']['path'].splitlines()
         assert 'testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance' in (root / '.github/scripts/run-testnet-acceptance.sh').read_text()
         for job, packages in [('oracle-build', 'libudev-dev pkg-config'),
                               ('platform-build', 'libudev-dev pkg-config'), ('platform-execution', 'gnome-keyring dbus'),

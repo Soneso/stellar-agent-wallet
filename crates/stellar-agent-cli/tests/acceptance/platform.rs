@@ -1,5 +1,6 @@
 //! Protected installation composition. Adapters supply storage initialization and children.
 
+pub(crate) use super::ephemeral::{OWNER_SEED, SIGNER_SEED};
 use super::providers::{self, Authentication, ClientFactory, Environment, Manifest, Refusal};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -29,14 +30,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const PLATFORM: &str = "STELLAR_AGENT_ACCEPTANCE_PLATFORM";
 pub(crate) const SETUP: &str = "linux-secret-service-session-v1";
-pub(crate) const OWNER: (&str, &str) = (
-    "STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF",
-    "STELLAR_AGENT_ACCEPTANCE_OWNER_SEED",
-);
-pub(crate) const SIGNER: (&str, &str) = (
-    "STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF",
-    "STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED",
-);
+/// The platform record schema: no owner, signer or pin field, since the
+/// attempt generates its identities and its approval origin's pin.
+pub(crate) const SCHEMA: u32 = 2;
 pub(crate) const PLATFORM_HARNESS: &str = "platform-provisioning";
 pub(crate) const BROWSER_HARNESS: &str = "browser-origin";
 const ROLES: [ProviderRole; 3] = [
@@ -46,12 +42,7 @@ const ROLES: [ProviderRole; 3] = [
 ];
 
 pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
-    Refusal {
-        role: "platform",
-        field,
-        category,
-        cleanup_failed: false,
-    }
+    Refusal::new("platform", field, category)
 }
 
 impl Refusal {
@@ -116,13 +107,10 @@ pub(crate) struct Configuration {
     setup: String,
     no_unlock_secret: bool,
     prefix: String,
-    owner_secret_ref: String,
-    signer_secret_ref: String,
     approval_export: Option<String>,
     rp_id: String,
     origin_mode: String,
     approval_origin: Option<String>,
-    approval_cert_spki_sha256: Option<String>,
     preset: String,
     asset: String,
     tolerated_loss: Option<String>,
@@ -153,7 +141,10 @@ pub(crate) struct Inputs {
     config: Configuration,
     credential: Option<MainnetApprovalCredential>,
     preexisting_export_id: Option<String>,
+    pin: Option<[u8; 32]>,
     pub(crate) binary: PathBuf,
+    /// The provider manifest's profile, against which the policy body validates.
+    profile: Profile,
 }
 
 fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal> {
@@ -182,7 +173,33 @@ fn parse_approval_export(raw: &str) -> Result<MainnetApprovalCredential, Refusal
 }
 
 impl Inputs {
+    /// Reads the public records and binds `pin`, the generated pin of a signed origin.
     pub(crate) fn read(
+        env: &impl Environment,
+        binary: PathBuf,
+        live_feature: bool,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Self, Refusal> {
+        let mut inputs = Self::read_public(env, binary, live_feature)?;
+        inputs.bind_pin(pin)?;
+        Ok(inputs)
+    }
+
+    /// Validates shared platform inputs without requiring or adopting a preexisting
+    /// export, and binds `pin`.
+    pub(crate) fn read_for_browser(
+        env: &impl Environment,
+        binary: PathBuf,
+        live_feature: bool,
+        pin: Option<[u8; 32]>,
+    ) -> Result<Self, Refusal> {
+        let mut inputs = Self::read_public_for_browser(env, binary, live_feature)?;
+        inputs.bind_pin(pin)?;
+        Ok(inputs)
+    }
+
+    /// Validates the public records alone: no pin, no seed and no secret value.
+    pub(crate) fn read_public(
         env: &impl Environment,
         binary: PathBuf,
         live_feature: bool,
@@ -190,8 +207,8 @@ impl Inputs {
         Self::read_with_credential_mode(env, binary, live_feature, true)
     }
 
-    /// Validates shared platform inputs without requiring or adopting a preexisting export.
-    pub(crate) fn read_for_browser(
+    /// [`Self::read_public`] without requiring or adopting a preexisting export.
+    pub(crate) fn read_public_for_browser(
         env: &impl Environment,
         binary: PathBuf,
         live_feature: bool,
@@ -205,6 +222,7 @@ impl Inputs {
         live_feature: bool,
         require_export: bool,
     ) -> Result<Self, Refusal> {
+        super::ephemeral::refuse_retired_slots(env)?;
         let (providers, mut profile) = providers::configuration(env)?;
         profile.oracle_provider_url = Some(
             providers
@@ -215,7 +233,7 @@ impl Inputs {
         );
         let config: Configuration = toml::from_str(&required(env, PLATFORM, "configuration")?)
             .map_err(|_| refused("configuration", "invalid_schema"))?;
-        if config.schema != 1 {
+        if config.schema != SCHEMA {
             return Err(refused("schema", "unsupported"));
         }
         if config.environment != providers.environment
@@ -237,17 +255,6 @@ impl Inputs {
         {
             return Err(refused("prefix", "dedicated_namespace_required"));
         }
-        for (reference, slot, field) in [
-            (&config.owner_secret_ref, OWNER.0, "owner_reference"),
-            (&config.signer_secret_ref, SIGNER.0, "signer_reference"),
-        ] {
-            if reference.trim().is_empty() || *required(env, slot, field)? != *reference {
-                return Err(refused(field, "mismatch"));
-            }
-        }
-        if config.owner_secret_ref == config.signer_secret_ref {
-            return Err(refused("references", "distinct_required"));
-        }
         let (credential, preexisting_export_id) = match (&config.approval_export, require_export) {
             (Some(raw), true) => (Some(parse_approval_export(raw)?), None),
             (None, true) => return Err(refused("configuration", "invalid_schema")),
@@ -257,19 +264,10 @@ impl Inputs {
             }
             (_, false) => (None, None),
         };
-        let mut origin = toml_edit::Table::new();
-        if let Some(value) = &config.approval_origin {
-            origin["approval_origin"] = toml_edit::value(value);
-        }
-        if let Some(value) = &config.approval_cert_spki_sha256 {
-            origin["approval_cert_spki_sha256"] = toml_edit::value(value);
-        }
-        let (parsed, _) =
-            stellar_agent_core::policy::v1::approval_origin::validate_bootstrap(&origin)
-                .map_err(|_| refused("approval_origin", "invalid"))?;
-        match (config.origin_mode.as_str(), parsed) {
+        match (config.origin_mode.as_str(), &config.approval_origin) {
             ("local", None) if config.rp_id == MAINNET_APPROVAL_RP_ID => {}
-            ("signed", Some(origin)) if config.rp_id == origin.rp_id() => {}
+            ("signed", Some(_)) => {}
+            ("signed", None) => return Err(refused("approval_origin", "missing")),
             _ => return Err(refused("rp_id", "mode_mismatch")),
         }
         config.spending()?;
@@ -280,13 +278,43 @@ impl Inputs {
         }
         validate_selection(env, live_feature)?;
         validate_binary(&binary)?;
-        let inputs = Self {
+        Ok(Self {
             providers,
             config,
             credential,
             preexisting_export_id,
+            pin: None,
             binary,
-        };
+            profile,
+        })
+    }
+
+    /// Binds the generated pin of a signed origin, then validates the origin and pin
+    /// pair and the policy body that carries them. A local origin takes no pin.
+    pub(crate) fn bind_pin(&mut self, pin: Option<[u8; 32]>) -> Result<(), Refusal> {
+        match (self.config.origin_mode.as_str(), pin) {
+            ("signed", None) => return Err(refused("approval_pin", "missing")),
+            ("local", Some(_)) => return Err(refused("approval_pin", "unexpected")),
+            _ => {}
+        }
+        self.pin = pin;
+        let mut origin = toml_edit::Table::new();
+        if let Some(value) = &self.config.approval_origin {
+            origin["approval_origin"] = toml_edit::value(value);
+        }
+        if let Some(pin) = &self.pin {
+            origin["approval_cert_spki_sha256"] = toml_edit::value(hex::encode(pin));
+        }
+        let (parsed, _) =
+            stellar_agent_core::policy::v1::approval_origin::validate_bootstrap(&origin)
+                .map_err(|_| refused("approval_origin", "invalid"))?;
+        match (self.config.origin_mode.as_str(), parsed) {
+            ("local", None) => {}
+            ("signed", Some(origin)) if self.config.rp_id == origin.rp_id() => {}
+            _ => return Err(refused("rp_id", "mode_mismatch")),
+        }
+        let inputs = &*self;
+        let profile = &inputs.profile;
         let validation_credential = match &inputs.credential {
             Some(credential) => credential.clone(),
             None => {
@@ -305,11 +333,11 @@ impl Inputs {
             &profile.network_passphrase,
         )
         .map_err(|_| refused("policy", "body_invalid"))?;
-        stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, &profile)
+        stellar_agent_core::policy::v1::verified::validate_provisioning_body(&body, profile)
             .map_err(|_| refused("policy", "provisioning_invalid"))?;
-        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, &profile, "acceptance")
+        stellar_agent_core::policy::v1::mainnet_minimum::validate(&body, profile, "acceptance")
             .map_err(|_| refused("policy", "minimum_unmet"))?;
-        Ok(inputs)
+        Ok(())
     }
 
     pub(crate) fn origin_mode(&self) -> &str {
@@ -324,8 +352,10 @@ impl Inputs {
         self.config.approval_origin.as_deref()
     }
 
-    pub(crate) fn approval_cert_spki_sha256(&self) -> Option<&str> {
-        self.config.approval_cert_spki_sha256.as_deref()
+    /// The bound pin of a signed origin, the SHA-256 of the generated leaf's
+    /// SubjectPublicKeyInfo.
+    pub(crate) fn approval_pin(&self) -> Option<[u8; 32]> {
+        self.pin
     }
 
     pub(crate) fn prefix(&self) -> &str {
@@ -360,20 +390,17 @@ impl Inputs {
         &self,
         credential: MainnetApprovalCredential,
     ) -> Result<Self, Refusal> {
-        let mut config = Configuration {
+        let config = Configuration {
             schema: self.config.schema,
             environment: self.config.environment.clone(),
             configuration: self.config.configuration.clone(),
             setup: self.config.setup.clone(),
             no_unlock_secret: self.config.no_unlock_secret,
             prefix: self.config.prefix.clone(),
-            owner_secret_ref: self.config.owner_secret_ref.clone(),
-            signer_secret_ref: self.config.signer_secret_ref.clone(),
             approval_export: None,
             rp_id: MAINNET_APPROVAL_RP_ID.to_owned(),
             origin_mode: "local".to_owned(),
             approval_origin: None,
-            approval_cert_spki_sha256: None,
             preset: self.config.preset.clone(),
             asset: self.config.asset.clone(),
             tolerated_loss: self.config.tolerated_loss.clone(),
@@ -390,14 +417,14 @@ impl Inputs {
         {
             return Err(refused("approval_credential", "preexisting_reused"));
         }
-        config.approval_origin = None;
-        config.approval_cert_spki_sha256 = None;
         Ok(Self {
             providers: self.providers.clone(),
             config,
             credential: Some(credential),
             preexisting_export_id: self.preexisting_export_id.clone(),
+            pin: None,
             binary: self.binary.clone(),
+            profile: self.profile.clone(),
         })
     }
 
@@ -574,8 +601,8 @@ impl Inputs {
         if let Some(origin) = &self.config.approval_origin {
             body["protections"]["approval_origin"] = toml_edit::value(origin);
         }
-        if let Some(pin) = &self.config.approval_cert_spki_sha256 {
-            body["protections"]["approval_cert_spki_sha256"] = toml_edit::value(pin);
+        if let Some(pin) = &self.pin {
+            body["protections"]["approval_cert_spki_sha256"] = toml_edit::value(hex::encode(pin));
         }
         stellar_agent_core::policy::v1::approval_credentials::parse_approval_credentials(
             body.get("protections")
@@ -810,9 +837,12 @@ impl Secrets {
         &self.owner
     }
 
-    pub(crate) fn read(inputs: &Inputs, env: &impl Environment) -> Result<Self, Refusal> {
-        let owner = required(env, OWNER.1, "owner_seed")?;
-        let signer = required(env, SIGNER.1, "signer_seed")?;
+    /// Joins the attempt's generated identities with the provider credentials.
+    pub(crate) fn new(
+        identities: super::ephemeral::Identities,
+        credentials: ProviderCredentials,
+    ) -> Result<Self, Refusal> {
+        let super::ephemeral::Identities { owner, signer } = identities;
         let public = |value: &str| {
             let mut secret = stellar_strkey::ed25519::PrivateKey::from_string(value)
                 .map_err(|_| refused("seed", "invalid"))?;
@@ -830,6 +860,20 @@ impl Secrets {
         if public(&owner)? == signer_public {
             return Err(refused("seed", "distinct_identities_required"));
         }
+        Ok(Self {
+            owner,
+            signer,
+            signer_public,
+            providers: credentials.0,
+        })
+    }
+}
+
+/// The selected provider credentials, one optional value per role.
+pub(crate) struct ProviderCredentials(Vec<Option<Zeroizing<String>>>);
+
+impl ProviderCredentials {
+    pub(crate) fn read(inputs: &Inputs, env: &impl Environment) -> Result<Self, Refusal> {
         let mut providers = Vec::new();
         for (index, role) in inputs.roles().iter().enumerate() {
             providers.push(match role.authentication {
@@ -842,12 +886,7 @@ impl Secrets {
                 }
             });
         }
-        Ok(Self {
-            owner,
-            signer,
-            signer_public,
-            providers,
-        })
+        Ok(Self(providers))
     }
 }
 
@@ -1140,6 +1179,10 @@ pub(crate) trait Adapter {
     fn cancelled(&self) -> bool {
         false
     }
+    /// Generates the owner and signer identities; called once per attempt worker.
+    fn generate_identities(&self) -> Result<super::ephemeral::Identities, Refusal> {
+        super::ephemeral::Identities::generate()
+    }
     fn invoke(
         &self,
         context: &ChildContext<'_>,
@@ -1412,20 +1455,32 @@ pub(crate) fn read_revision(env: &impl Environment) -> Result<Zeroizing<String>,
     Ok(revision)
 }
 
+/// Reads the revision and the provider credentials of pin-bound inputs and runs
+/// the provider preflight.
+pub(crate) async fn preflight_bound(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    inputs: &Inputs,
+) -> Result<(ProviderCredentials, Zeroizing<String>), Refusal> {
+    let revision = read_revision(env)?;
+    let credentials = ProviderCredentials::read(inputs, env)?;
+    let preflight = providers::preflight(env, factory).await?;
+    if preflight["configuration"] != inputs.providers.configuration {
+        return Err(refused("preflight", "configuration_changed"));
+    }
+    Ok((credentials, revision))
+}
+
 async fn prepare(
     env: &impl Environment,
     factory: &impl ClientFactory,
     binary: PathBuf,
     live_feature: bool,
-) -> Result<(Inputs, Secrets, Zeroizing<String>), Refusal> {
-    let inputs = Inputs::read(env, binary, live_feature)?;
-    let revision = read_revision(env)?;
-    let secrets = Secrets::read(&inputs, env)?;
-    let preflight = providers::preflight(env, factory).await?;
-    if preflight["configuration"] != inputs.providers.configuration {
-        return Err(refused("preflight", "configuration_changed"));
-    }
-    Ok((inputs, secrets, revision))
+    pin: Option<[u8; 32]>,
+) -> Result<(Inputs, ProviderCredentials, Zeroizing<String>), Refusal> {
+    let inputs = Inputs::read(env, binary, live_feature, pin)?;
+    let (credentials, revision) = preflight_bound(env, factory, &inputs).await?;
+    Ok((inputs, credentials, revision))
 }
 
 pub(crate) async fn prepare_for_browser(
@@ -1433,25 +1488,48 @@ pub(crate) async fn prepare_for_browser(
     factory: &impl ClientFactory,
     binary: PathBuf,
     live_feature: bool,
-) -> Result<(Inputs, Secrets, Zeroizing<String>), Refusal> {
-    let inputs = Inputs::read_for_browser(env, binary, live_feature)?;
-    let revision = read_revision(env)?;
-    let secrets = Secrets::read(&inputs, env)?;
-    let preflight = providers::preflight(env, factory).await?;
-    if preflight["configuration"] != inputs.providers.configuration {
-        return Err(refused("preflight", "configuration_changed"));
-    }
-    Ok((inputs, secrets, revision))
+    pin: Option<[u8; 32]>,
+) -> Result<(Inputs, ProviderCredentials, Zeroizing<String>), Refusal> {
+    let inputs = Inputs::read_for_browser(env, binary, live_feature, pin)?;
+    let (credentials, revision) = preflight_bound(env, factory, &inputs).await?;
+    Ok((inputs, credentials, revision))
 }
 
-/// A direct parent validates and probes before allocating its child's wallet home.
+/// The parent's order: public parse, one pin generation for a signed origin,
+/// pin-bound validation with the provider preflight, then the attempt root.
+/// The generated key and CA are dropped before the root exists; only the pin
+/// is kept for the session.
+pub(crate) async fn stage_attempt(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    binary: PathBuf,
+    live_feature: bool,
+) -> Result<(super::browser::OwnedAttemptRoot, Option<[u8; 32]>), Refusal> {
+    let mut inputs = Inputs::read_public(env, binary, live_feature)?;
+    super::ephemeral::refuse_handed_pin(env)?;
+    let pin = match inputs.approval_origin() {
+        Some(origin) if inputs.origin_mode() == "signed" => {
+            let host = super::ephemeral::origin_host(origin)?;
+            let pin = super::ephemeral::GeneratedTls::generate(&host)?.pin();
+            Some(pin)
+        }
+        _ => None,
+    };
+    inputs.bind_pin(pin)?;
+    preflight_bound(env, factory, &inputs).await?;
+    let attempt_root = super::browser::OwnedAttemptRoot::temporary()?;
+    Ok((attempt_root, pin))
+}
+
+/// A worker validates and probes with the pin its parent handed over.
 pub(crate) async fn prerequisites(
     env: &impl Environment,
     factory: &impl ClientFactory,
     binary: PathBuf,
     live_feature: bool,
 ) -> Result<(), Refusal> {
-    prepare(env, factory, binary, live_feature)
+    let pin = super::ephemeral::handed_pin(env)?;
+    prepare(env, factory, binary, live_feature, pin)
         .await
         .map(|_| ())
 }
@@ -1466,7 +1544,8 @@ pub(crate) async fn run(
     live_feature: bool,
     home: &Path,
 ) -> Result<serde_json::Value, AttemptFailure> {
-    let (inputs, secrets, revision) = prepare(env, factory, binary, live_feature).await?;
+    let pin = super::ephemeral::handed_pin(env)?;
+    let (inputs, credentials, revision) = prepare(env, factory, binary, live_feature, pin).await?;
     let session = required(env, "DBUS_SESSION_BUS_ADDRESS", "session")?;
     if std::env::var_os("STELLAR_AGENT_HOME").as_deref() != Some(home.as_os_str())
         || std::env::vars_os().any(|(key, _)| {
@@ -1501,6 +1580,7 @@ pub(crate) async fn run(
     if adapter.cancelled() {
         return Err(refused("attempt", "cancelled").into());
     }
+    let secrets = Secrets::new(adapter.generate_identities()?, credentials)?;
     adapter.initialize()?;
     let name = format!("{}-{}", inputs.config.prefix, uuid::Uuid::new_v4().simple());
     let mut owned = OwnedEntries::new();
@@ -1613,8 +1693,18 @@ pub(crate) fn provision(
         None,
     )?;
     for (stage, command, slot, value) in [
-        ("owner", "enroll-owner-key", OWNER.1, secrets.owner.as_str()),
-        ("signer", "enroll-signer", SIGNER.1, secrets.signer.as_str()),
+        (
+            "owner",
+            "enroll-owner-key",
+            OWNER_SEED,
+            secrets.owner.as_str(),
+        ),
+        (
+            "signer",
+            "enroll-signer",
+            SIGNER_SEED,
+            secrets.signer.as_str(),
+        ),
     ] {
         call(
             stage,
@@ -1633,11 +1723,11 @@ pub(crate) fn provision(
             "--profile",
             name,
             "--owner-secret-env",
-            OWNER.1,
+            OWNER_SEED,
         ]
         .map(str::to_owned)
         .into(),
-        Some((OWNER.1, &secrets.owner)),
+        Some((OWNER_SEED, &secrets.owner)),
         None,
     )?;
     for (stage, command) in [
@@ -1692,8 +1782,8 @@ pub(crate) fn provision(
             .map(str::to_owned)
             .into();
         let seed = if command == "sign-policy" {
-            args.extend(["--secret-env".into(), OWNER.1.into()]);
-            Some((OWNER.1, secrets.owner.as_str()))
+            args.extend(["--secret-env".into(), OWNER_SEED.into()]);
+            Some((OWNER_SEED, secrets.owner.as_str()))
         } else {
             None
         };
@@ -1854,10 +1944,41 @@ impl EntryFailure {
     }
 }
 
-#[allow(
-    dead_code,
-    reason = "offline component tests do not start a native worker"
-)]
+/// The parent-to-session launcher: the public acceptance slots, the owned home and
+/// the generated pin of a signed origin. It forwards no stored-material slot.
+pub(crate) fn platform_session_command(
+    script: &Path,
+    executable: &Path,
+    home: &Path,
+    pin: Option<[u8; 32]>,
+) -> Command {
+    let mut command = Command::new("bash");
+    command
+        .arg(script)
+        .arg("--platform-session")
+        .arg(executable);
+    stellar_agent_test_support::cli_child::filter_wallet_environment(&mut command);
+    command
+        .envs(std::env::vars_os().filter(|(key, _)| {
+            let key = key.to_string_lossy();
+            key.starts_with("STELLAR_AGENT_ACCEPTANCE_")
+                && !super::ephemeral::RETIRED_SLOTS.contains(&key.as_ref())
+        }))
+        .env("STELLAR_AGENT_HOME", home)
+        .env("STELLAR_AGENT_TEST_KEYRING", "platform")
+        .env(
+            "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
+            "real-platform-keyring",
+        )
+        .env(WORKER, "fresh-owned-home")
+        .env("RUST_LOG", "off")
+        .env("RUST_BACKTRACE", "0");
+    if let Some(pin) = pin {
+        command.env(super::ephemeral::PIN_SLOT, hex::encode(pin));
+    }
+    command
+}
+
 pub(crate) async fn entry(
     env: &impl Environment,
     factory: &impl ClientFactory,
@@ -1881,8 +2002,7 @@ pub(crate) async fn entry(
             .await
             .map_err(Into::into);
     }
-    prerequisites(env, factory, binary, live_feature).await?;
-    let mut attempt_root = super::browser::OwnedAttemptRoot::temporary()?;
+    let (mut attempt_root, pin) = stage_attempt(env, factory, binary, live_feature).await?;
     let home = attempt_root.paths().home().to_path_buf();
     let executable =
         std::env::current_exe().map_err(|_| refused("worker", "executable_missing"))?;
@@ -1891,26 +2011,7 @@ pub(crate) async fn entry(
         Path::new(env!("CARGO_MANIFEST_DIR")),
         current_dir.as_deref(),
     )?;
-    let mut command = Command::new("bash");
-    command
-        .arg(script)
-        .arg("--platform-session")
-        .arg(executable);
-    stellar_agent_test_support::cli_child::filter_wallet_environment(&mut command);
-    command
-        .envs(std::env::vars_os().filter(|(key, _)| {
-            key.to_string_lossy()
-                .starts_with("STELLAR_AGENT_ACCEPTANCE_")
-        }))
-        .env("STELLAR_AGENT_HOME", &home)
-        .env("STELLAR_AGENT_TEST_KEYRING", "platform")
-        .env(
-            "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
-            "real-platform-keyring",
-        )
-        .env(WORKER, "fresh-owned-home")
-        .env("RUST_LOG", "off")
-        .env("RUST_BACKTRACE", "0");
+    let mut command = platform_session_command(&script, &executable, &home, pin);
     let captured = execute_worker(&mut command, &home, || adapter.cancelled());
     let result: Result<serde_json::Value, EntryFailure> = (|| {
         let output = captured.map_err(|error| {

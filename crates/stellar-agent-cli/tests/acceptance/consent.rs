@@ -606,7 +606,8 @@ pub(crate) fn verify_queued_delivery_recovery(
     })
 }
 
-/// Verifies that a pending approval was rejected/revoked with no attestation or consent.
+/// Requires a persisted rejection tombstone and an unconsented Pending policy record.
+/// Reject changes the inbox; only revoke changes the policy record to Revoked.
 pub(crate) fn verify_rejected_without_consent(
     profile: &Profile,
     profile_name: &str,
@@ -625,7 +626,12 @@ pub(crate) fn verify_rejected_without_consent(
         .find_by_nonce(nonce)
         .map_err(|_| refused("durable", "status_unavailable"))?
         .ok_or_else(|| refused("durable", "record_missing"))?;
-    if view.record.state != ApprovalState::Revoked || view.record.consent.is_some() {
+    if !pending
+        .get(nonce)
+        .is_some_and(|entry| matches!(entry.kind, ApprovalKind::Rejected { .. }))
+        || view.record.state != ApprovalState::Pending
+        || view.record.consent.is_some()
+    {
         return Err(refused("rejection", "terminal_state_invalid"));
     }
     if count_attested_audit_rows(&profile.audit_log_path, nonce)? != 0 {

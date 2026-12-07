@@ -196,31 +196,91 @@ impl PinnedLeaf {
 /// certificate for `host`, which no supported algorithm and DNS name does.
 #[must_use]
 pub fn pinned_leaf(host: &str, algorithm: &'static rcgen::SignatureAlgorithm) -> PinnedLeaf {
-    use rcgen::PublicKeyData as _;
     #[allow(
         clippy::expect_used,
         reason = "test-only; generation with a supported algorithm and a DNS name succeeds"
     )]
-    let (issuer_pem, leaf, leaf_key) = {
-        let issuer_key = rcgen::KeyPair::generate_for(algorithm).expect("issuer key");
-        let mut issuer_params =
-            rcgen::CertificateParams::new(Vec::<String>::new()).expect("issuer parameters");
-        issuer_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let issuer_cert = issuer_params.self_signed(&issuer_key).expect("issuer");
-        let issuer = rcgen::Issuer::new(issuer_params, issuer_key);
-        let leaf_key = rcgen::KeyPair::generate_for(algorithm).expect("leaf key");
-        let leaf = rcgen::CertificateParams::new(vec![host.to_owned()])
-            .expect("leaf parameters")
-            .signed_by(&leaf_key, &issuer)
-            .expect("leaf");
-        (issuer_cert.pem(), leaf, leaf_key)
-    };
-    PinnedLeaf {
+    pinned_leaf_core(host, algorithm, |params| params).expect("pinned leaf")
+}
+
+fn pinned_leaf_core(
+    host: &str,
+    algorithm: &'static rcgen::SignatureAlgorithm,
+    parameters: impl Fn(rcgen::CertificateParams) -> rcgen::CertificateParams,
+) -> Result<PinnedLeaf, rcgen::Error> {
+    use rcgen::PublicKeyData as _;
+    let issuer_key = rcgen::KeyPair::generate_for(algorithm)?;
+    let mut issuer_params = parameters(rcgen::CertificateParams::new(Vec::<String>::new())?);
+    issuer_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let issuer_cert = issuer_params.self_signed(&issuer_key)?;
+    let issuer = rcgen::Issuer::new(issuer_params, issuer_key);
+    let leaf_key = rcgen::KeyPair::generate_for(algorithm)?;
+    let leaf = parameters(rcgen::CertificateParams::new(vec![host.to_owned()])?)
+        .signed_by(&leaf_key, &issuer)?;
+    Ok(PinnedLeaf {
         cert_pem: leaf.pem(),
-        issuer_pem,
+        issuer_pem: issuer_cert.pem(),
         key_pem: leaf_key.serialize_pem(),
         pin: Sha256::digest(leaf_key.subject_public_key_info()).into(),
+    })
+}
+
+/// Longest validity [`bounded_pinned_leaf`] accepts: two days.
+pub const MAX_BOUNDED_LIFETIME: std::time::Duration =
+    std::time::Duration::from_secs(2 * 24 * 60 * 60);
+
+/// A [`PinnedLeaf`] whose issuer and leaf share one bounded validity window.
+pub struct BoundedLeaf {
+    /// The certificates, the leaf key and the pin.
+    pub leaf: PinnedLeaf,
+    /// Start of both certificates' validity, whole seconds since the Unix epoch.
+    pub not_before: std::time::SystemTime,
+    /// End of both certificates' validity, whole seconds since the Unix epoch.
+    pub not_after: std::time::SystemTime,
+}
+
+/// Generates a certificate authority and a leaf for the DNS name `host` it
+/// signs, both with fresh ECDSA P-256 keys. Validity starts at the current
+/// whole second and lasts `lifetime` truncated to seconds, with a one-second minimum.
+///
+/// # Errors
+///
+/// Returns `leaf_lifetime_invalid` for a zero lifetime or one longer than
+/// [`MAX_BOUNDED_LIFETIME`], `leaf_host_invalid` when `host` is not a DNS
+/// name, `clock_unavailable` when the system clock reads before the Unix
+/// epoch, and `leaf_generation_failed` when key generation or signing fails.
+pub fn bounded_pinned_leaf(
+    host: &str,
+    lifetime: std::time::Duration,
+) -> std::io::Result<BoundedLeaf> {
+    if lifetime.is_zero() || lifetime > MAX_BOUNDED_LIFETIME {
+        return Err(peer_error("leaf_lifetime_invalid"));
     }
+    if !matches!(
+        rustls_pki_types::ServerName::try_from(host),
+        Ok(rustls_pki_types::ServerName::DnsName(_))
+    ) {
+        return Err(peer_error("leaf_host_invalid"));
+    }
+    // Certificate times have whole-second resolution.
+    let since_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| peer_error("clock_unavailable"))?;
+    let start = std::time::Duration::from_secs(since_epoch.as_secs());
+    let lifetime = std::time::Duration::from_secs(lifetime.as_secs().max(1));
+    let epoch = rcgen::date_time_ymd(1970, 1, 1);
+    let failed = |_: rcgen::Error| peer_error("leaf_generation_failed");
+    let bounded = |mut params: rcgen::CertificateParams| {
+        params.not_before = epoch + start;
+        params.not_after = epoch + start + lifetime;
+        params
+    };
+    let leaf = pinned_leaf_core(host, &rcgen::PKCS_ECDSA_P256_SHA256, bounded).map_err(failed)?;
+    Ok(BoundedLeaf {
+        leaf,
+        not_before: std::time::UNIX_EPOCH + start,
+        not_after: std::time::UNIX_EPOCH + start + lifetime,
+    })
 }
 
 /// The result of [`alpn_get`]: the protocol the handshake selected and the
@@ -673,6 +733,48 @@ impl Drop for ControlledPages {
 mod tests {
     use super::*;
 
+    fn verify_leaf_for_host(
+        leaf: &PinnedLeaf,
+        host: &str,
+        at: std::time::SystemTime,
+    ) -> std::io::Result<()> {
+        use rustls::client::danger::ServerCertVerifier as _;
+        use rustls_pki_types::pem::PemObject as _;
+        fn unverified<E>(_: E) -> std::io::Error {
+            peer_error("leaf_unverified")
+        }
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(
+                rustls_pki_types::CertificateDer::from_pem_slice(leaf.issuer_pem.as_bytes())
+                    .map_err(unverified)?,
+            )
+            .map_err(unverified)?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            std::sync::Arc::new(roots),
+            std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+        )
+        .build()
+        .map_err(unverified)?;
+        let end_entity = rustls_pki_types::CertificateDer::from_pem_slice(leaf.cert_pem.as_bytes())
+            .map_err(unverified)?;
+        let name = rustls_pki_types::ServerName::try_from(host.to_owned()).map_err(unverified)?;
+        let now = rustls_pki_types::UnixTime::since_unix_epoch(
+            at.duration_since(std::time::UNIX_EPOCH)
+                .map_err(unverified)?,
+        );
+        verifier
+            .verify_server_cert(&end_entity, &[], &name, &[], now)
+            .map(|_| ())
+            .map_err(|error| {
+                if format!("{error:?}").contains("CaUsedAsEndEntity") {
+                    peer_error("issuer_is_ca")
+                } else {
+                    unverified(error)
+                }
+            })
+    }
+
     const HOST: &str = "peer.example.invalid";
     const UNUSABLE: &[u8] = b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
 
@@ -695,6 +797,96 @@ mod tests {
             },
             optional,
         )
+    }
+
+    #[test]
+    fn bounded_pinned_leaf_is_short_lived_named_and_fallible() {
+        use rcgen::PublicKeyData as _;
+        let unbounded = pinned_leaf(HOST, &rcgen::PKCS_ECDSA_P384_SHA384);
+        assert_eq!(
+            rcgen::KeyPair::from_pem(&unbounded.key_pem)
+                .unwrap()
+                .algorithm(),
+            &rcgen::PKCS_ECDSA_P384_SHA384
+        );
+        assert!(pinned_leaf_core(HOST, &rcgen::PKCS_RSA_SHA256, |params| params).is_err());
+        assert!(std::panic::catch_unwind(|| pinned_leaf(HOST, &rcgen::PKCS_RSA_SHA256)).is_err());
+        let first = bounded_pinned_leaf(HOST, MAX_BOUNDED_LIFETIME).unwrap();
+        let second = bounded_pinned_leaf(HOST, MAX_BOUNDED_LIFETIME).unwrap();
+        assert_ne!(first.leaf.pin, second.leaf.pin);
+        assert_ne!(first.leaf.issuer_pem, second.leaf.issuer_pem);
+        assert_ne!(first.leaf.key_pem, second.leaf.key_pem);
+        let key = rcgen::KeyPair::from_pem(&first.leaf.key_pem).unwrap();
+        assert_eq!(
+            first.leaf.pin,
+            <[u8; 32]>::from(Sha256::digest(key.subject_public_key_info()))
+        );
+        assert_eq!(
+            first.not_after.duration_since(first.not_before).unwrap(),
+            MAX_BOUNDED_LIFETIME
+        );
+        let inside = first.not_before + std::time::Duration::from_secs(1);
+        verify_leaf_for_host(&first.leaf, HOST, inside).unwrap();
+        verify_leaf_for_host(&first.leaf, HOST, std::time::SystemTime::now()).unwrap();
+        let issuer_as_leaf = PinnedLeaf {
+            cert_pem: first.leaf.issuer_pem.clone(),
+            issuer_pem: first.leaf.issuer_pem.clone(),
+            key_pem: String::new(),
+            pin: [0; 32],
+        };
+        assert_eq!(
+            verify_leaf_for_host(&issuer_as_leaf, HOST, inside)
+                .unwrap_err()
+                .to_string(),
+            "issuer_is_ca"
+        );
+        verify_leaf_for_host(&first.leaf, HOST, first.not_after).unwrap();
+        for (host, at) in [
+            ("other.example.invalid", inside),
+            (HOST, first.not_after + std::time::Duration::from_secs(1)),
+            (HOST, first.not_before - std::time::Duration::from_secs(1)),
+        ] {
+            assert_eq!(
+                verify_leaf_for_host(&first.leaf, host, at)
+                    .unwrap_err()
+                    .to_string(),
+                "leaf_unverified"
+            );
+        }
+        let crossed = PinnedLeaf {
+            issuer_pem: second.leaf.issuer_pem.clone(),
+            ..first.leaf
+        };
+        assert!(verify_leaf_for_host(&crossed, HOST, inside).is_err());
+        for (requested, seconds) in [(60_000, 60), (1, 1), (1_500, 1)] {
+            let short =
+                bounded_pinned_leaf(HOST, std::time::Duration::from_millis(requested)).unwrap();
+            assert_eq!(
+                short.not_after.duration_since(short.not_before).unwrap(),
+                std::time::Duration::from_secs(seconds)
+            );
+        }
+        for lifetime in [
+            std::time::Duration::ZERO,
+            MAX_BOUNDED_LIFETIME + std::time::Duration::from_secs(1),
+        ] {
+            assert_eq!(
+                bounded_pinned_leaf(HOST, lifetime)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "leaf_lifetime_invalid"
+            );
+        }
+        for host in ["", "127.0.0.1", "bad host"] {
+            assert_eq!(
+                bounded_pinned_leaf(host, MAX_BOUNDED_LIFETIME)
+                    .err()
+                    .unwrap()
+                    .to_string(),
+                "leaf_host_invalid"
+            );
+        }
     }
 
     #[test]

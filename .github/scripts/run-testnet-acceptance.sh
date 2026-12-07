@@ -66,8 +66,8 @@
 # itself: no certificate error is ignored and no host trust store changes.
 # The protected browser-origin suite (browser_origin_testnet_acceptance) also
 # launches headless Chromium with a fresh CDP virtual authenticator on Linux
-# using certutil (libnss3-tools) and the operator-configured origin and TLS
-# bundle; it requires platform storage and fails when prerequisites are absent.
+# using certutil (libnss3-tools), the operator-configured origin and per-run TLS
+# material; it requires platform storage and fails when prerequisites are absent.
 #
 # Every suite that signs a smart-account authorization needs
 # secondary.url from the inline TOML in STELLAR_AGENT_ACCEPTANCE_PROVIDERS,

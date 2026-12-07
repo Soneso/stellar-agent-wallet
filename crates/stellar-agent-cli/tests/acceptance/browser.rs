@@ -39,11 +39,10 @@ use stellar_agent_core::{
 };
 use zeroize::{Zeroize as _, Zeroizing};
 
-pub(crate) const TLS_REFERENCE: &str = "STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF";
-pub(crate) const TLS_BUNDLE: &str = "STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE";
 pub(crate) const WORKER: &str = "ACCEPTANCE_BROWSER_WORKER";
 pub(crate) const TLS_DIR: &str = "ACCEPTANCE_BROWSER_TLS_DIR";
 pub(crate) const ATTEMPT_ROOT: &str = "ACCEPTANCE_BROWSER_ATTEMPT_ROOT";
+pub(crate) const CHROMIUM_TMP: &str = "ACCEPTANCE_BROWSER_CHROMIUM_TMP";
 pub(crate) const READINESS_CHILD: &str = "ACCEPTANCE_BROWSER_READINESS_CHILD";
 pub(crate) const READINESS_PROFILE: &str = "ACCEPTANCE_BROWSER_READINESS_PROFILE";
 pub(crate) const LIVE_TEST_NAME: &str = "protected_testnet_browser_origin_delivers_consent";
@@ -57,15 +56,87 @@ pub(crate) const READINESS_PREFIX: &str = "BROWSER_READINESS_OBSERVATION ";
 pub(crate) const OBSERVATION_PREFIX: &str = "BROWSER_OBSERVATION ";
 pub(crate) const ENROLL_SESSION_PROOF_KEY: &str =
     "stellar-agent-mainnet-approval-enroll-session-proof";
-// Certificates and a private key fit comfortably below this acceptance input bound.
+// Certificates and a private key fit comfortably below this worker file bound.
 const MAX_BUNDLE_BYTES: usize = 262_144;
 
 pub(crate) fn refused(field: &'static str, category: &'static str) -> Refusal {
-    Refusal {
-        role: "browser",
-        field,
-        category,
-        cleanup_failed: false,
+    Refusal::new("browser", field, category)
+}
+
+// One list keeps the site variants, fixed codes and exhaustive test inputs together.
+macro_rules! browser_wait_steps {
+    ($($variant:ident => $code:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) enum BrowserWaitStep {
+            $($variant),+
+        }
+
+        impl BrowserWaitStep {
+            pub(crate) const ALL: [Self; [$(stringify!($variant)),+].len()] =
+                [$(Self::$variant),+];
+
+            pub(crate) const fn code(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $code),+
+                }
+            }
+        }
+    };
+}
+
+browser_wait_steps! {
+    SignedEnrollmentReady => "wait_signed_enrollment_ready",
+    EnrollmentFailureReady => "wait_enrollment_failure_ready",
+    IsolatedEnrollmentReady => "wait_isolated_enrollment_ready",
+    IsolatedSameOriginLogin => "wait_isolated_same_origin_login",
+    IsolatedSameOriginReady => "wait_isolated_same_origin_ready",
+    IsolatedForeignChallengeReady => "wait_isolated_foreign_challenge_ready",
+    IsolatedForeignSubmissionReady => "wait_isolated_foreign_submission_ready",
+    OneshotUvOffSignedLogin => "wait_oneshot_uv_off_signed_login",
+    OneshotUvOffLocalRedirect => "wait_oneshot_uv_off_local_redirect",
+    OneshotUvOffReady => "wait_oneshot_uv_off_ready",
+    OneshotUvOnSignedLogin => "wait_oneshot_uv_on_signed_login",
+    OneshotUvOnLocalRedirect => "wait_oneshot_uv_on_local_redirect",
+    OneshotUvOnReady => "wait_oneshot_uv_on_ready",
+    InboxSignedLogin => "wait_inbox_signed_login",
+    InboxLocalRedirect => "wait_inbox_local_redirect",
+    InboxReady => "wait_inbox_ready",
+    InboxUvOnReady => "wait_inbox_uv_on_ready",
+    QueuedRecoveryLogin => "wait_queued_recovery_login",
+    QueuedRecoveryReady => "wait_queued_recovery_ready",
+    AuthenticatedRejectLogin => "wait_authenticated_reject_login",
+    AuthenticatedRejectReady => "wait_authenticated_reject_ready",
+    OneshotCancelLogin => "wait_oneshot_cancel_login",
+    OneshotCancelReady => "wait_oneshot_cancel_ready",
+    StaleListenerLogin => "wait_stale_listener_login",
+    StaleListenerReady => "wait_stale_listener_ready",
+    AssertionReuseLogin => "wait_assertion_reuse_login",
+    AssertionReuseFirstReady => "wait_assertion_reuse_first_ready",
+    AssertionReuseSecondReady => "wait_assertion_reuse_second_ready",
+}
+
+/// Poll a browser value without exposing the expression or its result in a refusal.
+pub(crate) async fn wait_for_browser_str<F, Fut>(
+    mut evaluate: F,
+    expected: &str,
+    timeout: Duration,
+    timeout_code: &'static str,
+) -> Result<(), Refusal>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<serde_json::Value, Refusal>>,
+{
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Ok(value) = evaluate().await
+            && value.as_str() == Some(expected)
+        {
+            return Ok(());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(refused("browser", timeout_code));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -84,7 +155,7 @@ fn required(
     Ok(value)
 }
 
-/// Public validation completes before the TLS bundle is read.
+/// The signed route of the generated pin; it validates before any TLS file exists.
 #[derive(Clone)]
 pub(crate) struct Route {
     pub(crate) origin: ApprovalOrigin,
@@ -96,11 +167,18 @@ pub(crate) struct Route {
 }
 
 impl Route {
-    pub(crate) fn validate(
-        manifest: &Manifest,
-        env: &impl Environment,
-        pin: [u8; 32],
-    ) -> Result<Self, Refusal> {
+    fn validate_tls(manifest: &Manifest) -> Result<(), Refusal> {
+        let tls = &manifest.remote.tls;
+        if tls.reference != super::ephemeral::TLS_MODE
+            || !tls.no_secret
+            || !tls.secret_refs.is_empty()
+        {
+            return Err(refused("tls_setup", "unsupported"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate(manifest: &Manifest, pin: [u8; 32]) -> Result<Self, Refusal> {
         let remote = &manifest.remote;
         if remote.reference != ROUTE_MODE {
             return Err(refused("route", "unsupported"));
@@ -120,13 +198,7 @@ impl Route {
         if remote.rp != origin.rp_id() {
             return Err(refused("rp", "origin_mismatch"));
         }
-        if remote.tls.reference != "pem-bundle-v1" || remote.tls.no_secret {
-            return Err(refused("tls_setup", "unsupported"));
-        }
-        let selected = required(env, TLS_REFERENCE, "tls_reference")?;
-        if remote.tls.secret_refs.as_slice() != [selected.as_str()] {
-            return Err(refused("tls_reference", "mismatch"));
-        }
+        Self::validate_tls(manifest)?;
         Ok(Self {
             origin,
             bind: SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
@@ -137,12 +209,9 @@ impl Route {
         })
     }
 
-    /// Binds the validated platform configuration to the provider manifest's remote origin,
-    /// RP, and signed certificate SPKI pin before any TLS secret is read.
-    pub(crate) fn validate_for_platform(
-        inputs: &Inputs,
-        env: &impl Environment,
-    ) -> Result<Self, Refusal> {
+    /// Binds the validated platform configuration and its generated SPKI pin to the
+    /// provider manifest's remote origin and RP.
+    pub(crate) fn validate_for_platform(inputs: &Inputs) -> Result<Self, Refusal> {
         if inputs.origin_mode() != "signed" {
             return Err(refused("origin_mode", "signed_required"));
         }
@@ -155,14 +224,10 @@ impl Route {
         if inputs.rp_id() != inputs.providers.remote.rp {
             return Err(refused("rp", "platform_mismatch"));
         }
-        let pin_hex = inputs
-            .approval_cert_spki_sha256()
+        let pin = inputs
+            .approval_pin()
             .ok_or_else(|| refused("pin", "missing"))?;
-        let pin_bytes = hex::decode(pin_hex).map_err(|_| refused("pin", "invalid"))?;
-        let pin: [u8; 32] = pin_bytes
-            .try_into()
-            .map_err(|_| refused("pin", "invalid"))?;
-        Self::validate(&inputs.providers, env, pin)
+        Self::validate(&inputs.providers, pin)
     }
 
     pub(crate) fn pin(&self) -> [u8; 32] {
@@ -200,63 +265,31 @@ impl Route {
     }
 }
 
-struct SecretText(Zeroizing<String>);
-impl<'de> Deserialize<'de> for SecretText {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        String::deserialize(deserializer).map(|value| Self(Zeroizing::new(value)))
+pub(crate) struct Pair(stellar_agent_approval_remote::ProvisionedTls);
+impl Pair {
+    pub(crate) fn check(
+        chain: &[u8],
+        key: &[u8],
+        ca: Option<&[u8]>,
+        pin: &[u8; 32],
+    ) -> Result<(), Refusal> {
+        let pair = Self(stellar_agent_approval_remote::ProvisionedTls {
+            cert_pem: chain.to_vec(),
+            key_pem: key.to_vec(),
+            fingerprint_sha256_hex: String::new(),
+        });
+        validate_pinned_pair(&pair.0, pin)
+            .map_err(|_| refused("tls_bundle", "pair_or_pin_invalid"))?;
+        if let Some(ca) = ca {
+            validate_optional_ca(ca).map_err(|_| refused("tls_bundle", "ca_invalid"))?;
+        }
+        Ok(())
     }
 }
-
-fn optional_ca<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<SecretText>, D::Error> {
-    SecretText::deserialize(deserializer).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct TlsBundle {
-    version: u8,
-    chain_pem: SecretText,
-    key_pem: SecretText,
-    #[serde(default, deserialize_with = "optional_ca")]
-    ca_pem: Option<SecretText>,
-}
-
-struct Pair(stellar_agent_approval_remote::ProvisionedTls);
 impl Drop for Pair {
     fn drop(&mut self) {
         self.0.key_pem.zeroize();
         self.0.cert_pem.zeroize();
-    }
-}
-
-impl TlsBundle {
-    pub(crate) fn read(validated: &Route, env: &impl Environment) -> Result<Self, Refusal> {
-        let value = required(env, TLS_BUNDLE, "tls_bundle")?;
-        if value.len() > MAX_BUNDLE_BYTES {
-            return Err(refused("tls_bundle", "too_large"));
-        }
-        let bundle: Self =
-            serde_json::from_str(&value).map_err(|_| refused("tls_bundle", "invalid_schema"))?;
-        if bundle.version != 1 {
-            return Err(refused("tls_bundle", "unsupported_version"));
-        }
-        let pair = Pair(stellar_agent_approval_remote::ProvisionedTls {
-            cert_pem: bundle.chain_pem.0.as_bytes().to_vec(),
-            key_pem: bundle.key_pem.0.as_bytes().to_vec(),
-            fingerprint_sha256_hex: String::new(),
-        });
-        validate_pinned_pair(&pair.0, &validated.pin)
-            .map_err(|_| refused("tls_bundle", "pair_or_pin_invalid"))?;
-        if let Some(ca) = bundle.ca() {
-            validate_optional_ca(ca).map_err(|_| refused("tls_bundle", "ca_invalid"))?;
-        }
-        Ok(bundle)
-    }
-
-    pub(crate) fn ca(&self) -> Option<&[u8]> {
-        self.ca_pem.as_ref().map(|ca| ca.0.as_bytes())
     }
 }
 
@@ -272,7 +305,12 @@ pub(crate) struct TlsFiles {
 pub(crate) type WorkerTlsOpen = (TlsFiles, Option<Zeroizing<Vec<u8>>>);
 
 impl TlsFiles {
-    pub(crate) fn create(directory: &Path, bundle: &TlsBundle) -> Result<Self, Refusal> {
+    /// Writes the generated chain, key and CA into a fresh `0700` directory as
+    /// `0600` files the parent owns.
+    pub(crate) fn create(
+        directory: &Path,
+        generated: &super::ephemeral::GeneratedTls,
+    ) -> Result<Self, Refusal> {
         let parent = directory
             .parent()
             .ok_or_else(|| refused("tls_directory", "invalid"))?;
@@ -292,27 +330,32 @@ impl TlsFiles {
             .map_err(|_| refused("tls_directory", "fresh_required"))?;
         let owned = Self {
             directory: directory.to_owned(),
-            has_ca: bundle.ca().is_some(),
+            has_ca: true,
             owned: true,
         };
-        Self::write_new(&directory.join("chain.pem"), bundle.chain_pem.0.as_bytes())?;
-        Self::write_new(&directory.join("key.pem"), bundle.key_pem.0.as_bytes())?;
-        if let Some(ca) = bundle.ca() {
-            Self::write_new(&directory.join("ca.pem"), ca)?;
-        }
+        Self::write_new(
+            &directory.join("chain.pem"),
+            generated.leaf().chain_pem().as_bytes(),
+        )?;
+        Self::write_new(
+            &directory.join("key.pem"),
+            generated.leaf().key_pem.as_bytes(),
+        )?;
+        Self::write_new(
+            &directory.join("ca.pem"),
+            generated.leaf().issuer_pem.as_bytes(),
+        )?;
         Ok(owned)
     }
 
-    /// Opens parent-materialized PEM files inside an isolated worker whose environment
-    /// no longer carries the raw TLS slots, rechecking symlinks, permissions, pin, and CA.
+    /// Opens parent-materialized PEM files inside an isolated worker that holds no
+    /// stored-material slot, rechecking symlinks, permissions, pin, and CA.
     pub(crate) fn open_worker_files(
         directory: &Path,
         pin: &[u8; 32],
         env: &impl Environment,
     ) -> Result<WorkerTlsOpen, Refusal> {
-        if env.present(TLS_BUNDLE) || env.present(TLS_REFERENCE) {
-            return Err(refused("tls_environment", "slots_not_stripped"));
-        }
+        super::ephemeral::refuse_retired_slots(env)?;
         let dir_meta = std::fs::symlink_metadata(directory)
             .map_err(|_| refused("tls_directory", "unavailable"))?;
         if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
@@ -349,21 +392,14 @@ impl TlsFiles {
         };
         let chain = read_regular("chain.pem")?;
         let key = read_regular("key.pem")?;
-        let pair = Pair(stellar_agent_approval_remote::ProvisionedTls {
-            cert_pem: chain.to_vec(),
-            key_pem: key.to_vec(),
-            fingerprint_sha256_hex: String::new(),
-        });
-        validate_pinned_pair(&pair.0, pin)
-            .map_err(|_| refused("tls_bundle", "pair_or_pin_invalid"))?;
         let ca_path = directory.join("ca.pem");
         let ca = if std::fs::symlink_metadata(&ca_path).is_ok() {
             let bytes = read_regular("ca.pem")?;
-            validate_optional_ca(&bytes).map_err(|_| refused("tls_bundle", "ca_invalid"))?;
             Some(bytes)
         } else {
             None
         };
+        Pair::check(&chain, &key, ca.as_deref().map(Vec::as_slice), pin)?;
         Ok((
             Self {
                 directory: directory.to_owned(),
@@ -507,15 +543,17 @@ fn create_private_dir_exact(path: &Path) -> Result<(), Refusal> {
 }
 
 /// Canonical layout of one attempt's owned root:
-/// - `root`: owned attempt root (`0700`), parent of all attempt files
+/// - `root`: owned attempt root (`0700`), parent of credential and session files
 /// - `home`: marked `STELLAR_AGENT_HOME` wallet sandbox under `root`
 /// - `runtime`: `0700` directory under `root` holding browser profiles, NSS homes,
-///   clean-env launchers, generated test keys, control certs, and child `TMPDIR`
+///   clean-env launchers, generated test keys, control certs, and non-Chromium `TMPDIR`
+/// - `chromium_tmp`: Unix browser socket directory (`0700`) directly under `/tmp`
 #[derive(Clone, Debug)]
 pub(crate) struct AttemptPaths {
     root: PathBuf,
     home: PathBuf,
     runtime: PathBuf,
+    chromium_tmp: Option<PathBuf>,
     cleanup_failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -553,6 +591,7 @@ impl AttemptPaths {
             root: canon_root,
             home: canon_home,
             runtime,
+            chromium_tmp: None,
             cleanup_failed: std::sync::Arc::default(),
         })
     }
@@ -581,6 +620,46 @@ impl AttemptPaths {
 
     pub(crate) fn tmp_dir(&self) -> PathBuf {
         self.runtime.join("tmp")
+    }
+
+    /// Chromium alone uses a short parent-owned directory for its Unix sockets.
+    pub(crate) fn chromium_tmp_dir(&self) -> PathBuf {
+        self.chromium_tmp.clone().unwrap_or_else(|| self.tmp_dir())
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn chromium_tmp_from_env(env: &impl Environment) -> Result<PathBuf, Refusal> {
+        let directory = PathBuf::from(required(env, CHROMIUM_TMP, "chromium_tmp")?.as_str());
+        let uid = stellar_agent_core::approval::process_uid_for_attestation()
+            .map_err(|_| refused("chromium_tmp", "owner_unavailable"))?;
+        Self::validate_chromium_tmp(&directory, &uid)?;
+        Ok(directory)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn validate_chromium_tmp(directory: &Path, uid: &str) -> Result<(), Refusal> {
+        use std::os::unix::fs::MetadataExt as _;
+        let suffix = directory
+            .to_str()
+            .and_then(|path| path.strip_prefix("/tmp/sa-"))
+            .unwrap_or_default();
+        if suffix.len() != 12
+            || !suffix
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(refused("chromium_tmp", "invalid"));
+        }
+        let metadata = std::fs::symlink_metadata(directory)
+            .map_err(|_| refused("chromium_tmp", "unavailable"))?;
+        if metadata.is_symlink()
+            || !metadata.is_dir()
+            || metadata.mode() & 0o7777 != 0o700
+            || metadata.uid().to_string() != uid
+        {
+            return Err(refused("chromium_tmp", "invalid"));
+        }
+        Ok(())
     }
 
     /// Creates a fresh private (`0700`) subdirectory inside `attempt_root/runtime`.
@@ -631,6 +710,8 @@ impl AttemptPaths {
 pub(crate) struct OwnedAttemptRoot {
     paths: AttemptPaths,
     delete_on_drop: bool,
+    #[cfg(unix)]
+    chromium_tmp_identity: Option<std::fs::Metadata>,
 }
 
 impl OwnedAttemptRoot {
@@ -638,7 +719,7 @@ impl OwnedAttemptRoot {
         let base = std::env::temp_dir()
             .canonicalize()
             .map_err(|_| refused("attempt_root", "temp_unavailable"))?;
-        // Short prefix keeps session Unix socket paths comfortably below AF_UNIX sun_path limits.
+        // The short prefix limits the length of the session's Unix socket paths.
         let id = uuid::Uuid::new_v4().simple().to_string();
         let root = base.join(format!("sa-att-{}", &id[..12]));
         create_private_dir_exact(&root)?;
@@ -670,7 +751,39 @@ impl OwnedAttemptRoot {
         Ok(Self {
             paths,
             delete_on_drop: true,
+            #[cfg(unix)]
+            chromium_tmp_identity: None,
         })
+    }
+
+    /// Adds the short Chromium socket directory only for Unix browser attempts.
+    pub(crate) fn browser() -> Result<Self, Refusal> {
+        let owner = Self::temporary()?;
+        #[cfg(unix)]
+        let owner = owner.with_chromium_tmp(|directory| std::fs::symlink_metadata(directory))?;
+        Ok(owner)
+    }
+
+    /// Captures the created directory's identity, preserving cleanup failure on capture errors.
+    #[cfg(unix)]
+    pub(crate) fn with_chromium_tmp(
+        mut self,
+        metadata: impl FnOnce(&Path) -> std::io::Result<std::fs::Metadata>,
+    ) -> Result<Self, Refusal> {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let directory = Path::new("/tmp").join(format!("sa-{}", &id[..12]));
+        create_private_dir_exact(&directory)?;
+        self.paths.chromium_tmp = Some(directory.clone());
+        match metadata(&directory) {
+            Ok(identity) => self.chromium_tmp_identity = Some(identity),
+            Err(_) => {
+                return platform::finish_cleanup(
+                    Err(refused("chromium_tmp", "unavailable")),
+                    self.remove_now(),
+                );
+            }
+        }
+        Ok(self)
     }
 
     pub(crate) fn paths(&self) -> &AttemptPaths {
@@ -687,8 +800,38 @@ impl OwnedAttemptRoot {
 
     pub(crate) fn remove_now(mut self) -> Result<(), Refusal> {
         self.delete_on_drop = false;
+        let result = self.cleanup();
+        if result.is_err() {
+            self.paths.record_cleanup_failure();
+        }
+        result
+    }
+
+    fn cleanup(&self) -> Result<(), Refusal> {
         if self.paths.cleanup_failed() {
             return Err(refused("cleanup", "termination_unconfirmed").teardown());
+        }
+        #[cfg(unix)]
+        if let Some(directory) = &self.paths.chromium_tmp {
+            use std::os::unix::fs::MetadataExt as _;
+            let failure = || refused("cleanup", "chromium_tmp_remove_failed").teardown();
+            match std::fs::symlink_metadata(directory) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => return Err(failure()),
+                Ok(metadata) => {
+                    let original = self.chromium_tmp_identity.as_ref().ok_or_else(failure)?;
+                    if metadata.is_symlink()
+                        || !metadata.is_dir()
+                        || metadata.mode() & 0o7777 != 0o700
+                        || metadata.uid() != original.uid()
+                        || metadata.dev() != original.dev()
+                        || metadata.ino() != original.ino()
+                    {
+                        return Err(failure());
+                    }
+                    std::fs::remove_dir_all(directory).map_err(|_| failure())?;
+                }
+            }
         }
         if self.paths.root.exists() {
             std::fs::remove_dir_all(&self.paths.root)
@@ -703,10 +846,7 @@ impl OwnedAttemptRoot {
 
 impl Drop for OwnedAttemptRoot {
     fn drop(&mut self) {
-        if self.delete_on_drop
-            && !self.paths.cleanup_failed()
-            && std::fs::remove_dir_all(&self.paths.root).is_err()
-        {
+        if self.delete_on_drop && !self.paths.cleanup_failed() && self.cleanup().is_err() {
             self.paths.record_cleanup_failure();
         }
     }
@@ -785,6 +925,34 @@ pub(crate) fn chromium_handler_config() -> chromiumoxide::handler::HandlerConfig
         ignore_https_errors: false,
         ..chromiumoxide::handler::HandlerConfig::default()
     }
+}
+
+/// Stages the launcher inside the root and directs Chromium's sockets to its short directory.
+pub(crate) async fn launch_chromium_in_attempt(
+    executable: &Path,
+    profile_dir: &Path,
+    nss_home: &Path,
+    tmp_dir: &Path,
+    chromium_tmp_dir: &Path,
+    resolver_rules: Option<&str>,
+    timeout: Duration,
+) -> Result<(ChromiumProcess, chromiumoxide::Handler), Refusal> {
+    let launcher_path = tmp_dir.join(format!("chromium-launch-{}", uuid::Uuid::new_v4().simple()));
+    let launcher = write_chromium_clean_env_launcher(
+        &launcher_path,
+        executable,
+        nss_home,
+        profile_dir,
+        chromium_tmp_dir,
+    )?;
+    launch_chromium(
+        &launcher,
+        profile_dir,
+        chromium_tmp_dir,
+        resolver_rules,
+        timeout,
+    )
+    .await
 }
 
 /// Owns Chromium before awaiting its bounded CDP handshake and reaps it on failure.
@@ -900,6 +1068,7 @@ pub(crate) trait BrowserBackend {
         profile_dir: &'a Path,
         nss_home: &'a Path,
         tmp_dir: &'a Path,
+        chromium_tmp_dir: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(Self::Process, Self::Handler), Refusal>> + 'a>>;
 
     fn open_page<'a>(
@@ -958,6 +1127,16 @@ pub(crate) struct ManagedBrowser<B: BrowserBackend> {
     nss_home: Option<OwnedAttemptDir>,
 }
 
+/// Discard negative-control browser state before enrolling the positive credential.
+pub(crate) async fn reset_browser_for_enrollment<B: BrowserBackend>(
+    browser: &mut Option<ManagedBrowser<B>>,
+) -> Result<(), Refusal> {
+    if let Some(previous) = browser.take() {
+        previous.close_and_join().await?;
+    }
+    Ok(())
+}
+
 impl<B: BrowserBackend> ManagedBrowser<B> {
     pub(crate) async fn launch(
         backend: B,
@@ -1005,7 +1184,12 @@ impl<B: BrowserBackend> ManagedBrowser<B> {
         }
         let launched = managed
             .backend
-            .launch_process(&profile_path, &nss_path, &tmp_dir)
+            .launch_process(
+                &profile_path,
+                &nss_path,
+                &tmp_dir,
+                &managed.paths.chromium_tmp_dir(),
+            )
             .await;
         let (process, handler) = match launched {
             Ok(pair) => pair,
@@ -1173,11 +1357,6 @@ impl Drop for TlsFiles {
             let _ = std::fs::remove_dir_all(&self.directory);
         }
     }
-}
-
-/// Browser, listener and consent processes never inherit the TLS payload slots.
-pub(crate) fn strip_tls_environment(command: &mut Command) {
-    command.env_remove(TLS_REFERENCE).env_remove(TLS_BUNDLE);
 }
 
 const MINIMAL_RUNTIME_ENV: &[&str] = &["PATH", "LANG", "LC_ALL", "LC_CTYPE", "LD_LIBRARY_PATH"];
@@ -1398,13 +1577,15 @@ pub(crate) fn write_chromium_clean_env_launcher(
 }
 
 /// Builds a clean-environment parent-to-session launcher command that starts from
-/// `env_clear()` plus the explicit browser-session allowlist, never passing TLS slots.
+/// `env_clear()` plus the explicit browser-session allowlist. The generated pin is
+/// the only generated value it carries; the TLS files stay in `tls_dir`.
 pub(crate) fn browser_session_command(
     script: &Path,
     executable: &Path,
     home: &Path,
     tls_dir: &Path,
-    attempt_root: &Path,
+    attempt_paths: &AttemptPaths,
+    pin: &[u8; 32],
     env: &impl Environment,
 ) -> Command {
     let mut command = Command::new("bash");
@@ -1426,10 +1607,6 @@ pub(crate) fn browser_session_command(
         providers::ENVIRONMENT,
         providers::MANIFEST,
         platform::PLATFORM,
-        platform::OWNER.0,
-        platform::OWNER.1,
-        platform::SIGNER.0,
-        platform::SIGNER.1,
         providers::SLOTS[0].0,
         providers::SLOTS[0].1,
         providers::SLOTS[1].0,
@@ -1450,7 +1627,9 @@ pub(crate) fn browser_session_command(
         )
         .env(WORKER, "fresh-owned-home")
         .env(TLS_DIR, tls_dir)
-        .env(ATTEMPT_ROOT, attempt_root)
+        .env(super::ephemeral::PIN_SLOT, hex::encode(pin))
+        .env(ATTEMPT_ROOT, attempt_paths.root())
+        .env(CHROMIUM_TMP, attempt_paths.chromium_tmp_dir())
         .env("RUST_LOG", "off")
         .env("RUST_BACKTRACE", "0");
     command
@@ -1699,8 +1878,6 @@ pub(crate) fn readiness_child_command(
         providers::ENVIRONMENT,
         providers::MANIFEST,
         platform::PLATFORM,
-        platform::OWNER.0,
-        platform::SIGNER.0,
     ] {
         if let Ok(value) = env.get(slot) {
             command.env(slot, value);
@@ -1811,13 +1988,15 @@ pub(crate) async fn run_readiness_child_branch(
     if env.get(READINESS_CHILD).as_deref() != Ok("1") {
         return Err(refused("readiness_child", "marker_invalid").into());
     }
-    if env.present(TLS_BUNDLE)
-        || env.present(TLS_REFERENCE)
-        || env.present(platform::OWNER.1)
-        || env.present(platform::SIGNER.1)
+    if super::ephemeral::RETIRED_SLOTS
+        .iter()
+        .any(|slot| env.present(slot))
         || providers::SLOTS.iter().any(|(_, slot)| env.present(slot))
     {
         return Err(refused("readiness_child", "secret_slots_present").into());
+    }
+    if env.present(super::ephemeral::PIN_SLOT) {
+        return Err(refused("readiness_child", "pin_slot_present").into());
     }
     let _binary = platform::selected_binary_for(env, cargo_binary, platform::BROWSER_HARNESS)?;
     platform::validate_selection(env, live_feature)?;
@@ -2087,6 +2266,19 @@ pub(crate) fn check_reused_bootstrap_reply(status: u16, body: &serde_json::Value
     status == 403 && body["error"].as_str() == Some("code_invalid")
 }
 
+/// Reports only the first failed check's fixed name, never report contents.
+fn validate_report_checks(
+    field: &'static str,
+    checks: &[(&'static str, bool)],
+) -> Result<(), Refusal> {
+    for &(code, passed) in checks {
+        if !passed {
+            return Err(refused(field, code));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct EnrollmentFailuresReport {
     pub(crate) cancel_exported_none: bool,
@@ -2103,21 +2295,39 @@ pub(crate) struct EnrollmentFailuresReport {
 
 impl EnrollmentFailuresReport {
     pub(crate) fn validate(&self) -> Result<(), Refusal> {
-        if self.cancel_exported_none
-            && self.wrong_confirmation_refused
-            && self.reused_bootstrap_refused
-            && self.expired_bootstrap_refused
-            && self.exhausted_code_attempts_refused
-            && self.bad_registration_wrong_challenge_refused
-            && self.bad_registration_wrong_origin_refused
-            && self.bad_registration_wrong_rp_refused
-            && self.bad_registration_missing_uv_refused
-            && self.no_policy_written
-        {
-            Ok(())
-        } else {
-            Err(refused("enrollment_failures", "incomplete"))
-        }
+        validate_report_checks(
+            "enrollment_failures",
+            &[
+                ("cancel_exported_none", self.cancel_exported_none),
+                (
+                    "wrong_confirmation_refused",
+                    self.wrong_confirmation_refused,
+                ),
+                ("reused_bootstrap_refused", self.reused_bootstrap_refused),
+                ("expired_bootstrap_refused", self.expired_bootstrap_refused),
+                (
+                    "exhausted_code_attempts_refused",
+                    self.exhausted_code_attempts_refused,
+                ),
+                (
+                    "bad_registration_wrong_challenge_refused",
+                    self.bad_registration_wrong_challenge_refused,
+                ),
+                (
+                    "bad_registration_wrong_origin_refused",
+                    self.bad_registration_wrong_origin_refused,
+                ),
+                (
+                    "bad_registration_wrong_rp_refused",
+                    self.bad_registration_wrong_rp_refused,
+                ),
+                (
+                    "bad_registration_missing_uv_refused",
+                    self.bad_registration_missing_uv_refused,
+                ),
+                ("no_policy_written", self.no_policy_written),
+            ],
+        )
     }
 }
 
@@ -2132,16 +2342,28 @@ pub(crate) struct TrustAndAdmissionReport {
 
 impl TrustAndAdmissionReport {
     pub(crate) fn validate(&self) -> Result<(), Refusal> {
-        if self.positive_trusted_loaded
-            && self.untrusted_chain_with_valid_pin_refused_tls
-            && self.pin_mismatch_with_trusted_cert_refused_prebind
-            && self.prebind_refusal_started_no_browser
-            && self.independent_backend_port_preserved
-        {
-            Ok(())
-        } else {
-            Err(refused("trust_and_admission", "incomplete"))
-        }
+        validate_report_checks(
+            "trust_and_admission",
+            &[
+                ("positive_trusted_loaded", self.positive_trusted_loaded),
+                (
+                    "untrusted_chain_with_valid_pin_refused_tls",
+                    self.untrusted_chain_with_valid_pin_refused_tls,
+                ),
+                (
+                    "pin_mismatch_with_trusted_cert_refused_prebind",
+                    self.pin_mismatch_with_trusted_cert_refused_prebind,
+                ),
+                (
+                    "prebind_refusal_started_no_browser",
+                    self.prebind_refusal_started_no_browser,
+                ),
+                (
+                    "independent_backend_port_preserved",
+                    self.independent_backend_port_preserved,
+                ),
+            ],
+        )
     }
 }
 
@@ -2632,15 +2854,27 @@ pub(crate) struct RejectAndCancelReport {
 
 impl RejectAndCancelReport {
     pub(crate) fn validate(&self) -> Result<(), Refusal> {
-        if self.cookie_only_reject_refused
-            && self.authenticated_reject_recorded_no_consent
-            && self.oneshot_cancel_no_fabricated_reject_or_consent
-            && self.yes_flag_refused_without_consent
-        {
-            Ok(())
-        } else {
-            Err(refused("reject_and_cancel", "incomplete"))
-        }
+        validate_report_checks(
+            "reject_and_cancel",
+            &[
+                (
+                    "cookie_only_reject_refused",
+                    self.cookie_only_reject_refused,
+                ),
+                (
+                    "authenticated_reject_recorded_no_consent",
+                    self.authenticated_reject_recorded_no_consent,
+                ),
+                (
+                    "oneshot_cancel_no_fabricated_reject_or_consent",
+                    self.oneshot_cancel_no_fabricated_reject_or_consent,
+                ),
+                (
+                    "yes_flag_refused_without_consent",
+                    self.yes_flag_refused_without_consent,
+                ),
+            ],
+        )
     }
 }
 
@@ -2654,15 +2888,27 @@ pub(crate) struct StaleListenerReport {
 
 impl StaleListenerReport {
     pub(crate) fn validate(&self) -> Result<(), Refusal> {
-        if self.same_pin_resign_refused_stale_listener
-            && self.changed_pin_returned_redacted_404
-            && self.profile_drift_invalidated_listener
-            && self.restarted_listener_succeeded
-        {
-            Ok(())
-        } else {
-            Err(refused("stale_listener", "incomplete"))
-        }
+        validate_report_checks(
+            "stale_listener",
+            &[
+                (
+                    "same_pin_resign_refused_stale_listener",
+                    self.same_pin_resign_refused_stale_listener,
+                ),
+                (
+                    "changed_pin_returned_redacted_not_found",
+                    self.changed_pin_returned_redacted_404,
+                ),
+                (
+                    "profile_drift_invalidated_listener",
+                    self.profile_drift_invalidated_listener,
+                ),
+                (
+                    "restarted_listener_succeeded",
+                    self.restarted_listener_succeeded,
+                ),
+            ],
+        )
     }
 }
 
@@ -2674,11 +2920,16 @@ pub(crate) struct AssertionReuseReport {
 
 impl AssertionReuseReport {
     pub(crate) fn validate(&self) -> Result<(), Refusal> {
-        if self.replayed_assertion_refused && self.no_duplicate_authority {
-            Ok(())
-        } else {
-            Err(refused("assertion_reuse", "incomplete"))
-        }
+        validate_report_checks(
+            "assertion_reuse",
+            &[
+                (
+                    "replayed_assertion_refused",
+                    self.replayed_assertion_refused,
+                ),
+                ("no_duplicate_authority", self.no_duplicate_authority),
+            ],
+        )
     }
 }
 
@@ -3263,8 +3514,9 @@ pub(crate) async fn run_attempt(
     optional_ca: Option<&[u8]>,
     route: &Route,
 ) -> Result<BrowserEvidence, AttemptFailure> {
-    let (mut inputs, secrets, revision) =
-        platform::prepare_for_browser(env, factory, binary, live_feature).await?;
+    let (mut inputs, credentials, revision) =
+        platform::prepare_for_browser(env, factory, binary, live_feature, Some(route.pin()))
+            .await?;
     let host_facts = validate_host_prerequisites(host, env, optional_ca)?;
     let session = env
         .get("DBUS_SESSION_BUS_ADDRESS")
@@ -3303,6 +3555,7 @@ pub(crate) async fn run_attempt(
     if adapter.cancelled() {
         return Err(refused("attempt", "cancelled").into());
     }
+    let secrets = platform::Secrets::new(adapter.generate_identities()?, credentials)?;
     adapter.initialize()?;
 
     let attempt_id = uuid::Uuid::new_v4().simple().to_string();
@@ -3821,18 +4074,15 @@ where
     }
     let binary = platform::selected_binary_for(env, cargo_binary, platform::BROWSER_HARNESS)?;
     if let Ok(mode) = env.get(WORKER) {
+        let pin = super::ephemeral::handed_pin(env)?;
+        #[cfg(unix)]
+        let chromium_tmp = AttemptPaths::chromium_tmp_from_env(env)?;
         if mode == "validate-only" {
-            let (inputs, _, _) =
-                platform::prepare_for_browser(env, factory, binary, live_feature).await?;
+            let inputs = Inputs::read_for_browser(env, binary, live_feature, pin)?;
+            let route = Route::validate_for_platform(&inputs)?;
             let tls_dir = PathBuf::from(required(env, TLS_DIR, "tls_directory")?.as_str());
-            let pin_hex = inputs
-                .approval_cert_spki_sha256()
-                .ok_or_else(|| refused("pin", "missing"))?;
-            let pin: [u8; 32] = hex::decode(pin_hex)
-                .map_err(|_| refused("pin", "invalid"))?
-                .try_into()
-                .map_err(|_| refused("pin", "invalid"))?;
-            let (_, ca) = TlsFiles::open_worker_files(&tls_dir, &pin, env)?;
+            let (_, ca) = TlsFiles::open_worker_files(&tls_dir, &route.pin(), env)?;
+            platform::preflight_bound(env, factory, &inputs).await?;
             let _ = validate_host_prerequisites(host, env, ca.as_deref().map(Vec::as_slice))?;
             return Ok(serde_json::json!({"evidence": "browser-prerequisites-validated"}));
         }
@@ -3847,19 +4097,16 @@ where
             .map(PathBuf::from)
             .unwrap_or_else(|_| home.clone());
         let attempt_paths = AttemptPaths::from_attempt_root(&attempt_root, &home)?;
+        #[cfg(unix)]
+        let attempt_paths = {
+            let mut paths = attempt_paths;
+            paths.chromium_tmp = Some(chromium_tmp);
+            paths
+        };
         let tls_dir = PathBuf::from(required(env, TLS_DIR, "tls_directory")?.as_str());
-        let inputs = Inputs::read_for_browser(env, binary.clone(), live_feature)?;
-        let pin_hex = inputs
-            .approval_cert_spki_sha256()
-            .ok_or_else(|| refused("pin", "missing"))?;
-        let pin: [u8; 32] = hex::decode(pin_hex)
-            .map_err(|_| refused("pin", "invalid"))?
-            .try_into()
-            .map_err(|_| refused("pin", "invalid"))?;
-        let (tls_files, ca) = TlsFiles::open_worker_files(&tls_dir, &pin, env)?;
-        let mut route_env = StaticRouteEnv::new(&inputs.providers.remote.tls.secret_refs);
-        let route = Route::validate(&inputs.providers, &route_env, pin)?;
-        route_env.clear();
+        let inputs = Inputs::read_for_browser(env, binary.clone(), live_feature, pin)?;
+        let route = Route::validate_for_platform(&inputs)?;
+        let (tls_files, ca) = TlsFiles::open_worker_files(&tls_dir, &route.pin(), env)?;
         let facts = validate_host_prerequisites(host, env, ca.as_deref().map(Vec::as_slice))?;
         let executable = std::env::current_exe()
             .map_err(|_| refused("readiness_child", "executable_missing"))?;
@@ -3909,18 +4156,8 @@ where
             .map_err(|_| refused("evidence", "serialize_failed").into());
     }
 
-    // Parent: validate public inputs, provider preflight, route, TLS bundle, and host
-    // prerequisites BEFORE allocating the attempt root or starting the session worker.
-    let (inputs, _, _) =
-        platform::prepare_for_browser(env, factory, binary.clone(), live_feature).await?;
-    let route = Route::validate_for_platform(&inputs, env)?;
-    let bundle = TlsBundle::read(&route, env)?;
-    let _ = validate_host_prerequisites(host, env, bundle.ca())?;
-
-    let mut attempt_root = OwnedAttemptRoot::temporary()?;
-    let tls_files = TlsFiles::create(&attempt_root.tls_dir(), &bundle)?;
-    drop(bundle);
-
+    let (mut attempt_root, tls_files, route) =
+        stage_attempt(env, factory, host, binary, live_feature).await?;
     let executable =
         std::env::current_exe().map_err(|_| refused("worker", "executable_missing"))?;
     let current_dir = std::env::current_dir().ok();
@@ -3933,7 +4170,8 @@ where
         &executable,
         attempt_root.paths().home(),
         tls_files.directory(),
-        attempt_root.paths().root(),
+        attempt_root.paths(),
+        &route.pin(),
         env,
     );
 
@@ -4016,28 +4254,37 @@ where
     platform::check_worker_result(result, adapter.cancelled())
 }
 
-/// Minimal worker-local route adapter carrying only the already-verified manifest TLS
-/// reference name so the worker can reconstruct `Route` without inheriting TLS env slots.
-struct StaticRouteEnv(Option<String>);
-
-impl StaticRouteEnv {
-    fn new(secret_refs: &[String]) -> Self {
-        Self((secret_refs.len() == 1).then(|| secret_refs[0].clone()))
+/// The parent checks public inputs and declared modes, then generates the CA,
+/// leaf and pin in memory. Pin binding, policy validation, route and pair checks
+/// precede provider preflight and host checks. Only then does it create the
+/// attempt root and private TLS files; an earlier refusal leaves no root.
+pub(crate) async fn stage_attempt(
+    env: &impl Environment,
+    factory: &impl ClientFactory,
+    host: &impl HostPrerequisites,
+    binary: PathBuf,
+    live_feature: bool,
+) -> Result<(OwnedAttemptRoot, TlsFiles, Route), Refusal> {
+    let mut inputs = Inputs::read_public_for_browser(env, binary, live_feature)?;
+    super::ephemeral::refuse_handed_pin(env)?;
+    if inputs.origin_mode() != "signed" {
+        return Err(refused("origin_mode", "signed_required"));
     }
-    fn clear(&mut self) {
-        self.0 = None;
-    }
-}
-
-impl Environment for StaticRouteEnv {
-    fn get(&self, name: &str) -> Result<String, std::env::VarError> {
-        if name == TLS_REFERENCE {
-            self.0.clone().ok_or(std::env::VarError::NotPresent)
-        } else {
-            Err(std::env::VarError::NotPresent)
-        }
-    }
-    fn present(&self, name: &str) -> bool {
-        name == TLS_REFERENCE && self.0.is_some()
-    }
+    Route::validate_tls(&inputs.providers)?;
+    let generated = super::ephemeral::GeneratedTls::generate(&super::ephemeral::origin_host(
+        &inputs.providers.remote.origin,
+    )?)?;
+    inputs.bind_pin(Some(generated.pin()))?;
+    let route = Route::validate_for_platform(&inputs)?;
+    Pair::check(
+        generated.leaf().chain_pem().as_bytes(),
+        generated.leaf().key_pem.as_bytes(),
+        Some(generated.leaf().issuer_pem.as_bytes()),
+        &route.pin(),
+    )?;
+    platform::preflight_bound(env, factory, &inputs).await?;
+    let _ = validate_host_prerequisites(host, env, Some(generated.leaf().issuer_pem.as_bytes()))?;
+    let attempt_root = OwnedAttemptRoot::browser()?;
+    let tls_files = TlsFiles::create(&attempt_root.tls_dir(), &generated)?;
+    Ok((attempt_root, tls_files, route))
 }
