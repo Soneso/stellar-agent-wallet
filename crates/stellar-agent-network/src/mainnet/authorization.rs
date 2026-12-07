@@ -1756,7 +1756,7 @@ pub(crate) fn check_message_domain(
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1803,7 +1803,7 @@ pub(super) mod tests {
         let _: fn(crate::MainnetSorobanAuthPayload) -> ! = payload_mainnet_not_constructible_off;
     }
 
-    pub(in crate::mainnet) mod typed_header {
+    pub(crate) mod typed_header {
         use super::*;
         use crate::policy_state::{MintAuthority, MintRequest, MintedRecord, PersistedWindowStore};
         use std::sync::Arc;
@@ -2294,7 +2294,7 @@ pub(super) mod tests {
             });
         }
 
-        pub(in crate::mainnet) fn inputs(
+        pub(crate) fn inputs(
             test: impl FnMut(
                 &CheckedWriteContext<crate::Testnet>,
                 &PersistedWindowStore,
@@ -2457,7 +2457,7 @@ pub(super) mod tests {
             }
         }
 
-        pub(in crate::mainnet) fn assemble<C: CheckedChain>(
+        pub(crate) fn assemble<C: CheckedChain>(
             context: &CheckedWriteContext<C>,
             store: &PersistedWindowStore,
             request: &MintRequest,

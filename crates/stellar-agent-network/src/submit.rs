@@ -263,7 +263,7 @@ pub async fn submit_transaction_and_wait(
     signer_kind: Option<SubmissionSignerKind>,
     recorder: Option<&dyn SubmissionRecorder>,
 ) -> Result<SubmissionResult, WalletError> {
-    submission_workflow::<OrdinaryChain>(
+    Box::pin(submission_workflow::<OrdinaryChain>(
         client,
         envelope_xdr,
         None,
@@ -274,7 +274,7 @@ pub async fn submit_transaction_and_wait(
             recorder,
             exposure: None,
         },
-    )
+    ))
     .await
     .map_err(|error| error.ordinary().into_wallet_error(client, timeout))
 }
@@ -422,7 +422,7 @@ pub async fn submit_transaction_and_wait_sent_by(
     recorder: Option<&dyn SubmissionRecorder>,
     exposure: Option<&crate::ExposedIntent>,
 ) -> Result<SubmissionResult, SentByError> {
-    submission_workflow::<OrdinaryChain>(
+    Box::pin(submission_workflow::<OrdinaryChain>(
         client,
         envelope_xdr,
         Some(send_by),
@@ -430,7 +430,7 @@ pub async fn submit_transaction_and_wait_sent_by(
         network_passphrase,
         signer_kind,
         Admission::Ordinary { recorder, exposure },
-    )
+    ))
     .await
     .map_err(WorkflowError::ordinary)
 }
@@ -902,6 +902,7 @@ impl WorkflowError {
 
 /// Decodes, checks, records, sends and polls one signed envelope.
 /// The detached restriction stays here until the awaited outcome completes.
+/// Callers box its future so its size stays off their stacks.
 #[allow(
     clippy::too_many_arguments,
     reason = "the submission seam carries its exposure and recorder together"
@@ -1436,7 +1437,7 @@ pub(crate) async fn authorized_submission<C: CheckedChain>(
 where
     RecorderSubmitGrant: From<SubmitGrant<C>>,
 {
-    submission_workflow(
+    Box::pin(submission_workflow(
         client,
         envelope_xdr,
         None,
@@ -1449,7 +1450,7 @@ where
             oracle,
             recorder,
         },
-    )
+    ))
     .await
     .map_err(|error| error.authorized(client, timeout))
 }
@@ -3015,6 +3016,83 @@ mod tests {
         ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_client_error,
         call_error, xdr_error,
     };
+
+    /// Each submission entry future boxes the workflow future so its stack frame stays bounded.
+    #[test]
+    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial]
+    fn submission_entry_futures_box_the_workflow() {
+        use crate::mainnet::authorization::{
+            TxSignInner,
+            tests::typed_header::{assemble, inputs},
+        };
+
+        const MAX_OVERHEAD: usize = 1_024;
+        let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+        let recorder = Outcomes::default();
+
+        inputs(|context, store, request, minted, audit, present| {
+            let submit_fut = submit_transaction_and_wait(
+                &client,
+                "",
+                Duration::from_secs(1),
+                "Test SDF Network ; September 2015",
+                None,
+                None,
+            );
+            let submit_size = std::mem::size_of_val(&submit_fut);
+            assert!(
+                submit_size <= MAX_OVERHEAD,
+                "submit_transaction_and_wait future is {submit_size} bytes, exceeding {MAX_OVERHEAD}"
+            );
+            drop(submit_fut);
+
+            let sent_by_fut = submit_transaction_and_wait_sent_by(
+                &client,
+                "",
+                tokio::time::Instant::from_std(std::time::Instant::now()),
+                Duration::from_secs(1),
+                "Test SDF Network ; September 2015",
+                None,
+                None,
+                None,
+            );
+            let sent_by_size = std::mem::size_of_val(&sent_by_fut);
+            assert!(
+                sent_by_size <= MAX_OVERHEAD,
+                "submit_transaction_and_wait_sent_by future is {sent_by_size} bytes, exceeding {MAX_OVERHEAD}"
+            );
+            drop(sent_by_fut);
+
+            let grant = SubmitGrant::Tx(Authorization::<Testnet, TransactionUse> {
+                header: assemble(context, store, request, minted, audit, present).unwrap(),
+                payload: TxSignInner {
+                    entries: request.holds.clone(),
+                    binding: request.binding.clone(),
+                    _restriction: None,
+                },
+            });
+            let grant_size = std::mem::size_of_val(&grant);
+            let authorized_bound = grant_size + MAX_OVERHEAD;
+            let authorized_fut = authorized_submission(
+                &client,
+                None,
+                "",
+                Duration::from_secs(1),
+                "Test SDF Network ; September 2015",
+                None,
+                &recorder,
+                MainnetConsumer::CliPay,
+                grant,
+            );
+            let authorized_size = std::mem::size_of_val(&authorized_fut);
+            assert!(
+                authorized_size <= authorized_bound,
+                "authorized_submission future is {authorized_size} bytes, exceeding {authorized_bound} (grant {grant_size} + {MAX_OVERHEAD})"
+            );
+            drop(authorized_fut);
+        });
+    }
 
     #[tokio::test]
     #[serial_test::serial(keyring, mainnet_clock)]
