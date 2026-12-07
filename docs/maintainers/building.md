@@ -1251,9 +1251,11 @@ revalidates configuration and probes again using one bounded deadline.
 CI obtains the maintained environment name from repository configuration
 `TESTNET_ACCEPTANCE_ENVIRONMENT`, validates it in the uncredentialed config job,
 and uses the output to select the credentialed execution environment.
-`TESTNET_ACCEPTANCE_PROVIDERS` and the six `TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF`
-variables are repository variables. The roles are PRIMARY, SECONDARY, ORACLE,
-OWNER, SIGNER and TLS. The secrets they name remain acceptance environment secrets.
+`TESTNET_ACCEPTANCE_PROVIDERS_V2` and the three `TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF`
+variables are repository variables. The roles are PRIMARY, SECONDARY and ORACLE.
+The secrets they name remain acceptance environment secrets. Each attempt
+generates its own TLS, owner and signer material, so no workflow step maps such
+a secret.
 The config job refuses the release-signing environment and references beginning
 with `APPLE_`, ignoring ASCII case. It also refuses malformed secret names.
 It hands the checked references to the execution jobs. Each execution job stops
@@ -1317,15 +1319,14 @@ preflight or backend label alone is insufficient. Every invocation validates
 public inputs and references, resolves all values, and probes the three actual
 Testnet endpoints before creating wallet state or opening the native store.
 
-Supply `STELLAR_AGENT_ACCEPTANCE_PLATFORM` as inline TOML with schema 1 and no
+Supply `STELLAR_AGENT_ACCEPTANCE_PLATFORM` as inline TOML with schema 2 and no
 unknown or duplicate fields. These public fields are required:
 
 | Fields | Meaning |
 | --- | --- |
-| `schema`, `environment`, `configuration` | Version 1 and the same provider-manifest identity |
+| `schema`, `environment`, `configuration` | Version 2 and the same provider-manifest identity |
 | `setup`, `no_unlock_secret` | `linux-secret-service-session-v1` and `true` |
 | `prefix` | ASCII profile-name prefix beginning `acceptance-`, at most 48 bytes |
-| `owner_secret_ref`, `signer_secret_ref` | Distinct selected operator reference names |
 | `approval_export` | TOML string containing the existing public enrollment JSON export |
 | `rp_id`, `origin_mode` | Explicit RP and `local` or `signed` mode |
 | `preset`, `asset` | Existing spending preset and `XLM` or Testnet `USDC` |
@@ -1333,9 +1334,12 @@ unknown or duplicate fields. These public fields are required:
 | `classic_max_fee_per_op_stroops`, `contract_transfer_max_fee_stroops` | Nonzero signed fee caps |
 
 `tolerated_loss` and `typical_payment` are amount strings required by the chosen
-preset. Signed origin mode requires `approval_origin` and its matching
-`approval_cert_spki_sha256`; the existing origin/pin validators apply. Local
-mode uses the existing `localhost` RP and has neither field. Only credential ID
+preset. Signed origin mode requires `approval_origin` alone. The parent
+generates a leaf for that origin's host in memory, keeps its SPKI pin and drops
+the key and CA; the existing origin/pin validators apply to that pin. A record
+that still carries `owner_secret_ref`, `signer_secret_ref` or
+`approval_cert_spki_sha256` refuses, as does schema 1. Local mode uses the
+existing `localhost` RP and has no origin. Only credential ID
 and public key are consumed from the export. Its profile, RP, fingerprint and
 rendered policy entry supply no binding authority. The owner signs the
 credential in this attempt's policy. Obtain a genuine public export from the
@@ -1344,10 +1348,10 @@ existing enrollment ceremony; this harness does not exercise its authenticator.
 The provider manifest's `platform.reference` must equal the fixed setup above,
 with `no_secret = true` and `secret_refs = []`. There is no keyring-unlock
 reference or secret-value slot. Each attempt, including a diagnostic retry,
-starts a dedicated D-Bus session and a foreground GNOME Keyring daemon with
+starts a dedicated D-Bus session and a foreground GNOME Keyring daemon with `--unlock` and
 private temporary data and runtime directories. A fresh random unlock value is
 generated inside that execution step, retained in memory and sent through
-stdin. It is never a command argument, file or log.
+the owned daemon's stdin, which Python closes after writing. It is never a command argument, file or log.
 The Python session process owns a foreground `dbus-daemon` with its socket inside the attempt's mode-0700 directory.
 On TERM, INT, or HUP, it terminates and waits for the worker while the keyring daemon and bus still run.
 Teardown stops the worker, keyring daemon, and bus daemon in that order. It
@@ -1357,23 +1361,28 @@ state, and preserves the primary error. A keyring daemon or bus that exited
 before teardown began is a primary failure: teardown still removes the session
 directories. Only a daemon or bus that fails or exits abnormally in response to
 teardown is a teardown failure. Operators supply package/service
-availability, session permissions and these fixed process bindings:
+availability and session permissions.
 
-| Selected reference | Secret value |
-| --- | --- |
-| `STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_OWNER_SEED` |
-| `STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED` |
-
-The owner and signer must be distinct dedicated Testnet identities. Each value
-goes only to its explicit seed ceremony through process environment. Provider
-reference/value slots remain those listed above; credential-mode values are
-enrolled via stdin with their exact role placement. Public roles create no
+The `fresh-owned-home` worker generates the owner and the signer seed once, in
+memory, from the OS random source after its own input checks. They must derive
+distinct identities. Each seed goes only to its explicit seed ceremony through
+that command's environment; no file, log or other process receives it. The
+parent, the session and the `validate-only` worker generate and read no seed.
+The parent passes the generated pin to the session and both worker modes in the
+internal `ACCEPTANCE_APPROVAL_PIN` slot; it is the only generated value that
+crosses a process boundary. The slots `STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF`,
+`STELLAR_AGENT_ACCEPTANCE_OWNER_SEED`, `STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF`,
+`STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED`, `STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF`
+and `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE` are retired: a present one refuses
+before any generation, in the harness and in the prebuilt entrances.
+Provider reference/value slots remain those listed above; credential-mode values
+are enrolled via stdin with their exact role placement. Public roles create no
 credential entry. Actual repository secret names are operator configuration,
 not defaults supplied by the harness.
 
 Set `EXPECTED_REVISION` to the checked-out 40-character lowercase commit SHA.
 Direct execution and platform bundle creation compare it with the checkout before
-reading seed values or compiling the bundle.
+reading provider credential values or compiling the bundle.
 For direct Cargo execution, set `STELLAR_AGENT_TEST_KEYRING=platform` and
 `STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring`, and unset both
 `STELLAR_AGENT_KEYRING_BACKEND` and `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. Run from
@@ -1402,8 +1411,7 @@ CI keeps legacy storage selection separate. `platform-build` installs only
 must identify exactly one non-test `stellar-agent` binary and one test harness,
 with matching features. `platform-execution` installs `gnome-keyring dbus`, uses
 the maintained environment and executes no Cargo, compiler, toolchain or cache.
-It consumes `TESTNET_ACCEPTANCE_PLATFORM`, owner/signer reference variables and
-the secrets they select, plus the provider inputs. The shared
+It consumes `TESTNET_ACCEPTANCE_PLATFORM_V2` and the provider inputs. The shared
 `run-testnet-attempt.sh --platform-prebuilt` entrance requires
 `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `TESTNET_ATTEMPT_DIR`, `EXPECTED_REVISION`,
 `MAINNET_WRITE`, `SHARE` and `FILTER`. The last two must be set; empty values
@@ -1477,10 +1485,9 @@ no evidence.
 To run the full live leg, use the serialized driver, which paces the suites so
 Friendbot and the RPC load balancer are not hit back-to-back:
 
-The full selection requires the provider, platform and browser TLS inputs listed
-above. The first share requires the provider and platform inputs, and the second
-share also requires the browser TLS slots. Set `EXPECTED_REVISION` to the
-checkout's full commit hash.
+The full selection and both shares require only the provider and platform inputs
+listed above. No stored TLS, owner or signer slot may be present. Set
+`EXPECTED_REVISION` to the checkout's full commit hash.
 
 ```bash
 STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # everything
@@ -1642,7 +1649,7 @@ witness and cross-RPC check. The helper reads only `schema` and `secondary.url`.
 A local legacy run accepts a minimal inline TOML manifest with `schema = 1`
 and a `[secondary]` table containing `url`. Provider preflight requires the full manifest.
 A suite fails when the variable is unset or the manifest does not parse or validate.
-CI sets it from repository variable `TESTNET_ACCEPTANCE_PROVIDERS` in both legacy share jobs.
+CI sets it from repository variable `TESTNET_ACCEPTANCE_PROVIDERS_V2` in both legacy share jobs.
 Different hosts alone do not establish separate administration, so choose a
 separately administered provider to exercise independence.
 The library suite also reads `STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS`,
@@ -1660,37 +1667,52 @@ NSS, CA, keyring or origin prerequisites fail the run; nothing skips.
 
 This target inherits the provider manifest (`STELLAR_AGENT_ACCEPTANCE_PROVIDERS`),
 the signed-mode platform manifest (`STELLAR_AGENT_ACCEPTANCE_PLATFORM`) and the
-owner, signer and provider slots, plus two fixed TLS slots:
-
-| Selected reference | Secret value |
-| --- | --- |
-| `STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE` |
+provider slots. It reads no TLS, owner or signer secret: every attempt
+generates its own approval-origin TLS material and identities.
 
 The manifest must set `remote.reference = "runner-loopback-v1"`, an HTTPS
 `remote.origin` with an explicit port from 1024 through 65535, and `remote.rp`
-equal to that origin's host. `remote.tls.reference` must be `pem-bundle-v1`,
-`remote.tls.no_secret` must be false, and `remote.tls.secret_refs` must contain
-only the single reference name supplied in
-`STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF`. The platform manifest must use
-`origin_mode = "signed"` with matching origin, RP and SPKI pin. Public, platform
-and reference checks finish before reading `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE`.
+equal to that origin's host. `remote.tls.reference` must be
+`generated-per-run-v1`, `remote.tls.no_secret` must be true, and
+`remote.tls.secret_refs` must be empty; `pem-bundle-v1` refuses. The platform
+manifest must use `origin_mode = "signed"` with the matching origin and RP.
 
-The TLS bundle is bounded JSON with version 1, `chain_pem`, `key_pem` and
-optional `ca_pem`; unknown fields and a null CA refuse. The TLS helper verifies
-the certificate/key pair against the signed SPKI pin and validates any optional
-CA strictly. Parent setup creates an owned attempt root (`sa-att-*`) containing
+The parent parses the public records and refuses a retired slot. It checks the
+signed origin mode and declared TLS mode before generation. It then
+generates, once and in memory, a fresh ECDSA P-256 CA and a leaf for the
+route's host, both valid for at most two days, and takes the pin as the SHA-256
+of the leaf's SubjectPublicKeyInfo. Pin-bound validation follows: the origin and
+pin pair, the policy body, the route, the pair and pin
+check with the signed listener's owners, a strict check of the generated CA,
+the provider preflight and host prerequisites. The `validate-only` worker reads
+inputs, validates the route and opens the TLS files before provider preflight.
+A refusal up to here leaves no attempt root. Parent
+setup then creates an owned attempt root (`sa-att-*`) containing
 `home/`, `tls/`, `runtime/`, and session state, writing fresh mode-0700
 directories and mode-0600 PEM files inside `tls/` while refusing existing files
-and symlinks. Browser profiles, NSS databases, generated control keys, session
-directories, and child temporary files live under that root. The session
+and symlinks. The policy body holds the generated pin before the first owner
+signature. The readiness child refuses the pin slot. Browser profiles, NSS databases, generated control keys, session
+directories, and non-Chromium temporary files live under that root. On Unix,
+the parent also creates a private mode-0700 `/tmp/sa-<12 hex>` directory for
+Chromium's `TMPDIR`. Its short path keeps Chromium's `SingletonSocket` below
+the 107-byte Unix socket pathname limit, even with a long attempt root.
+The parent passes it through `ACCEPTANCE_BROWSER_CHROMIUM_TMP`; it is not
+workflow configuration, including workflow or job environments and shell steps.
+Only the browser worker receives this variable. Before inspecting the directory,
+the worker requires the exact path string `/tmp/sa-` plus 12 lowercase hex digits,
+with no trailing slash. It refuses symbolic links, foreign owners, and permissions
+other than `0700`. NSS preparation and launcher scripts
+stay in `runtime/tmp` inside the root; no credentials enter the short directory.
+The session
 launcher refuses missing roots, system temporary roots, and home or TLS paths
 outside the root. CLI children use their owned home as their default temporary
 directory; session children receive an owned temporary subdirectory.
 Every spawned executable (shell utilities, the session coordinator, private session daemons, worker,
 readiness child, Chromium version probe, `certutil`, Chromium via an
 attempt-owned `env -i` launcher, and CLI consent children) starts from a
-cleared environment plus a role-specific allowlist so TLS, owner, signer, and
-provider credentials reach only the process that needs them.
+cleared environment plus a role-specific allowlist so the generated TLS key,
+the generated owner and signer seeds, and the provider credentials reach only
+the process that needs them.
 
 Host prerequisites require Linux, `certutil` from `libnss3-tools`, a Chromium
 binary (`CHROMIUM`, `CHROME` or `PATH`) and a usable CA trust bundle. The peer
@@ -1708,10 +1730,15 @@ configured port, preserving URL, SNI, `Host`, RP and SPKI pin. A port collision
 refuses. Peer probes support separate dial host/port, SNI and HTTP `Host`
 authority. Direct probes against the live listener verify the served leaf SPKI
 and confirm HTTP 421 on foreign `Host`, HTTP 403 on foreign `Origin` and HTTP
-421 on forwarded headers. Local generated-trust negative controls run in
+421 on forwarded headers. The positive browser trusts the generated CA and no
+other added issuer. The untrusted-issuer control serves a leaf from a separate
+issuer that is absent from that browser, with a wallet pin that matches the
+leaf, so the listener starts and the browser still refuses the connection. The
+wrong-pin control flips one pin byte and requires the signed enrollment to fail
+before any browser starts. Local generated-trust negative controls run in
 separate Chromium and NSS profiles and an isolated protected Testnet control
 profile inside the worker's existing native keyring and attempt home (never
-replacing global native keyring or storage selection) so generated test roots
+replacing global native keyring or storage selection) so control roots
 never enter the positive browser profile. The foreign-origin control uses its
 own control listener, enrolled passkey and same-origin positive check before
 producing a foreign-origin assertion, kept distinct from a foreign-RP
@@ -1726,6 +1753,10 @@ The harness drives three distinct public surfaces without CLI TTY automation:
   and reused bootstrap codes, mismatched confirmation codes, and authenticated
   registration rejections for wrong challenge, wrong origin, wrong RP, and
   missing UV (`400 registration_invalid`).
+  Before positive signed enrollment, the harness closes the failure-control
+  browser and creates a fresh profile and virtual authenticator. This removes
+  the unlisted resident passkey left by the wrong-confirmation control, so it
+  cannot be selected by later discoverable signed login.
 - **Short-lived readiness child**: immediately before every consent child
   starts (local inbox and one-shot, signed inbox and one-shot, fresh one-shot
   ceremonies after UV-off cancellation, queued recovery, reject/cancel, `--yes` refusal,
@@ -1786,18 +1817,33 @@ The harness owns Chromium's OS process before awaiting its connection
 handshake, and that connection keeps certificate errors fatal. A launch timeout
 terminates and reaps that process. A stage panic is a primary failure, not a
 cleanup failure: the attempt still stops everything and removes owned state
-when that cleanup succeeds. Every attempt
-stops, waits on, and joins Chromium, listeners, and child processes and
-propagates close, kill, wait, and join failures; owned keyring entries, TLS
-material, browser runtime directories, and the attempt root are deleted only
-after every child terminates and cleanup succeeds. Any teardown failure retains
+when that cleanup succeeds. Every attempt stops, waits on, and joins Chromium,
+listeners, and child processes. It propagates close, kill, wait, and join failures.
+After every child terminates, successful cleanup removes owned keyring entries,
+TLS material, browser runtime directories, the short Chromium directory, and the attempt root.
+Before removing the short directory, Unix cleanup rechecks its device, inode,
+owner and private mode and refuses a symbolic link. An already absent directory
+counts as removed. Explicit cleanup and automatic cleanup both record failures
+in the attempt's shared state.
+Any teardown failure retains
 the remaining state, including after successful fallback termination. The
 session launcher disarms automatic directory deletion before finalization.
 Cleanup failure preserves any primary failure
 and prevents the live completion label
 `protected-testnet-browser-origin-delivered`. After an abrupt host crash or
-unconfirmed termination, remove residual `sa-att-*` attempt roots and that attempt's
-dedicated profile coordinates only. The offline `browser_origin` target tests
+unconfirmed termination, remove that attempt's residual `sa-att-*` root,
+short `/tmp/sa-*` directory, and dedicated profile coordinates only.
+Enrollment-failure, trust-and-admission, reject-and-cancel, stale-listener and
+assertion-reuse reports identify their first false check in field order using
+a fixed refusal code. Only that check's name leaves the report; no observed
+values are printed. The stale-listener check
+`changed_pin_returned_redacted_404` uses
+`changed_pin_returned_redacted_not_found` to fit the lowercase-letter and
+underscore diagnostic boundary.
+Browser string waits, including login redirects and presence readiness, report
+a distinct fixed code for each call site with field `browser`. The code names
+the step; page expressions and observed values stay out of the refusal.
+The offline `browser_origin` target tests
 orchestration, route/TLS validation, seeding, redaction and cleanup without
 Chromium or a native keyring. Neither offline checks nor runner-local
 virtual-authenticator evidence establishes public reachability, physical

@@ -15,17 +15,17 @@ mod acceptance_storage;
 use acceptance::{
     browser::{
         self, AUTHENTICATOR_MODE, AssertionReuseReport, AttemptPaths, BrowserBackend,
-        BrowserSessionDriver, ENROLL_SESSION_PROOF_KEY, ENROLLMENT_SURFACE, EnrolledCredential,
-        EnrollmentFailuresReport, EnrollmentMode, IsolatedControlProfile, IsolatedControlReport,
-        LIVE_COMPLETE_EVIDENCE, ManagedBrowser, OBSERVATION_PREFIX, OneShotCeremonyHost,
-        OneShotUvOffOutcome, OneShotUvOnOutcome, PageConsentObservation, PeerProbeReport,
-        READINESS_CHILD, READINESS_PREFIX, ReadinessPermit, ReadinessRunner, RegistrationMutation,
-        RejectAndCancelReport, Route, SeededSubject, StaleListenerReport, SystemHost, TlsFiles,
-        TrustAndAdmissionReport, WORKER, acquire_readiness_permit,
+        BrowserSessionDriver, BrowserWaitStep, ENROLL_SESSION_PROOF_KEY, ENROLLMENT_SURFACE,
+        EnrolledCredential, EnrollmentFailuresReport, EnrollmentMode, IsolatedControlProfile,
+        IsolatedControlReport, LIVE_COMPLETE_EVIDENCE, ManagedBrowser, OBSERVATION_PREFIX,
+        OneShotCeremonyHost, OneShotUvOffOutcome, OneShotUvOnOutcome, PageConsentObservation,
+        PeerProbeReport, READINESS_CHILD, READINESS_PREFIX, ReadinessPermit, ReadinessRunner,
+        RegistrationMutation, RejectAndCancelReport, Route, SeededSubject, StaleListenerReport,
+        SystemHost, TlsFiles, TrustAndAdmissionReport, WORKER, acquire_readiness_permit,
         build_mutated_registration_payload, check_expired_bootstrap_reply,
         check_registration_rejection_reply, check_reused_bootstrap_reply,
         execute_oneshot_uv_off_then_fresh_ceremony, initialize_nss_home, refused,
-        resolve_consent_handoff_origin, write_chromium_clean_env_launcher,
+        resolve_consent_handoff_origin,
     },
     consent::{
         self, ConsentSurface, ConsentTarget, ContentionHolder, QueuedRecovery, RunningInboxChild,
@@ -175,8 +175,9 @@ impl Adapter for Native {
 }
 
 /// Live headless Chromium backend plugged into `ManagedBrowser` so every browser
-/// resource is owned under the attempt root, starts from a cleared allowlisted
-/// environment, and retains state after any termination or cleanup failure.
+/// resource belongs to the attempt, starts from a cleared allowlisted environment,
+/// and retains state after any termination or cleanup failure. Only Chromium's
+/// short Unix socket directory lives outside the attempt root.
 struct LiveChromiumBackend {
     chromium_path: PathBuf,
     certutil_path: PathBuf,
@@ -205,21 +206,15 @@ impl BrowserBackend for LiveChromiumBackend {
         profile_dir: &'a Path,
         nss_home: &'a Path,
         tmp_dir: &'a Path,
+        chromium_tmp_dir: &'a Path,
     ) -> Pin<Box<dyn Future<Output = Result<(Self::Process, Self::Handler), Refusal>> + 'a>> {
         Box::pin(async move {
-            let launcher_path =
-                tmp_dir.join(format!("chromium-launch-{}", uuid::Uuid::new_v4().simple()));
-            let launcher = write_chromium_clean_env_launcher(
-                &launcher_path,
+            let (browser, mut handler) = browser::launch_chromium_in_attempt(
                 &self.chromium_path,
+                profile_dir,
                 nss_home,
-                profile_dir,
                 tmp_dir,
-            )?;
-            let (browser, mut handler) = browser::launch_chromium(
-                &launcher,
-                profile_dir,
-                tmp_dir,
+                chromium_tmp_dir,
                 self.resolver_rules.as_deref(),
                 STEP_TIMEOUT,
             )
@@ -424,19 +419,19 @@ async fn eval_string(page: &Page, expression: &str) -> Result<String, Refusal> {
         .to_owned())
 }
 
-async fn wait_for_str(page: &Page, expression: &str, expected: &str) -> Result<(), Refusal> {
-    let deadline = Instant::now() + STEP_TIMEOUT;
-    loop {
-        if let Ok(value) = eval_json(page, expression).await
-            && value.as_str() == Some(expected)
-        {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(refused("browser", "wait_timeout"));
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+async fn wait_for_str(
+    page: &Page,
+    expression: &str,
+    expected: &str,
+    step: BrowserWaitStep,
+) -> Result<(), Refusal> {
+    browser::wait_for_browser_str(
+        || eval_json(page, expression),
+        expected,
+        STEP_TIMEOUT,
+        step.code(),
+    )
+    .await
 }
 
 async fn wait_text_contains(page: &Page, id: &str, needle: &str) -> Result<String, Refusal> {
@@ -492,11 +487,12 @@ async fn type_selector(page: &Page, selector: &str, text: &str) -> Result<(), Re
     Ok(())
 }
 
-async fn wait_ready_without_ceremony(page: &Page) -> Result<bool, Refusal> {
+async fn wait_ready_without_ceremony(page: &Page, step: BrowserWaitStep) -> Result<bool, Refusal> {
     wait_for_str(
         page,
         "document.documentElement.getAttribute('data-presence') || ''",
         "ready",
+        step,
     )
     .await?;
     let calls = eval_json(page, "window.__presenceDriverCalls || 0")
@@ -660,7 +656,11 @@ impl LiveChromiumDriver {
         Ok(())
     }
 
-    async fn login_signed_if_needed(page: &Page, destination_path: &str) -> Result<(), Refusal> {
+    async fn login_signed_if_needed(
+        page: &Page,
+        destination_path: &str,
+        step: BrowserWaitStep,
+    ) -> Result<(), Refusal> {
         let current = eval_string(page, "window.location.pathname").await?;
         if current == destination_path {
             return Ok(());
@@ -672,7 +672,7 @@ impl LiveChromiumDriver {
         {
             click_selector(page, "#login-btn").await?;
         }
-        wait_for_str(page, "window.location.pathname", destination_path).await
+        wait_for_str(page, "window.location.pathname", destination_path, step).await
     }
 }
 
@@ -752,6 +752,10 @@ impl BrowserSessionDriver for LiveChromiumDriver {
         _tls: &'a TlsFiles,
     ) -> Pin<Box<dyn Future<Output = Result<EnrolledCredential, Refusal>> + 'a>> {
         Box::pin(async move {
+            // Wrong-confirmation controls leave an unlisted resident passkey behind.
+            // Signed login discovers every RP credential, so start positive enrollment
+            // with a fresh authenticator, page, cookies and storage.
+            browser::reset_browser_for_enrollment(&mut *self.positive_browser.lock().await).await?;
             self.ensure_positive_browser(route).await?;
             let captured = Arc::new(StdMutex::new(None::<String>));
             let sink = Arc::clone(&captured);
@@ -796,6 +800,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     page,
                     "document.getElementById('enroll-btn') ? 'ready' : ''",
                     "ready",
+                    BrowserWaitStep::SignedEnrollmentReady,
                 )
                 .await?;
                 click_selector(page, "#enroll-btn").await?;
@@ -877,7 +882,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 .await
                 .map_err(|_| refused("enrollment_failures", "cancel_shutdown_failed"))?;
 
-            // 2. Five wrong enrollment codes exhaust the ceremony without issuing a session.
+            // 2. The sixth wrong enrollment code exhausts the ceremony without issuing a session.
             let mut exhausted = start_signed_enrollment(
                 SignedEnrollmentConfig::new(
                     profile_name,
@@ -903,7 +908,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("enrollment_failures", "exhaust_nav_failed"));
                     }
                 }
-                for _ in 0..5 {
+                for _ in 0..6 {
                     let _ = eval_json(
                         page,
                         "(async () => { const r = await fetch('/enroll/code', { method: 'POST', \
@@ -1038,6 +1043,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     page,
                     "document.getElementById('enroll-btn') ? 'ready' : ''",
                     "ready",
+                    BrowserWaitStep::EnrollmentFailureReady,
                 )
                 .await?;
                 // Reusing the already-consumed enrollment code yields exact 403 code_invalid.
@@ -1515,6 +1521,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         iso_page,
                         "document.getElementById('enroll-btn') ? 'ready' : ''",
                         "ready",
+                        BrowserWaitStep::IsolatedEnrollmentReady,
                     )
                     .await?;
                     click_selector(iso_page, "#enroll-btn").await?;
@@ -1621,9 +1628,14 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     Self::login_signed_if_needed(
                         iso_page,
                         &format!("/approval/{}", same_origin_entry.approval_nonce),
+                        BrowserWaitStep::IsolatedSameOriginLogin,
                     )
                     .await?;
-                    let _ = wait_ready_without_ceremony(iso_page).await?;
+                    let _ = wait_ready_without_ceremony(
+                        iso_page,
+                        BrowserWaitStep::IsolatedSameOriginReady,
+                    )
+                    .await?;
                     click_selector(iso_page, "#presence-approve").await?;
                     wait_text_contains(iso_page, "presence-result", "Status: attested").await?;
                     let control_same_origin_verified =
@@ -1649,7 +1661,11 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                             ),
                         )
                         .await?;
-                        let _ = wait_ready_without_ceremony(iso_page).await?;
+                        let _ = wait_ready_without_ceremony(
+                            iso_page,
+                            BrowserWaitStep::IsolatedForeignChallengeReady,
+                        )
+                        .await?;
                         let challenge_reply = eval_json(
                             iso_page,
                             &challenge_script(&foreign_origin_entry.approval_nonce),
@@ -1677,7 +1693,11 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                             ),
                         )
                         .await?;
-                        let _ = wait_ready_without_ceremony(iso_page).await?;
+                        let _ = wait_ready_without_ceremony(
+                            iso_page,
+                            BrowserWaitStep::IsolatedForeignSubmissionReady,
+                        )
+                        .await?;
                         let refused_reply = eval_json(
                             iso_page,
                             &post_assertion_script(&foreign_origin_entry.approval_nonce, &produced),
@@ -1872,6 +1892,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                     LiveChromiumDriver::login_signed_if_needed(
                                         page,
                                         &self.detail_path,
+                                        BrowserWaitStep::OneshotUvOffSignedLogin,
                                     )
                                     .await?;
                                 } else {
@@ -1879,10 +1900,15 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                         page,
                                         "window.location.pathname",
                                         &self.detail_path,
+                                        BrowserWaitStep::OneshotUvOffLocalRedirect,
                                     )
                                     .await?;
                                 }
-                                let idle_calls_zero = wait_ready_without_ceremony(page).await?;
+                                let idle_calls_zero = wait_ready_without_ceremony(
+                                    page,
+                                    BrowserWaitStep::OneshotUvOffReady,
+                                )
+                                .await?;
                                 let body_text = eval_string(
                                     page,
                                     "document.body.innerText || document.body.textContent || ''",
@@ -2008,6 +2034,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                     LiveChromiumDriver::login_signed_if_needed(
                                         page,
                                         &self.detail_path,
+                                        BrowserWaitStep::OneshotUvOnSignedLogin,
                                     )
                                     .await?;
                                 } else {
@@ -2015,10 +2042,15 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                                         page,
                                         "window.location.pathname",
                                         &self.detail_path,
+                                        BrowserWaitStep::OneshotUvOnLocalRedirect,
                                     )
                                     .await?;
                                 }
-                                let idle_calls_zero = wait_ready_without_ceremony(page).await?;
+                                let idle_calls_zero = wait_ready_without_ceremony(
+                                    page,
+                                    BrowserWaitStep::OneshotUvOnReady,
+                                )
+                                .await?;
                                 let body_text = eval_string(
                                     page,
                                     "document.body.innerText || document.body.textContent || ''",
@@ -2144,9 +2176,20 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     NavResult::Refused(_) => return Err(refused("consent", "page_refused")),
                 }
                 if is_signed {
-                    Self::login_signed_if_needed(page, &detail_path).await?;
+                    Self::login_signed_if_needed(
+                        page,
+                        &detail_path,
+                        BrowserWaitStep::InboxSignedLogin,
+                    )
+                    .await?;
                 } else {
-                    wait_for_str(page, "window.location.pathname", "/inbox").await?;
+                    wait_for_str(
+                        page,
+                        "window.location.pathname",
+                        "/inbox",
+                        BrowserWaitStep::InboxLocalRedirect,
+                    )
+                    .await?;
                     let origin = eval_string(page, "window.location.origin").await?;
                     match navigate(page, &format!("{origin}{detail_path}")).await? {
                         NavResult::Loaded(_) => {}
@@ -2154,7 +2197,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     }
                 }
 
-                let idle_calls_zero = wait_ready_without_ceremony(page).await?;
+                let idle_calls_zero =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::InboxReady).await?;
                 let body_text = eval_string(
                     page,
                     "document.body.innerText || document.body.textContent || ''",
@@ -2185,7 +2229,8 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     timed(page.execute(SetUserVerifiedParams::new(auth_id.clone(), true)))
                         .await?
                         .map_err(|_| refused("browser", "uv_toggle_failed"))?;
-                    let _ = wait_ready_without_ceremony(page).await?;
+                    let _ =
+                        wait_ready_without_ceremony(page, BrowserWaitStep::InboxUvOnReady).await?;
                     click_selector(page, "#presence-approve").await?;
                     wait_text_contains(page, "presence-result", "Status: attested").await?;
                     let rp_id_observed = eval_string(page, "window.__presenceRpId || ''").await?;
@@ -2291,8 +2336,14 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("queued_recovery", "page_refused"));
                     }
                 }
-                Self::login_signed_if_needed(page, &detail_path).await?;
-                let _ = wait_ready_without_ceremony(page).await?;
+                Self::login_signed_if_needed(
+                    page,
+                    &detail_path,
+                    BrowserWaitStep::QueuedRecoveryLogin,
+                )
+                .await?;
+                let _ =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::QueuedRecoveryReady).await?;
                 click_selector(page, "#presence-approve").await?;
                 wait_text_contains(page, "presence-result", "Presence verified").await?;
                 Ok(())
@@ -2362,7 +2413,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                 true,
             )?;
 
-            // 1. Cookie/CSRF-only reject fails; authenticated passkey reject records terminal revocation.
+            // 1. Cookie/CSRF-only reject fails; authenticated passkey reject persists a rejection tombstone.
             let (_, inbox_permit) =
                 acquire_readiness_permit(readiness, context, profile_name, env).await?;
             let inbox_cmd = consent::consent_command(
@@ -2400,8 +2451,15 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("reject_and_cancel", "inbox_nav_failed"));
                     }
                 }
-                Self::login_signed_if_needed(page, &detail_path).await?;
-                let _ = wait_ready_without_ceremony(page).await?;
+                Self::login_signed_if_needed(
+                    page,
+                    &detail_path,
+                    BrowserWaitStep::AuthenticatedRejectLogin,
+                )
+                .await?;
+                let _ =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::AuthenticatedRejectReady)
+                        .await?;
                 let unauth = eval_json(
                     page,
                     &post_cookie_only_reject_script(&reject_subject.entry.approval_nonce),
@@ -2467,8 +2525,14 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("reject_and_cancel", "oneshot_nav_failed"));
                     }
                 }
-                Self::login_signed_if_needed(page, &detail_path).await?;
-                let _ = wait_ready_without_ceremony(page).await?;
+                Self::login_signed_if_needed(
+                    page,
+                    &detail_path,
+                    BrowserWaitStep::OneshotCancelLogin,
+                )
+                .await?;
+                let _ =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::OneshotCancelReady).await?;
                 click_selector(page, "#presence-cancel").await?;
                 wait_text_contains(
                     page,
@@ -2583,8 +2647,14 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                             return Err(refused("stale_listener", "inbox_nav_failed"));
                         }
                     }
-                    Self::login_signed_if_needed(page, &detail_path).await?;
-                    let _ = wait_ready_without_ceremony(page).await?;
+                    Self::login_signed_if_needed(
+                        page,
+                        &detail_path,
+                        BrowserWaitStep::StaleListenerLogin,
+                    )
+                    .await?;
+                    let _ = wait_ready_without_ceremony(page, BrowserWaitStep::StaleListenerReady)
+                        .await?;
                 }
 
                 let sign_args: Vec<String> = [
@@ -2593,7 +2663,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     "--profile",
                     profile_name,
                     "--secret-env",
-                    platform::OWNER.1,
+                    platform::OWNER_SEED,
                 ]
                 .map(str::to_owned)
                 .into();
@@ -2603,7 +2673,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     context,
                     "resign_same_pin",
                     &sign_args,
-                    Some((platform::OWNER.1, secrets.owner())),
+                    Some((platform::OWNER_SEED, secrets.owner())),
                     None,
                 )?;
                 let same_pin_resign_refused_stale_listener = {
@@ -2633,7 +2703,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     context,
                     "resign_changed_pin",
                     &sign_args,
-                    Some((platform::OWNER.1, secrets.owner())),
+                    Some((platform::OWNER_SEED, secrets.owner())),
                     None,
                 )?;
                 let changed_pin_returned_redacted_404 = {
@@ -2661,7 +2731,7 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                     context,
                     "resign_restored_pin",
                     &sign_args,
-                    Some((platform::OWNER.1, secrets.owner())),
+                    Some((platform::OWNER_SEED, secrets.owner())),
                     None,
                 )?;
                 let profile_path = loader::default_profile_dir()
@@ -2830,8 +2900,15 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("assertion_reuse", "inbox_nav_failed"));
                     }
                 }
-                Self::login_signed_if_needed(page, &first_detail).await?;
-                let _ = wait_ready_without_ceremony(page).await?;
+                Self::login_signed_if_needed(
+                    page,
+                    &first_detail,
+                    BrowserWaitStep::AssertionReuseLogin,
+                )
+                .await?;
+                let _ =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::AssertionReuseFirstReady)
+                        .await?;
                 let challenge_reply =
                     eval_json(page, &challenge_script(&first.entry.approval_nonce)).await?;
                 let assertion =
@@ -2857,7 +2934,9 @@ impl BrowserSessionDriver for LiveChromiumDriver {
                         return Err(refused("assertion_reuse", "second_nav_failed"));
                     }
                 }
-                let _ = wait_ready_without_ceremony(page).await?;
+                let _ =
+                    wait_ready_without_ceremony(page, BrowserWaitStep::AssertionReuseSecondReady)
+                        .await?;
                 let replay_other = eval_json(
                     page,
                     &post_assertion_script(&second.entry.approval_nonce, &assertion),

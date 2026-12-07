@@ -9,6 +9,7 @@
 mod acceptance;
 
 use acceptance::{
+    ephemeral::{self, Identities},
     platform::{self, Adapter, ChildContext, Inputs, OwnedEntries},
     providers::{self, ClientFactory, Environment, Refusal},
 };
@@ -223,7 +224,7 @@ fn configuration() -> String {
     let authenticator = fixture_authenticator();
     let export = json!({"profile":"informational-other-profile", "rp_id":"untrusted-export.invalid", "credential_id_b64url":authenticator.credential_id_b64url(), "public_key_sec1_b64url":authenticator.public_key_sec1_b64url()});
     format!(
-        "schema = 1\nenvironment = 'offline-maintained'\nconfiguration = 'offline-revision-1'\nsetup = '{}'\nno_unlock_secret = true\nprefix = 'acceptance-offline'\nowner_secret_ref = 'OFFLINE_OWNER'\nsigner_secret_ref = 'OFFLINE_SIGNER'\napproval_export = '{}'\nrp_id = 'localhost'\norigin_mode = 'local'\npreset = 'api-day'\nasset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'\nunlisted_budget = true\ntotal_budget = true\nclassic_max_fee_per_op_stroops = 1000\ncontract_transfer_max_fee_stroops = 1000000\n",
+        "schema = 2\nenvironment = 'offline-maintained'\nconfiguration = 'offline-revision-1'\nsetup = '{}'\nno_unlock_secret = true\nprefix = 'acceptance-offline'\napproval_export = '{}'\nrp_id = 'localhost'\norigin_mode = 'local'\npreset = 'api-day'\nasset = 'XLM'\ntolerated_loss = '2'\ntypical_payment = '0.01'\nunlisted_budget = true\ntotal_budget = true\nclassic_max_fee_per_op_stroops = 1000\ncontract_transfer_max_fee_stroops = 1000000\n",
         platform::SETUP,
         export
     )
@@ -238,24 +239,6 @@ impl Env {
             (providers::MANIFEST, manifest()),
             (providers::ENVIRONMENT, "offline-maintained".into()),
             (platform::PLATFORM, configuration()),
-            (platform::OWNER.0, "OFFLINE_OWNER".into()),
-            (platform::SIGNER.0, "OFFLINE_SIGNER".into()),
-            (
-                platform::OWNER.1,
-                stellar_strkey::ed25519::PrivateKey([11; 32])
-                    .as_unredacted()
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
-            ),
-            (
-                platform::SIGNER.1,
-                stellar_strkey::ed25519::PrivateKey([12; 32])
-                    .as_unredacted()
-                    .to_string()
-                    .as_str()
-                    .to_owned(),
-            ),
             ("STELLAR_AGENT_TEST_KEYRING", "platform".into()),
             (
                 "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
@@ -283,8 +266,21 @@ impl Env {
         self.put(slot, &text);
     }
     fn inputs(&self) -> Result<Inputs, Refusal> {
-        Inputs::read(self, binary(), true)
+        Inputs::read(self, binary(), true, None)
     }
+}
+
+/// The fixed identities offline ceremonies record; [11; 32] owns, [12; 32] signs.
+fn fixed_identities() -> Identities {
+    Identities::from_bytes([11; 32], [12; 32])
+}
+
+fn fixed_secrets(inputs: &Inputs, env: &Env) -> platform::Secrets {
+    platform::Secrets::new(
+        fixed_identities(),
+        platform::ProviderCredentials::read(inputs, env).unwrap(),
+    )
+    .unwrap()
 }
 impl Environment for Env {
     fn get(&self, name: &str) -> Result<String, std::env::VarError> {
@@ -353,11 +349,45 @@ impl ClientFactory for Factory {
 struct RefusingAdapter {
     initializations: Cell<usize>,
     commands: Cell<usize>,
+    generations: Cell<usize>,
+    identities: Option<[u8; 2]>,
+    panics: bool,
 }
 impl Adapter for RefusingAdapter {
     fn initialize(&self) -> Result<(), Refusal> {
         self.initializations.set(self.initializations.get() + 1);
-        Err(platform::refused("native", "offline_refusal"))
+        if self.identities.is_some() {
+            keyring_core::set_default_store(Arc::new(OfflineStore {
+                inner: keyring_core::mock::Store::new().unwrap(),
+                fault: Arc::new(Mutex::new(Fault::default())),
+            }));
+            Ok(())
+        } else {
+            Err(platform::refused("native", "offline_refusal"))
+        }
+    }
+    fn generate_identities(&self) -> Result<Identities, Refusal> {
+        self.generations.set(self.generations.get() + 1);
+        let [owner, signer] = self.identities.unwrap_or([11, 12]);
+        Ok(Identities::from_bytes([owner; 32], [signer; 32]))
+    }
+    fn invoke(
+        &self,
+        _: &ChildContext<'_>,
+        stage: &'static str,
+        _: &[String],
+        _: Option<(&str, &str)>,
+        _: Option<&str>,
+    ) -> Result<serde_json::Value, Refusal> {
+        assert!(
+            self.identities.is_some(),
+            "no ceremony after refused initialization"
+        );
+        match stage {
+            "child_build" => Ok(serde_json::Value::Null),
+            "init" if self.panics => panic!("offline stage unwind"),
+            _ => Err(platform::refused(stage, "offline_refused")),
+        }
     }
     fn command(&self, _: &Path, _: &Path) -> Result<Command, Refusal> {
         self.commands.set(self.commands.get() + 1);
@@ -392,11 +422,75 @@ fn platform_child_strips_ambient_wallet_environment() {
         Some(OsString::from("ambient")),
         "filtering a child must preserve the parent's environment"
     );
+    let pin = [0xab; 32];
+    // Ambient retired slots never reach the session.
+    let _ambient: Vec<_> = ephemeral::RETIRED_SLOTS
+        .iter()
+        .map(|slot| {
+            stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                slot,
+                Some(std::ffi::OsStr::new("ambient-sentinel")),
+            )
+        })
+        .collect();
+    let command = platform::platform_session_command(
+        Path::new("/offline/script"),
+        Path::new("/offline/harness"),
+        Path::new("/offline/home"),
+        Some(pin),
+    );
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| key == ephemeral::PIN_SLOT
+                && value == Some(std::ffi::OsStr::new(&hex::encode(pin))))
+    );
+    for slot in ephemeral::RETIRED_SLOTS {
+        assert!(
+            !command
+                .get_envs()
+                .any(|(key, value)| key == slot && value.is_some()),
+            "{slot} reaches the session"
+        );
+    }
+    assert!(
+        command
+            .get_envs()
+            .filter_map(|(_, value)| value)
+            .all(|value| !value.to_string_lossy().contains("ambient-sentinel"))
+    );
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_inputs_and_preflight_precede_effects() {
+    let roots = tempfile::tempdir().unwrap();
+    let _roots = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+        "TMPDIR",
+        Some(roots.path().as_os_str()),
+    );
+    for slot in ephemeral::RETIRED_SLOTS {
+        let mut env = Env::new();
+        env.put(slot, "stored-sentinel");
+        let factory = Factory::default();
+        let error = platform::stage_attempt(&env, &factory, binary(), true)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error, ephemeral::refused("retired_slot", "present"));
+        assert_eq!(env.secrets.get(), 0);
+        assert!(factory.calls.borrow().is_empty());
+        assert!(std::fs::read_dir(roots.path()).unwrap().next().is_none());
+    }
+    let mut env = Env::new();
+    env.put(ephemeral::PIN_SLOT, &"ab".repeat(32));
+    assert_eq!(
+        platform::stage_attempt(&env, &Factory::default(), binary(), true)
+            .await
+            .err()
+            .unwrap(),
+        ephemeral::refused("approval_pin", "internal_slot_present")
+    );
     let env = Env::new();
     env.inputs()
         .unwrap_or_else(|error| panic!("complete public inputs refused: {error:?}"));
@@ -405,8 +499,6 @@ async fn platform_inputs_and_preflight_precede_effects() {
         providers::MANIFEST,
         providers::ENVIRONMENT,
         platform::PLATFORM,
-        platform::OWNER.0,
-        platform::SIGNER.0,
     ] {
         for value in [None, Some(OsString::new())] {
             let mut env = Env::new();
@@ -441,14 +533,22 @@ async fn platform_inputs_and_preflight_precede_effects() {
         }
     }
     for (old, new) in [
-        ("schema = 1", "schema = 2"),
-        ("schema = 1", "schema = 1\nschema = 1"),
-        ("schema = 1", "schema = 1\nseed = 'SENTINEL'"),
+        ("schema = 2", "schema = 1"),
+        ("schema = 2", "schema = 3"),
+        (
+            "schema = 2",
+            "schema = 2\nowner_secret_ref = 'OFFLINE_OWNER'",
+        ),
+        (
+            "schema = 2",
+            "schema = 2\nsigner_secret_ref = 'OFFLINE_SIGNER'",
+        ),
+        ("schema = 2", "schema = 2\nschema = 2"),
+        ("schema = 2", "schema = 2\nseed = 'SENTINEL'"),
         ("offline-revision-1", "different-revision"),
         (platform::SETUP, "arbitrary-command"),
         ("no_unlock_secret = true", "no_unlock_secret = false"),
         ("acceptance-offline", "default"),
-        ("OFFLINE_OWNER", "OFFLINE_SIGNER"),
         ("rp_id = 'localhost'", "rp_id = 'wrong.invalid'"),
         ("origin_mode = 'local'", "origin_mode = 'signed'"),
         ("approval_export = '", "approval_export = 'malformed"),
@@ -498,37 +598,14 @@ async fn platform_inputs_and_preflight_precede_effects() {
         "configuration"
     );
     assert_eq!(adapter.initializations.get(), 0);
-    for slot in [platform::OWNER.1, platform::SIGNER.1] {
-        for value in [
-            None,
-            Some(OsString::new()),
-            Some(OsString::from("invalid-seed-sentinel")),
-        ] {
-            let mut env = Env::new();
-            if let Some(value) = value {
-                env.values.insert(slot.into(), value);
-            } else {
-                env.values.remove(slot);
-            }
-            assert!(
-                platform::run(
-                    &env,
-                    &factory,
-                    &adapter,
-                    binary(),
-                    true,
-                    Path::new("/offline-unused")
-                )
-                .await
-                .is_err()
-            );
-            assert_eq!(adapter.initializations.get(), 0);
-        }
-    }
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStringExt;
-        for slot in [platform::PLATFORM, platform::OWNER.0, platform::OWNER.1] {
+        for slot in [
+            platform::PLATFORM,
+            ephemeral::RETIRED_SLOTS[0],
+            ephemeral::RETIRED_SLOTS[1],
+        ] {
             let mut env = Env::new();
             env.values
                 .insert(slot.into(), OsString::from_vec(vec![255]));
@@ -559,6 +636,41 @@ async fn platform_inputs_and_preflight_precede_effects() {
         transport: Some(server.uri()),
         ..Factory::default()
     };
+    for env in [Env::new(), signed_env()] {
+        let (root, pin) = platform::stage_attempt(&env, &factory, binary(), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            pin.is_some(),
+            env.get(platform::PLATFORM)
+                .unwrap()
+                .contains("origin_mode = 'signed'")
+        );
+        let inputs = Inputs::read(&env, binary(), true, pin).unwrap();
+        assert_eq!(inputs.approval_pin(), pin);
+        assert!(
+            !root.tls_dir().exists(),
+            "platform staging keeps only the pin"
+        );
+        drop(root);
+    }
+    for origin in ["not-an-origin", "file:///offline"] {
+        let mut invalid = signed_env();
+        invalid.edit(
+            platform::PLATFORM,
+            "https://approve.example.invalid",
+            origin,
+        );
+        assert_eq!(
+            platform::stage_attempt(&invalid, &factory, binary(), true)
+                .await
+                .err()
+                .unwrap(),
+            ephemeral::refused("origin", "invalid")
+        );
+    }
+    assert!(std::fs::read_dir(roots.path()).unwrap().next().is_none());
+    factory.calls.borrow_mut().clear();
     let home = StateSandbox::temporary().unwrap();
     let other_home = StateSandbox::temporary().unwrap();
     {
@@ -697,6 +809,19 @@ fn platform_requires_native_parent_and_children() {
 #[test]
 #[serial_test::serial]
 fn platform_provisions_and_verifies_signed_installation() {
+    let first = Identities::generate().unwrap();
+    let second = Identities::generate().unwrap();
+    let keys = [
+        first.owner.to_string(),
+        first.signer.to_string(),
+        second.owner.to_string(),
+        second.signer.to_string(),
+    ];
+    for (index, key) in keys.iter().enumerate() {
+        assert!(key.starts_with('S'));
+        assert!(keys[index + 1..].iter().all(|other| other != key));
+    }
+
     let _store = DefaultStoreGuard::cleared();
     let env = Env::new();
     let inputs = env.inputs().unwrap();
@@ -803,19 +928,21 @@ fn platform_provisions_and_verifies_signed_installation() {
             let mut stages = self.stages.borrow_mut();
             stages.push(stage);
             assert_eq!(args[0], "profile");
+            let identities = fixed_identities();
+            assert_eq!(
+                seed,
+                match stage {
+                    "owner" | "binding" | "initial_sign" | "bound_sign" =>
+                        Some((platform::OWNER_SEED, identities.owner.as_str())),
+                    "signer" => Some((platform::SIGNER_SEED, identities.signer.as_str())),
+                    _ => None,
+                }
+            );
             if let Some((slot, value)) = seed {
                 assert!(args.iter().any(|arg| arg == slot));
                 assert!(
                     args.iter().all(|arg| arg != value),
                     "seed never appears in argv"
-                );
-                assert_eq!(
-                    slot,
-                    if stage == "signer" {
-                        platform::SIGNER.1
-                    } else {
-                        platform::OWNER.1
-                    }
                 );
             }
             if stage == "provider_enrollment" {
@@ -873,7 +1000,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         home: fixture.home(),
         session: "offline-bus",
     };
-    let secrets = platform::Secrets::read(&inputs, &env).unwrap();
+    let secrets = fixed_secrets(&inputs, &env);
     let adapter = Ceremonies {
         stages: RefCell::new(Vec::new()),
         fail: None,
@@ -950,7 +1077,7 @@ fn platform_provisions_and_verifies_signed_installation() {
         credential_env.put(providers::SLOTS[index].0, "OFFLINE_RPC");
         credential_env.put(providers::SLOTS[index].1, "offline-credential-sentinel");
         let inputs = credential_env.inputs().unwrap();
-        let secrets = platform::Secrets::read(&inputs, &credential_env).unwrap();
+        let secrets = fixed_secrets(&inputs, &credential_env);
         let adapter = Ceremonies {
             stages: RefCell::new(Vec::new()),
             fail: Some(7),
@@ -1265,21 +1392,62 @@ fn platform_secondary_merge_preserves_unrelated_bytes() {
     }
 }
 
-#[tokio::test]
-async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
+/// The signed-mode record: an approval origin and no pin.
+fn signed_env() -> Env {
     let mut env = Env::new();
     env.edit(
         platform::PLATFORM,
         "rp_id = 'localhost'",
         "rp_id = 'approve.example.invalid'",
     );
-    env.edit(platform::PLATFORM, "origin_mode = 'local'", &format!(
-        "origin_mode = 'signed'\napproval_origin = 'https://approve.example.invalid'\napproval_cert_spki_sha256 = '{}'", "ab".repeat(32)
-    ));
-    env.inputs().unwrap();
+    env.edit(
+        platform::PLATFORM,
+        "origin_mode = 'local'",
+        "origin_mode = 'signed'\napproval_origin = 'https://approve.example.invalid'",
+    );
+    env
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
+    let mut pins: Vec<(Option<OsString>, &str)> = vec![
+        (None, "missing"),
+        (Some("BAD-PIN".into()), "invalid"),
+        (Some("ab".repeat(31).into()), "invalid"),
+        (Some("AB".repeat(32).into()), "invalid"),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt as _;
+        pins.push((Some(OsString::from_vec(vec![255])), "invalid"));
+    }
+    for (value, category) in pins {
+        let mut env = signed_env();
+        if let Some(value) = value {
+            env.values.insert(ephemeral::PIN_SLOT.into(), value);
+        }
+        let adapter = RefusingAdapter::default();
+        let error = platform::run(
+            &env,
+            &Factory::default(),
+            &adapter,
+            binary(),
+            true,
+            Path::new("/offline-unused"),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!((error.field, error.category), ("approval_pin", category));
+        assert_eq!(adapter.initializations.get(), 0);
+    }
+    let mut env = signed_env();
+    let pin = [0xab; 32];
+    env.put(ephemeral::PIN_SLOT, &hex::encode(pin));
+    assert_eq!(ephemeral::handed_pin(&env).unwrap(), Some(pin));
+    Inputs::read(&env, binary(), true, Some(pin)).unwrap();
     assert_eq!(env.secrets.get(), 0);
     let signed = env.get(platform::PLATFORM).unwrap();
-    let pin_line = format!("\napproval_cert_spki_sha256 = '{}'", "ab".repeat(32));
     for (old, new, expected) in [
         (
             "https://approve.example.invalid",
@@ -1296,47 +1464,60 @@ async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
             "origin_mode = 'local'",
             ("rp_id", "mode_mismatch"),
         ),
-        (pin_line.as_str(), "", ("approval_origin", "invalid")),
         (
             "\napproval_origin = 'https://approve.example.invalid'",
             "",
-            ("approval_origin", "invalid"),
+            ("approval_origin", "missing"),
+        ),
+        (
+            "\napproval_origin = 'https://approve.example.invalid'",
+            &format!(
+                "\napproval_origin = 'https://approve.example.invalid'\napproval_cert_spki_sha256 = '{}'",
+                hex::encode(pin)
+            ),
+            ("configuration", "invalid_schema"),
         ),
     ] {
         let mutated = signed.replace(old, new);
         assert_ne!(mutated, signed, "fixture line must exist: {old}");
         env.put(platform::PLATFORM, &mutated);
-        let error = env
-            .inputs()
+        let error = Inputs::read(&env, binary(), true, Some(pin))
             .err()
             .unwrap_or_else(|| panic!("accepted {old}"));
         assert_eq!((error.field, error.category), expected, "{old}");
         assert_eq!(env.secrets.get(), 0);
     }
     env.put(platform::PLATFORM, &signed);
-    let owner = env.get(platform::OWNER.1).unwrap();
-    env.put(platform::SIGNER.1, &owner);
-    let adapter = RefusingAdapter::default();
-    let factory = Factory::default();
-    let error = platform::run(
-        &env,
-        &factory,
-        &adapter,
-        binary(),
-        true,
-        Path::new("/offline-unused"),
-    )
-    .await
-    .unwrap_err();
+    let error = Inputs::read(&Env::new(), binary(), true, Some(pin))
+        .err()
+        .unwrap();
+    assert_eq!(
+        (error.field, error.category),
+        ("approval_pin", "unexpected")
+    );
+
+    // An injected generator that returns equal seeds meets the distinct-identity check.
+    let _clean = clear_ambient_wallet_vars();
+    let server = rpc("").await;
+    let factory = Factory {
+        transport: Some(server.uri()),
+        ..Factory::default()
+    };
+    let home = StateSandbox::temporary().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+    let adapter = RefusingAdapter {
+        identities: Some([11, 11]),
+        ..RefusingAdapter::default()
+    };
+    let error = platform::run(&Env::new(), &factory, &adapter, binary(), true, home.path())
+        .await
+        .unwrap_err();
     assert_eq!(
         (error.field, error.category),
         ("seed", "distinct_identities_required")
     );
-    assert!(factory.calls.borrow().is_empty());
-    assert_eq!(
-        (adapter.initializations.get(), adapter.commands.get()),
-        (0, 0)
-    );
+    assert_eq!(adapter.generations.get(), 1);
+    assert_eq!(adapter.initializations.get(), 0);
 }
 
 #[test]
@@ -1921,9 +2102,56 @@ fn platform_prebuilt_resolves_relocated_child() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
 }
 
-#[test]
+fn assert_clean(bytes: &[u8]) {
+    for identities in [[11, 12], [21, 22], [23, 24], [25, 25]] {
+        let seeds = Identities::from_bytes([identities[0]; 32], [identities[1]; 32]);
+        for secret in [seeds.owner.as_bytes(), seeds.signer.as_bytes()] {
+            assert!(
+                !bytes.windows(secret.len()).any(|part| part == secret),
+                "generated seed escaped"
+            );
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for marker in ["-----BEGIN", "PRIVATE KEY", "CERTIFICATE"] {
+        assert!(!text.contains(marker), "generated material marker escaped");
+    }
+}
+fn scan(root: &Path) {
+    for item in std::fs::read_dir(root).unwrap() {
+        let item = item.unwrap();
+        if item.file_type().unwrap().is_dir() {
+            scan(&item.path());
+        } else {
+            assert_clean(&std::fs::read(item.path()).unwrap());
+        }
+    }
+}
+
+#[tokio::test]
 #[serial_test::serial]
-fn platform_attempts_are_owned_redacted_and_truthful() {
+async fn platform_attempts_are_owned_redacted_and_truthful() {
+    const CHILD: &str = "OFFLINE_PLATFORM_REDACTION";
+    if std::env::var_os(CHILD).is_none() {
+        let output = filtered_command(std::env::current_exe().unwrap())
+            .args([
+                "platform_attempts_are_owned_redacted_and_truthful",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "yes")
+            .output()
+            .unwrap();
+        assert_clean(&output.stdout);
+        assert_clean(&output.stderr);
+        assert!(
+            output.status.success(),
+            "redaction child failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return;
+    }
     let home = StateSandbox::temporary().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
     let _store = DefaultStoreGuard::install(keyring_core::mock::Store::new().unwrap());
@@ -2143,22 +2371,82 @@ fn platform_attempts_are_owned_redacted_and_truthful() {
         start.elapsed() < std::time::Duration::from_secs(1),
         "unwind stops the child before joining its readers"
     );
+    let _clean = clear_ambient_wallet_vars();
+    let server = rpc("").await;
+    let _store = DefaultStoreGuard::cleared();
+    let factory = Factory {
+        transport: Some(server.uri()),
+        ..Factory::default()
+    };
+
+    let (root, _) = platform::stage_attempt(&signed_env(), &factory, binary(), true)
+        .await
+        .unwrap();
+    scan(root.paths().root());
+    drop(root);
+
+    for (identities, panics) in [([21, 22], false), ([23, 24], true), ([25, 25], false)] {
+        let home = StateSandbox::temporary().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let adapter = RefusingAdapter {
+            identities: Some(identities),
+            panics,
+            ..RefusingAdapter::default()
+        };
+        let error = platform::run(&Env::new(), &factory, &adapter, binary(), true, home.path())
+            .await
+            .unwrap_err();
+        let entry = platform::EntryFailure::from(error);
+        let rendered = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            (entry.field.as_str(), entry.category.as_str()),
+            if identities[0] == identities[1] {
+                ("seed", "distinct_identities_required")
+            } else if panics {
+                ("attempt", "unwind")
+            } else {
+                ("init", "offline_refused")
+            }
+        );
+        assert_clean(rendered.as_bytes());
+        scan(home.path());
+    }
 }
 
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_worker_composes_cleanup_and_offline_evidence() {
-    use sha2::{Digest, Sha256};
-
-    struct Worker {
+    const CHILD: &str = "OFFLINE_WORKER_REDACTION";
+    if std::env::var_os(CHILD).is_none() {
+        let output = filtered_command(std::env::current_exe().unwrap())
+            .args([
+                "platform_worker_composes_cleanup_and_offline_evidence",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CHILD, "yes")
+            .output()
+            .unwrap();
+        assert_clean(&output.stdout);
+        assert_clean(&output.stderr);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"));
+        return;
+    }
+    struct OfflinePlatformWorker {
         transport: String,
         names: RefCell<Vec<String>>,
         fault: Arc<Mutex<Fault>>,
         cleanup_failure: bool,
         work_failure: bool,
         before_cleanup: RefCell<Vec<(KeyringEntryRef, Option<[u8; 32]>)>>,
+        generations: Cell<usize>,
     }
-    impl Worker {
+    impl OfflinePlatformWorker {
         fn record_entries(&self, profile: &Profile) {
             let public = stellar_strkey::ed25519::PublicKey(
                 ed25519_dalek::SigningKey::from_bytes(&[12; 32])
@@ -2177,6 +2465,7 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
         }
     }
     fn entry_digest(coordinate: &KeyringEntryRef) -> Option<[u8; 32]> {
+        use sha2::{Digest, Sha256};
         match keyring_core::Entry::new(&coordinate.service, &coordinate.account)
             .unwrap()
             .get_secret()
@@ -2186,7 +2475,7 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
             Err(_) => panic!("offline entry unreadable"),
         }
     }
-    impl Adapter for Worker {
+    impl Adapter for OfflinePlatformWorker {
         fn initialize(&self) -> Result<(), Refusal> {
             keyring_core::set_default_store(Arc::new(OfflineStore {
                 inner: keyring_core::mock::Store::new().unwrap(),
@@ -2199,6 +2488,10 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
         }
         fn grant(&self) -> &str {
             "offline-grant"
+        }
+        fn generate_identities(&self) -> Result<Identities, Refusal> {
+            self.generations.set(self.generations.get() + 1);
+            Ok(fixed_identities())
         }
         fn cancelled(&self) -> bool {
             // The final cancellation check observes readiness writes before cleanup.
@@ -2321,22 +2614,26 @@ async fn platform_worker_composes_cleanup_and_offline_evidence() {
     {
         let home = StateSandbox::temporary().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-        let adapter = Worker {
+        let adapter = OfflinePlatformWorker {
             transport: server.uri(),
             names: RefCell::new(Vec::new()),
             fault: Arc::new(Mutex::new(Fault::default())),
             cleanup_failure,
             work_failure,
             before_cleanup: RefCell::new(Vec::new()),
+            generations: Cell::new(0),
         };
         let result =
             platform::run(&Env::new(), &factory, &adapter, binary(), true, home.path()).await;
+        assert_eq!(adapter.generations.get(), 1, "one generation per worker");
         if cleanup_failure {
             let error = result.unwrap_err();
             assert!(error.cleanup_failed);
             assert_eq!(error.field, if work_failure { "check" } else { "cleanup" });
         } else {
             let report = result.unwrap();
+            assert_clean(&serde_json::to_vec(&report).unwrap());
+            scan(home.path());
             assert_eq!(report["evidence"], "platform-provisioning-offline");
             assert_eq!(report["cleanup"], "passed");
             assert_eq!(report["signed_installation"], "passed");

@@ -5763,7 +5763,7 @@ ACCEPTANCE_ORACLE_STEP = live_text(TESTNET, re.compile(r'^      - name: Execute 
                                    'credentialed oracle step')
 ACCEPTANCE_COMPARISON = '          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1\n'
 ACCEPTANCE_VALIDATED = '          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}\n'
-ACCEPTANCE_ENV = '          TESTNET_ACCEPTANCE_TLS_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF }}\n'
+ACCEPTANCE_ENV = '          TESTNET_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}\n'
 ACCEPTANCE_BOUNDARY = '          if [[ "$ACCEPTANCE_ENVIRONMENT" == release-signing ]]; then\n'
 ACCEPTANCE_DIAGNOSTICS = {
     'guard': 'mode must contain the sole pinned guard',
@@ -5778,7 +5778,12 @@ ACCEPTANCE_DIAGNOSTICS = {
     'wrong validated mapping': 'step lacks a checked reference mapping',
     'comparison': 'step lacks a reference comparison before execution',
     'late comparison': 'step lacks a reference comparison before execution',
-    'seventh index': 'secret index is not one of the six guarded references',
+    'unguarded index': 'secret index is not one of the three guarded references',
+    'retired owner index': 'secret index is not one of the three guarded references',
+    'retired signer index': 'secret index is not one of the three guarded references',
+    'retired tls index': 'secret index is not one of the three guarded references',
+    'chromium directory': 'Chromium temporary directory must come from the attempt parent',
+    'chromium job directory': 'Chromium temporary directory must come from the attempt parent',
 }
 for label, block, changed in (
         ('guard', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace(ACCEPTANCE_BOUNDARY, '          if false; then\n')),
@@ -5788,7 +5793,12 @@ for label, block, changed in (
         ('needs', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('needs: [config, acceptance-2, provider-build, oracle-build]', 'needs: [acceptance-2, provider-build, oracle-build]')),
         ('validated mapping', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_VALIDATED, '')),
         ('comparison', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace(ACCEPTANCE_COMPARISON, '')),
-        ('seventh index', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('        env:\n', '        env:\n          OTHER: ${{ secrets[vars.TESTNET_ACCEPTANCE_OTHER_SECRET_REF] }}\n')),
+        ('chromium directory', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace('        env:\n', '        env:\n          ACCEPTANCE_BROWSER_CHROMIUM_TMP: /tmp/shared\n')),
+        ('chromium job directory', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('  provider-execution:\n', '  provider-execution:\n    env:\n      ACCEPTANCE_BROWSER_CHROMIUM_TMP: /tmp/shared\n')),
+        ('unguarded index', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace('        env:\n', '        env:\n          OTHER: ${{ secrets[vars.TESTNET_ACCEPTANCE_OTHER_SECRET_REF] }}\n')),
+        ('retired owner index', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace('        env:\n', '        env:\n          STELLAR_AGENT_ACCEPTANCE_OWNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_OWNER_SECRET_REF] }}\n')),
+        ('retired signer index', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace('        env:\n', '        env:\n          STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED: ${{ secrets[vars.TESTNET_ACCEPTANCE_SIGNER_SECRET_REF] }}\n')),
+        ('retired tls index', ACCEPTANCE_PROVIDER_STEP, ACCEPTANCE_PROVIDER_STEP.replace('        env:\n', '        env:\n          STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE: ${{ secrets[vars.TESTNET_ACCEPTANCE_TLS_SECRET_REF] }}\n')),
         ('execution environment', ACCEPTANCE_PROVIDER, ACCEPTANCE_PROVIDER.replace('environment: ${{ needs.config.outputs.environment }}', 'environment: testnet')),
         ('config reads secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('        env:\n', '        env:\n          TOKEN: ${{ secrets.READ_TOKEN }}\n')),
         ('config passes secrets', ACCEPTANCE_CONFIG, ACCEPTANCE_CONFIG.replace('  config:\n', '  config:\n    secrets: inherit\n')),
@@ -5797,7 +5807,7 @@ for label, block, changed in (
 ):
     owner = 'config' if block == ACCEPTANCE_CONFIG else 'provider-execution'
     case = ('acceptance config ' + label, 'acceptance-config',
-            f'testnet.yml:{owner}: acceptance-config: {ACCEPTANCE_DIAGNOSTICS[label]}',
+            ('testnet.yml' if label.startswith('chromium ') else f'testnet.yml:{owner}') + ': acceptance-config: ' + ACCEPTANCE_DIAGNOSTICS[label],
             [(TESTNET, block, changed, 1)])
     CASES.append(case + (1,))
 for label, changed in (
@@ -5821,7 +5831,8 @@ for key, condition, labels in (
         ('early-output', 'ACCEPTANCE_CONFIG_GUARD in run and "GITHUB_OUTPUT" in run.split(ACCEPTANCE_CONFIG_GUARD, 1)[0]', ['early output']),
         ('mapping', 'mode.get("env", {}).get(name) != "${{ vars." + name + " }}"', ['mapping']),
         ('environment', 'job["environment"] != "${{ needs.config.outputs.environment }}" or "config" not in (needs if isinstance(needs, list) else [needs])', ['needs', 'execution environment']),
-        ('indices', 'any(name not in allowed for name in indices(job, ("jobs", job_id)))', ['seventh index']),
+        ('indices', 'any(name not in allowed for name in indices(job, ("jobs", job_id)))',
+         ['unguarded index', 'retired owner index', 'retired signer index', 'retired tls index']),
         ('validated', 'step.get("env", {}).get(validated) != "${{ needs.config.outputs." + slot.lower() + " }}"', ['validated mapping', 'wrong validated mapping']),
         ('comparison', 'comparison not in execution.splitlines() or execution.index(comparison) > execution.find("bash .github/scripts/")', ['comparison', 'late comparison']),
 ):
@@ -5831,6 +5842,22 @@ for key, condition, labels in (
                                                if key in ('validated', 'comparison') else []))
 MUTATIONS['acceptance-config-whole-exception'] = ('dumped = yaml.safe_dump(scan_job)', 'dumped = ""',
                                                  ['acceptance config extra signing mention'])
+for label, before, after in (
+        ('top directory', '\nenv:\n', '\nenv:\n  ACCEPTANCE_BROWSER_CHROMIUM_TMP: /tmp/shared\n'),
+        ('export', '        run: |\n', '        run: |\n          export ACCEPTANCE_BROWSER_CHROMIUM_TMP=/tmp/shared\n'),
+        ('github env', '        run: |\n', '        run: |\n          echo ACCEPTANCE_BROWSER_CHROMIUM_TMP=/tmp/shared >> "$GITHUB_ENV"\n'),
+        ('empty env', '  provider-execution:\n', '  provider-execution:\n    env:\n    name: ACCEPTANCE_BROWSER_CHROMIUM_TMP\n'),
+):
+    source = ACCEPTANCE_PROVIDER_STEP if label in ('export', 'github env') else before
+    changed = source.replace(before, after)
+    CASES.append(('acceptance config chromium ' + label, 'acceptance-config',
+                  'testnet.yml: acceptance-config: Chromium temporary directory must come from the attempt parent',
+                  [(TESTNET, source, changed, 1)]))
+MUTATIONS['acceptance-config-chromium-directory'] = (
+    'if "ACCEPTANCE_BROWSER_CHROMIUM_TMP" in yaml.safe_dump(doc):',
+    'if False:', ['acceptance config chromium directory', 'acceptance config chromium job directory',
+                  'acceptance config chromium top directory', 'acceptance config chromium export',
+                  'acceptance config chromium github env', 'acceptance config chromium empty env'])
 MUTATIONS['acceptance-config-signing-scope'] = ('if "release-signing" in dumped.lower():',
                                                'if workflow != "testnet.yml" and "release-signing" in dumped.lower():',
                                                ['acceptance config build signing mention'])
@@ -5882,7 +5909,7 @@ MUTATIONS.update({
                                            'if "environment" in job:', ['acceptance config config environment']),
     'acceptance-config-mode': ('step for step in config.get("steps", []) if step.get("id") == "mode"',
                                 'step for step in config.get("steps", []) if False', ['acceptance config pinned guard passes']),
-    'acceptance-config-call': ('            self.check_acceptance_config(jobs)', '            pass', ['acceptance config guard']),
+    'acceptance-config-call': ('            self.check_acceptance_config(doc, jobs)', '            pass', ['acceptance config guard']),
     'acceptance-config-early-presence': (
         'ACCEPTANCE_CONFIG_GUARD in run and "GITHUB_OUTPUT"', '"GITHUB_OUTPUT"', ['acceptance config guard']),
     'acceptance-config-global-count': ('guard_count != 1', 'False', ['acceptance config guard in another job']),
@@ -5893,11 +5920,10 @@ MUTATIONS.update({
     'acceptance-config-slot': ('name.removeprefix("TESTNET_ACCEPTANCE_")', 'name.removeprefix("TESTNET_")',
                                ['acceptance config mixed reference passes']),
     'acceptance-config-unknown-skip': ('if name not in allowed:\n                        continue',
-                                       'if False:\n                        continue', ['acceptance config seventh index']),
+                                       'if False:\n                        continue', ['acceptance config unguarded index']),
     'acceptance-config-sanitize': ('dumped = yaml.safe_dump(scan_job)', 'dumped = yaml.safe_dump(job)',
                                    ['acceptance config pinned guard passes']),
 })
-
 
 if __name__ == "__main__":
     sys.exit(main())
