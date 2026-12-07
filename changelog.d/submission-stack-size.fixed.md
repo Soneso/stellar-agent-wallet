@@ -1,0 +1,1 @@
+- Submitting a transaction through the network library keeps the submission state on the heap. Before this change, a debug build could overflow a 2 MiB thread stack while submitting.
