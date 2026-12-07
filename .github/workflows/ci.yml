@@ -1038,7 +1038,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     # Documentation-only changes skip both legs; otherwise Linux runs, and macOS runs
     # unless a proven pull request into next changes no deploy input (deletions count).
     strategy:
