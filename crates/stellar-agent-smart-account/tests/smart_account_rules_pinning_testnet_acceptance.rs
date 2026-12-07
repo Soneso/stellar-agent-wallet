@@ -723,7 +723,7 @@ async fn install_rule_refuses_unknown_wasm_verifier_without_override() {
         None,
         vec![ContextRuleSignerInput::External {
             verifier: sa_addr.clone(),
-            pubkey_data: vec![],
+            pubkey_data: vec![0xddu8; 32],
         }],
         vec![], // no policies
     );

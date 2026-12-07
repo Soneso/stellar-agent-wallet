@@ -142,6 +142,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[path = "common/trusted_browser.rs"]
 mod trusted_browser;
 
+#[path = "../../stellar-agent-mcp/tests/common/consent_record.rs"]
+mod consent_record;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // RAII guards
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1115,11 +1118,9 @@ async fn cross_port_cookie_does_not_authorize_decision() {
         .insert(entry, timefmt::now_unix_ms().expect("clock"))
         .expect("entry inserted");
 
+    let profile = Profile::builder_testnet("svc", "default", "nonce", "default").build();
     let ctx = DecisionContext::new(
-        ApprovalContext::from_profile(
-            "cross-port-test",
-            &Profile::builder_testnet("svc", "default", "nonce", "default").build(),
-        ),
+        ApprovalContext::from_profile("cross-port-test", &profile),
         store_path.clone(),
         KeyringEntryRef::new(service, "default"),
         OwnerKeyContext::for_profile_name("cross-port-test"),
@@ -1127,7 +1128,11 @@ async fn cross_port_cookie_does_not_authorize_decision() {
             AuditWriter::open(audit_path.clone(), None).expect("audit writer"),
         )),
         None,
-    );
+    )
+    .with_consent_recording(Arc::new(consent_record::TestConsents::new(
+        "cross-port-test",
+        &profile,
+    )));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let serve = start_serve(ServeConfig::new(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),

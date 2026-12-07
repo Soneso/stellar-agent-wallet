@@ -111,6 +111,9 @@ use tempfile::TempDir;
 use zeroize::Zeroizing;
 
 mod common;
+
+#[path = "../../stellar-agent-mcp/tests/common/consent_record.rs"]
+mod consent_record;
 use common::RequireApprovalEngine;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -375,14 +378,19 @@ async fn start_remote_serve_for_profile(
         ),
         audit_writer,
         None,
-    );
+    )
+    .with_consent_recording(Arc::new(consent_record::TestConsents::new(
+        &profile_name,
+        profile,
+    )));
 
     let tls = provision_or_load("remote-approval-browser-testnet-acceptance", TEST_RP_ID)
         .expect("TLS cert must provision");
 
     // The listener reads its allowlist from the profile file at every
     // check, so the served profile is written with `allowed_credentials`.
-    let profile_dir = approval_dir.path().join("profiles");
+    let profile_dir = stellar_agent_core::profile::schema::default_profile_dir()
+        .expect("profile directory in the wallet sandbox");
     let mut served = profile.clone();
     served.remote_approval = Some(
         serde_json::from_value(serde_json::json!({
