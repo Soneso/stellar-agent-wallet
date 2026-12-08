@@ -852,7 +852,7 @@ Every request of the payment goes to the primary client, and `getNetwork` is its
 
 On the ordinary path, the tool prepares the cross-check witness before the signer load when the payment's amount reaches the asset's threshold. Its oracle client is the only other client of the payment; `create_payment` builds none. Between the first simulation and the health read, the oracle simulates the same unsigned envelope. Its answer must carry no error and no restore preamble and hold exactly one result. Its authorization entries match the primary's in count, `Address` credentials, address, and root invocation, with a `Void` signature. Its `minResourceFee` lies between 1 stroop and the ceiling. Its ledger trails the primary's by at most two and lies before the signature expiration. Nonce and expiration are not compared. A disagreement returns `CrossCheck` with `simulation.divergence` before a signing primitive runs. That comparison is the independent evidence that the transfer simulates and that the ledger the expiration derives from is current. The oracle's answer is never signed and never replaces the primary's: the nonce, the resource data, and the fee still come from the primary RPC. The health read keeps the identity deadline, so a witness that runs past it refuses at the health read, before signing.
 
-On protected profiles, bound Soroban checks require the oracle to bound every payment's ledger, including below threshold. Below the threshold, `obtain_soroban_witness_bound` has the oracle answer the strict actual-chain identity and then `getLatestLedger`. The answer goes through the witness read's retry policy and refusals and the same two ledger checks: it trails the primary's simulation ledger by at most two and lies before the signature expiration. The outcome stays `not_required`. The independent ledger bound limits the expiration window despite an inflated primary answer. A protected profile without `oracle_provider_url` refuses every bound x402 payment with `network.witness_unavailable` (`OracleNotConfigured`) before signing. The expiration still derives from the primary's simulation ledger.
+On protected profiles, bound Soroban checks retain an oracle ledger observation below threshold and return `not_required`, without a full simulation witness. See the [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) for the operator consequence and API contract.
 
 The transmit gate writes the row under the writer guard and requires a current anchor before and after it. The `x402_payment_authorized` rows record the governing Allow or RequireApproval decision, the payment value leg, network, scheme, any required witness, and `signature_expiration_ledger`.
 That ledger bounds the signed authorization's validity. Every mainnet x402 error reply after the transmit gate passes appends a sentence that names that ledger. The signed authorization may have reached the configured RPC, and the host accepts it through that ledger whatever the wallet does next. A failure withholds the authorization with the mapped audit refusal. A failure after the row adds an `x402_authorization_withheld` row with the same `request_id` and a `failure_stage` label. The labels are `anchor_unavailable`, `resimulation`, `response_processing`, `encoding`, `payload_release`, and `terminal_approval`. On testnet, the anchor stage precedes transmission and keeps admitted spend. On mainnet, it precedes intent consumption, and the claimed intent keeps its spend counted. A missing or undecodable re-simulation result is stage `resimulation`. The same stage covers restoration requests and results outside the fee or ledger bounds. Re-simulated entries other than the signed entries are stage `response_processing`. On mainnet, a refused intent consumption after the gate is also stage `response_processing`; the signed authorization has not reached the RPC then. `payload_release` marks a refused release consumption, and `terminal_approval` a pending approval that could not be consumed after it. That row is best-effort, and a failure to write it is logged at `error`.
@@ -2011,16 +2011,17 @@ observed source read with retained reservations for policy evaluation.
 Warnings for unexpected SEP-29 `config.memo_required` values report the value length and entry kind without including the returned bytes.
 
 A skipped or not-required outcome supplies no full oracle witness comparison.
-On protected profiles, bound Soroban checks still verify the oracle identity and
-compare its latest ledger with the primary ledger and signature expiration before
-returning `not_required` below threshold.
-With an oracle configured, a memo-less payment requires a comparison even below
-threshold. Protected missing asset thresholds refuse before this memo rule.
-`OracleEndpoint::from_profile` and write-evidence witness producers enforce protected URL,
-provider attestation, and context bindings before credential reads, client creation, or RPC requests.
-Without `mainnet-write`, mainnet write-evidence entries refuse before any effect;
-`OracleEndpoint::from_context` stays available for internal read-only outcome recovery.
-On protected profiles, bound Soroban checks also require an oracle ledger bound below threshold.
+The [protected bound-payment requirement](../protocols.md#x402-v2-exact-stellar-payer-side) still
+requires a ledger observation below threshold.
+With an oracle configured, a memo check requires comparison even below threshold.
+Protected missing asset thresholds refuse before this memo rule.
+Write-evidence producers use `OracleEndpoint::from_context_for_write` to enforce
+the build guard, context agreement, protected URLs, and provider attestations
+before credential reads, client creation, or RPC requests.
+Without `mainnet-write`, actual mainnet write-evidence entries refuse before effects;
+this guard permits protected testnet.
+`OracleEndpoint::from_context` serves internal read-only outcome recovery without
+the write guard.
 Reconciliation of an ordinary testnet reservation reads the primary alone. The legacy reconciliation pass sends no chain request for a mainnet reservation or for a testnet one whose exposure is protected or ambiguous. Mainnet outcome recovery uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver. Accounting expiry remains a separate step.
 
 ### Classic fee cap
@@ -2158,14 +2159,15 @@ A provider record can name a keyring entry and a placement for its role's endpoi
 
 - The credential is read only when the URL the caller sends to equals the profile's URL for the role byte for byte. Any other URL, such as a CLI flag or an agent's tool input, gets a client without a credential, and no keyring entry is opened. An agent therefore cannot move a provider key to a host of its choice.
 - `NetworkContext::from_profile` binds the primary credential. `NetworkContext::primary_client`
-  builds the clients of the CLI classic verbs, their MCP prepare and commit tools, the x402
-  tools, and the classic read sites, CLI `fees stats` only with `--profile`.
+  builds clients for ordinary CLI classic verbs, their MCP prepare and commit tools, ordinary x402 tools, and classic reads using a profile context.
+  Admitted mainnet classic verbs and MCP prepare and commit tools use `MainnetWriteContext::primary_client`.
+  CLI `balances` always builds a standalone client without credentials; CLI `fees stats` uses a profile context only with `--profile`.
   Balance and fee utilities compose through `read_balances` and `read_fee_statistics` over
   shared `build_read_client`. MCP fee overrides validate against the active security profile's
   configured origins, then change only the context's selected URL.
   Both fee defaults and overrides use `primary_client`, preserving transport routes and the stored primary binding.
   Origin admission does not authorize credential forwarding. The cross-check witness builds the oracle client with
-  `profile_rpc_client` through `OracleEndpoint::from_profile`; for ordinary `create_payment`
+  `profile_rpc_client` through `OracleEndpoint::from_context_for_write`; for ordinary `create_payment`
   the MCP handler prepares it, and the x402 crate receives it and builds no client. The
   authorized x402 path obtains its primary client from the bound context. It obtains the
   oracle witness through the bound network helper. The Friendbot path of `accounts create`, the MCP `stellar_friendbot`

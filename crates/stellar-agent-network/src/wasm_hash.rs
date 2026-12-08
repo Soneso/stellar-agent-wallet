@@ -2,31 +2,29 @@
 //!
 //! # What this module does
 //!
-//! Provides [`fetch_contract_wasm_hash`], a two-RPC parallel fetch that returns
-//! one of four explicit [`WasmHashFetch`] outcomes (`Wasm`, `Sac`,
-//! `ExternalRef`, `Absent`) for a single Soroban contract address, or a typed
-//! [`FetchContractWasmHashError`]. Primary and secondary endpoints are
-//! cross-checked; divergence is a hard error.
+//! [`fetch_contract_wasm_hash`] returns a [`WasmHashFetch`] outcome for one
+//! Soroban contract address, or a typed [`FetchContractWasmHashError`].
+//! It compares endpoints when a secondary client is supplied; disagreement
+//! returns an error.
 //!
-//! This primitive is the shared single-contract fetch core: the DeFi,
-//! DeFindex, DEX and smart-account paths delegate here and apply their own
-//! per-caller policy to the returned outcome.  Only the smart-account
-//! multi-key batch fetch (`fetch_contract_wasm_hashes`) keeps a separate
-//! implementation — it has no single-contract analogue.
+//! DeFi re-exports this single-contract primitive. DeFindex, DEX and
+//! smart-account callers apply their own policies to its outcomes.
+//! The smart-account multi-key
+//! batch fetch (`fetch_contract_wasm_hashes`) has a separate implementation.
 //!
 //! # Per-caller policy
 //!
-//! This primitive NEVER collapses a non-Wasm outcome to a zero hash or any
-//! other sentinel — callers must handle every variant.  The DeFi sign-time
-//! gate (`stellar_agent_defi::pins::verify_pin_for_sign`) maps `Absent`,
-//! `Sac` and `ExternalRef` to typed `Err` variants (fail-closed by type).  The
-//! smart-account caller maps `Sac`/`Absent` to "no code" and keeps
-//! `ExternalRef` as an observation: its install path pins an external
-//! reference's owner, tag and resolved hash only under the operator's
-//! mutable-contract acknowledgement, and its signing-time drift check
-//! compares all three and the executable kind. Its install path refuses to
+//! This primitive preserves non-Wasm outcomes; callers must handle every
+//! variant. The DeFi sign-time gate
+//! (`stellar_agent_defi::pins::verify_pin_for_sign`) refuses `Absent`, `Sac`
+//! and `ExternalRef` with typed errors.
+//! Smart-account maps `Sac`/`Absent` to "no code" and keeps `ExternalRef` as
+//! an observation. Its install path pins an external reference's owner, tag
+//! and resolved hash only with the operator's mutable-contract acknowledgment.
+//! Its signing-time drift check compares those fields and the executable
+//! kind. Its install path refuses to
 //! pin a contract with no Wasm code. Its drift check never matches absent
-//! Wasm code against a pin, so no caller turns a missing hash into a pinned value.
+//! Wasm code against a pin.
 //!
 //! # External references (CAP-85)
 //!
@@ -42,21 +40,9 @@
 //!
 //! # Divergence detection
 //!
-//! The single-contract case compares the two endpoints' whole outcomes and
-//! reports a kind summary of each side on divergence: `<Wasm>`, the `<SAC>` /
-//! `<Absent>` sentinel, or the redacted owner and bounded tag of an external
-//! reference. Both outcomes are refused, so neither summary holds any part of
-//! a fetched hash.  A malformed
-//! ledger entry on either endpoint is reported as
-//! [`FetchContractWasmHashError::Malformed`] before any comparison.  The
-//! multi-key smart-account batch path uses a SHA-256
-//! digest-of-concatenation to compare aligned result vectors instead.
-//!
-//! # SAC variant
-//!
-//! `ContractExecutable::StellarAsset` is the on-chain XDR variant that
-//! indicates a Stellar Asset Contract (SAC) rather than an ordinary WASM
-//! contract.
+//! Paired lookups compare whole outcomes, including the executable kind and
+//! external-reference fields. See [`FetchContractWasmHashError`] for error
+//! rendering.
 
 use std::fmt;
 
@@ -76,20 +62,6 @@ use stellar_agent_core::sc_address::scaddress_redacted;
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The result of fetching a contract's on-chain executable.
-///
-/// Callers MUST handle every variant and MUST NOT collapse `Absent`, `Sac` or
-/// `ExternalRef` to a zero hash or any other sentinel.
-///
-/// The distinction matters for the DeFi sign-time gate:
-/// `stellar_agent_defi::pins::verify_pin_for_sign` maps `Wasm` to a
-/// match-or-drift check, and maps `Sac`, `ExternalRef` and `Absent` to typed
-/// `Err` variants fail-closed by type.
-///
-/// # Design note
-///
-/// The smart-account caller pins `Absent` as `[0u8;32]` to support an
-/// accept-unknown-verifier install flow that has no DeFi analogue.  This type
-/// is the stronger form: a zero value is impossible to express here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WasmHashFetch {
@@ -228,43 +200,34 @@ pub struct WasmHashDivergenceError {
 // fetch_contract_wasm_hash
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Fetches the on-chain executable for a single contract address using a
-/// two-RPC parallel cross-check.
+/// Fetches the on-chain executable for a single contract address.
 ///
-/// Calls `getLedgerEntries` on both `primary_rpc` and `secondary_rpc` in
-/// parallel (via `tokio::join!`), then compares the results.  If the two RPCs
-/// disagree, returns [`WasmHashDivergenceError`].  If `secondary_rpc` is `None`,
-/// only the primary is queried (single-RPC trust, permitted ONLY when the
-/// profile configures no secondary endpoint).
+/// With `secondary_rpc` supplied, queries both endpoints in parallel and
+/// compares their outcomes. Disagreement returns
+/// [`FetchContractWasmHashError::Divergent`]. With `secondary_rpc` set to
+/// `None`, queries only the primary.
 ///
-/// The returned [`WasmHashFetch`] is one of:
-/// - `Wasm(hash)` — ordinary WASM contract.
-/// - `Sac` — Stellar Asset Contract (`ContractExecutable::StellarAsset`).
-/// - `ExternalRef(..)` — CAP-85 external reference. Each endpoint resolves the
-///   owner's tag entry with a second `getLedgerEntries` at that same endpoint,
-///   and the resolved hash takes part in the two-RPC comparison.
-/// - `Absent` — the RPC returned no entry for the contract-instance key.
+/// See [`WasmHashFetch`] for the outcomes. An external reference requires a
+/// second `getLedgerEntries` request at each queried endpoint to resolve its
+/// tag; the resolved hash participates in paired comparison.
 ///
-/// Returned entries are matched to the requested key; entries for any other
-/// key are ignored.
+/// Each encountered entry key must decode before matching against the
+/// requested key. Decodable nonmatching keys are ignored.
 ///
 /// # Errors
 ///
-/// - [`FetchContractWasmHashError::InvalidAddress`] — `contract_address` is
+/// - [`FetchContractWasmHashError::InvalidAddress`]: `contract_address` is
 ///   not a valid Stellar C-strkey.
-/// - [`FetchContractWasmHashError::Unavailable`] — the primary or secondary
-///   RPC request failed (connection refused, DNS failure, TLS error, etc.).
+/// - [`FetchContractWasmHashError::Unavailable`]: a queried endpoint's RPC
+///   request fails.
 ///   The `url` in the underlying [`NetworkError::RpcUnreachable`] is
 ///   authority-only (scheme://host\[:port\]); credentials are stripped.
-/// - [`FetchContractWasmHashError::Malformed`] — an endpoint returned an
-///   entry for a requested key that does not have the expected shape (see
-///   [`MalformedEntryReason`]). A malformed entry on either endpoint is
-///   reported as `Malformed`, never as `Divergent`.
-/// - [`FetchContractWasmHashError::Divergent`] — the primary and secondary
-///   RPC endpoints returned different outcomes for the same contract,
+/// - [`FetchContractWasmHashError::Malformed`]: an encountered entry key
+///   cannot decode, or a matched entry fails a [`MalformedEntryReason`]
+///   shape check. Malformed responses prevent comparison.
+/// - [`FetchContractWasmHashError::Divergent`]: the primary and secondary
+///   RPC endpoints return different outcomes for the same contract,
 ///   including different resolved hashes for the same external reference.
-///   This indicates either a ledger race, a fork, or a misconfigured
-///   endpoint.
 pub async fn fetch_contract_wasm_hash(
     primary_rpc: &StellarRpcClient,
     secondary_rpc: Option<&StellarRpcClient>,
@@ -315,10 +278,14 @@ pub use stellar_agent_core::sc_address::executable_tag_ledger_key;
 
 /// Error returned by [`fetch_contract_wasm_hash`].
 ///
-/// All variants carry kind summaries, first-5-last-5 forms of an address
-/// that parsed, or fixed shape descriptions; a refused address, any part of a
-/// fetched hash, full addresses and decoded ledger content NEVER appear in
-/// `Display` or `Debug`.
+/// Lookup-generated errors use fixed invalid-address and malformed-entry
+/// reasons. Their contract and external-reference owner fields use redacted
+/// address renderings.
+///
+/// Generated divergence summaries omit Wasm and resolved hash fields; they
+/// include the owner-chosen tag with escaping and a length bound.
+/// Lookup-generated unavailable errors retain the underlying RPC error's
+/// scrubbed server text in `Display` and `Debug`.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum FetchContractWasmHashError {
@@ -775,10 +742,8 @@ mod tests {
         );
     }
 
-    /// Same credential-leak assertion as
-    /// [`unavailable_display_does_not_leak_credentials`], but against a
-    /// reachable server that returns HTTP 500 — exercising the post-connect
-    /// transport-error path.
+    /// An HTTP 500 response exercises the post-connect error path and checks
+    /// that neither `Display` nor `Debug` contains the credential substring.
     #[tokio::test]
     async fn unavailable_display_does_not_leak_credentials_on_http_error() {
         use wiremock::matchers::method;

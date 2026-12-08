@@ -1167,13 +1167,16 @@ that expires while the oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
-The `cross_check` result carries a `status` and an optional `reason`. Only a passed
-comparison supplies an oracle witness.
+The `cross_check` result carries a `status` and an optional `reason`.
+Only `passed` supplies a full oracle comparison witness and includes `provider` and `ledger`.
+Other outcomes omit both fields.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
-| `skipped` | `oracle_not_configured` | A required comparison can be skipped on standard testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
-| `not_required` | `below_threshold` | The amount is below its effective threshold and no memo observation or unvalued operation independently requires a comparison. No oracle witness is supplied; amount thresholds do not override memo or unvalued requirements. |
+| `passed` | Omitted | The required classic observation or Soroban simulation comparison succeeds. `provider` identifies the redacted oracle authority; `ledger` is its checked ledger. |
+| `skipped` | `oracle_not_configured` | Standard testnet requires a comparison but has no oracle configured. |
+| `skipped` | `no_threshold_for_asset` | Standard testnet has no threshold for the valued asset and no memo check requires comparison. Protected profiles refuse missing asset thresholds. |
+| `not_required` | `below_threshold` | The amount is below its effective threshold, with no memo check or unvalued operation requiring comparison. Protected bound Soroban payments still obtain an [oracle ledger observation](protocols.md#x402-v2-exact-stellar-payer-side). |
 
 ### Payments and accounts
 
