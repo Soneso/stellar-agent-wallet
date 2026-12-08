@@ -509,21 +509,43 @@ fn counterparty_error_io_display_includes_kind() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::with_client: constructor checks
+// StellarTomlResolver::with_client and Debug formatting
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `StellarTomlResolver::with_client` must construct without panicking.
+/// `StellarTomlResolver`'s `Debug` output includes its profile name and
+/// `stale_if_error` flag while omitting the keyring entry reference.
 #[test]
-fn stellar_toml_resolver_with_client_succeeds() {
+fn stellar_toml_resolver_with_client_debug_omits_key_ref() {
     let dir = TempDir::new().expect("tmpdir");
     let client = reqwest::Client::new();
+    let key_ref =
+        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default");
+    let key_ref_debug = format!("{key_ref:?}");
+    let key_service = key_ref.service.clone();
+    assert!(
+        key_ref_debug.contains(&key_service),
+        "KeyringEntryRef Debug output must include its service name: {key_ref_debug}"
+    );
     // with_client is infallible.
-    let _resolver = StellarTomlResolver::with_client(
+    let resolver = StellarTomlResolver::with_client(
         "default",
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default"),
+        key_ref,
         dir.path(),
         Duration::from_secs(3600),
         client,
+    )
+    .with_stale_if_error(true);
+    let rendered = format!("{resolver:?}");
+    assert!(
+        rendered.contains(r#"profile_name: "default""#),
+        "Debug output must include profile_name: {rendered}"
     );
-    // This test checks construction without a panic.
+    assert!(
+        rendered.contains("stale_if_error: true"),
+        "Debug output must include stale_if_error: true: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&key_service) && !rendered.contains(&key_ref_debug),
+        "Debug output must omit key_ref: {rendered}"
+    );
 }

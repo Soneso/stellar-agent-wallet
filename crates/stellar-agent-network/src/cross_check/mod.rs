@@ -1252,6 +1252,8 @@ mod tests {
             .unwrap(),
         ));
         assert_eq!(classify_read(&error), ReadFailure::Transport);
+        assert_eq!(ReadFailure::Transport.label(), "transport");
+        assert_eq!(ReadFailure::InvalidAnswer.label(), "invalid_answer");
         let (result, requests) = busy_witness(1, false, false).await;
         assert!(
             matches!(result, Ok(CrossCheckOutcome::Passed(_))),
