@@ -1,21 +1,12 @@
-//! Confirmed-sequence floor hook and the bounded catch-up poll built on it.
+//! Advisory confirmed-sequence tracking for account catch-up reads.
 //!
-//! [`SequenceFloorHook`] is the seam through which any account-fetch call
-//! site — MCP's classic commit verbs and the DeFi adapter submit paths
-//! (threaded through `DefiAdapterCtx` and `SubmitInvokeArgs`) — reads a
-//! process-local confirmed-sequence floor and records newly confirmed
-//! submits, without the lower crates in the dependency graph
-//! (`stellar-agent-smart-account`, `stellar-agent-defi`) depending on
-//! `stellar-agent-mcp`, which owns the concrete tracker as process-local,
-//! long-lived state.
+//! [`SequenceFloorHook`] lets callers share confirmed sequence information
+//! without making network, smart-account or DeFi code depend on MCP's tracker.
 //!
-//! This is a read-side latency optimisation, not a correctness mechanism:
-//! [`fetch_account_with_sequence_catchup`] never fabricates a sequence number
-//! and never blocks indefinitely. A hook that never catches up within the
-//! bounded window, or no hook at all (`None`), leaves the caller with exactly
-//! the plain [`crate::account::fetch_account`] behaviour — the eventual
-//! submit fails typed `SubmissionError::SequenceNumberStale` exactly as it
-//! would without this module.
+//! [`fetch_account_with_sequence_catchup`] bounds the number of catch-up polls
+//! and returns the last fetched account. It never fabricates a sequence number.
+//! Account reads and hook execution can add time beyond the configured sleeps.
+//! The deadline-bearing API bounds account reads; it does not time out the hook.
 
 use std::time::Duration;
 
@@ -31,16 +22,15 @@ use crate::operational::read_within_readiness_deadline;
 /// the tracked floor.
 const CATCHUP_MAX_POLLS: u32 = 5;
 
-/// Delay between catch-up polls (5 polls x 2s = 10s total re-poll window).
+/// Delay between catch-up polls: at most five two-second sleeps.
+/// The ten-second sleep budget excludes account reads and hook execution.
+/// See [`fetch_account_with_sequence_catchup_within`] for deadline-bounded reads.
 const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Read+record hook into a confirmed-sequence floor tracker.
+/// Advisory bookkeeping for confirmed sequence floors.
 ///
-/// Implementations are advisory-only bookkeeping: `floor` and
-/// `record_confirmed` must never fail the caller and must never block
-/// materially (a brief, non-blocking lock acquisition is the expected
-/// implementation shape — see `stellar-agent-mcp`'s `SequenceFloorTracker`,
-/// the concrete implementation this trait was extracted to decouple from).
+/// Implementations must return promptly and must not fail the caller.
+/// MCP's `TrackerHook` adapts its `SequenceFloorTracker` to this trait.
 #[async_trait::async_trait]
 pub trait SequenceFloorHook: Send + Sync {
     /// Returns the tracked floor for `account_id`, or `None` if no confirmed
@@ -53,19 +43,17 @@ pub trait SequenceFloorHook: Send + Sync {
     async fn record_confirmed(&self, account_id: &str, consumed_sequence: i64);
 }
 
-/// Fetches `account_id`'s current account state, then — if `hook` is
-/// present, has a recorded floor for the account, AND the returned sequence
-/// number is BELOW that floor — re-polls a bounded number of times at a
-/// fixed interval before giving up and returning the last-fetched value as-is.
+/// Fetches account state and polls again when its sequence is below the hook's floor.
 ///
-/// `hook = None` skips catch-up entirely and behaves exactly like a plain
-/// [`fetch_account`] call — the back-compat default for callers that carry
-/// no floor tracker (e.g. CLI processes, or any `submit_signed_invoke`
-/// caller that does not thread a hook through).
+/// Catch-up returns the last fetched account after at most five additional
+/// polls, even if its sequence remains below the floor.
+/// With no hook or no recorded floor, it returns the first fetched account.
+/// See `CATCHUP_POLL_INTERVAL` for the sleep budget and
+/// [`fetch_account_with_sequence_catchup_within`] for deadline-bounded account reads.
 ///
 /// # Errors
 ///
-/// Propagates any [`WalletError`] `fetch_account` returns.
+/// Propagates any [`WalletError`] from the initial or subsequent account reads.
 pub async fn fetch_account_with_sequence_catchup(
     hook: Option<&dyn SequenceFloorHook>,
     client: &StellarRpcClient,

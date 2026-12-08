@@ -1,35 +1,11 @@
-//! Integration tests for retention-aware polling and re-org reconciliation.
+//! Retention-aware submission and receipt reconciliation against deterministic RPC mocks.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.  All mocks
-//! disambiguate by JSON-RPC method name via `body_partial_json` (share a
-//! single server endpoint for all JSON-RPC methods, matched by
-//! `{ "method": "..." }`).
-//!
-//! # Coverage
-//!
-//! (a) Retention → Ambiguous: `getTransaction` returns `NOT_FOUND` and
-//!     `getHealth` returns `oldest_ledger > recorded_at_ledger` → the poll
-//!     loop finalises `Ambiguous` and returns (does NOT loop forever,
-//!     does NOT silent-timeout).
-//!
-//! (b) Re-org → Reorged: seed a `Success` receipt, then call
-//!     `reconcile_receipt` with `getTransaction` returning `NOT_FOUND` AND
-//!     `getHealth` showing `prior_ledger` within the live window → status
-//!     becomes `Reorged`, store records both `prior_ledger` and `Reorged`.
-//!
-//! (c) No-regression — normal SUCCESS within retention still finalises Success.
-//!
-//! (d) No-regression — NOT_FOUND within retention keeps polling then SUCCESS.
-//!
-//! (e) Retention-drop vs re-org: NOT_FOUND + prior_ledger BELOW oldest_ledger
-//!     → Ambiguous (retention-drop), not Reorged.
-//!
-//! (f) Degraded health response: implausible oldest_ledger > latest_ledger →
-//!     Ambiguous (no false demotion).
-//!
-//! (g) FAILED arm typed code: getTransaction→FAILED with txInsufficientBalance
-//!     XDR → receipt records the real wire code, not "ledger.op_failed";
-//!     returned WalletError is Ledger not RpcUnreachable.
+//! Mocks share one endpoint and match JSON-RPC methods with `body_partial_json`.
+//! Tests cover retention loss during submission, successful confirmation,
+//! and reconciliation of stored Success receipts.
+//! Reorganization checks use repeated within-window misses and ledger advance.
+//! Retention loss and implausible health return advisory Ambiguous during reconciliation.
+//! A payment-underfunded FAILED result returns the typed error and stores its code.
 
 #![allow(
     clippy::unwrap_used,
@@ -70,10 +46,7 @@ const OLDEST_LEDGER_PAST: u32 = 500;
 /// the submission is still within the retention window.
 const OLDEST_LEDGER_WITHIN: u32 = 50;
 
-/// Seed for the transaction source account.  A fixed byte seed so there is no
-/// committed S-strkey — `[2u8; 32]` is a public test fixture, not a production
-/// key.  Distinct from the seeds used in the other test files so receipt-store
-/// keys never alias.
+/// Public byte-seed fixture for the transaction source account.
 const SOURCE_SEED: [u8; 32] = [2u8; 32];
 
 /// Builds a signed test envelope whose source account is the signing key's own
@@ -156,18 +129,8 @@ fn get_health_within_window_response() -> serde_json::Value {
 // (a) Retention-window closure → Ambiguous
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `getTransaction` returns `NOT_FOUND` AND `getHealth` shows
-/// `oldest_ledger > recorded_at_ledger`, `submit_transaction_idempotent`
-/// finalises the receipt as `Ambiguous` and returns an error.
-///
-/// Verifies:
-/// - The call terminates (does NOT loop forever).
-/// - The returned error carries a human-readable reason mentioning
-///   "ambiguous" / retention context.
-/// - The receipt status is `Ambiguous`.
-/// - `max_time` is surfaced in the receipt (resubmit-safety gate).
-/// - The call does NOT silent-timeout — it surfaces Ambiguous as soon as
-///   `oldest_ledger > recorded_at_ledger`.
+/// NOT_FOUND below the reported retention floor finalizes an Ambiguous receipt.
+/// The returned error names ambiguity and retention; the receipt preserves `max_time`.
 #[tokio::test]
 async fn retention_outside_window_returns_ambiguous() {
     let envelope = build_signed_envelope();
@@ -193,9 +156,8 @@ async fn retention_outside_window_returns_ambiguous() {
         .mount(&server)
         .await;
 
-    // getTransaction → NOT_FOUND (with oldest_ledger > RECORDED_AT_LEDGER in
-    // the response body; stellar-rpc-client parses the status only, not
-    // retention fields from getTransaction — we also serve getHealth below).
+    // Retention comes from the separate health response, regardless of
+    // extra fields included in this transaction response.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({
@@ -231,7 +193,7 @@ async fn retention_outside_window_returns_ambiguous() {
     )
     .await;
 
-    // Must return an error (Ambiguous) — NOT Ok, NOT silent timeout.
+    // Retention loss must surface an unknown outcome to the caller.
     assert!(
         result.is_err(),
         "retention-outside-window must return Err (Ambiguous); got: {result:?}"
@@ -321,9 +283,7 @@ async fn retention_outside_window_returns_ambiguous() {
     );
 }
 
-/// No-regression: when `getHealth` shows `oldest_ledger < recorded_at_ledger`
-/// (submission is still within the window) AND `getTransaction` immediately
-/// returns SUCCESS, the receipt is finalised as Success — NOT Ambiguous.
+/// An immediate SUCCESS finalizes the receipt as Success.
 #[tokio::test]
 async fn within_retention_success_not_ambiguous() {
     let envelope = build_signed_envelope();
@@ -395,7 +355,6 @@ async fn within_retention_success_not_ambiguous() {
     let sub = result.unwrap();
     assert_eq!(sub.ledger, FAKE_LEDGER);
 
-    // Receipt must be Success — NOT Ambiguous.
     let receipt = store.get(&envelope_hash).unwrap().unwrap();
     assert_eq!(
         receipt.status,
@@ -487,7 +446,6 @@ async fn not_found_within_retention_keeps_polling_then_success() {
     )
     .await;
 
-    // Must succeed — NOT prematurely Ambiguous.
     assert!(
         result.is_ok(),
         "NOT_FOUND-within-retention then SUCCESS must produce Ok; got: {result:?}"
@@ -705,8 +663,7 @@ async fn reconcile_receipt_noop_on_non_success() {
         .unwrap();
     // Receipt is Pending.
 
-    // Start a wiremock server with NO mocks — if getTransaction is called it
-    // will fail (no registered handler → 404 / empty response).
+    // An empty mock server makes an unexpected transaction lookup fail.
     let server = MockServer::start().await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
 
@@ -876,7 +833,7 @@ async fn winner_path_failed_with_decodable_xdr_finalises_failed_code() {
         .mount(&server)
         .await;
 
-    // getHealth — not expected on FAILED but register to avoid empty responses.
+    // This fallback mock answers any unexpected health request.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({
@@ -1022,8 +979,7 @@ async fn winner_path_failed_with_no_xdr_is_typed_error_no_panic() {
     )
     .await;
 
-    // Must return an error — either Failed (with unknown code) or another ledger error.
-    // The critical requirement is: no panic.
+    // Missing result XDR must produce an error without panicking.
     assert!(
         result.is_err(),
         "FAILED getTransaction with null XDR must return Err, not Ok; got: {result:?}"
@@ -1425,14 +1381,8 @@ async fn two_consecutive_not_found_still_demotes_to_reorged() {
 // (e) Retention-drop vs re-org distinction
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `getTransaction` returns `NOT_FOUND` for a `Success` receipt AND
-/// `getHealth` shows that the prior confirmation ledger is BELOW `oldest_ledger`
-/// (retention-drop), the receipt must become `Ambiguous` — NOT `Reorged`.
-///
-/// A retention-drop is not evidence of a re-org: the RPC simply no longer has
-/// the transaction in its window.  Demoting to `Reorged` would mislead the
-/// caller into thinking the chain rewound and could trigger a double-apply
-/// on resubmit.
+/// When the prior confirmation ledger falls below the retention floor,
+/// reconciliation returns advisory Ambiguous without recording a reorganization.
 #[tokio::test]
 async fn retention_drop_returns_ambiguous_not_reorged() {
     let dir = tempfile::tempdir().unwrap();
@@ -1514,12 +1464,8 @@ async fn retention_drop_returns_ambiguous_not_reorged() {
 // (f) Degraded getHealth response
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `getHealth` returns an implausible ledger range
-/// (`oldest_ledger > latest_ledger`), `reconcile_receipt` must treat the
-/// response as untrustworthy and return `Ambiguous` — not `Reorged`.
-///
-/// A misconfigured or adversarial RPC that returns a huge `oldest_ledger`
-/// must not force a false re-org demotion on every reconciliation call.
+/// An implausible health range returns advisory Ambiguous.
+/// The stored Success receipt is not demoted to Reorged.
 #[tokio::test]
 async fn reconcile_receipt_degraded_health_returns_ambiguous() {
     let dir = tempfile::tempdir().unwrap();
@@ -1592,21 +1538,8 @@ async fn reconcile_receipt_degraded_health_returns_ambiguous() {
 // (g) FAILED arm produces typed wire code, not hardcoded "ledger.op_failed"
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The winner-path FAILED arm must call `map_failed_result` and record the
-/// real on-chain wire code in the receipt, not the fallback "ledger.op_failed".
-///
-/// Verifies:
-/// - When `getTransaction` returns FAILED with a payment-underfunded result
-///   XDR (`TxFailed([OpInner(Payment(Underfunded))])`), the receipt stores
-///   `ledger.insufficient_balance` (not `ledger.op_failed`).
-/// - The returned `WalletError` is `WalletError::Ledger(InsufficientBalance)`,
-///   NOT `RpcUnreachable`.
-///
-/// The payment-underfunded path is chosen because it maps to the typed
-/// `LedgerError::InsufficientBalance` variant — the most discriminating
-/// assertion.  `TxInsufficientBalance` (fee-level) maps to `OpFailed` via the
-/// `other =>` arm; only the op-level `PaymentResult::Underfunded` path maps to
-/// `InsufficientBalance`.
+/// A payment-underfunded FAILED result returns `LedgerError::InsufficientBalance`
+/// and records `ledger.insufficient_balance` in the receipt.
 #[tokio::test]
 async fn failed_arm_records_real_typed_code_not_op_failed() {
     use stellar_xdr::{
@@ -1672,8 +1605,7 @@ async fn failed_arm_records_real_typed_code_not_op_failed() {
         .mount(&server)
         .await;
 
-    // getHealth — not expected to be called on FAILED, but register a mock
-    // in case of unexpected calls so the server doesn't return empty responses.
+    // This fallback mock answers any unexpected health request.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({

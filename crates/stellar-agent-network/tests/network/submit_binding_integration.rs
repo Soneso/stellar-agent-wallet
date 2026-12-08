@@ -1,9 +1,7 @@
-//! Signature-network binding at the submit layer.
+//! Signature-network binding through mocked submit endpoints.
 //!
-//! Every test drives `submit_transaction_and_wait` against a wiremock server
-//! that answers `getNetwork`, `getLedgerEntries`, `sendTransaction` and
-//! `getTransaction`, so the assertions cover the production call order rather
-//! than the verification helper in isolation.
+//! Tests drive `submit_transaction_and_wait` through successful responses,
+//! binding refusals and endpoint errors.
 //!
 //! Mocks share one endpoint and are disambiguated by JSON-RPC method via
 //! `body_partial_json`; an unmatched method returns HTTP 404.
@@ -42,7 +40,7 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Mounts a full happy-path RPC surface for `envelope`: the endpoint reports
-/// `server_passphrase`, the ledger reports the envelope's accounts, and the
+/// `passphrase`, the ledger reports the envelope's accounts, and the
 /// transaction lands in a ledger.
 async fn mount_full_surface(server: &MockServer, envelope: &SignedTestEnvelope, passphrase: &str) {
     mount_method(
@@ -265,8 +263,8 @@ async fn fee_bump_outer_signed_for_mainnet_refuses() {
 // Binding: unverifiable and unsigned refusals
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A signature by a key that is not a signer of any source account is refused
-/// as unverifiable, and the reported hint is that signature's own.
+/// A signature from an unknown source-account signer is refused as unverifiable.
+/// The error message and debug output do not disclose the signature hint.
 #[tokio::test]
 async fn signature_by_unknown_key_refuses_unverifiable() {
     let envelope = SignedTestEnvelope::builder(SOURCE_SEED)
@@ -333,9 +331,8 @@ async fn hash_x_signer_cannot_verify_a_signature_bearing_its_hint() {
     let source = account_id_for_seed(SOURCE_SEED);
     let outsider = public_key_for_seed(OUTSIDER_SEED);
 
-    // The hash-x signer's key bytes are the outsider's public key, so the
-    // outsider's signature carries a hint that matches a signer the account
-    // really reports — one that no ed25519 verification can use.
+    // Matching hint bytes identify a hash-x signer, which supplies no
+    // eligible ed25519 key for the outsider's signature.
     let envelope = SignedTestEnvelope::builder(SOURCE_SEED)
         .hash_x_signer(&source, outsider)
         .sign(OUTSIDER_SEED, TESTNET_PASSPHRASE)

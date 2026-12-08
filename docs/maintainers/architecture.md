@@ -158,10 +158,10 @@ Named accounting actions preserve reservation ownership and checked grant consum
 Only the authorized adapter returns a consumption proof, after completion.
 The forwarding recorders preserve exposed outcome translation and the authorized entry mark.
 
-Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and attempts stage-specific cleanup or exposure retention.
+Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and triggers stage-specific cleanup or exposure retention. Cleanup is best effort; failures are logged.
 Early unexposed refusals attempt to end the attached operation without removing older records.
 A repeated scope refusal after exposure retains charges and attempts unknown-outcome and approval recording.
-A matching unsent proof releases grant-derived records even when recorder entries are empty.
+A matching unsent proof permits release of grant-derived records even when recorder entries are empty.
 Mainnet receipt claiming nests writer, window and receipt locks. Operation-backed consumption holds writer before window through exposure audit.
 The guards end before cleanup, completion or asynchronous work.
 

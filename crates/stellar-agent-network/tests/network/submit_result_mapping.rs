@@ -1,35 +1,10 @@
-//! Integration tests for `submit_transaction_and_wait` — result/error mapping.
+//! Submission result and error contracts against mocked RPC responses.
 //!
-//! Covers the paths that remain uncovered after the initial coverage round:
-//!
-//! (A) Timeout path: getTransaction perpetually returns NOT_FOUND; the
-//!     outer loop times out and returns TxTimeout with the stable error code
-//!     "submission.tx_timeout".  Uses `tokio::time::pause()` + `advance()` to
-//!     fast-forward the POLL_INTERVAL sleeps without real wall-clock delay.
-//!
-//! (B) map_failed_result catch-all `other` arm: FAILED responses whose
-//!     TransactionResultResult variant falls into the `other =>` branch (e.g.
-//!     TxTooEarly, TxBadAuth, TxNoAccount, TxInsufficientBalance, TxTooLate,
-//!     TxMissingOperation, TxInsufficientFee, TxBadAuthExtra, TxInternalError,
-//!     TxNotSupported, TxBadSponsorship, TxBadMinSeqAgeOrGap, TxMalformed,
-//!     TxSorobanInvalid, TxFrozenKeyAccessed) must all map to
-//!     LedgerError::OpFailed, never silently swallowed.
-//!
-//! (C) inner_result_code_name full-variant coverage: every InnerTransactionResultResult
-//!     discriminant used inside TxFeeBumpInnerFailed must produce the correct
-//!     variant-name string in FeeBumpInnerRejected::inner_result_code.
-//!
-//! (D) map_send_error Xdr and generic (catch-all) paths: sendTransaction
-//!     returns Xdr or generic RPC errors; both must surface as the correct
-//!     WalletError variant rather than panicking or returning Ok.
-//!
-//! (E) map_rpc_error_generic TransactionSubmissionTimeout path: a
-//!     non-retryable getTransaction TransactionSubmissionTimeout error maps to
-//!     NetworkError::RpcTimeout (not RpcUnreachable).
-//!
-//! (F) TxTimeout carries correct tx_hash and seconds fields: asserts that the
-//!     TxTimeout struct fields are populated correctly, not just that TxTimeout
-//!     was returned.
+//! FAILED results exercise transaction and operation error mapping, including
+//! every fee-bump inner-result-code variant.
+//! SUCCESS responses check signer attribution and the missing-ledger fallback.
+//! A separate test constructs `RpcTimeout` directly and checks its error code
+//! against `RpcUnreachable`.
 
 #![allow(
     clippy::unwrap_used,
@@ -514,11 +489,8 @@ fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
 // (F) SubmissionResult carries all fields correctly on success
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A successful submit returns a SubmissionResult with all three fields
-/// populated: tx_hash (64-char hex), ledger (non-zero u32), signer_kind
-/// (forwarded from the call site).
-///
-/// Verifies ledger=0 fallback when the SUCCESS response omits the "ledger" field.
+/// A SUCCESS response without a ledger returns zero for that field.
+/// The result forwards Keyring attribution and contains a 64-character transaction hash.
 #[tokio::test]
 async fn success_with_missing_ledger_field_falls_back_to_zero() {
     let envelope = build_signed_envelope(5001);

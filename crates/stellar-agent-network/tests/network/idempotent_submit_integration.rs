@@ -1,25 +1,9 @@
-//! Integration tests for `submit_transaction_idempotent`.
+//! Integration tests for `submit_transaction_idempotent` against deterministic
+//! JSON-RPC mocks and signed envelopes built from public byte-seed fixtures.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.
-//! The test fixture builds a real signed `TransactionEnvelope` (testnet keys,
-//! no committed S-strkey seed — all keys are derived in-process via fixed
-//! byte-seeds that are public test fixtures).
-//!
-//! # Coverage
-//!
-//! (a) Terminal-cached path: a resubmit of an already-terminal-recorded
-//!     envelope returns the cached receipt WITHOUT a `sendTransaction` RPC call.
-//! (b) Submit + poll SUCCESS path: sendTransaction→PENDING, then
-//!     getTransaction→SUCCESS; receipt is finalised to Success.
-//! (c) Concurrent submit of the SAME envelope: exactly ONE `sendTransaction`
-//!     call is made; both callers receive the same receipt (winner/loser rule).
-//!
-//! # Parallelism
-//!
-//! Tests (a) and (b) are independent and do not share global state.  Test (c)
-//! spawns concurrent tasks; it does NOT share a process-global receipt store
-//! path so `#[serial]` is not required.  All stores are opened in per-test
-//! `tempdir()` directories.
+//! Tests cover cached Success without RPC, PENDING followed by SUCCESS,
+//! and concurrent callers producing one send and matching submission results.
+//! Each test opens its receipt store in a separate temporary directory.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,9 +33,7 @@ const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const FAKE_TX_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FAKE_LEDGER: u32 = 1234;
 
-/// Seed for the transaction source account.  A fixed byte seed so there is no
-/// committed S-strkey — `[1u8; 32]` is a public test fixture, not a production
-/// key.
+/// Public byte-seed fixture for the transaction source account.
 const SOURCE_SEED: [u8; 32] = [1u8; 32];
 
 /// Builds a signed test envelope whose source account is the signing key's own
@@ -101,13 +83,8 @@ fn get_transaction_success_response(envelope: &SignedTestEnvelope) -> serde_json
 // (a) Terminal-cached path: resubmit returns cached receipt; NO sendTransaction
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// If a terminal Success receipt is already in the store,
-/// `submit_transaction_idempotent` returns it WITHOUT calling `sendTransaction`.
-///
-/// Verified by starting a `wiremock` server with NO registered mocks —
-/// if the code hits the RPC, the server returns 404/connection-refused, which
-/// would cause the call to fail.  The test asserts `Ok(result)` with the
-/// expected ledger from the cached receipt.
+/// A cached Success receipt returns its recorded ledger without RPC.
+/// The mock server has no handlers, and the test asserts zero received requests.
 #[tokio::test]
 async fn terminal_cached_receipt_no_send_transaction() {
     let envelope = build_signed_envelope();
@@ -124,7 +101,7 @@ async fn terminal_cached_receipt_no_send_transaction() {
         .finalize(&envelope_hash, ReceiptStatus::Success, Some(FAKE_LEDGER))
         .unwrap();
 
-    // Start a wiremock server — no mocks registered.
+    // No handlers are needed when the cached receipt supplies the outcome.
     let server = MockServer::start().await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
 
@@ -157,14 +134,8 @@ async fn terminal_cached_receipt_no_send_transaction() {
 // (b) Normal submit path: sendTransaction→PENDING then getTransaction→SUCCESS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A fresh submission (no prior receipt): `sendTransaction` returns PENDING,
-/// `getTransaction` returns SUCCESS.  The receipt is finalised to Success and
-/// `Ok(SubmissionResult)` is returned.
-///
-/// This also validates the DUPLICATE use case: when `sendTransaction` is
-/// re-invoked for a transaction that was already submitted (DUPLICATE maps to
-/// the same PENDING/poll path in stellar-rpc-client), the idempotent wrapper
-/// polls until SUCCESS and finalises the receipt.
+/// A fresh submission receives PENDING, then SUCCESS from the mock endpoint.
+/// The call returns `SubmissionResult` and finalizes the receipt as Success.
 #[tokio::test]
 async fn send_pending_then_get_success_finalises_receipt() {
     let envelope = build_signed_envelope();

@@ -2062,7 +2062,8 @@ The outcomes, in the order the check reaches them:
 - endpoint reports a different network than the caller declared: `network.endpoint_network_mismatch`
 - protocol version outside the supported range on a protected profile probe: `network.unsupported_protocol_version`
 
-The same answer carries the endpoint's protocol version, checked against `SUPPORTED_PROTOCOL_VERSIONS`, protocols 29 and 30. Protected profile probes refuse versions outside this range on the actual chain. Standard testnet and matching custom-passphrase probes log a warning instead. Ordinary submission refuses mainnet before the protocol check. Public mainnet write probes without `mainnet-write` refuse before any request, even with an expired deadline. Internal mainnet identity reads remain available for recovery in both builds.
+The [supported-protocol rule](../cli-reference/index.md#submit-layer-network-binding) distinguishes profile-aware and compatibility probes.
+Internal Mainnet identity reads enforce the protected range and remain available for recovery in both builds.
 
 CLI and MCP profile-aware probes carry effective requirements to the shared client validator. MCP preserves the caller's absolute deadline through its adapters, including an expired deadline. An ordinary MCP context still refuses a mainnet endpoint after its answer. Endpoint evidence grants no signing authority; protected-testnet writes remain latched.
 

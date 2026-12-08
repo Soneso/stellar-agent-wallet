@@ -1,37 +1,20 @@
-//! Integration tests for bounded exponential-backoff retry.
+//! Submit success, wrapped send-error non-retry and transient confirmation-error
+//! tolerance against deterministic JSON-RPC mocks.
 //!
-//! Tests the retry wrapper in the send and poll paths of both
-//! `submit_transaction_and_wait` and `submit_transaction_idempotent`.
+//! Mocks share one endpoint and match JSON-RPC method names with `body_partial_json`.
+//! Tests cover ordinary and idempotent success, an ordinary wrapped send error,
+//! transient transaction-read failure and idempotent health-read failure.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.  All mocks
-//! disambiguate by JSON-RPC method name via `body_partial_json` (share a
-//! single server endpoint for all JSON-RPC methods, matched by
-//! `{ "method": "..." }`).
+//! # Send retry coverage
 //!
-//! # Coverage
+//! The shared submit adapter wraps request failures as `TransactionSubmissionFailed`.
+//! Idempotent submission uses the dependency's `send_transaction`, which also wraps
+//! request failures. Retry policy excludes this variant for both producers.
+//! Outcome handling separately uses the no-response marker; see
+//! `submit::is_definitive_send_refusal`.
 //!
-//! (a) Submit success path: `sendTransaction` → PENDING, `getTransaction` →
-//!     SUCCESS — baseline no-regression.
-//!
-//! (b) Poll tolerates transient error: `getTransaction` returns a JSON error
-//!     on the first poll, then SUCCESS → the poll loop continues, not aborts.
-//!
-//! (c) Retention non-regression: `getHealth` errors during a NOT_FOUND poll →
-//!     `HealthCheckFailed` → keep-polling, NOT false-Ambiguous.
-//!
-//! (d) Idempotent submit success path: baseline no-regression.
-//!
-//! NOTE on send-path retry integration testing:
-//! `stellar-rpc-client` wraps ALL `send_transaction` transport errors
-//! (including JSON-RPC errors returned by a server) into
-//! `Error::TransactionSubmissionFailed`.  `TransactionSubmissionFailed` is
-//! intentionally NOT retried because it is indistinguishable from a genuine
-//! on-chain rejection.  Therefore, the send-path retry for `JsonRpc(_)` /
-//! timeout errors is verified at the unit level
-//! (`retry::tests::send_timeout_is_retryable`,
-//! `retry::tests::retry_then_success_returns_ok`) rather than via a mock
-//! server.  The integration tests below verify that the success path is
-//! unaffected and that poll-path tolerance works end-to-end.
+//! `retry::tests::send_timeout_is_retryable` checks `TransactionSubmissionTimeout` classification.
+//! `retry::tests::retry_then_success_returns_ok` checks a retry followed by success.
 
 #![allow(
     clippy::unwrap_used,
@@ -119,7 +102,7 @@ fn get_tx_not_found() -> serde_json::Value {
     })
 }
 
-/// JSON-RPC `getHealth` response — within retention window.
+/// JSON-RPC `getHealth` response: within retention window.
 fn get_health_within_window() -> serde_json::Value {
     json!({
         "status": "healthy",
@@ -144,23 +127,10 @@ fn jsonrpc_error_body(id: Option<&serde_json::Value>) -> serde_json::Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (a) Baseline success path — no regression
+// (a) Submit success
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `submit_transaction_and_wait`: baseline success path — `sendTransaction`
-/// returns PENDING, `getTransaction` returns SUCCESS.
-///
-/// Verifies the retry wrap does not break the happy path.
-///
-/// # Note on send-path retry integration
-///
-/// `stellar-rpc-client` wraps ALL `send_transaction` errors (including
-/// transport errors) as `TransactionSubmissionFailed`.  This variant is
-/// intentionally NOT retried, so mock-server-induced JSON-RPC errors cannot
-/// exercise the `JsonRpc` retry branch.  The send-path retry for `JsonRpc` +
-/// `TransactionSubmissionTimeout` is verified at unit level
-/// (`retry::tests::send_timeout_is_retryable`,
-/// `retry::tests::retry_then_success_returns_ok`).
+/// Ordinary submission receives PENDING, then SUCCESS.
 #[tokio::test]
 async fn submit_and_wait_success_path_no_regression() {
     let envelope = build_signed_envelope();
@@ -238,7 +208,7 @@ async fn send_submission_failed_is_not_retried() {
             "method": "sendTransaction"
         })))
         .respond_with(ResponseTemplate::new(200).set_body_json(jsonrpc_error_body(None)))
-        .expect(1) // must be called exactly once — no retry
+        .expect(1) // must be called exactly once: no retry
         .mount(&server)
         .await;
 
@@ -263,7 +233,7 @@ async fn send_submission_failed_is_not_retried() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (b) Poll tolerates transient error — does not abort
+// (b) Poll tolerates transient error: does not abort
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `submit_transaction_and_wait`: `getTransaction` returns a JSON-RPC error
@@ -328,21 +298,12 @@ async fn poll_transient_error_treated_as_not_found_then_succeeds() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (c) Block-B non-regression: get_health error → HealthCheckFailed → keep-polling
+// Health-read failure keeps the retention poll running
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Retention non-regression: when `getHealth` errors during a `NOT_FOUND` poll
-/// window, the poll loop continues (`HealthCheckFailed` semantics) and does NOT
-/// produce a false `Ambiguous`.
-///
-/// The sequence is:
-/// 1. `sendTransaction` → PENDING.
-/// 2. `getTransaction` → NOT_FOUND (first iteration).
-/// 3. `getHealth` → JSON-RPC error (simulating health-check blip).
-/// 4. `getTransaction` → SUCCESS (second iteration, no health call needed).
-///
-/// Expected: `submit_transaction_idempotent` returns `ReceiptStatus::Success`,
-/// NOT `Ambiguous`.
+/// After NOT_FOUND and a health-read error, a later SUCCESS completes the call.
+/// `submit_transaction_idempotent` returns a successful `SubmissionResult`,
+/// and the stored receipt is Success.
 #[tokio::test]
 async fn block_b_non_regression_health_error_keeps_polling_not_ambiguous() {
     let envelope = build_signed_envelope();
@@ -404,11 +365,11 @@ async fn block_b_non_regression_health_error_keeps_polling_not_ambiguous() {
         Duration::from_secs(30),
         TESTNET_PASSPHRASE,
         &store,
-        300, // recorded_at_ledger — within the window (oldest=50 < 300)
+        300, // recorded_at_ledger: within the window (oldest=50 < 300)
     )
     .await;
 
-    // Must succeed — HealthCheckFailed must NOT produce Ambiguous.
+    // The later confirmation must settle the temporary health-read failure.
     assert!(
         result.is_ok(),
         "health-check error must not produce Ambiguous: {result:?}"
@@ -424,13 +385,11 @@ async fn block_b_non_regression_health_error_keeps_polling_not_ambiguous() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (d) Idempotent success path — no regression
+// (d) Idempotent success
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `submit_transaction_idempotent`: baseline success path.
-///
-/// Verifies the retry wrap does not break the idempotent submit path.
-/// The send-path retry integration limitation is documented in (a) above.
+/// Idempotent submission succeeds and returns the expected ledger.
+/// See the module's send retry coverage note for the retry-testing boundary.
 #[tokio::test]
 async fn idempotent_submit_success_path_no_regression() {
     let envelope = build_signed_envelope();

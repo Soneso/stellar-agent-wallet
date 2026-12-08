@@ -1,13 +1,7 @@
 //! Durable record of a submission, written before the transaction is sent.
 //!
-//! Plain, exposed and authorized entries share one stage coordinator. It claims
-//! the receipt, persists pending audit and accounting state, and marks completion
-//! before returning success. Refusals follow the reached stage and exposure.
-//! These stores commit separately; cleanup is best effort.
-//!
-//! Mainnet claiming nests writer, window and receipt locks in that order.
-//! Operation-backed consumption holds writer before window through exposure audit.
-//! Each guard ends before cleanup or completion reacquires storage.
+//! See [submission recording](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/architecture.md#submission-recording)
+//! for the shared coordinator, independent commits, best-effort cleanup and lock order.
 //!
 //! # Why the record comes first
 //!
@@ -9599,7 +9593,7 @@ mod tests {
             assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
         }
 
-        /// A second grant for the same bytes after their receipt was lost now
+        /// A second grant for the same bytes after their receipt was lost
         /// refuses at mint with the blocking transaction hash; separately, an
         /// authenticated legacy v21 snapshot carrying an already-minted Open
         /// grant is still refused at the window check before consumption.

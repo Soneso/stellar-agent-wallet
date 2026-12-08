@@ -850,16 +850,16 @@ A mainnet authorization resolver probe timeout returns
 `network.mainnet_authorization_refused`. These checks have no overall timer
 covering every read before signing.
 [Retries, deadlines, and failover](maintainers/security-internals.md#retries-deadlines-and-failover)
-gives the numbers. This release supports protocol versions 29 and 30.
-Profile-aware probes enforce this range on protected testnet and mainnet.
-Standard testnet and matching custom-passphrase probes warn outside it.
+gives the numbers. The [supported-protocol rule](cli-reference/index.md#submit-layer-network-binding)
+distinguishes profile-aware and compatibility probes.
 Protected-testnet runtime writes remain latched. Ordinary mainnet contexts
 retain their endpoint refusal; endpoint evidence grants no write authority.
 The shared probe keeps the caller's absolute deadline, even when expired.
 The network layer then fetches the relevant accounts' ed25519 signer sets.
 It verifies every decorated signature on the envelope against the network id
 the endpoint reports. An account absent from the ledger is
-`network.account_not_found`. A signature that fails under the endpoint network
+`network.account_not_found`, except an operation source created earlier in the
+same transaction, whose master key is derived locally. A signature that fails under the endpoint network
 but verifies under mainnet reports `network.envelope_signed_for_mainnet`. One
 that verifies under neither network is `network.envelope_signature_unverifiable`.
 An envelope
