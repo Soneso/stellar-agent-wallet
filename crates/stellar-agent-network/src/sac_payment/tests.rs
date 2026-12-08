@@ -48,12 +48,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(asset: IntentAsset, bid: Option<u32>, cap: u32) -> Self {
-        let context = SacPaymentContext::new(Caip2::Testnet, asset).unwrap();
+        Self::for_chain(Caip2::Testnet, asset, bid, cap)
+    }
+
+    fn for_chain(chain: Caip2, asset: IntentAsset, bid: Option<u32>, cap: u32) -> Self {
+        let context = SacPaymentContext::new(chain, asset).unwrap();
         let env = sac_transfer(&context);
         let payment =
             verify_sac_payment(&xdr(&TransactionEnvelope::Tx(env.clone())), &context).unwrap();
         let base = crate::operation_entry::contract_pay_base(
-            Caip2::Testnet,
+            chain,
             &stellar_strkey::ed25519::PublicKey([1; 32]).to_string(),
             [7; 32],
             MemoFact::None,
@@ -693,21 +697,6 @@ async fn transport_failure(method: &'static str) {
     let error = prepare_with(&rpc, &request).await.unwrap_err();
     assert_eq!(error.code(), "network.rpc_unreachable");
     assert!(error.to_string().contains(method));
-}
-
-#[tokio::test]
-async fn sac_read_transport_error() {
-    transport_failure("entries").await;
-}
-
-#[tokio::test]
-async fn sac_stats_transport_error() {
-    transport_failure("stats").await;
-}
-
-#[tokio::test]
-async fn sac_simulate_transport_error() {
-    transport_failure("simulate").await;
 }
 
 #[test]
@@ -1588,38 +1577,6 @@ async fn sac_preparation_requires_protected_fee_evidence() {
         .unwrap()
     };
 
-    let fixture_for = |chain: Caip2, cap: u32| {
-        let context = SacPaymentContext::new(chain, IntentAsset::Native).unwrap();
-        let env = sac_transfer(&context);
-        let payment =
-            verify_sac_payment(&xdr(&TransactionEnvelope::Tx(env.clone())), &context).unwrap();
-        let base = crate::operation_entry::contract_pay_base(
-            chain,
-            &stellar_strkey::ed25519::PublicKey([1; 32]).to_string(),
-            [7; 32],
-            MemoFact::None,
-            stellar_agent_core::sac_payment::ContractTransferFeeCap {
-                stroops: cap,
-                signed: false,
-            },
-        )
-        .unwrap();
-        let intent = ClassicIntent::new(base, payment.intent_payload(Some(100))).unwrap();
-        let OperationBody::InvokeHostFunction(host) = &env.tx.operations[0].body else {
-            panic!("host")
-        };
-        let TransactionExt::V1(data) = env.tx.ext else {
-            panic!("data")
-        };
-        Fixture {
-            context,
-            intent,
-            invoke: payment.invoke().clone(),
-            auth: host.auth[0].clone(),
-            data,
-        }
-    };
-
     let prot_testnet =
         ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::MainnetEquivalent))
             .unwrap();
@@ -1634,7 +1591,7 @@ async fn sac_preparation_requires_protected_fee_evidence() {
             .mount(&srv)
             .await;
         let client = crate::StellarRpcClient::new(&srv.uri()).unwrap();
-        let f = fixture_for(Caip2::Testnet, 500_100);
+        let f = Fixture::for_chain(Caip2::Testnet, IntentAsset::Native, Some(100), 500_100);
         let mut req = f.request();
         req.requirements = prot_mainnet;
         let presented = xdr(&TransactionEnvelope::Tx(sac_transfer(&f.context)));
@@ -1665,7 +1622,7 @@ async fn sac_preparation_requires_protected_fee_evidence() {
             .await;
         let zero_client = crate::StellarRpcClient::new(&zero_srv.uri()).unwrap();
 
-        let f = fixture_for(chain, 600_000);
+        let f = Fixture::for_chain(chain, IntentAsset::Native, Some(100), 600_000);
         let presented = xdr(&TransactionEnvelope::Tx(sac_transfer(&f.context)));
         let no_cap_policy = build_policy(chain, None);
         for policy in [None, Some(&no_cap_policy)] {
@@ -1747,7 +1704,7 @@ async fn sac_preparation_requires_protected_fee_evidence() {
         );
 
         // Tighter intent cap (500_050) still governs below a looser signed policy cap (600_000).
-        let f_tight_intent = fixture_for(chain, 500_050);
+        let f_tight_intent = Fixture::for_chain(chain, IntentAsset::Native, Some(100), 500_050);
         let loose_policy = build_policy(chain, Some(600_000));
         let mut req_tight_intent = f_tight_intent.request();
         req_tight_intent.requirements = req_prot;
@@ -1768,7 +1725,7 @@ async fn sac_preparation_requires_protected_fee_evidence() {
     }
 
     // Standard testnet control still prepares without a verified policy using default cap.
-    let f_std = fixture_for(Caip2::Testnet, 1_000_000);
+    let f_std = Fixture::for_chain(Caip2::Testnet, IntentAsset::Native, Some(100), 1_000_000);
     let rpc = f_std.rpc();
     assert!(prepare_with(&rpc, &f_std.request()).await.is_ok());
 }

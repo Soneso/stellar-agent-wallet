@@ -12,7 +12,8 @@ use stellar_xdr::{
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 /// The retention interval in milliseconds.
-pub const RETENTION: u64 = 604_800_000;
+pub const RETENTION: u64 =
+    stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS * 1_000;
 /// The explanation for an open intent without an authenticated purpose.
 pub const PERMANENT: &str = "An open intent without an authenticated purpose permanently blocks reset for this profile. Continue with a new profile.";
 /// The explanation for an open intent whose stored secondary is absent.

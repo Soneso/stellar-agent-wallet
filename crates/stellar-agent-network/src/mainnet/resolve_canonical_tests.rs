@@ -166,9 +166,12 @@ async fn final_canonical_match_refuses_changed_payment_without_sockets() {
 fn clipped_canonical_deadline_has_a_strict_millisecond_margin_without_sockets() {
     use stellar_xdr::{Preconditions, TimeBounds, TimePoint};
     let now = 1_000_999;
+    let margin_ms = MAINNET_SEND_MARGIN_SECONDS * 1000;
+    let boundary_s = now / 1000 + MAINNET_SEND_MARGIN_SECONDS + 1;
+    let boundary_ms = boundary_s * 1000;
     for (end, expected) in [
-        (1_031_000, Err(P::DeadlineWithinMargin)),
-        (1_031_001, Ok(1_031)),
+        (boundary_ms, Err(P::DeadlineWithinMargin)),
+        (boundary_ms + 1, Ok(boundary_s)),
     ] {
         let maximum = crate::operation_entry::canonical_max_time_s(now, end);
         assert_eq!(maximum, (end - 1) / 1000);
@@ -180,10 +183,10 @@ fn clipped_canonical_deadline_has_a_strict_millisecond_margin_without_sockets() 
     }
     let cond = Preconditions::Time(TimeBounds {
         min_time: TimePoint(0),
-        max_time: TimePoint(1_031),
+        max_time: TimePoint(boundary_s),
     });
-    assert_eq!(check_classic_deadline(&cond, now), Ok(1_031));
-    assert_eq!(1_031_000 - now, 30_001);
+    assert_eq!(check_classic_deadline(&cond, now), Ok(boundary_s));
+    assert_eq!(boundary_ms - now, margin_ms + 1);
     assert_eq!(
         check_classic_deadline(&cond, now + 1),
         Err(P::DeadlineWithinMargin)
@@ -297,7 +300,7 @@ async fn canonical_signed_fee_cap_refuses_before_intent_comparison() {
             context.network_passphrase(),
             1,
             fee,
-            fx.f.now / 1000 + 120,
+            fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
         )
         .unwrap();
         let before = fx.f.wire();
@@ -410,7 +413,7 @@ impl CanonicalFx {
             f.context.network_passphrase(),
             1,
             100,
-            f.now / 1000 + 120,
+            f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
         )
         .unwrap();
         let mut entry = if claim {
@@ -594,15 +597,15 @@ impl CanonicalFx {
     }
 
     fn envelope_at(&self, now: u64, sequence: i64) -> String {
-        self.envelope_until(now / 1000 + 120, sequence)
+        self.envelope_until(now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS, sequence)
     }
 
     /// The envelope a caller rebuilds at `now` under an authority ending at
-    /// `end_ms`: its deadline is the earlier of 120 seconds after `now` and
-    /// the last whole second strictly before the end.
+    /// `end_ms`: its deadline is the earlier of the classic deadline after
+    /// `now` and the last whole second strictly before the end.
     fn envelope_under(&self, now: u64, end_ms: u64, sequence: i64) -> String {
         self.envelope_until(
-            (now / 1000 + 120).min(end_ms.saturating_sub(1) / 1000),
+            (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS).min(end_ms.saturating_sub(1) / 1000),
             sequence,
         )
     }
@@ -910,35 +913,6 @@ async fn canonical_resolver_rereads_the_claim() {
     }
 }
 
-/// A claim reread that answers the wrong record (another response key, another
-/// balance ID inside the entry, another data kind, malformed XDR, or a second
-/// entry) is no intent match: each refuses `IntentMismatch`, leaves the store
-/// unchanged and sends nothing.
-#[tokio::test]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-async fn canonical_claim_wrong_record_keeps_intent_mismatch() {
-    for changed in ["key", "id", "kind", "decode", "extra"] {
-        assert_eq!(
-            claim_reread(changed).await,
-            Some(P::IntentMismatch),
-            "{changed}"
-        );
-    }
-}
-
-/// A claim reread that fails in transport keeps `EndpointUnavailable`, leaves
-/// the store unchanged and sends nothing.
-#[tokio::test]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-async fn canonical_claim_transport_keeps_endpoint_unavailable() {
-    assert_eq!(
-        claim_reread("transport").await,
-        Some(P::EndpointUnavailable)
-    );
-}
-
 /// Resolves the canonical claim fixture with its balance reread answered as
 /// `changed` names, and returns the refusal, or `None` when it signs.
 async fn claim_reread(changed: &'static str) -> Option<P> {
@@ -1207,7 +1181,8 @@ async fn intent_clock_reaches_real_signing() {
             } else {
                 fx.envelope_at(now, 1)
             };
-            let deadline_ms = (now / 1000 + 120).min((end - 1) / 1000) * 1000;
+            let deadline_ms =
+                (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS).min((end - 1) / 1000) * 1000;
             if offset.is_none() {
                 let early = fx
                     .resolve(
@@ -1240,7 +1215,7 @@ async fn intent_clock_reaches_real_signing() {
                 );
             }
             let result = fx.resolve(&context, &envelope, now, true).await;
-            if now < end && deadline_ms <= now + 30_000 {
+            if now < end && deadline_ms <= now + MAINNET_SEND_MARGIN_SECONDS * 1000 {
                 // Within the send margin of the last second before the end,
                 // no envelope can sign: that second has passed, or lies
                 // within the margin.
@@ -1517,7 +1492,9 @@ async fn consented_unminted_intent_survives_waiting_end() {
                             nonce: fx.witness.nonce().to_owned(),
                             expires_at_ms: fx.witness.execution_expires_at_ms(),
                         },
-                        chain_deadline_ms: Some((now / 1000 + 120) * 1000),
+                        chain_deadline_ms: Some(
+                            (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS) * 1000,
+                        ),
                         restriction_end_ms: None,
                         authorization_ttl_ms: 60_000,
                         bindings: crate::mainnet::digest::BindingFacts {
@@ -1626,7 +1603,7 @@ async fn canonical_header_binds_attempt_and_intent() {
                 envelope_sha256: [5; 32],
                 tx_hash,
                 sequence: *sequence,
-                max_time: fx.f.now / 1000 + 120,
+                max_time: fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
                 receipt: stellar_agent_core::hex::encode(&[5; 32]),
             },
             Some(10),
@@ -1977,7 +1954,7 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
         context.network_passphrase(),
         1,
         100,
-        fx.f.now / 1000 + 120,
+        fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
     )
     .unwrap();
     let elapsed = intent_envelope(

@@ -32,7 +32,6 @@
 
 use std::time::Duration;
 
-use reqwest::redirect;
 use serial_test::serial;
 use stellar_agent_network::CounterpartyError;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
@@ -41,6 +40,8 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::counterparty_cache_fixture::build_test_resolver;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -74,21 +75,10 @@ fn build_resolver(
     cache_dir: &std::path::Path,
     mock_server_uri: &str,
 ) -> StellarTomlResolver {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test client build");
-
-    StellarTomlResolver::with_test_base_url(
+    build_test_resolver(
         profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
         cache_dir,
         Duration::from_secs(3600),
-        client,
         mock_server_uri,
     )
 }

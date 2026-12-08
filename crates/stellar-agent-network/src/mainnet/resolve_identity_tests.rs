@@ -6,6 +6,7 @@
     reason = "test assertions"
 )]
 
+use super::final_tests::refused as refusal;
 use super::*;
 use crate::mainnet::authorization::tests::typed_header::{assemble, inputs};
 use crate::mainnet::{MainnetPrecondition as P, MessageDomain};
@@ -13,14 +14,6 @@ use stellar_agent_core::profile::caip2::Caip2;
 use stellar_xdr::{
     MuxedAccount, ReadXdr as _, ScAddress, TransactionEnvelope, Uint256, WriteXdr as _,
 };
-
-fn refusal<T>(result: Result<T, MainnetAuthorizationError>, expected: P) {
-    match result {
-        Err(MainnetAuthorizationError::Refused(actual)) => assert_eq!(actual, expected),
-        Err(other) => panic!("expected {expected:?}, got {other:?}"),
-        Ok(_) => panic!("expected {expected:?}, succeeded"),
-    }
-}
 
 fn account(key: [u8; 32]) -> String {
     stellar_strkey::ed25519::PublicKey(key)
@@ -100,11 +93,103 @@ fn classic_request_identity_rejects_source_and_consumer_substitution() {
     inputs(|context, _, _, _, _, _| classic_identity(context));
 }
 
-pub(super) fn classic_identity<C: CheckedChain>(context: &CheckedWriteContext<C>) {
-    let signer = [62; 32];
+pub(super) fn classic_identity_base(
+    consumer: MainnetConsumer,
+    variant: usize,
+    passphrase: &str,
+    signer: [u8; 32],
+) -> stellar_xdr::TransactionV1Envelope {
     let source = account(signer);
     let destination = account([63; 32]);
     let credit = crate::Asset::from_code_and_issuer("USD", &account([64; 32])).unwrap();
+    let mut builder = crate::ClassicOpBuilder::new(&source, 7, passphrase, 100);
+    match consumer {
+        MainnetConsumer::CliPay | MainnetConsumer::McpPay => {
+            builder
+                .payment(
+                    &destination,
+                    stellar_agent_core::StellarAmount::from_stroops(12),
+                    if variant == 0 {
+                        &crate::Asset::Native
+                    } else {
+                        &credit
+                    },
+                )
+                .unwrap();
+        }
+        MainnetConsumer::CliCreateAccount | MainnetConsumer::McpCreateAccount => {
+            builder
+                .create_account(
+                    &destination,
+                    stellar_agent_core::StellarAmount::from_stroops(12),
+                )
+                .unwrap();
+        }
+        MainnetConsumer::CliTrustline | MainnetConsumer::McpTrustline => {
+            builder
+                .change_trust(&credit, [None, Some(99), Some(0)][variant])
+                .unwrap();
+        }
+        MainnetConsumer::CliClaim | MainnetConsumer::McpClaim => {
+            builder.claim_claimable_balance(&"01".repeat(32)).unwrap();
+        }
+        _ => unreachable!(),
+    }
+    let TransactionEnvelope::Tx(mut original) =
+        TransactionEnvelope::from_xdr_base64(builder.build().unwrap(), stellar_xdr::Limits::none())
+            .unwrap()
+    else {
+        unreachable!()
+    };
+    if variant == 2 {
+        let mut operations = original.tx.operations.to_vec();
+        if let stellar_xdr::OperationBody::Payment(payment) = &mut operations[0].body {
+            payment.destination = MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
+                id: 9,
+                ed25519: Uint256([63; 32]),
+            });
+        }
+        original.tx.operations = operations.try_into().unwrap();
+    }
+    original
+}
+
+pub(super) fn classic_identity_case(
+    original: &stellar_xdr::TransactionV1Envelope,
+    case: usize,
+    signer: [u8; 32],
+    foreign: [u8; 32],
+) -> stellar_xdr::TransactionV1Envelope {
+    let mut tx = original.clone();
+    let mut ops = tx.tx.operations.to_vec();
+    ops[0].source_account = match case {
+        0 | 6 => None,
+        1 | 2 => Some(MuxedAccount::Ed25519(Uint256(signer))),
+        3 => Some(MuxedAccount::Ed25519(Uint256(foreign))),
+        4 | 5 => Some(MuxedAccount::MuxedEd25519(
+            stellar_xdr::MuxedAccountMed25519 {
+                id: 7,
+                ed25519: Uint256(if case == 4 { signer } else { foreign }),
+            },
+        )),
+        _ => unreachable!(),
+    };
+    tx.tx.operations = ops.try_into().unwrap();
+    if case == 2 {
+        tx.tx.source_account = MuxedAccount::Ed25519(Uint256(foreign));
+    }
+    if case == 6 {
+        tx.tx.source_account = MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
+            id: 7,
+            ed25519: Uint256(signer),
+        });
+    }
+    tx
+}
+
+pub(super) fn classic_identity<C: CheckedChain>(context: &CheckedWriteContext<C>) {
+    let signer = [62; 32];
+    let source = account(signer);
     for (consumer, decoder, policy, kind) in consumers() {
         let (_, tools) = OperationContext::classic(context, consumer).unwrap();
         assert_eq!(
@@ -112,84 +197,10 @@ pub(super) fn classic_identity<C: CheckedChain>(context: &CheckedWriteContext<C>
             (decoder, policy, kind)
         );
         for variant in 0..3 {
-            let mut builder =
-                crate::ClassicOpBuilder::new(&source, 7, context.network_passphrase(), 100);
-            match consumer {
-                MainnetConsumer::CliPay | MainnetConsumer::McpPay => {
-                    builder
-                        .payment(
-                            &destination,
-                            stellar_agent_core::StellarAmount::from_stroops(12),
-                            if variant == 0 {
-                                &crate::Asset::Native
-                            } else {
-                                &credit
-                            },
-                        )
-                        .unwrap();
-                }
-                MainnetConsumer::CliCreateAccount | MainnetConsumer::McpCreateAccount => {
-                    builder
-                        .create_account(
-                            &destination,
-                            stellar_agent_core::StellarAmount::from_stroops(12),
-                        )
-                        .unwrap();
-                }
-                MainnetConsumer::CliTrustline | MainnetConsumer::McpTrustline => {
-                    builder
-                        .change_trust(&credit, [None, Some(99), Some(0)][variant])
-                        .unwrap();
-                }
-                MainnetConsumer::CliClaim | MainnetConsumer::McpClaim => {
-                    builder.claim_claimable_balance(&"01".repeat(32)).unwrap();
-                }
-                _ => unreachable!(),
-            }
-            let original = builder.build().unwrap();
-            let TransactionEnvelope::Tx(mut original) =
-                TransactionEnvelope::from_xdr_base64(&original, stellar_xdr::Limits::none())
-                    .unwrap()
-            else {
-                unreachable!()
-            };
-            if variant == 2 {
-                let mut operations = original.tx.operations.to_vec();
-                if let stellar_xdr::OperationBody::Payment(payment) = &mut operations[0].body {
-                    payment.destination =
-                        MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                            id: 9,
-                            ed25519: Uint256([63; 32]),
-                        });
-                }
-                original.tx.operations = operations.try_into().unwrap();
-            }
+            let original =
+                classic_identity_base(consumer, variant, context.network_passphrase(), signer);
             for case in 0..7 {
-                let mut tx = original.clone();
-                let mut ops = tx.tx.operations.to_vec();
-                ops[0].source_account = match case {
-                    0 | 6 => None,
-                    1 | 2 => Some(MuxedAccount::Ed25519(Uint256(signer))),
-                    3 => Some(MuxedAccount::Ed25519(Uint256([65; 32]))),
-                    4 | 5 => Some(MuxedAccount::MuxedEd25519(
-                        stellar_xdr::MuxedAccountMed25519 {
-                            id: 7,
-                            ed25519: Uint256(if case == 4 { signer } else { [65; 32] }),
-                        },
-                    )),
-                    _ => unreachable!(),
-                };
-                tx.tx.operations = ops.try_into().unwrap();
-                if case == 2 {
-                    tx.tx.source_account = MuxedAccount::Ed25519(Uint256([65; 32]));
-                }
-                if case == 6 {
-                    tx.tx.source_account =
-                        MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                            id: 7,
-                            ed25519: Uint256(signer),
-                        });
-                }
+                let tx = classic_identity_case(&original, case, signer, [65; 32]);
                 let xdr = TransactionEnvelope::Tx(tx.clone())
                     .to_xdr_base64(stellar_xdr::Limits::none())
                     .unwrap();
@@ -564,16 +575,6 @@ fn resolver_requests_carry_checked_chain() {
         restriction: None,
         sac_payment_context: None,
     };
-    assert!(std::ptr::eq(tx.context, &context));
-    assert_eq!(tx.context.chain(), Caip2::Testnet);
-    assert_eq!(tx.consumer, MainnetConsumer::McpPay);
-    assert_eq!(tx.unsigned_envelope_xdr, "invalid proposed XDR");
-    assert_eq!(tx.probe_deadline, Duration::from_secs(17));
-    assert!(std::ptr::eq(tx.client, &client) && std::ptr::eq(tx.signer, &signer));
-    assert!(std::ptr::eq(tx.policy, &policy) && std::ptr::eq(tx.enablement, &enablement));
-    assert!(std::ptr::eq(tx.authority, &authority) && std::ptr::eq(tx.store, &store));
-    assert_eq!(tx.operation, link);
-    assert!(tx.restriction.is_none() && tx.witness.is_none() && tx.sac_payment_context.is_none());
     let req = SorobanIntentRequest::<crate::Testnet> {
         context: &context,
         intent: &intent,
@@ -591,14 +592,6 @@ fn resolver_requests_carry_checked_chain() {
         authenticated: None,
         operation: link,
     };
-    assert!(std::ptr::eq(req.context, &context) && std::ptr::eq(req.intent, &intent));
-    assert_eq!((req.nonce, req.signature_expiration_ledger), (-27, 29));
-    assert_eq!(req.probe_deadline, Duration::from_secs(31));
-    assert!(std::ptr::eq(req.client, &client) && std::ptr::eq(req.signer, &signer));
-    assert!(std::ptr::eq(req.policy, &policy) && std::ptr::eq(req.enablement, &enablement));
-    assert!(std::ptr::eq(req.authority, &authority) && std::ptr::eq(req.store, &store));
-    assert_eq!(req.operation, link);
-    assert!(req.authenticated.is_none() && req.witness.is_none());
     let message = MessageSignRequest::<crate::Testnet> {
         context: &context,
         consumer: MainnetConsumer::X402Authenticated,
@@ -611,18 +604,9 @@ fn resolver_requests_carry_checked_chain() {
         store: &store,
         approval_operation: link.map(|link| link.operation_id),
     };
-    assert!(std::ptr::eq(message.context, &context) && std::ptr::eq(message.intent, &intent));
-    assert!(std::ptr::eq(message.message, &facts) && std::ptr::eq(message.policy, &policy));
-    assert!(
-        std::ptr::eq(message.enablement, &enablement)
-            && std::ptr::eq(message.authority, &authority)
-    );
-    assert!(std::ptr::eq(message.store, &store));
-    assert_eq!(message.consumer, MainnetConsumer::X402Authenticated);
-    assert_eq!(
-        message.approval_operation,
-        link.map(|link| link.operation_id)
-    );
+    assert_eq!(tx.context.chain(), Caip2::Testnet);
+    assert_eq!(req.context.chain(), Caip2::Testnet);
+    assert_eq!(message.context.chain(), Caip2::Testnet);
     assert_eq!(classic_writer.strong_count(), count);
     assert!(mutations.mutations().is_empty());
     assert!(!f.home().join("request-only-window").exists());

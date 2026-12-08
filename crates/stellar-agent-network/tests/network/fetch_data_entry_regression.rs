@@ -32,56 +32,7 @@ const TEST_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDN
 // Helpers: build LedgerKey and LedgerEntryData XDR
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Builds the XDR-base64 `LedgerKey::Data` for an account + data name.
-fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyData, Limits, PublicKey, String64, StringM, Uint256,
-        WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-        .expect("valid address")
-        .0;
-    let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-    let key_bytes = data_key.as_bytes().to_vec();
-    let string_m: StringM<64> = key_bytes.try_into().expect("key fits in 64 bytes");
-    let data_name = String64::from(string_m);
-    let key = LedgerKey::Data(LedgerKeyData {
-        account_id: xdr_account_id,
-        data_name,
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
-
-/// Builds a `LedgerEntryData::Data` XDR-base64 with the given value bytes.
-///
-/// This is what the Stellar RPC `getLedgerEntries` actually returns for a
-/// `LedgerKey::Data` entry.
-fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> String {
-    use stellar_xdr::{
-        AccountId, DataEntry, DataEntryExt, DataValue, LedgerEntryData, Limits, PublicKey,
-        String64, StringM, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-        .expect("valid address")
-        .0;
-    let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-    let key_bytes = data_key.as_bytes().to_vec();
-    let string_m: StringM<64> = key_bytes.try_into().expect("key fits in 64 bytes");
-    let data_name = String64::from(string_m);
-    let data_value_bytes: Vec<u8> = value.to_vec();
-    let data_value = DataValue(
-        stellar_xdr::BytesM::<64>::try_from(data_value_bytes).expect("value fits in 64 bytes"),
-    );
-    let entry = DataEntry {
-        account_id: xdr_account_id,
-        data_name,
-        data_value,
-        ext: DataEntryExt::V0,
-    };
-    LedgerEntryData::Data(entry)
-        .to_xdr_base64(Limits::none())
-        .expect("valid XDR")
-}
+use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
 
 /// Builds a `LedgerEntryData::Account` XDR-base64 for type-mismatch testing.
 ///

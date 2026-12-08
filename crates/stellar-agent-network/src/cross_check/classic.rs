@@ -445,21 +445,9 @@ mod tests {
         )
         .await
     }
-    async fn methods(server: &MockServer) -> Vec<String> {
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
-    }
-    async fn disagrees(
+    use crate::poll_test_support::rpc_methods as methods;
+    async fn disagrees_labeled(
+        label: &str,
         inputs: ClassicInputs,
         body: serde_json::Value,
         expected_entry: WitnessEntry,
@@ -467,24 +455,45 @@ mod tests {
     ) {
         let server = oracle(network()).await;
         read_mock(&server, body).await;
-        let error = run(&server, inputs).await.unwrap_err();
-        assert_eq!(error.code(), "simulation.divergence");
+        let Err(error) = run(&server, inputs).await else {
+            panic!("{label}: expected divergence error");
+        };
+        assert_eq!(error.code(), "simulation.divergence", "{label}: {error}");
         assert!(
             matches!(error, WalletError::Network(NetworkError::WitnessDivergence {
             entry, field, .. }) if entry == expected_entry && field == expected_field),
-            "{error}"
+            "{label}: {error}"
         );
         if expected_field == WitnessField::Sequence {
-            assert!(matches!(
-                error,
-                WalletError::Network(NetworkError::WitnessDivergence {
-                    sequence_delta: Some(1),
-                    ..
-                })
-            ));
-            assert!(error.to_string().contains("sequence delta 1"));
+            assert!(
+                matches!(
+                    error,
+                    WalletError::Network(NetworkError::WitnessDivergence {
+                        sequence_delta: Some(1),
+                        ..
+                    })
+                ),
+                "{label}: {error}"
+            );
+            assert!(
+                error.to_string().contains("sequence delta 1"),
+                "{label}: {error}"
+            );
         }
-        assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
+        assert_eq!(
+            methods(&server).await,
+            ["getNetwork", "getLedgerEntries"],
+            "{label}"
+        );
+    }
+    async fn disagrees(
+        inputs: ClassicInputs,
+        body: serde_json::Value,
+        expected_entry: WitnessEntry,
+        expected_field: WitnessField,
+    ) {
+        let label = format!("{expected_entry:?}/{expected_field:?}");
+        disagrees_labeled(&label, inputs, body, expected_entry, expected_field).await;
     }
     async fn account_disagrees(kind: WitnessEntry, field: WitnessField) {
         let (inputs, n) = match kind {
@@ -541,128 +550,28 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn classic_disagreement_source_existence() {
+    async fn classic_account_disagreement_matrix() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::SourceAccount, WitnessField::Existence).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_source_sequence() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::SourceAccount, WitnessField::Sequence).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_source_native_balance() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::SourceAccount, WitnessField::NativeBalance).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_source_subentry_count() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::SourceAccount, WitnessField::SubentryCount).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_source_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::SourceAccount, WitnessField::Flags).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_destination_existence() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::DestinationAccount, WitnessField::Existence).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_destination_home_domain() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::DestinationAccount, WitnessField::HomeDomain).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_destination_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::DestinationAccount, WitnessField::Flags).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_issuer_existence() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::IssuerAccount, WitnessField::Existence).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_issuer_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::IssuerAccount, WitnessField::Flags).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_funder_sequence() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::FunderAccount, WitnessField::Sequence).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_funder_native_balance() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::FunderAccount, WitnessField::NativeBalance).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_funder_subentry_count() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::FunderAccount, WitnessField::SubentryCount).await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_funder_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        account_disagrees(WitnessEntry::FunderAccount, WitnessField::Flags).await;
+        for (kind, field) in [
+            (WitnessEntry::SourceAccount, WitnessField::Existence),
+            (WitnessEntry::SourceAccount, WitnessField::Sequence),
+            (WitnessEntry::SourceAccount, WitnessField::NativeBalance),
+            (WitnessEntry::SourceAccount, WitnessField::SubentryCount),
+            (WitnessEntry::SourceAccount, WitnessField::Flags),
+            (WitnessEntry::DestinationAccount, WitnessField::Existence),
+            (WitnessEntry::DestinationAccount, WitnessField::HomeDomain),
+            (WitnessEntry::DestinationAccount, WitnessField::Flags),
+            (WitnessEntry::IssuerAccount, WitnessField::Existence),
+            (WitnessEntry::IssuerAccount, WitnessField::Flags),
+            (WitnessEntry::FunderAccount, WitnessField::Sequence),
+            (WitnessEntry::FunderAccount, WitnessField::NativeBalance),
+            (WitnessEntry::FunderAccount, WitnessField::SubentryCount),
+            (WitnessEntry::FunderAccount, WitnessField::Flags),
+        ] {
+            account_disagrees(kind, field).await;
+        }
     }
 
     fn claim() -> (ClassicInputs, TrustLineEntry, ClaimableBalanceEntry) {
@@ -726,39 +635,14 @@ mod tests {
         }
         let trustline = (field != WitnessField::Existence).then_some(trustline);
         let body = claim_answer(&inputs, trustline, Some(balance));
-        disagrees(inputs, body, WitnessEntry::SourceTrustline, field).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_trustline_existence() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        trustline_disagrees(WitnessField::Existence).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_trustline_balance() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        trustline_disagrees(WitnessField::Balance).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_trustline_limit() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        trustline_disagrees(WitnessField::Limit).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_disagreement_trustline_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        trustline_disagrees(WitnessField::Flags).await;
+        disagrees_labeled(
+            &format!("claim/SourceTrustline/{field:?}"),
+            inputs,
+            body,
+            WitnessEntry::SourceTrustline,
+            field,
+        )
+        .await;
     }
     fn pay_with_trustline() -> (ClassicInputs, TrustLineEntry) {
         let (claim_inputs, trustline, _) = claim();
@@ -807,7 +691,14 @@ mod tests {
         }
         let trustline = (field != WitnessField::Existence).then_some(trustline);
         let body = pay_trustline_answer(&inputs, trustline);
-        disagrees(inputs, body, WitnessEntry::SourceTrustline, field).await;
+        disagrees_labeled(
+            &format!("pay/SourceTrustline/{field:?}"),
+            inputs,
+            body,
+            WitnessEntry::SourceTrustline,
+            field,
+        )
+        .await;
     }
     #[tokio::test]
     #[serial_test::serial]
@@ -830,35 +721,19 @@ mod tests {
     }
     #[tokio::test]
     #[serial_test::serial]
-    async fn classic_pay_trustline_disagreement_existence() {
+    async fn classic_trustline_disagreement_matrix() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        pay_trustline_disagrees(WitnessField::Existence).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_pay_trustline_disagreement_balance() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        pay_trustline_disagrees(WitnessField::Balance).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_pay_trustline_disagreement_limit() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        pay_trustline_disagrees(WitnessField::Limit).await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn classic_pay_trustline_disagreement_flags() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        pay_trustline_disagrees(WitnessField::Flags).await;
+        for field in [
+            WitnessField::Existence,
+            WitnessField::Balance,
+            WitnessField::Limit,
+            WitnessField::Flags,
+        ] {
+            trustline_disagrees(field).await;
+            pay_trustline_disagrees(field).await;
+        }
     }
     #[tokio::test]
     #[serial_test::serial]
@@ -1032,10 +907,12 @@ mod tests {
     async fn invalid_answer(body: serde_json::Value) {
         invalid_answer_for(pay(), body).await;
     }
-    async fn invalid_answer_for(inputs: ClassicInputs, body: serde_json::Value) {
+    async fn invalid_answer_labeled(label: &str, inputs: ClassicInputs, body: serde_json::Value) {
         let server = oracle(network()).await;
         read_mock(&server, body).await;
-        let error = run(&server, inputs).await.unwrap_err();
+        let Err(error) = run(&server, inputs).await else {
+            panic!("{label}: expected WitnessUnavailable::InvalidAnswer");
+        };
         assert!(
             matches!(
                 error,
@@ -1043,58 +920,54 @@ mod tests {
                     reason: Reason::InvalidAnswer { .. }
                 })
             ),
-            "{error}"
+            "{label}: {error}"
         );
-        assert_eq!(methods(&server).await, ["getNetwork", "getLedgerEntries"]);
+        assert_eq!(
+            methods(&server).await,
+            ["getNetwork", "getLedgerEntries"],
+            "{label}"
+        );
+    }
+    async fn invalid_answer_for(inputs: ClassicInputs, body: serde_json::Value) {
+        invalid_answer_labeled("invalid_answer", inputs, body).await;
     }
     #[tokio::test]
     #[serial_test::serial]
-    async fn invalid_answer_duplicate_key_is_witness_unavailable() {
+    async fn classic_invalid_answer_matrix() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        invalid_answer(answer(vec![
-            account_answer(7),
-            account_answer(8),
-            account_answer(7),
-        ]))
-        .await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn invalid_answer_unrequested_key_is_witness_unavailable() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        invalid_answer(answer(vec![
-            account_answer(7),
-            account_answer(8),
-            account_answer(9),
-        ]))
-        .await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn invalid_answer_mismatched_data_is_witness_unavailable() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let (_, t, _) = claim();
-        invalid_answer(answer(vec![entry(
-            &account_key(&address(7)).unwrap(),
-            LedgerEntryData::Trustline(t),
-        )]))
-        .await;
-    }
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn invalid_answer_undecodable_entry_is_witness_unavailable() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut body = pay_answer();
-        body["entries"][0]["xdr"] = json!("invalid-XDR");
-        invalid_answer(body).await;
+        let (_, trustline, _) = claim();
+        let mut undecodable = pay_answer();
+        undecodable["entries"][0]["xdr"] = json!("invalid-XDR");
+        for (label, body) in [
+            (
+                "duplicate_key",
+                answer(vec![
+                    account_answer(7),
+                    account_answer(8),
+                    account_answer(7),
+                ]),
+            ),
+            (
+                "unrequested_key",
+                answer(vec![
+                    account_answer(7),
+                    account_answer(8),
+                    account_answer(9),
+                ]),
+            ),
+            (
+                "mismatched_data",
+                answer(vec![entry(
+                    &account_key(&address(7)).unwrap(),
+                    LedgerEntryData::Trustline(trustline),
+                )]),
+            ),
+            ("undecodable_entry", undecodable),
+        ] {
+            invalid_answer_labeled(label, pay(), body).await;
+        }
     }
     #[tokio::test]
     #[serial_test::serial]

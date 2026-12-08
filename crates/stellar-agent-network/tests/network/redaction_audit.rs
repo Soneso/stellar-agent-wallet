@@ -40,6 +40,7 @@ use stellar_agent_network::{StellarRpcClient, fetch_account};
 use stellar_agent_test_support::testnet_strkeys::{
     TESTNET_FIXTURE_SEED, VERSION_PRIVATE_KEY, strkey_from_seed,
 };
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{CaptureWriter, EchoIdResponder, assert_no_secret_bytes};
 use tracing_subscriber::{EnvFilter, Layer, fmt, layer::SubscriberExt};
 use wiremock::matchers::{method, path};
@@ -129,12 +130,13 @@ async fn signing_path_does_not_leak_secret_key() {
     let unsigned_xdr = builder.build().expect("build");
 
     // Run signing on a blocking thread to allow block_on inside with_default.
-    let captured = tokio::task::spawn_blocking(move || {
+    let unsigned_for_sign = unsigned_xdr.clone();
+    let (signed_xdr, captured) = tokio::task::spawn_blocking(move || {
         let writer = CaptureWriter::new();
         let subscriber = make_capture_subscriber(writer.clone());
         let key = SoftwareSigningKey::new_from_bytes(TESTNET_FIXTURE_SEED);
 
-        tracing::subscriber::with_default(subscriber, || {
+        let signed = tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
             // Inject the S-strkey to verify the subscriber intercepts it.
             tracing::info!(note = %s_strkey, "redaction test marker pre-sign");
@@ -143,16 +145,33 @@ async fn signing_path_does_not_leak_secret_key() {
                 .enable_all()
                 .build()
                 .expect("build single-thread runtime");
-            let _ = rt.block_on(attach_signature(&unsigned_xdr, &key, TESTNET_PASSPHRASE));
+            let signed = rt
+                .block_on(attach_signature(
+                    &unsigned_for_sign,
+                    &key,
+                    TESTNET_PASSPHRASE,
+                ))
+                .expect("attach_signature must succeed");
 
             tracing::info!(note = %s_strkey, "redaction test marker post-sign");
+            signed
         });
 
-        writer.captured()
+        (signed, writer.captured())
     })
     .await
     .expect("blocking task must not panic");
 
+    assert_ne!(
+        signed_xdr, unsigned_xdr,
+        "signed envelope XDR must differ from unsigned input"
+    );
+    let captured_str = std::str::from_utf8(&captured).expect("captured logs must be valid UTF-8");
+    assert!(
+        captured_str.contains("redaction test marker pre-sign")
+            && captured_str.contains("redaction test marker post-sign"),
+        "capture subscriber must record signing markers"
+    );
     assert_no_secret_bytes(&captured);
 }
 
@@ -201,20 +220,6 @@ fn benign_event_passes_redaction_audit() {
 }
 
 // ── RPC path redaction tests ───────────────────────────────────────────────────
-
-/// Constructs the XDR-base64 `LedgerKey::Account` for an account address.
-fn account_ledger_key_xdr(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// A real XDR-base64 `LedgerEntryData::Account` blob for a funded testnet
 /// account.  Reused from `balances_integration.rs` — the same fixture XDR
@@ -319,15 +324,27 @@ async fn fetch_account_rpc_path_does_not_leak_secret_key() {
 /// Error messages must remain short and non-sensitive.
 #[tokio::test]
 async fn counterparty_fetch_failed_does_not_leak_home_domain_in_log() {
-    use stellar_agent_network::counterparty::{
-        CounterpartyResolver as _, NoopCounterpartyResolver,
-    };
+    use std::time::Duration;
+    use stellar_agent_core::profile::schema::KeyringEntryRef;
+    use stellar_agent_network::counterparty::cache::StellarTomlResolver;
+    use stellar_agent_network::counterparty::{CounterpartyError, CounterpartyResolver as _};
 
     // Use a domain name that would stand out if leaked.
     let unique_home_domain = "secret-counterparty-test-target.example.com";
 
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+    let mock_uri = mock_server.uri();
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let cache_path = cache_dir.path().to_path_buf();
+
     let writer = CaptureWriter::new();
-    // Use error+warn level only (per the finding: acceptable at debug).
+    // Use error+warn level only (acceptable at debug).
     let filter = tracing_subscriber::EnvFilter::builder().parse_lossy("warn");
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
@@ -336,22 +353,37 @@ async fn counterparty_fetch_failed_does_not_leak_home_domain_in_log() {
             .with_filter(filter),
     );
 
-    let captured = tokio::task::spawn_blocking(move || {
-        tracing::subscriber::with_default(subscriber, || {
+    let (refresh_result, captured) = tokio::task::spawn_blocking(move || {
+        let refresh_result = tracing::subscriber::with_default(subscriber, || {
             tracing::callsite::rebuild_interest_cache();
+            tracing::warn!("counterparty redaction control marker");
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("build runtime");
-            // NoopCounterpartyResolver always returns FetchFailed; we want to
-            // exercise the error path where the domain might be logged.
-            let resolver = NoopCounterpartyResolver;
-            let _ = rt.block_on(resolver.refresh(unique_home_domain));
+            let resolver = StellarTomlResolver::with_test_base_url(
+                "redaction-audit",
+                KeyringEntryRef::default_counterparty_key("redaction-audit"),
+                &cache_path,
+                Duration::from_secs(60),
+                reqwest::Client::new(),
+                &mock_uri,
+            );
+            rt.block_on(resolver.refresh(unique_home_domain))
         });
-        writer.captured_str()
+        (refresh_result, writer.captured_str())
     })
     .await
     .expect("blocking task must not panic");
+
+    assert!(
+        matches!(refresh_result, Err(CounterpartyError::FetchFailed { .. })),
+        "failed refresh must return FetchFailed; got: {refresh_result:?}"
+    );
+    assert!(
+        captured.contains("counterparty redaction control marker"),
+        "warn capture must receive benign control events"
+    );
 
     // The home_domain must not appear in error/warn-level log output.
     assert!(

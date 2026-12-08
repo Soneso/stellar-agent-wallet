@@ -348,8 +348,8 @@ impl Signer for HardwareSigningKey {
     /// authorization that is not valid after the device returns its key,
     /// returns `network.mainnet_authorization_refused`.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        payload.check_mainnet_interval()?;
+        payload.check_authorized_signer(self).await?;
+        payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "transaction").await
     }
 
@@ -376,7 +376,7 @@ impl Signer for HardwareSigningKey {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_hash(payload.as_bytes(), "soroban-auth-payload")
             .await
     }
@@ -920,6 +920,27 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_not_found");
     }
 
+    /// Test `Exchange` double that sleeps for 60 seconds so short timeouts fire.
+    struct StallingExchange;
+
+    #[async_trait]
+    impl Exchange for StallingExchange {
+        type Error = std::io::Error;
+        type AnswerType = OwnedBytes;
+
+        async fn exchange<I>(
+            &self,
+            _command: &APDUCommand<I>,
+        ) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
+        where
+            I: Deref<Target = [u8]> + Send + Sync,
+        {
+            // Stall far beyond the 5 ms test timeout.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Err(std::io::Error::other("never reached"))
+        }
+    }
+
     /// Signing times out when the transport stalls beyond the configured limit.
     ///
     /// Uses a stalling `Exchange` implementation that never resolves.  The
@@ -933,26 +954,6 @@ mod tests {
     /// <50 ms in practice.
     #[tokio::test]
     async fn mock_timeout() {
-        struct StallingExchange;
-
-        #[async_trait]
-        impl Exchange for StallingExchange {
-            type Error = std::io::Error;
-            type AnswerType = OwnedBytes;
-
-            async fn exchange<I>(
-                &self,
-                _command: &APDUCommand<I>,
-            ) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
-            where
-                I: Deref<Target = [u8]> + Send + Sync,
-            {
-                // Stall far beyond the 5 ms test timeout.
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Err(std::io::Error::other("never reached"))
-            }
-        }
-
         let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
 
         let payload = [0u8; 32];
@@ -1032,26 +1033,7 @@ mod tests {
     /// `sign_auth_digest` times out when the transport stalls.
     #[tokio::test]
     async fn mock_sign_auth_digest_timeout() {
-        struct StallingExchange2;
-
-        #[async_trait]
-        impl Exchange for StallingExchange2 {
-            type Error = std::io::Error;
-            type AnswerType = OwnedBytes;
-
-            async fn exchange<I>(
-                &self,
-                _command: &APDUCommand<I>,
-            ) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
-            where
-                I: Deref<Target = [u8]> + Send + Sync,
-            {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Err(std::io::Error::other("never reached"))
-            }
-        }
-
-        let key = HardwareSigningKey::new(StallingExchange2).with_timeout(Duration::from_millis(5));
+        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
         let digest = [0x03u8; 32];
         let err = key
             .sign_auth_digest(&SmartAccountAuthDigest::from_bytes_for_test(digest))
@@ -1078,7 +1060,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         let own_key = [7; 32];
         let mock = MockExchange::with_success(own_key.to_vec());
         let commands = Arc::clone(&mock.commands);
@@ -1124,7 +1106,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         let own_key = [7; 32];
         let mock = MockExchange::with_success(own_key.to_vec());
         let commands = Arc::clone(&mock.commands);
@@ -1265,26 +1247,7 @@ mod tests {
     /// `sign_soroban_address_auth_payload` times out when the transport stalls.
     #[tokio::test]
     async fn mock_sign_soroban_address_auth_payload_timeout() {
-        struct StallingExchange3;
-
-        #[async_trait]
-        impl Exchange for StallingExchange3 {
-            type Error = std::io::Error;
-            type AnswerType = OwnedBytes;
-
-            async fn exchange<I>(
-                &self,
-                _command: &APDUCommand<I>,
-            ) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
-            where
-                I: Deref<Target = [u8]> + Send + Sync,
-            {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Err(std::io::Error::other("never reached"))
-            }
-        }
-
-        let key = HardwareSigningKey::new(StallingExchange3).with_timeout(Duration::from_millis(5));
+        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
         let payload = [0x06u8; 32];
         let err = key
             .sign_soroban_address_auth_payload(&SorobanAuthPayload::from_bytes_for_test(payload))
@@ -1325,26 +1288,7 @@ mod tests {
     /// `public_key()` times out when the transport stalls.
     #[tokio::test]
     async fn mock_public_key_timeout() {
-        struct StallingExchange4;
-
-        #[async_trait]
-        impl Exchange for StallingExchange4 {
-            type Error = std::io::Error;
-            type AnswerType = OwnedBytes;
-
-            async fn exchange<I>(
-                &self,
-                _command: &APDUCommand<I>,
-            ) -> Result<APDUAnswer<Self::AnswerType>, Self::Error>
-            where
-                I: Deref<Target = [u8]> + Send + Sync,
-            {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                Err(std::io::Error::other("never reached"))
-            }
-        }
-
-        let key = HardwareSigningKey::new(StallingExchange4).with_timeout(Duration::from_millis(5));
+        let key = HardwareSigningKey::new(StallingExchange).with_timeout(Duration::from_millis(5));
         let err = key.public_key().await.unwrap_err();
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
@@ -1437,13 +1381,24 @@ mod tests {
     #[tokio::test]
     async fn with_account_index_is_accepted_by_builder() {
         let sig_bytes = vec![0x12u8; 64];
-        let key = key_with_mock(MockExchange::with_success(sig_bytes)).with_account_index(3);
+        let mock = MockExchange::with_success(sig_bytes);
+        let commands = Arc::clone(&mock.commands);
+        let key = key_with_mock(mock).with_account_index(3);
         let payload = [0u8; 32];
         let sig = key
             .sign_tx_payload(&TxSigningPayload::from_bytes_for_test(payload))
             .await
             .unwrap();
-        assert_eq!(sig.len(), 64);
+        assert_eq!(sig, [0x12u8; 64]);
+        let commands = commands.lock().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].ins, 0x08);
+        let mut expected_data = vec![3];
+        expected_data.extend_from_slice(&0x8000_002cu32.to_be_bytes());
+        expected_data.extend_from_slice(&0x8000_0094u32.to_be_bytes());
+        expected_data.extend_from_slice(&0x8000_0003u32.to_be_bytes());
+        expected_data.extend_from_slice(&payload);
+        assert_eq!(commands[0].data, expected_data);
     }
 
     /// `DEFAULT_HARDWARE_TIMEOUT` is 60 seconds as documented.

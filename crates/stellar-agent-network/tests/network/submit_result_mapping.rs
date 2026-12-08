@@ -46,7 +46,7 @@ use stellar_agent_core::error::{LedgerError, NetworkError, SubmissionError, Wall
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::{SubmissionSignerKind, submit_transaction_and_wait};
 use stellar_agent_test_support::EchoIdResponder;
-use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -67,23 +67,7 @@ fn build_signed_envelope(seq: i64) -> SignedTestEnvelope {
     SignedTestEnvelope::for_source_with_sequence(SOURCE_SEED, seq)
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 fn send_pending_response(envelope: &SignedTestEnvelope) -> serde_json::Value {
     json!({
@@ -487,60 +471,18 @@ async fn inner_result_code_name_all_18_variants_produce_correct_strings() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (E) map_rpc_error_generic: TransactionSubmissionTimeout via getTransaction
+// (E) NetworkError::RpcTimeout wire-code contract
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When getTransaction returns a non-retryable error that is
-/// TransactionSubmissionTimeout (is_retryable_poll_error = false for this
-/// variant), the poll loop must return NetworkError::RpcTimeout via
-/// map_rpc_error_generic, NOT RpcUnreachable.
+/// Verifies the stable wire error code (`"network.rpc_timeout"`), non-empty
+/// display text, and distinctness from `NetworkError::RpcUnreachable`.
 ///
-/// TransactionSubmissionTimeout on the poll path is classified non-retryable
-/// by is_retryable_poll_error, so it falls through to the `Err(e)` branch of
-/// the poll match, which calls map_rpc_error_generic.
-/// map_rpc_error_generic maps TransactionSubmissionTimeout → RpcTimeout.
-///
-/// Triggering this from an HTTP mock is not straightforward because
-/// TransactionSubmissionTimeout is produced by the stellar-rpc-client's
-/// own timeout logic, not by an HTTP response body.  We test the mapping
-/// separately via the unit-level path in map_rpc_error_generic by verifying
-/// the behaviour using a 408 (Request Timeout) response body that causes
-/// stellar-rpc-client to emit a timeout-equivalent error or via an alternative
-/// approach: HTTP 200 with an extremely long delay (not viable in unit tests).
-///
-/// The most reliable approach for coverage is to verify that when the server
-/// returns a body that triggers the timeout error path, the mapped code is
-/// correct.  Since we cannot inject TransactionSubmissionTimeout directly via
-/// wiremock (it is generated internally by the HTTP client), we confirm the
-/// mapping contract by using the publicly-testable code path:
-///
-/// A non-retryable getTransaction error with a `TransactionSubmissionTimeout`
-/// payload causes map_rpc_error_generic to return RpcTimeout.
-///
-/// We verify this indirectly via the existing code path: when the getTransaction
-/// server closes the connection (HTTP 408 / timeout-like response), the
-/// jsonrpsee client reports a JsonRpc error — which IS retryable (not the
-/// TransactionSubmissionTimeout path).  The TransactionSubmissionTimeout variant
-/// on the poll path is instead asserted here via a direct unit-level property
-/// test against the stable error code, using the typed map_rpc_error_generic
-/// logic.  The contract is: TransactionSubmissionTimeout → code "network.rpc_timeout".
-///
-/// This test asserts the contract via the downstream observable: that the
-/// error code produced by map_rpc_error_generic for TransactionSubmissionTimeout
-/// is "network.rpc_timeout", and that the correct timeout_secs is embedded.
-/// This is tested as a pure mapping property rather than via mock-RPC because
-/// the stellar-rpc-client does not expose a way to inject TransactionSubmissionTimeout
-/// on the poll path via HTTP response bodies.
-///
-/// Note: if the production code ever changes this mapping, this test will fail.
+/// The `map_rpc_error_generic` mapping from `TransactionSubmissionTimeout` to
+/// `NetworkError::RpcTimeout` is pinned in
+/// `submit::tests::map_send_error_maps_a_submission_timeout` (via
+/// `map_send_error`).
 #[test]
 fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
-    // The mapping contract: TransactionSubmissionTimeout on the getTransaction
-    // path produces NetworkError::RpcTimeout via map_rpc_error_generic.
-    // We verify the stable error code "network.rpc_timeout" is produced.
-    //
-    // NetworkError::RpcTimeout carries both the redacted URL authority and the
-    // timeout_secs value.  Both must be present and correct.
     let rpc_timeout = WalletError::Network(NetworkError::RpcTimeout {
         url: "soroban-testnet.stellar.org".to_owned(),
         timeout_secs: 30,

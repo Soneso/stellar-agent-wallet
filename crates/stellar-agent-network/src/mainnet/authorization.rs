@@ -1758,7 +1758,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn authorization_generic_types_are_sealed() {
+        fn authorization_generic_types_are_available() {
             macro_rules! name {
                 ($target:ty,) => {
                     let _: Option<&$target> = None;
@@ -2058,18 +2058,6 @@ pub(crate) mod tests {
             authorization_soroban_entries_body();
         }
 
-        macro_rules! observation_test {
-            ($name:ident, $field:literal) => {
-                #[test]
-                #[serial_test::serial(mainnet_clock)]
-                #[serial_test::serial]
-                fn $name() {
-                    observe($field);
-                }
-            };
-        }
-        observation_test!(authorization_endpoint_absent, "endpoint_absent");
-        observation_test!(authorization_endpoint_present, "endpoint_present");
         #[test]
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
@@ -2082,18 +2070,6 @@ pub(crate) mod tests {
         #[serial_test::serial]
         fn authorization_use_transition_moves_once() {
             transition("all");
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn authorization_transition_header() {
-            transition("header");
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn authorization_transition_payload() {
-            transition("payload");
         }
 
         fn transition(part: &str) {
@@ -2148,12 +2124,6 @@ pub(crate) mod tests {
             assert_eq!(writer.strong_count(), count - 1);
         }
 
-        #[test]
-        #[serial_test::serial]
-        fn authorization_transaction_private_observations() {
-            authorization_transaction_private_observations_body();
-        }
-
         fn authorization_transaction_private_observations_body() {
             inputs(|context, store, request, minted, audit, present| {
                 let header = assemble(context, store, request, minted, audit, present).unwrap();
@@ -2169,12 +2139,6 @@ pub(crate) mod tests {
             });
         }
 
-        #[test]
-        #[serial_test::serial]
-        fn authorization_issue_time() {
-            authorization_issue_time_body();
-        }
-
         fn authorization_issue_time_body() {
             inputs(|context, store, request, minted, audit, present| {
                 let auth = Authorization::<crate::Testnet, Transaction> {
@@ -2187,12 +2151,6 @@ pub(crate) mod tests {
                 };
                 assert_eq!(auth.issued_at_ms(), 52);
             });
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn authorization_soroban_entries() {
-            authorization_soroban_entries_body();
         }
 
         fn authorization_soroban_entries_body() {
@@ -2944,10 +2902,6 @@ pub(crate) mod tests {
             }
         }
 
-        fn check_field(field: &str) {
-            inputs(|c, s, r, m, a, p| check_bound_field(&[field], c, s, r, m, a, p, None));
-        }
-
         #[allow(clippy::too_many_arguments, reason = "test fixture facts")]
         pub(super) fn check_bound_field<C: CheckedChain>(
             fields: &[&str],
@@ -3098,25 +3052,13 @@ pub(crate) mod tests {
         }
 
         #[test]
-        #[serial_test::serial]
-        fn authorization_header_debug_retains_redaction() {
-            check_field("debug");
-        }
-
-        #[test]
         fn authorization_header_types_are_sealed() {
             fn types(_: Option<Header<crate::Testnet>>, _: Option<Header<crate::Mainnet>>) {}
             types(None, None);
             macro_rules! lacks {
                 ($bound:path) => {{
-                    trait Ambiguous<T> {
-                        fn check() {}
-                    }
-                    impl<T: ?Sized> Ambiguous<()> for T {}
-                    struct Present;
-                    impl<T: ?Sized + $bound> Ambiguous<Present> for T {}
-                    let _ = <Header<crate::Testnet> as Ambiguous<_>>::check;
-                    let _ = <Header<crate::Mainnet> as Ambiguous<_>>::check;
+                    lacks_use!(Header<crate::Testnet>, $bound);
+                    lacks_use!(Header<crate::Mainnet>, $bound);
                 }};
             }
             lacks!(Default);
@@ -3370,13 +3312,6 @@ pub(crate) mod tests {
             .unwrap()
         }
 
-        fn mainnet_bound_field(field: &str) {
-            mainnet_inputs(|c, s, r, m, a, present| {
-                let anchor = present.then(|| submission_anchor(c.chain()));
-                check_bound_field(&[field], c, s, r, m, a, present, anchor.as_ref());
-            });
-        }
-
         #[test]
         #[serial_test::serial]
         fn authorization_header_preserves_bound_facts() {
@@ -3384,12 +3319,6 @@ pub(crate) mod tests {
                 let anchor = present.then(|| submission_anchor(c.chain()));
                 check_bound_field(BOUND_FIELDS, c, s, r, m, a, present, anchor.as_ref());
             });
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn authorization_header_anchor() {
-            mainnet_bound_field("anchor");
         }
 
         #[test]
@@ -3413,8 +3342,6 @@ pub(crate) mod tests {
             };
         }
         mainnet_transition_test!(authorization_use_transition_moves_once, "all");
-        mainnet_transition_test!(authorization_transition_header, "header");
-        mainnet_transition_test!(authorization_transition_payload, "payload");
 
         const ID: [u8; 32] = [0xab; 32];
         const SOURCE: &str = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM";
@@ -3580,80 +3507,6 @@ pub(crate) mod tests {
                 server_key: [3; 32],
             }
         }
-
-        macro_rules! delegation_test {
-            ($name:ident, $method:ident($($arg:expr),*), $reason:ident) => {
-                #[test]
-                #[serial_test::serial]
-                fn $name() {
-                    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-                    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-                    keyring_mock::install().unwrap();
-                    let f = Fixture::new();
-                    assert_eq!(f.tx().$method($($arg),*), Err(MainnetAuthorizationError::Refused(P::$reason)));
-                }
-            };
-        }
-        delegation_test!(
-            authorization_delegates_profile,
-            check_profile("other"),
-            ProfileMismatch
-        );
-        delegation_test!(
-            authorization_delegates_chain,
-            check_chain(Caip2::Testnet),
-            ChainNotMainnet
-        );
-        delegation_test!(
-            authorization_delegates_consumer,
-            check_consumer(MainnetConsumer::McpPay),
-            ConsumerMismatch
-        );
-        delegation_test!(
-            authorization_delegates_signer,
-            check_signer(&[2; 32], SignerRole::AgentSigner),
-            SignerKeyMismatch
-        );
-        delegation_test!(
-            authorization_delegates_endpoint,
-            check_endpoint(None),
-            EndpointPresence
-        );
-        delegation_test!(
-            authorization_delegates_policy,
-            check_policy(8, &[7; 32]),
-            PolicySequence
-        );
-        delegation_test!(
-            authorization_delegates_enablement,
-            check_enablement(&[9; 32]),
-            EnablementMismatch
-        );
-        delegation_test!(
-            authorization_delegates_approval,
-            check_approval("nonce-2"),
-            ApprovalNonce
-        );
-        delegation_test!(
-            authorization_delegates_reservation,
-            check_reservation(None),
-            ReservationMismatch
-        );
-        delegation_test!(
-            authorization_delegates_witness,
-            check_witness_subject(None),
-            WitnessSubject
-        );
-        delegation_test!(
-            authorization_delegates_audit,
-            check_audit(&[5; 32], 9, &[0; 32]),
-            AuditCount
-        );
-        delegation_test!(
-            authorization_delegates_expiry,
-            check_not_expired(1_500),
-            Expired
-        );
 
         #[test]
         #[serial_test::serial]
@@ -4050,15 +3903,6 @@ pub(crate) mod tests {
                 }
             };
         }
-        soroban_check_test!(authorization_soroban_digest_equality, |a, _| {
-            assert!(a.payload.check_intent_digest(&[0x44; 32]).is_ok());
-        });
-        soroban_check_test!(authorization_soroban_digest_error, |a, _| {
-            assert!(matches!(
-                a.payload.check_intent_digest(&[0x45; 32]),
-                Err(MainnetAuthorizationError::Refused(P::IntentDigest))
-            ));
-        });
         soroban_check_test!(authorization_soroban_binding_mismatch, |mut a, f| {
             a.payload.binding = f.tx().payload.binding;
             assert!(matches!(

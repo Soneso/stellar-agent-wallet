@@ -14,14 +14,9 @@ use serial_test::serial;
 use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, outbox::outbox_path};
 use stellar_agent_core::policy::state_lock::{WindowStoreLock, lock_requests};
 
-use super::super::ledger::{
-    ClaimExpect, ConsumeExpect, ConsumptionBinding, DomainBinding, MintedRecord,
-};
-use super::super::operations::{
-    AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, LookupOutcome,
-    OperationRecorder, OperationState, WireTombstone,
-};
-use super::tests::{Fx, Rows};
+use super::super::ledger::{ClaimExpect, DomainBinding, MintedRecord};
+use super::super::operations::{BusinessId, OperationRecorder, OperationState, WireTombstone};
+use super::tests::Fx;
 use super::*;
 use crate::mainnet::MainnetConsumer;
 use crate::operation_entry::ConsentAdmission;
@@ -198,29 +193,10 @@ fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> MainnetPre
 pub(super) fn attempt(fx: &mut Fx, end: Option<OperationState>) {
     let request = fx.mint_request();
     let operation = fx.operation;
-    let mut recorder =
-        OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt");
-    let Some(LookupOutcome::Resumable(handle)) = recorder
-        .lookup(&BusinessId::parse("order-1").unwrap())
-        .unwrap()
-    else {
-        panic!("live operation");
-    };
-    recorder
-        .begin_attempt(
-            &handle,
-            &AttemptRequest {
-                envelope: Some(AttemptEnvelope {
-                    xdr: "AAAA".to_owned(),
-                    unsigned_envelope_sha256: [1; 32],
-                }),
-                authorization: AttemptAuthorization::Mint(Box::new(request)),
-                send_by_ms: u64::MAX,
-            },
-        )
-        .unwrap();
+    let handle = super::tests::approval_handle(fx);
+    super::tests::begin_step_mint(fx, &handle, request).unwrap();
     if let Some(state) = end {
-        recorder
+        OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt")
             .transition(
                 operation,
                 Some(1),
@@ -669,15 +645,7 @@ fn mint_refreshes_floor_after_validation() {
         fx.clock.set(fx.witness.consent_at_ms());
         let request = fx.mint_request();
         let public = fx.store.mint_authorization(fx.fixture.profile(), &request);
-        let mut rows = Rows::default();
-        let mut recorder =
-            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut rows, "held");
-        let Some(LookupOutcome::Resumable(handle)) = recorder
-            .lookup(&BusinessId::parse("order-1").unwrap())
-            .unwrap()
-        else {
-            panic!("live operation");
-        };
+        let handle = super::tests::approval_handle(&mut fx);
         let mut held_request = request.clone();
         // The attempt carries the operation's signed envelope.
         held_request.binding = DomainBinding::Transaction {
@@ -687,17 +655,7 @@ fn mint_refreshes_floor_after_validation() {
             sequence: 2,
             max_time: None,
         };
-        let held = recorder.begin_attempt(
-            &handle,
-            &AttemptRequest {
-                envelope: Some(AttemptEnvelope {
-                    xdr: "AAAA".to_owned(),
-                    unsigned_envelope_sha256: [1; 32],
-                }),
-                authorization: AttemptAuthorization::Mint(Box::new(held_request)),
-                send_by_ms: u64::MAX,
-            },
-        );
+        let held = super::tests::begin_step_mint(&mut fx, &handle, held_request);
         if mints {
             public.unwrap();
             held.unwrap();
@@ -780,7 +738,6 @@ fn mint_refreshes_floor_after_validation() {
 /// actor moves the floor to the record cap plus `offset`, with the wall
 /// clock at consent time.
 fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreError> {
-    use crate::mainnet::{AuditFacts, RecomputedFacts};
     let mut fx = Fx::x402(300_000);
     let name = fx.fixture.name().to_owned();
     let _enabled = ConsentEvidenceEnforcementGuard::new(&name, ApprovedKind::X402Payment);
@@ -791,42 +748,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
-    let parent = fx
-        .store
-        .mint_authorization(fx.fixture.profile(), &request)
-        .unwrap();
-    let audit = AuditFacts {
-        log_path_digest: [1; 32],
-        segment: [2; 32],
-        anchored_count: 1,
-    };
-    let expect = ConsumeExpect::new(
-        name.clone(),
-        request.chain,
-        request.consumer,
-        request.binding.clone(),
-        request.policy_sequence,
-        request.policy_digest,
-        request.authority.clone(),
-        None,
-        parent.bindings_digest,
-        audit,
-        &RecomputedFacts {
-            content_digest: request.binding.content_digest(),
-            entries_digest: crate::mainnet::digest::entries_digest(&[]),
-            audit,
-        },
-    );
-    fx.store
-        .consume_authorization(
-            fx.fixture.profile(),
-            parent.id,
-            &expect,
-            &ConsumptionBinding::RetainedIntent {
-                intent_digest: fx.facts.intent_digest,
-            },
-        )
-        .unwrap();
+    let request = super::tests::x402_child_request(&fx, request);
     let cap = record_cap(&fx.wire().approvals, &fx.facts.nonce).unwrap();
     advance_floor(
         fx.fixture.profile(),
@@ -834,12 +756,6 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
         cap.checked_add_signed(offset).unwrap(),
     );
     fx.clock.set(fx.witness.consent_at_ms());
-    request.parent = Some(parent.id);
-    request.operation = None;
-    request.binding = DomainBinding::X402Submit {
-        final_envelope_sha256: [8; 32],
-        root_invocation_digest: [9; 32],
-    };
     let before = fx.bytes();
     let minted = fx.store.mint_authorization(fx.fixture.profile(), &request);
     if minted.is_err() {
@@ -1171,39 +1087,7 @@ fn use_after_floor(
             )
             .map(|_| ())
     } else {
-        use crate::mainnet::{AuditFacts, RecomputedFacts};
-        let audit = AuditFacts {
-            log_path_digest: [1; 32],
-            segment: [2; 32],
-            anchored_count: 1,
-        };
-        let expect = ConsumeExpect::new(
-            name.clone(),
-            request.chain,
-            request.consumer,
-            request.binding.clone(),
-            request.policy_sequence,
-            request.policy_digest,
-            request.authority.clone(),
-            None,
-            minted.bindings_digest,
-            audit,
-            &RecomputedFacts {
-                content_digest: request.binding.content_digest(),
-                entries_digest: crate::mainnet::digest::entries_digest(&[]),
-                audit,
-            },
-        );
-        fx.store
-            .consume_authorization(
-                fx.fixture.profile(),
-                minted.id,
-                &expect,
-                &ConsumptionBinding::RetainedIntent {
-                    intent_digest: fx.facts.intent_digest,
-                },
-            )
-            .map(|_| ())
+        super::tests::consume_retained_intent(&fx, &request, &minted).map(|_| ())
     };
     if result.is_err() {
         assert_eq!(fx.bytes(), before, "a refused use writes nothing");

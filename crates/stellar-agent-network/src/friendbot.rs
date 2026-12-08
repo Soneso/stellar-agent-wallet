@@ -1257,7 +1257,7 @@ mod tests {
     /// The funding request keeps the endpoint's path and other query pairs,
     /// drops its fragment, and carries exactly one `addr` holding the account.
     #[tokio::test]
-    async fn friendbot_preserves_query_and_fragment() {
+    async fn friendbot_preserves_query_and_drops_fragment() {
         use wiremock::{Mock, ResponseTemplate, matchers::any};
 
         let cases: [(&str, &[(&str, &str)]); 5] = [
@@ -1499,31 +1499,44 @@ mod tests {
         use stellar_agent_test_support::EchoIdResponder;
         use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
         use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
+        use wiremock::{Mock, MockServer, Respond, ResponseTemplate};
+
+        struct DelayedEcho(EchoIdResponder, Duration);
+        impl Respond for DelayedEcho {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                self.0.respond(request).set_delay(self.1)
+            }
+        }
 
         let address = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
         let mock_server = MockServer::start().await;
         let expected_hash = "abc123def456abc123def456abc123def456abc123def456abc123def456abc1";
+        let verify_delay = Duration::from_millis(25);
 
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "hash": expected_hash,
                 "_links": {}
             })))
+            .expect(1)
             .mount(&mock_server)
             .await;
         Mock::given(method("POST"))
             .and(path("/"))
-            .respond_with(EchoIdResponder::new(serde_json::json!({
-                "entries": [
-                    {
-                        "key": account_ledger_key_xdr(address),
-                        "xdr": account_entry_xdr(address, 100_000_000_000, 0),
-                        "lastModifiedLedgerSeq": 100
-                    }
-                ],
-                "latestLedger": 100
-            })))
+            .respond_with(DelayedEcho(
+                EchoIdResponder::new(serde_json::json!({
+                    "entries": [
+                        {
+                            "key": account_ledger_key_xdr(address),
+                            "xdr": account_entry_xdr(address, 100_000_000_000, 0),
+                            "lastModifiedLedgerSeq": 100
+                        }
+                    ],
+                    "latestLedger": 100
+                })),
+                verify_delay,
+            ))
+            .expect(1)
             .mount(&mock_server)
             .await;
 
@@ -1537,6 +1550,12 @@ mod tests {
         .expect("verification must succeed when the account is already present");
 
         assert_eq!(result.tx_hash, expected_hash);
+        assert!(
+            result.funding_confirmed_after_ms >= 20,
+            "funding_confirmed_after_ms must reflect the verification poll delay, got {}ms",
+            result.funding_confirmed_after_ms
+        );
+        mock_server.verify().await;
     }
 
     /// A successful Friendbot HTTP response, but the account NEVER becomes
@@ -1552,7 +1571,7 @@ mod tests {
         let mock_server = MockServer::start().await;
 
         // Every verification poll gets a well-formed getLedgerEntries response
-        // with NO entries — `fetch_account` maps that to `AccountNotFound`, so
+        // with NO entries; `fetch_account` maps that to `AccountNotFound`, so
         // the exhausted window reports genuine account absence.
         Mock::given(method("POST"))
             .and(path("/"))
@@ -1584,10 +1603,10 @@ mod tests {
         );
     }
 
-    /// A persistently BROKEN RPC (every poll an unmatched 404 → transport
+    /// A persistently BROKEN RPC (every poll an unmatched 404 -> transport
     /// error, never a well-formed "no entries" response) exhausts the window
-    /// and surfaces the transport error itself — a misconfigured or
-    /// unreachable RPC must not be misreported as funding propagation lag.
+    /// and surfaces the transport error itself, so a misconfigured or
+    /// unreachable RPC is not misreported as funding propagation lag.
     #[tokio::test(flavor = "current_thread")]
     async fn verification_surfaces_transport_error_over_not_confirmed() {
         use wiremock::MockServer;
@@ -1881,7 +1900,7 @@ mod tests {
             if let Some(default_url) = default_friendbot_url(chain) {
                 assert!(
                     validate_friendbot_url(default_url).is_ok(),
-                    "default friendbot URL for {:?} ({}) is NOT in the allow-list — \
+                    "default friendbot URL for {:?} ({}) is NOT in the allow-list: \
                      this is a by-construction invariant violation",
                     chain,
                     default_url

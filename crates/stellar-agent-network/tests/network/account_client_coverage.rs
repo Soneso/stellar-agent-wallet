@@ -34,6 +34,7 @@ use stellar_agent_network::{
     AssetView, BalanceView, StellarRpcClient, fetch_account, fetch_data_entry,
 };
 use stellar_agent_test_support::EchoIdResponder;
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -43,19 +44,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const FUNDED_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 const FUNDED_ACCOUNT_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
-
-fn account_ledger_key_xdr(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // account.rs — AccountFlagsView::from_raw
@@ -609,6 +597,11 @@ async fn client_error_url_is_authority_only_no_credentials_or_path() {
                 NetworkError::RpcUnreachable { url, .. } => url.clone(),
                 _ => panic!("expected RpcUnreachable, got: {err:?}"),
             };
+            assert_eq!(
+                url_in_err,
+                format!("http://127.0.0.1:{port}"),
+                "error url must be authority-only with no credentials or path"
+            );
             assert!(
                 !url_in_err.contains("secret"),
                 "credentials must be redacted from error url: {url_in_err}"
@@ -624,6 +617,10 @@ async fn client_error_url_is_authority_only_no_credentials_or_path() {
             assert!(
                 !rendered.contains("secret"),
                 "credentials must be redacted from construction error: {rendered}"
+            );
+            assert!(
+                !rendered.contains("/rpc/path"),
+                "path must be stripped from construction error: {rendered}"
             );
         }
     }

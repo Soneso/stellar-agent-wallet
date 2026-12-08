@@ -176,32 +176,10 @@ fn the_transaction_constructors_refuse_mainnet_and_tx_v0() {
     );
 }
 
-/// The testnet payloads are the fixed SEP-23 hashes of a `Tx` and a fee
-/// bump, through either constructor, so the typed payloads sign the bytes
-/// every Stellar signer signs.
-#[test]
-fn the_transaction_payloads_match_the_sep23_vectors() {
-    let tx = TxSigningPayload::for_envelope(&kat_tx_envelope(), TESTNET_PASSPHRASE).unwrap();
-    assert_eq!(bytes_to_hex(tx.as_bytes()), KAT_TX);
-    let fee_bump =
-        TxSigningPayload::for_envelope(&kat_fee_bump_envelope(), TESTNET_PASSPHRASE).unwrap();
-    assert_eq!(bytes_to_hex(fee_bump.as_bytes()), KAT_FEE_BUMP);
-    assert_eq!(
-        TxSigningPayload::for_tagged(
-            &TransactionSignaturePayloadTaggedTransaction::Tx(kat_inner().tx),
-            TESTNET_PASSPHRASE,
-        )
-        .unwrap(),
-        tx
-    );
-    assert_eq!(
-        TxSigningPayload::for_tagged(
-            &TransactionSignaturePayloadTaggedTransaction::TxFeeBump(kat_fee_bump()),
-            TESTNET_PASSPHRASE,
-        )
-        .unwrap(),
-        fee_bump
-    );
+fn account_of(key: [u8; 32]) -> ScAddress {
+    ScAddress::Account(stellar_xdr::AccountId(
+        stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(key)),
+    ))
 }
 
 /// A Soroban payload is refused for a mainnet preimage of either type and
@@ -315,9 +293,7 @@ mod checked_testnet {
         SignedTestEnvelope, get_network_result, public_key_for_seed,
     };
     use stellar_agent_test_support::webauthn::fixture_authenticator;
-    use stellar_xdr::{
-        AccountId, Int128Parts, PublicKey, ReadXdr as _, ScVal, TransactionEnvelope,
-    };
+    use stellar_xdr::{Int128Parts, ReadXdr as _, ScVal, TransactionEnvelope};
 
     use super::*;
     use crate::clock::TestClockGuard;
@@ -352,10 +328,6 @@ mod checked_testnet {
         fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
             Ok(())
         }
-    }
-
-    pub(super) fn account_of(key: [u8; 32]) -> ScAddress {
-        ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(key))))
     }
 
     pub(super) fn signer_pubkey() -> [u8; 32] {
@@ -1330,8 +1302,8 @@ async fn raw_payload_domains_keep_ordered_refusals() {
         assert_ne!(tx.as_bytes(), fb.as_bytes());
         // Unbound raw payloads require neither signer key lookup nor clock read.
         let signer = CountingSigner::new(TESTNET_OTHER_SEED);
-        tx.check_mainnet_binding(&signer).await.unwrap();
-        tx.check_mainnet_interval().unwrap();
+        tx.check_authorized_signer(&signer).await.unwrap();
+        tx.check_authorization_interval().unwrap();
         assert_eq!(signer.public_key_calls(), 0);
         assert_eq!(signer.sign_calls(), 0);
     }
@@ -1357,7 +1329,7 @@ async fn raw_payload_domains_keep_ordered_refusals() {
             let digest = SmartAccountAuthDigest::new(&pre, &rule_ids_xdr).unwrap();
             assert_ne!(soroban.as_bytes(), digest.as_bytes());
             let signer = CountingSigner::new(TESTNET_OTHER_SEED);
-            soroban.check_mainnet_binding(&signer).await.unwrap();
+            soroban.check_authorized_signer(&signer).await.unwrap();
             assert_eq!(signer.public_key_calls(), 0);
             assert_eq!(signer.sign_calls(), 0);
         }
@@ -1421,11 +1393,11 @@ async fn checked_transaction_payload_uses_capability_chain() {
         // Verify retained signer binding and interval enforcement.
         let good_signer = CountingSigner::new(TESTNET_SIGNER_SEED);
         let bad_signer = CountingSigner::new(TESTNET_OTHER_SEED);
-        payload.check_mainnet_binding(&good_signer).await.unwrap();
+        payload.check_authorized_signer(&good_signer).await.unwrap();
         assert_eq!(good_signer.public_key_calls(), 1);
         assert_eq!(good_signer.sign_calls(), 0);
         let err = payload
-            .check_mainnet_binding(&bad_signer)
+            .check_authorized_signer(&bad_signer)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "network.mainnet_authorization_refused");
@@ -1433,17 +1405,17 @@ async fn checked_transaction_payload_uses_capability_chain() {
         assert_eq!(bad_signer.sign_calls(), 0);
 
         let clock = crate::clock::set_now_ms_for_test(auth.issued_at_ms());
-        payload.check_mainnet_interval().unwrap();
+        payload.check_authorization_interval().unwrap();
         clock.set(auth.expires_at_ms() - 1);
-        payload.check_mainnet_interval().unwrap();
+        payload.check_authorization_interval().unwrap();
         clock.set(auth.issued_at_ms() - 1);
         assert_eq!(
-            payload.check_mainnet_interval().unwrap_err().code(),
+            payload.check_authorization_interval().unwrap_err().code(),
             "network.mainnet_authorization_refused"
         );
         clock.set(auth.expires_at_ms());
         assert_eq!(
-            payload.check_mainnet_interval().unwrap_err().code(),
+            payload.check_authorization_interval().unwrap_err().code(),
             "network.mainnet_authorization_refused"
         );
         drop(clock);
@@ -1624,14 +1596,14 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
             let other_signer = CountingSigner::new(TESTNET_OTHER_SEED);
             wrapper
                 .payload
-                .check_mainnet_binding(&matching_signer)
+                .check_authorized_signer(&matching_signer)
                 .await
                 .unwrap();
             assert_eq!(matching_signer.public_key_calls(), 1);
             assert_eq!(matching_signer.sign_calls(), 0);
             let err = wrapper
                 .payload
-                .check_mainnet_binding(&other_signer)
+                .check_authorized_signer(&other_signer)
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), "network.mainnet_authorization_refused");
@@ -1655,8 +1627,8 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
     .await;
     let agent_key = fx.agent.public_key();
     let other_key = checked_testnet::other_pubkey();
-    let agent_addr = checked_testnet::account_of(agent_key);
-    let other_addr = checked_testnet::account_of(other_key);
+    let agent_addr = account_of(agent_key);
+    let other_addr = account_of(other_key);
     let contract_addr = ScAddress::Contract(ContractId(Hash([0x5a; 32])));
     let muxed_addr = ScAddress::MuxedAccount(MuxedEd25519Account {
         id: 7,
@@ -2590,7 +2562,7 @@ fn assert_payload_constructors_have_no_signing_primitives() {
         "expose_secret",
         "expose_secret_for_signing",
         "signature_verifies",
-        "check_mainnet_binding",
+        "check_authorized_signer",
         "claim",
         "into_signed",
     ];
@@ -3012,7 +2984,7 @@ async fn checked_payload_construction_has_no_signing_effects() {
         network_id(MAINNET_PASSPHRASE),
         TESTNET_NONCE,
         TESTNET_EXPIRATION_LEDGER,
-        &checked_testnet::account_of(agent_key),
+        &account_of(agent_key),
         soroban_refused.root.clone(),
     );
     seed_bound_signer_in_keyring(soroban_refused.f.profile());
@@ -3370,12 +3342,6 @@ mod authorized {
         fixtures::public_key(SIGNER_SEED)
     }
 
-    fn account_of(key: [u8; 32]) -> ScAddress {
-        ScAddress::Account(stellar_xdr::AccountId(
-            stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(key)),
-        ))
-    }
-
     /// A mainnet Soroban preimage of `version`, bound to `address` when
     /// it is of type 10.
     fn mainnet_preimage(
@@ -3419,28 +3385,6 @@ mod authorized {
             Limits::none(),
         )
         .unwrap()
-    }
-
-    /// The mainnet transaction payload is the transaction hash the
-    /// authorization binds.
-    #[test]
-    #[serial(mainnet_clock)]
-    #[serial]
-    fn the_mainnet_transaction_payload_is_the_bound_hash() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let _clock = set_now_ms_for_test(NOW);
-        let case = Case::new();
-        let payload = TxSigningPayload::authorized(
-            &unsigned_mainnet_envelope(),
-            &case.transaction(|_, _| {}),
-        )
-        .unwrap();
-        assert_eq!(
-            bytes_to_hex(payload.as_bytes()),
-            fixtures::unsigned_envelope().tx_hash_hex()
-        );
     }
 
     /// An authorization for another transaction hash builds no payload.

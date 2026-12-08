@@ -30,8 +30,8 @@ use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGr
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::Decision;
 use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
+use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
-const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 const UNREACHABLE: &str = "http://127.0.0.1:0";
 
 type ObservationHook = Box<dyn Fn(&str, &serde_json::Value, u64)>;
@@ -275,50 +275,6 @@ fn refused(result: Result<impl Sized, MainnetAuthorizationError>) -> P {
 #[tokio::test]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn restricted_invalid_grant_precedes_endpoint_without_sockets() {
-    let f = ResolverFixture::new();
-    let live = Arc::new(AtomicUsize::new(0));
-    let policy = policy(&f, ALLOW, ALLOW);
-    let authority = policy_authority(&f);
-    let host = endpoint_host(&f);
-    let context = f.context_with_routes(&[(&host, UNREACHABLE)]);
-    let client = context.primary_client().unwrap();
-    let plain = envelope(&f, None);
-    for expired in [false, true] {
-        let mut facts = Facts::new(&f, &destination_of(&plain));
-        if expired {
-            facts.expires_at_unix_ms = 0;
-        } else {
-            facts.amount_stroops += 1;
-        }
-        let before = f.wire();
-        let result = resolve_tx_sign(request(
-            &f,
-            &context,
-            &client,
-            &policy,
-            &authority,
-            &plain,
-            MainnetConsumer::McpPay,
-            Some(facts.restriction(&live)),
-        ))
-        .await;
-        assert_eq!(
-            refused(result),
-            if expired {
-                P::ToolsetGrantExpired
-            } else {
-                P::ToolsetRestrictionMismatch
-            }
-        );
-        assert_eq!(f.wire(), before);
-        assert_eq!(live.load(Ordering::SeqCst), 0);
-    }
-}
-
-#[tokio::test]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
 async fn restricted_resolution_binds_the_checked_invocation() {
     let f = ResolverFixture::new();
     let server = f.server().await;
@@ -456,6 +412,7 @@ async fn restricted_resolution_binds_the_checked_invocation() {
         .await;
         assert_eq!(refused(result), expected, "{case}");
         assert_eq!(f.wire(), before, "a refused binding mints nothing: {case}");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "{case}");
     }
     // A muxed ID of the same base account is another invocation.
     let client = unreachable.primary_client().unwrap();

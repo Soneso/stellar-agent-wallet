@@ -1,33 +1,18 @@
 mod composed {
     use super::*;
-    use ed25519_dalek::{Signer as _, SigningKey};
     use stellar_agent_core::policy::v1::PolicyEngineV1;
-    use stellar_agent_core::policy::v1::canonical::canonical_bytes;
     use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
-    use stellar_agent_core::policy::v1::signature::digest;
-    use stellar_agent_core::policy::v1::value::{ActionKind, ValueClass, ValueLeg};
+    use stellar_agent_core::policy::v1::value::ActionKind;
     use stellar_agent_core::policy::{
-        Decision, Evaluation, McpToolRegistration, PolicyEngine as _, PolicyEvaluationInputs,
-        PolicyEvaluationSnapshot, ToolDescriptor, ToolValueKind,
+        Decision, Evaluation, PolicyEngine as _, PolicyEvaluationInputs, PolicyEvaluationSnapshot,
+        ToolDescriptor,
     };
-
-    const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
     struct Rules {
         engine: PolicyEngineV1,
         digest: [u8; 32],
         routed: ToolDescriptor,
         outer: ToolDescriptor,
-    }
-
-    fn descriptor(name: &'static str) -> ToolDescriptor {
-        ToolDescriptor::from_registration(&McpToolRegistration {
-            name,
-            destructive_hint: true,
-            read_only_hint: false,
-            chain_id_required: true,
-            value_kind: ToolValueKind::MovesValue,
-        })
     }
 
     impl Rules {
@@ -93,17 +78,11 @@ mod composed {
                  criteria = [{outer}, {{ kind = \"rate_limit\", window = \"1h\", max_calls = 100 }}]\n\
                  decision = \"allow\"\n"
             );
-            let digest = digest(&canonical_bytes(&body).unwrap());
-            let owner = SigningKey::from_bytes(&[11; 32]);
-            let signed = format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()),
-                stellar_agent_core::hex::encode(&owner.sign(&digest).to_bytes())
-            );
+            let (signed, digest, owner_key) = sign_policy_toml(&body);
             let document = load_signed_policy_text(
                 &signed,
                 "ledger",
-                &owner.verifying_key().to_bytes(),
+                &owner_key,
                 &l.profile.network_passphrase,
             )
             .unwrap();
@@ -112,8 +91,8 @@ mod composed {
                 engine: PolicyEngineV1::new(document, "ledger".to_owned())
                     .with_policy_digest_for_test(digest),
                 digest,
-                routed: descriptor("stellar_pay_commit"),
-                outer: descriptor("stellar_pay"),
+                routed: tool_descriptor("stellar_pay_commit"),
+                outer: tool_descriptor("stellar_pay"),
             }
         }
 
@@ -139,12 +118,7 @@ mod composed {
                         tool,
                         args: &serde_json::Value::Null,
                         profile: &l.profile,
-                        value: Some(ValueClass::single(ValueLeg {
-                            kind: ActionKind::Payment,
-                            amount: Some(amount),
-                            asset: Some("native".to_owned()),
-                            destination: Some(DEST.to_owned()),
-                        })),
+                        value: Some(native_leg(ActionKind::Payment, amount)),
                         account_view: None,
                         identity_view: None,
                         counterparty_cache: None,
@@ -356,12 +330,7 @@ mod composed {
                 } else {
                     assert!(
                         matches!(result, Err(WindowStoreError::PolicyDenied { .. })),
-                        "{}: {kind}",
-                        if kind == "unlisted" {
-                            "shared unlisted budget refuses excess"
-                        } else {
-                            "outer cap refuses excess"
-                        }
+                        "outer cap refuses excess: {kind}"
                     );
                     assert_eq!(l.bytes(), before, "refusal writes no partial holds");
                 }
@@ -500,7 +469,6 @@ mod composed {
             let mut request = l.request(tx(1), vec![]);
             request.bindings.restriction = Some([0x91; 32]);
             request.restriction_end_ms = Some(end);
-            request.bindings.restriction = Some([0x91; 32]);
             let before = std::fs::read(l.store.path()).ok();
             let result = l.mint(&request);
             match expected {

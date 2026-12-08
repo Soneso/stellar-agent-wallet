@@ -1077,7 +1077,7 @@ impl stellar_agent_core::timefmt::Clock for FixedWall {
 }
 
 /// An audit sink for the fixture's own durable record writes.
-struct FixtureRows;
+pub(crate) struct FixtureRows;
 
 impl crate::policy_state::OperationAudit for FixtureRows {
     fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {

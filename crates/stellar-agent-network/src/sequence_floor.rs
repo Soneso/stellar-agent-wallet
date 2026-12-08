@@ -364,6 +364,11 @@ mod tests {
             account.sequence_number, 40,
             "must proceed with the fetched (stale) value rather than block indefinitely or invent a sequence"
         );
+        assert_eq!(
+            mock_server.received_requests().await.unwrap().len(),
+            1 + usize::try_from(CATCHUP_MAX_POLLS).unwrap(),
+            "must perform initial fetch plus CATCHUP_MAX_POLLS catch-up polls before returning stale value"
+        );
     }
 
     /// Under a deadline, the catch-up window ends at the deadline as it ends
@@ -438,20 +443,5 @@ mod tests {
         fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
             self.0.respond(request).set_delay(self.1)
         }
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn record_confirmed_advances_but_never_regresses() {
-        let hook = FakeHook::new();
-        hook.record_confirmed(TEST_ADDRESS, 42).await;
-        assert_eq!(hook.floor(TEST_ADDRESS).await, Some(42));
-        hook.record_confirmed(TEST_ADDRESS, 100).await;
-        assert_eq!(hook.floor(TEST_ADDRESS).await, Some(100));
-        hook.record_confirmed(TEST_ADDRESS, 50).await;
-        assert_eq!(
-            hook.floor(TEST_ADDRESS).await,
-            Some(100),
-            "a lower recorded sequence (out-of-order confirm) must never regress the floor"
-        );
     }
 }

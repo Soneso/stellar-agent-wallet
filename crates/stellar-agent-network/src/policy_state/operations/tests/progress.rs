@@ -41,6 +41,12 @@ pub(crate) fn homed() -> (
     stellar_agent_test_support::sandbox::StateSandbox,
 ) {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    assert!(
+        home.path()
+            .join(stellar_agent_test_support::sandbox::MARKER)
+            .is_file(),
+        "owned wallet root is marked before the home guard"
+    );
     (
         stellar_agent_test_support::StellarAgentHomeGuard::new(home.path()),
         home,
@@ -545,15 +551,8 @@ fn submission_progress_rejects_invalid_state() {
                 record.insert("future_field".into(), serde_json::json!(true));
             }
             let bytes = serde_json::to_vec(&raw).unwrap();
-            let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-            // The normal test sealer accepts typed records only; authenticate raw malformed JSON.
-            use hmac::{Hmac, KeyInit, Mac};
-            let mut mac = Hmac::<Sha256>::new_from_slice(key.as_ref()).unwrap();
-            mac.update(b"stellar-agent-policy-window/v1/body\x00");
-            mac.update(&bytes);
-            let mut sealed = mac.finalize().into_bytes().to_vec();
-            sealed.extend(bytes);
-            fs::write(fx.store.path(), sealed).unwrap();
+            fx.store
+                .seal_body_unchecked_for_test(&fx.profile, &bytes, &wire);
         }
         let status = OperationStatus::new(&fx.store, &fx.profile);
         let expected = status.outcome_snapshot(None).unwrap_err();

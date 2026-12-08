@@ -36,7 +36,7 @@ use stellar_agent_core::error::{ErrorCategory, NetworkError, ValidationError, Wa
 use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
 use stellar_agent_network::{StellarRpcClient, submit_transaction_and_wait};
 use stellar_agent_test_support::EchoIdResponder;
-use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 use stellar_xdr::{Limits, ReadXdr, TransactionEnvelope};
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
@@ -203,23 +203,7 @@ fn get_transaction_not_found_result() -> serde_json::Value {
     })
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Builder helpers

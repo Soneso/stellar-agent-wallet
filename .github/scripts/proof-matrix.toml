@@ -130,7 +130,7 @@
 # stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows (on; all four commit tools)
 # stellar-agent-network / lib / submit::tests::authorized_deadline_milliseconds_do_not_saturate (both)
 # stellar-agent-network / submit_capability / checked_submit_rejects_cross_chain_grants (both; compile diagnostics and positive control)
-# stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics and positive control)
+# stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics)
 # Ordinary public compatibility evidence, without protected-Testnet activation:
 # stellar-agent-cli / cli / proof_row_claims::legacy_adapters_preserve_surface_contracts (both; loopback)
 # stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::mainnet_pay_success_echoes_business_id (on; existing Mainnet public runner)
@@ -184,15 +184,7 @@
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_invalidation_preserves_claims_and_primary_refusal (both)
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_invalidation_retains_claimed_holds_and_warns_once (both)
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::composed_floor_rejects_foreign_scope_and_bad_observation (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_consumer (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_action (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_profile (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_chain (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_requirements (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_destination (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_asset (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_amount (both)
-# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_checks_end (both)
+# stellar-agent-network / lib / mainnet::resolve::accounting_tests::restriction_binding_requires_exact_chain_scope_and_payment (both; consumer, action, profile, chain, requirements, destination, asset, amount, end)
 # stellar-agent-network / lib / mainnet::resolve::accounting_tests::checked_accounting_reporting_preserves_result_and_fields (both)
 # Shared resolver admission; protected Testnet public execution remains latched.
 # Shared final verification evidence, separate from public execution rows:
@@ -202,7 +194,7 @@
 # stellar-agent-network / lib / mainnet::resolve::final_tests::resolver_intent_approval_keeps_execution_expiry (both)
 # stellar-agent-network / lib / mainnet::resolve::tests::message_final_agreement_preserves_audit_and_host_order (feature-on)
 # stellar-agent-network / lib / mainnet::resolve::tests::message_foreign_chain_precedes_policy_kind_and_subject (feature-on)
-# stellar-agent-network / lib / mainnet::resolve::tests::message_refuses_mixed_enablement_before_mint (feature-on)
+# stellar-agent-network / lib / mainnet::resolve::tests::message_final_agreement_preserves_audit_and_host_order (feature-on; mixed enablement fee cap)
 # stellar-agent-network / lib / mainnet::resolve::tests::resolver_shared_checks_preserve_routes_order_and_capability_barriers (feature-on; transport fixture requires loopback)
 # stellar-agent-network / lib / mainnet::resolve::tests::canonical_cases::canonical_resolver_checks_final_agreement_before_begin (feature-on; transport fixture requires loopback)
 # stellar-agent-network / lib / mainnet::resolve::admission_tests::resolver_descriptor_and_policy_scope_follow_checked_chain (both)
@@ -228,7 +220,7 @@
 # stellar-agent-core / lib / approval::presence::tests::protected_testnet_opt_in_reverifies_consent
 # stellar-agent-core / lib / approval::inspection::tests::protected_testnet_inspection_reverifies_retained_receipts
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
-# stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
+# stellar-agent-network / lib / operation_entry::tests::protected_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
 # Actual-chain Soroban intent use and release through the library entries, in both builds.

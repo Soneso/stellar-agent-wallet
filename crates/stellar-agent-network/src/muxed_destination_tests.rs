@@ -252,24 +252,16 @@ async fn data_entry_server(account: &str, value: Option<&[u8]>) -> wiremock::Moc
     use wiremock::{Mock, MockServer};
     let server = MockServer::start().await;
     let entries = value.map_or_else(Vec::new, |value| {
-        let pk = stellar_strkey::ed25519::PublicKey::from_string(account).unwrap();
-        let account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)));
-        let name: stellar_xdr::String64 = StringM::<64>::try_from(b"config.memo_required".to_vec())
-            .unwrap()
-            .into();
-        let key = stellar_xdr::LedgerKey::Data(stellar_xdr::LedgerKeyData {
-            account_id: account_id.clone(),
-            data_name: name.clone(),
-        });
-        let data = stellar_xdr::LedgerEntryData::Data(stellar_xdr::DataEntry {
-            account_id,
-            data_name: name,
-            data_value: value.to_vec().try_into().unwrap(),
-            ext: stellar_xdr::DataEntryExt::V0,
-        });
         vec![serde_json::json!({
-            "key": key.to_xdr_base64(Limits::none()).unwrap(),
-            "xdr": data.to_xdr_base64(Limits::none()).unwrap(),
+            "key": stellar_agent_test_support::xdr_fixtures::data_ledger_key_xdr(
+                account,
+                "config.memo_required",
+            ),
+            "xdr": stellar_agent_test_support::xdr_fixtures::data_entry_xdr(
+                account,
+                "config.memo_required",
+                value,
+            ),
             "lastModifiedLedgerSeq": 5,
         })]
     });

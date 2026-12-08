@@ -590,20 +590,33 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_https_client_rejects_plain_http_urls() {
-        let client = build_bounded_https_client(std::time::Duration::from_millis(50))
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/stellar.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = build_bounded_https_client(std::time::Duration::from_millis(500))
             .expect("bounded HTTPS client must build");
 
         let err = client
-            .get("http://127.0.0.1:9/.well-known/stellar.toml")
+            .get(format!("{}/.well-known/stellar.toml", server.uri()))
             .send()
             .await
             .expect_err("https_only client must reject plain HTTP URLs");
 
         assert!(
-            err.to_string().contains("URL scheme is not allowed")
-                || err.to_string().contains("http"),
-            "HTTPS-only rejection should mention scheme/http; got: {err}"
+            err.is_builder()
+                && std::error::Error::source(&err)
+                    .is_some_and(|s| s.to_string().contains("URL scheme is not allowed")),
+            "HTTPS-only rejection must fail as a builder scheme error before connecting; got: {err:?}"
         );
+        server.verify().await;
     }
 
     // ── validate_home_domain unit tests ──────────────────────────────────────

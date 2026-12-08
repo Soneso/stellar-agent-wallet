@@ -1415,9 +1415,10 @@ impl KeyringSignHandle {
         &self,
         payload: &TxSigningPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        let result =
-            self.sign_bytes_checked(payload.as_bytes(), || payload.check_mainnet_interval());
+        payload.check_authorized_signer(self).await?;
+        let result = self.sign_bytes_checked(payload.as_bytes(), || {
+            payload.check_authorization_interval()
+        });
         let service = redact_keyring_coord(&self.entry_ref.service);
         let account = redact_keyring_coord(&self.entry_ref.account);
         let public_key = redact_strkey_first5_last5(self.public_key().to_string().as_ref());
@@ -1495,7 +1496,7 @@ impl KeyringSignHandle {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_bytes(payload.as_bytes())
     }
 
@@ -1511,7 +1512,7 @@ impl KeyringSignHandle {
         payload: &SorobanAuthPayload,
         check: impl FnOnce() -> Result<G, WalletError> + Send,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_bytes_checked(payload.as_bytes(), check)
     }
 
@@ -1869,12 +1870,6 @@ impl EnrolledRole {
 /// fn inspect(p: &EnrolledSigner) { let _ = &p.public_key; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::keyring::EnrolledSigner;
-/// fn need(_: Option<EnrolledSigner>) {}
-/// need(None);
-/// ```
-///
 /// The `role` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
@@ -1882,23 +1877,11 @@ impl EnrolledRole {
 /// fn inspect(p: &EnrolledSigner) { let _ = &p.role; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::keyring::EnrolledSigner;
-/// fn need(_: Option<EnrolledSigner>) {}
-/// need(None);
-/// ```
-///
 /// The `seed_entry` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::keyring::EnrolledSigner;
 /// fn inspect(p: &EnrolledSigner) { let _ = &p.seed_entry; }
-/// ```
-///
-/// ```
-/// use stellar_agent_network::keyring::EnrolledSigner;
-/// fn need(_: Option<EnrolledSigner>) {}
-/// need(None);
 /// ```
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2319,13 +2302,16 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use stellar_agent_core::error::ErrorCategory;
-    use stellar_agent_test_support::{CaptureWriter, keyring_mock};
+    use stellar_agent_test_support::{
+        CaptureWriter,
+        keyring_mock::{self, gstrkey_for_seed, sstrkey_for_seed, store_sstrkey},
+    };
 
     #[test]
     #[serial_test::serial]
     fn isolated_init_refuses_and_requests_no_native_store() {
         use stellar_agent_test_support::env_guard::ScopedEnvVar;
-        let _store = RestoreStore::new();
+        let _store = keyring_mock::DefaultStoreGuard::cleared();
         let _live = ScopedEnvVar::new(
             "STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING",
             Some(std::ffi::OsStr::new("real-platform-keyring")),
@@ -2369,7 +2355,7 @@ mod tests {
             "STELLAR_AGENT_KEYRING_BACKEND",
             None,
         );
-        let _store = RestoreStore::new();
+        let _store = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let original = keyring_core::get_default_store().unwrap();
         let entry = rpc_entry();
@@ -2389,7 +2375,7 @@ mod tests {
         use stellar_agent_headless_keyring::HeadlessKeyringInitError;
         use stellar_agent_test_support::env_guard::ScopedEnvVar;
 
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         let mut selectors = vec![
             None,
             Some(OsString::new()),
@@ -2469,40 +2455,6 @@ mod tests {
         assert!(keyring_core::get_default_store().is_none());
     }
 
-    struct RestoreStore(Option<Arc<keyring_core::CredentialStore>>);
-    impl RestoreStore {
-        fn new() -> Self {
-            Self(keyring_core::unset_default_store())
-        }
-    }
-    impl Drop for RestoreStore {
-        fn drop(&mut self) {
-            keyring_core::unset_default_store();
-            if let Some(store) = self.0.take() {
-                keyring_core::set_default_store(store);
-            }
-        }
-    }
-
-    fn gstrkey_for_seed(seed: [u8; 32]) -> String {
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-        stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
-            .to_string()
-            .to_string()
-    }
-
-    fn sstrkey_for_seed(seed: [u8; 32]) -> String {
-        stellar_strkey::ed25519::PrivateKey(seed)
-            .as_unredacted()
-            .to_string()
-            .to_string()
-    }
-
-    fn store_sstrkey(entry_ref: &KeyringEntryRef, sstrkey: &str) {
-        let entry = KeyringEntry::new(&entry_ref.service, &entry_ref.account).unwrap();
-        entry.set_password(sstrkey).unwrap();
-    }
-
     fn enrolled_profile(mainnet: bool, pin: &str) -> stellar_agent_core::profile::Profile {
         if mainnet {
             stellar_agent_core::profile::Profile::builder_mainnet_named(
@@ -2532,7 +2484,7 @@ mod tests {
         use stellar_agent_headless_keyring::crypto::{CryptoError, ProtectionMode};
         use stellar_agent_headless_keyring::store::HeadlessStore;
         let dir = tempfile::tempdir().unwrap();
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_core::set_default_store(std::sync::Arc::new(HeadlessStore::new(
             dir.path().join("keyring.json"),
             ProtectionMode::Dpapi,
@@ -2570,7 +2522,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn platform_store_initialization_failure_is_platform_error() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         #[cfg(not(feature = "live-platform-keyring"))]
         let requests = NATIVE_STORE_REQUESTS.load(std::sync::atomic::Ordering::SeqCst);
         let expected = if cfg!(target_os = "macos") {
@@ -2631,7 +2583,7 @@ mod tests {
         };
         use stellar_agent_headless_keyring::store::HeadlessStore;
         let dir = tempfile::tempdir().unwrap();
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_core::set_default_store(std::sync::Arc::new(HeadlessStore::new(
             dir.path().join("keyring.json"),
             ProtectionMode::Dpapi,
@@ -2688,7 +2640,7 @@ mod tests {
     #[serial_test::serial]
     fn dpapi_protect_diagnostic_matches_crypto_display() {
         use stellar_agent_headless_keyring::crypto::CryptoError;
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         let inner = CryptoError::DpapiProtectFailed { code: 2148073483 };
         let expected = inner.to_string();
         let error = keyring_core::Error::PlatformFailure(Box::new(inner));
@@ -2734,73 +2686,33 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn enrolled_mainnet_placeholder_refuses_before_store_read() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let profile = enrolled_profile(true, "default");
-        let entry = &profile.mcp_signer_default;
-        store_sstrkey(entry, &sstrkey_for_seed([1; 32]));
-        keyring_mock::inject_error(&entry.service, &entry.account, keyring_core::Error::NoEntry)
+    async fn enrolled_mainnet_unpinned_refuses_before_store_read() {
+        for pin in ["default", "malformed"] {
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            keyring_mock::install().unwrap();
+            let profile = enrolled_profile(true, pin);
+            let entry = &profile.mcp_signer_default;
+            store_sstrkey(&entry.service, &entry.account, &sstrkey_for_seed([1; 32]));
+            keyring_mock::inject_error(
+                &entry.service,
+                &entry.account,
+                keyring_core::Error::NoEntry,
+            )
             .unwrap();
-        let error = enrolled_keyring_signer("enrolled", &profile, &gstrkey_for_seed([1; 32]), None)
-            .await
-            .err()
-            .expect("refusal");
-        assert_eq!(error.code(), "auth.enrolled_signer_unpinned");
-        let stored = KeyringEntry::new(&entry.service, &entry.account).unwrap();
-        assert!(
-            matches!(stored.get_password(), Err(keyring_core::Error::NoEntry)),
-            "the injected store error must remain unread"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn enrolled_mainnet_malformed_refuses_before_store_read() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let profile = enrolled_profile(true, "malformed");
-        let entry = &profile.mcp_signer_default;
-        store_sstrkey(entry, &sstrkey_for_seed([1; 32]));
-        keyring_mock::inject_error(&entry.service, &entry.account, keyring_core::Error::NoEntry)
-            .unwrap();
-        let error = enrolled_keyring_signer("enrolled", &profile, &gstrkey_for_seed([1; 32]), None)
-            .await
-            .err()
-            .expect("refusal");
-        assert_eq!(error.code(), "auth.enrolled_signer_unpinned");
-        let stored = KeyringEntry::new(&entry.service, &entry.account).unwrap();
-        assert!(
-            matches!(stored.get_password(), Err(keyring_core::Error::NoEntry)),
-            "the injected store error must remain unread"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn enrolled_stored_b_expected_a() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
-        bind_identity(&profile, [1; 32]);
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([2; 32]));
-        let result = enrolled_keyring_signer(
-            "enrolled",
-            &profile,
-            &gstrkey_for_seed([1; 32]),
-            Some(&identity_owner()),
-        )
-        .await;
-        assert_eq!(
-            result.err().expect("refusal").code(),
-            "auth.enrolled_signer_mismatch"
-        );
+            let error =
+                enrolled_keyring_signer("enrolled", &profile, &gstrkey_for_seed([1; 32]), None)
+                    .await
+                    .err()
+                    .expect("refusal");
+            assert_eq!(error.code(), "auth.enrolled_signer_unpinned", "pin={pin}");
+            let stored = KeyringEntry::new(&entry.service, &entry.account).unwrap();
+            assert!(
+                matches!(stored.get_password(), Err(keyring_core::Error::NoEntry)),
+                "the injected store error must remain unread for pin={pin}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2812,7 +2724,11 @@ mod tests {
         keyring_mock::install().unwrap();
         let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
         bind_identity(&profile, [1; 32]);
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([2; 32]));
+        store_sstrkey(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            &sstrkey_for_seed([2; 32]),
+        );
         let constructions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let _guard = keyring_mock::count_entry_constructions(
             &profile.mcp_signer_default.service,
@@ -2835,63 +2751,6 @@ mod tests {
             }) if profile == "enrolled" && enrolled == gstrkey_for_seed([1; 32])
         ));
         assert_eq!(constructions.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn enrolled_stored_a_expected_b() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
-        bind_identity(&profile, [1; 32]);
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
-        let constructions = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let _guard = keyring_mock::count_entry_constructions(
-            &profile.mcp_signer_default.service,
-            &profile.mcp_signer_default.account,
-            constructions.clone(),
-        );
-        let result = enrolled_keyring_signer(
-            "enrolled",
-            &profile,
-            &gstrkey_for_seed([2; 32]),
-            Some(&identity_owner()),
-        )
-        .await;
-        let error = result.err().expect("refusal");
-        assert_eq!(error.code(), "auth.enrolled_identity_unusable");
-        assert!(matches!(
-            error,
-            WalletError::Auth(AuthError::EnrolledIdentityUnusable {
-                profile, reason: "public_key_mismatch", enrolled: Some(enrolled), source_flag: None,
-            }) if profile == "enrolled" && enrolled == gstrkey_for_seed([1; 32])
-        ));
-        assert_eq!(constructions.load(std::sync::atomic::Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn enrolled_stored_a_expected_a() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
-        let profile = enrolled_profile(true, &gstrkey_for_seed([1; 32]));
-        bind_identity(&profile, [1; 32]);
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
-        let result = enrolled_keyring_signer(
-            "enrolled",
-            &profile,
-            &gstrkey_for_seed([1; 32]),
-            Some(&identity_owner()),
-        )
-        .await;
-        assert_eq!(
-            result.expect("handle").public_key().to_string().to_string(),
-            gstrkey_for_seed([1; 32])
-        );
     }
 
     #[tokio::test]
@@ -2903,7 +2762,11 @@ mod tests {
         keyring_mock::install().unwrap();
         let profile = enrolled_profile(false, &gstrkey_for_seed([1; 32]));
         bind_identity(&profile, [1; 32]);
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
+        store_sstrkey(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            &sstrkey_for_seed([1; 32]),
+        );
         let result =
             enrolled_keyring_signer("enrolled", &profile, &gstrkey_for_seed([1; 32]), None).await;
         assert_eq!(
@@ -2926,7 +2789,11 @@ mod tests {
             result.err().expect("absent key").code(),
             "auth.keyring_not_found"
         );
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
+        store_sstrkey(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            &sstrkey_for_seed([1; 32]),
+        );
         let result = enrolled_keyring_signer("enrolled", &profile, "default", None).await;
         assert_eq!(
             result.err().expect("source mismatch").code(),
@@ -2942,7 +2809,11 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         keyring_mock::install().unwrap();
         let profile = enrolled_profile(false, &gstrkey_for_seed([1; 32]));
-        store_sstrkey(&profile.mcp_signer_default, &sstrkey_for_seed([1; 32]));
+        store_sstrkey(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+            &sstrkey_for_seed([1; 32]),
+        );
         let result =
             enrolled_keyring_signer_sync("enrolled", &profile, &gstrkey_for_seed([1; 32]), None);
         assert_eq!(
@@ -2954,7 +2825,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn signer_from_keyring_sync_maps_entry_open_failure() {
-        let _store = RestoreStore::new();
+        let _store = keyring_mock::DefaultStoreGuard::cleared();
         let entry_ref = KeyringEntryRef::new("stellar-agent-signer-open-fail", "default");
         let err = signer_from_keyring_sync(&entry_ref, &gstrkey_for_seed([1; 32]))
             .err()
@@ -3093,11 +2964,15 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         keyring_mock::install().expect("mock store");
         let seed = [0xBC; 32];
         let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-soroban-binding", "default");
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+        store_sstrkey(
+            &entry_ref.service,
+            &entry_ref.account,
+            &sstrkey_for_seed(seed),
+        );
         let handle = signer_from_keyring(&entry_ref, &gstrkey_for_seed(seed))
             .await
             .unwrap();
@@ -3131,12 +3006,16 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         keyring_mock::install().expect("mock store");
         let seed = [0xBC; 32];
         let entry_ref =
             KeyringEntryRef::new("stellar-agent-keyring-transaction-binding", "default");
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+        store_sstrkey(
+            &entry_ref.service,
+            &entry_ref.account,
+            &sstrkey_for_seed(seed),
+        );
         let handle = signer_from_keyring(&entry_ref, &gstrkey_for_seed(seed))
             .await
             .unwrap();
@@ -3188,7 +3067,11 @@ mod tests {
             }),
         )])
         .unwrap();
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+        store_sstrkey(
+            &entry_ref.service,
+            &entry_ref.account,
+            &sstrkey_for_seed(seed),
+        );
         let handle = signer_from_keyring(&entry_ref, &gstrkey_for_seed(seed))
             .await
             .unwrap();
@@ -3243,7 +3126,11 @@ mod tests {
         let seed = [0xBC_u8; 32];
         let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-typed-methods", "default");
         let expected_g = gstrkey_for_seed(seed);
-        store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+        store_sstrkey(
+            &entry_ref.service,
+            &entry_ref.account,
+            &sstrkey_for_seed(seed),
+        );
         let handle = signer_from_keyring(&entry_ref, &expected_g).await.unwrap();
         let key = SoftwareSigningKey::new_from_bytes(seed);
         let bytes = [0x3C_u8; 32];
@@ -3284,7 +3171,11 @@ mod tests {
         let expected_g = gstrkey_for_seed(seed);
         for account in ["default", expected_g.as_str()] {
             let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-g-account", account);
-            store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+            store_sstrkey(
+                &entry_ref.service,
+                &entry_ref.account,
+                &sstrkey_for_seed(seed),
+            );
             let redacted_account = redact_keyring_coord(account);
             let expected_account_field = format!("\"account\":\"{redacted_account}\"");
 
@@ -3337,7 +3228,11 @@ mod tests {
             assert!(!logs.contains(&expected_g), "{logs}");
 
             // 3. Failed signing (ERROR)
-            store_sstrkey(&entry_ref, &sstrkey_for_seed([0xCF_u8; 32]));
+            store_sstrkey(
+                &entry_ref.service,
+                &entry_ref.account,
+                &sstrkey_for_seed([0xCF_u8; 32]),
+            );
             let writer = CaptureWriter::new();
             let dispatch = tracing::Dispatch::new(json_capture_subscriber(writer.clone()));
             let guard = tracing::dispatcher::set_default(&dispatch);
@@ -4286,7 +4181,7 @@ mod tests {
         assert_eq!(by_path.anchor_entry_ref(), by_digest.anchor_entry_ref());
     }
 
-    use stellar_agent_core::profile::schema::{MAX_RPC_CREDENTIAL_BYTES, RpcCredentialDefect};
+    use stellar_agent_core::profile::schema::RpcCredentialDefect;
 
     fn rpc_entry() -> KeyringEntryRef {
         KeyringEntryRef::new("stellar-agent-rpc-unit", "primary")
@@ -4299,72 +4194,52 @@ mod tests {
             .unwrap();
     }
 
-    /// A stored value of `MAX_RPC_CREDENTIAL_BYTES` reads back whole; one byte
-    /// longer refuses with the entry label and no part of the value.
+    /// A stored value of 1024 bytes reads back whole; 1025-byte, empty, and
+    /// control-character values refuse with their defect, the entry label, and
+    /// no part of the value.
     #[test]
     #[serial_test::serial]
-    fn rpc_credential_cap_is_1024_bytes() {
-        let _restore = RestoreStore::new();
+    fn read_rpc_credential_enforces_value_rules() {
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let entry = rpc_entry();
-        let exact = "k".repeat(MAX_RPC_CREDENTIAL_BYTES);
+        let exact = "k".repeat(1024);
         store_raw(&entry, &exact);
         assert_eq!(read_rpc_credential(&entry).unwrap().as_str(), exact);
-        store_raw(&entry, &format!("{exact}k"));
-        let error = read_rpc_credential(&entry).err().unwrap();
-        assert!(
-            matches!(
-                &error,
-                WalletError::Network(NetworkError::RpcCredentialInvalid { entry, reason })
-                    if entry == "stellar-agent-rpc-unit/primary"
-                        && *reason == RpcCredentialDefect::TooLong
+        for (value, expected_reason, redacted_needle) in [
+            ("k".repeat(1025), RpcCredentialDefect::TooLong, Some("kkkk")),
+            (String::new(), RpcCredentialDefect::Empty, None),
+            (
+                "SENTINEL\n".to_owned(),
+                RpcCredentialDefect::ControlCharacter,
+                Some("SENTINEL"),
             ),
-            "{error:?}"
-        );
-        assert_eq!(error.code(), "network.rpc_credential_refused");
-        assert!(!format!("{error} {error:?}").contains("kkkk"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn empty_rpc_credential_refuses() {
-        let _restore = RestoreStore::new();
-        keyring_mock::install().unwrap();
-        let entry = rpc_entry();
-        store_raw(&entry, "");
-        let error = read_rpc_credential(&entry).err().unwrap();
-        assert!(
-            matches!(
-                error,
-                WalletError::Network(NetworkError::RpcCredentialInvalid {
-                    reason: RpcCredentialDefect::Empty,
-                    ..
-                })
+            (
+                "SENTINEL\t".to_owned(),
+                RpcCredentialDefect::ControlCharacter,
+                Some("SENTINEL"),
             ),
-            "{error:?}"
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn control_character_rpc_credential_refuses() {
-        let _restore = RestoreStore::new();
-        keyring_mock::install().unwrap();
-        let entry = rpc_entry();
-        for value in ["SENTINEL\n", "SENTINEL\t", "SENTINEL\u{7f}"] {
-            store_raw(&entry, value);
+            (
+                "SENTINEL\u{7f}".to_owned(),
+                RpcCredentialDefect::ControlCharacter,
+                Some("SENTINEL"),
+            ),
+        ] {
+            store_raw(&entry, &value);
             let error = read_rpc_credential(&entry).err().unwrap();
             assert!(
                 matches!(
-                    error,
-                    WalletError::Network(NetworkError::RpcCredentialInvalid {
-                        reason: RpcCredentialDefect::ControlCharacter,
-                        ..
-                    })
+                    &error,
+                    WalletError::Network(NetworkError::RpcCredentialInvalid { entry, reason })
+                        if entry == "stellar-agent-rpc-unit/primary"
+                            && *reason == expected_reason
                 ),
-                "{error:?}"
+                "{expected_reason:?}: {error:?}"
             );
-            assert!(!format!("{error} {error:?}").contains("SENTINEL"));
+            assert_eq!(error.code(), "network.rpc_credential_refused");
+            if let Some(needle) = redacted_needle {
+                assert!(!format!("{error} {error:?}").contains(needle));
+            }
         }
     }
 
@@ -4373,7 +4248,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn missing_rpc_credential_holds_no_coordinate() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let error = read_rpc_credential(&KeyringEntryRef::new("stellar-agent-rpc-unit", "oracle"))
             .err()
@@ -4389,7 +4264,7 @@ mod tests {
     #[serial_test::serial]
     fn the_keyring_spent_store_reports_absence_as_none_and_errors_as_unavailable() {
         use stellar_agent_core::approval::{RuleApprovalSpentStore, SpentSetError};
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let key = KeyringEntryRef::default_attestation_key("unit");
         let store = KeyringRuleApprovalSpentStore::new(&key);
@@ -4424,7 +4299,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn rpc_credential_platform_error_keeps_its_code() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let entry = rpc_entry();
         store_raw(&entry, "value");
@@ -4444,7 +4319,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn rpc_credential_write_checks_the_value_first() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let entry = rpc_entry();
         assert!(!rpc_credential_present(&entry).unwrap());
@@ -4464,7 +4339,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn ensure_platform_keyring_store_keeps_a_registered_store() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         keyring_mock::install().unwrap();
         let entry = rpc_entry();
         store_raw(&entry, "kept");
@@ -4482,7 +4357,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn ensure_platform_keyring_store_initializes_once_and_propagates_failure() {
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         let mut calls = 0;
         let error = ensure_store_with(|| {
             calls += 1;
@@ -4502,7 +4377,7 @@ mod tests {
         use keyring_core::api::CredentialStoreApi as _;
         use stellar_agent_headless_keyring::{crypto::ProtectionMode, store::HeadlessStore};
         // Restores the process-wide default store before the temp store is dropped.
-        let _restore = RestoreStore::new();
+        let _restore = keyring_mock::DefaultStoreGuard::cleared();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store.keyring");
         let mode = ProtectionMode::EnvKey(std::sync::Arc::new(zeroize::Zeroizing::new([7; 32])));
@@ -4679,20 +4554,34 @@ mod tests {
             use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
             let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
-            let seed = [42; 32];
-            let public = ed25519_dalek::SigningKey::from_bytes(&seed)
-                .verifying_key()
-                .to_bytes();
-            let pin = stellar_strkey::ed25519::PublicKey(public)
-                .to_string()
-                .to_string();
-            let secret = stellar_strkey::ed25519::PrivateKey(seed)
-                .as_unredacted()
-                .to_string()
-                .to_string();
             let owner = owner();
             let owner_key = owner.verifying_key().to_bytes();
-            for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for (chain, default_mainnet, seed, wrong_seed) in [
+                (Caip2::Mainnet, false, [42; 32], [43; 32]),
+                (Caip2::Testnet, false, [42; 32], [43; 32]),
+                (Caip2::Mainnet, true, [1; 32], [2; 32]),
+            ] {
+                let public = ed25519_dalek::SigningKey::from_bytes(&seed)
+                    .verifying_key()
+                    .to_bytes();
+                let pin = stellar_strkey::ed25519::PublicKey(public)
+                    .to_string()
+                    .to_string();
+                let secret = stellar_strkey::ed25519::PrivateKey(seed)
+                    .as_unredacted()
+                    .to_string()
+                    .to_string();
+                let wrong_secret = stellar_strkey::ed25519::PrivateKey(wrong_seed)
+                    .as_unredacted()
+                    .to_string()
+                    .to_string();
+                let wrong_expected = if default_mainnet {
+                    keyring_mock::gstrkey_for_seed(wrong_seed)
+                } else {
+                    stellar_strkey::ed25519::PublicKey([21; 32])
+                        .to_string()
+                        .to_string()
+                };
                 for case in [
                     "unbound",
                     "missing_owner",
@@ -4704,11 +4593,24 @@ mod tests {
                     "valid",
                     "seed_pin",
                 ] {
-                    let mut profile =
-                        Profile::builder_testnet_named("enrolled", SERVICE, &pin, "n", "a")
-                            .protections(ProtectionSetting::MainnetEquivalent)
-                            .build();
-                    profile.chain_id = chain;
+                    let profile = if default_mainnet {
+                        Profile::builder_mainnet_named(
+                            "enrolled",
+                            "https://rpc.example.invalid",
+                            "identity-test",
+                            &pin,
+                            "n",
+                            "a",
+                        )
+                        .build()
+                    } else {
+                        let mut profile =
+                            Profile::builder_testnet_named("enrolled", SERVICE, &pin, "n", "a")
+                                .protections(ProtectionSetting::MainnetEquivalent)
+                                .build();
+                        profile.chain_id = chain;
+                        profile
+                    };
                     let mut record =
                         SignerIdentityRecord::signed_for_test(public, "enrolled", &profile, &owner);
                     let mut expected = pin.clone();
@@ -4729,11 +4631,7 @@ mod tests {
                                 [21; 32], "enrolled", &profile, &owner,
                             )
                         }
-                        "expected_pin" => {
-                            expected = stellar_strkey::ed25519::PublicKey([21; 32])
-                                .to_string()
-                                .to_string()
-                        }
+                        "expected_pin" => expected = wrong_expected.clone(),
                         "malformed_expected" => expected = "malformed".to_owned(),
                         _ => {}
                     }
@@ -4743,7 +4641,7 @@ mod tests {
                     SEED_READS.store(0, Ordering::SeqCst);
                     keyring_mock::install_with_read_hooks(vec![
                         ReadHook::new(
-                            SERVICE,
+                            &profile.mcp_signer_default.service,
                             &pin,
                             std::sync::Arc::new(|| {
                                 SEED_READS.fetch_add(1, Ordering::SeqCst);
@@ -4759,10 +4657,6 @@ mod tests {
                     ])
                     .unwrap();
                     write_keyring_string(&identity, &record.render().unwrap()).unwrap();
-                    let wrong_secret = stellar_strkey::ed25519::PrivateKey([43; 32])
-                        .as_unredacted()
-                        .to_string()
-                        .to_string();
                     write_keyring_string(
                         &profile.mcp_signer_default,
                         if case == "seed_pin" {
@@ -4804,14 +4698,18 @@ mod tests {
                             if case == "seed_pin" {
                                 assert_eq!(error.code(), "auth.enrolled_signer_mismatch");
                             } else {
+                                assert_eq!(error.code(), "auth.enrolled_identity_unusable");
                                 let WalletError::Auth(AuthError::EnrolledIdentityUnusable {
+                                    profile: error_profile,
                                     reason,
                                     enrolled,
-                                    ..
+                                    source_flag,
                                 }) = error
                                 else {
                                     panic!("expected identity refusal: {error}");
                                 };
+                                assert_eq!(error_profile, "enrolled");
+                                assert!(source_flag.is_none());
                                 if matches!(case, "expected_pin" | "malformed_expected") {
                                     assert_eq!(enrolled.as_deref(), Some(pin.as_str()));
                                 }
@@ -4832,7 +4730,7 @@ mod tests {
                         assert_eq!(
                             SEED_READS.load(Ordering::SeqCst) - before,
                             usize::from(matches!(case, "valid" | "seed_pin")),
-                            "{chain:?} {case} async={asynchronous}"
+                            "{chain:?} default_mainnet={default_mainnet} {case} async={asynchronous}"
                         );
                         assert_eq!(
                             constructions.load(Ordering::SeqCst) - builds_before,
@@ -4844,6 +4742,11 @@ mod tests {
                         check_signer_binding("enrolled", &profile, &record, independent_owner);
                     let read =
                         read_and_check_signer_binding("enrolled", &profile, independent_owner);
+                    if case == "missing_owner" {
+                        assert_eq!(binding, Err("owner_required"));
+                    } else if case == "valid" {
+                        assert_eq!(binding, Ok(()));
+                    }
                     assert_eq!(
                         binding.is_ok(),
                         matches!(
@@ -4859,6 +4762,12 @@ mod tests {
                     assert_eq!(metadata.load(Ordering::SeqCst), 3);
                 }
             }
+            let public = ed25519_dalek::SigningKey::from_bytes(&[42; 32])
+                .verifying_key()
+                .to_bytes();
+            let pin = stellar_strkey::ed25519::PublicKey(public)
+                .to_string()
+                .to_string();
             let profile =
                 Profile::builder_testnet_named("enrolled", SERVICE, &pin, "n", "a").build();
             let record = SignerIdentityRecord::agent(public, "enrolled", profile.chain_id);
@@ -4873,7 +4782,11 @@ mod tests {
             let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
             let owner = owner();
             let owner_key = owner.verifying_key().to_bytes();
-            for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for (chain, default_mainnet, wrong_owner) in [
+                (Caip2::Testnet, false, [33; 32]),
+                (Caip2::Mainnet, false, [33; 32]),
+                (Caip2::Mainnet, true, [12; 32]),
+            ] {
                 for case in [
                     "missing",
                     "malformed",
@@ -4888,11 +4801,16 @@ mod tests {
                     "disk",
                     "valid",
                 ] {
-                    let mut profile =
-                        Profile::builder_testnet_named("enrolled", SERVICE, &pin(), "n", "a")
-                            .protections(ProtectionSetting::MainnetEquivalent)
-                            .build();
-                    profile.chain_id = chain;
+                    let mut profile = if default_mainnet {
+                        profile_with(&pin())
+                    } else {
+                        let mut profile =
+                            Profile::builder_testnet_named("enrolled", SERVICE, &pin(), "n", "a")
+                                .protections(ProtectionSetting::MainnetEquivalent)
+                                .build();
+                        profile.chain_id = chain;
+                        profile
+                    };
                     let mut record = SignerIdentityRecord::signed_for_test(
                         PUBLIC_KEY, "enrolled", &profile, &owner,
                     );
@@ -4931,7 +4849,7 @@ mod tests {
                     save_to_dir("enrolled", &profile, directory.path()).unwrap();
                     let mutations = keyring_mock::record_mutations().unwrap();
                     let expected_owner = if case == "wrong_owner" {
-                        [33; 32]
+                        wrong_owner
                     } else {
                         owner_key
                     };
@@ -4962,6 +4880,7 @@ mod tests {
                             let proof = result.unwrap();
                             assert_eq!(proof.public_key(), PUBLIC_KEY);
                             assert_eq!(proof.role(), role);
+                            assert_eq!(proof.seed_entry(), &profile.mcp_signer_default);
                         } else {
                             let expected_reason = match case {
                                 "v1" | "unbound" => "unbound",
@@ -4979,7 +4898,7 @@ mod tests {
                             assert_eq!(
                                 unusable(result),
                                 expected_reason,
-                                "{chain:?} {case} {role:?}"
+                                "{chain:?} default_mainnet={default_mainnet} {case} {role:?}"
                             );
                         }
                         assert_eq!(SEED_READS.load(Ordering::SeqCst), 0);
@@ -5065,88 +4984,6 @@ mod tests {
             assert_eq!(SEED_READS.load(Ordering::SeqCst), 0);
         }
 
-        #[test]
-        #[serial_test::serial]
-        fn an_unbound_record_refuses_on_mainnet() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let raw = format!(r#"{{"v":1,"public_key":"{}","role":"agent"}}"#, pin());
-            let (dir, profile) = stored(&pin(), Some(&raw));
-            assert_eq!(
-                unusable(produce(&dir, &profile, EnrolledRole::Agent, PUBLIC_KEY)),
-                "unbound"
-            );
-            let raw = SignerIdentityRecord::agent(PUBLIC_KEY, "enrolled", profile.chain_id)
-                .render()
-                .unwrap();
-            write_keyring_string(
-                &signer_identity_entry_ref(&profile.mcp_signer_default),
-                &raw,
-            )
-            .unwrap();
-            assert_eq!(
-                unusable(produce(&dir, &profile, EnrolledRole::Agent, PUBLIC_KEY)),
-                "unbound"
-            );
-            assert_eq!(SEED_READS.load(Ordering::SeqCst), 0);
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn the_owner_must_match_and_sign() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let (dir, profile) = stored(&pin(), Some(&agent_record()));
-            assert_eq!(
-                unusable(enrolled_signer(
-                    "enrolled",
-                    dir.path(),
-                    &profile,
-                    EnrolledRole::Agent,
-                    &PUBLIC_KEY,
-                    &[12; 32]
-                )),
-                "owner_mismatch"
-            );
-            let mut record = SignerIdentityRecord::parse(&agent_record()).unwrap();
-            record.binding.as_mut().unwrap().owner.as_mut().unwrap().1[0] ^= 1;
-            write_keyring_string(
-                &signer_identity_entry_ref(&profile.mcp_signer_default),
-                &record.render().unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                unusable(produce(&dir, &profile, EnrolledRole::Agent, PUBLIC_KEY)),
-                "binding_signature_invalid"
-            );
-            assert_eq!(SEED_READS.load(Ordering::SeqCst), 0);
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn a_mainnet_check_needs_the_established_owner() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let profile = profile_with(&pin());
-            let record = SignerIdentityRecord::parse(&agent_record()).unwrap();
-            assert_eq!(
-                check_signer_binding("enrolled", &profile, &record, None),
-                Err("owner_required")
-            );
-            assert_eq!(
-                check_signer_binding(
-                    "enrolled",
-                    &profile,
-                    &record,
-                    Some(&owner().verifying_key().to_bytes())
-                ),
-                Ok(())
-            );
-        }
-
         #[tokio::test]
         #[serial_test::serial]
         async fn a_seed_without_its_record_signs_for_no_profile() {
@@ -5221,26 +5058,6 @@ mod tests {
             )
             .render()
             .unwrap()
-        }
-
-        #[test]
-        #[serial_test::serial]
-        fn the_enrolled_signer_comes_from_the_record_never_the_seed() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let (dir, profile) = stored(&pin(), Some(&agent_record()));
-            for role in [EnrolledRole::Agent, EnrolledRole::FeePayer] {
-                let signer = produce(&dir, &profile, role, PUBLIC_KEY).unwrap();
-                assert_eq!(signer.public_key(), PUBLIC_KEY);
-                assert_eq!(signer.role(), role);
-                assert_eq!(signer.seed_entry(), &profile.mcp_signer_default);
-            }
-            assert_eq!(
-                SEED_READS.load(Ordering::SeqCst),
-                0,
-                "the seed is never read"
-            );
         }
 
         #[test]
@@ -5538,33 +5355,18 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn write_keyring_string_refuses_policy_pin_coordinate() {
+    fn generic_writers_refuse_policy_pin_coordinate() {
         assert_policy_pin_write_refused("keyring_coordinate", |entry| {
             write_keyring_string(entry, "replacement")
         });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn write_rpc_credential_refuses_policy_pin_coordinate() {
         for value in ["replacement", "", "invalid\ncredential"] {
             assert_policy_pin_write_refused("rpc_credential", |entry| {
                 write_rpc_credential(entry, &Zeroizing::new(value.to_owned()))
             });
         }
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn rotate_keyring_secret_32_refuses_policy_pin_coordinate() {
         assert_policy_pin_write_refused("keyring_coordinate", |entry| {
             rotate_keyring_secret_32(&entry.service, &entry.account)
         });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn load_or_mint_secret_32_refuses_policy_pin_coordinate() {
         assert_policy_pin_write_refused("keyring_coordinate", |entry| {
             load_or_mint_secret_32(entry).map(drop)
         });
@@ -5592,21 +5394,11 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn rotate_keyring_secret_32_refuses_installation_service() {
+    fn generic_writers_refuse_installation_service() {
         assert_installation_write_refused(|entry| {
             rotate_keyring_secret_32(&entry.service, &entry.account)
         });
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn write_keyring_string_refuses_installation_service() {
         assert_installation_write_refused(|entry| write_keyring_string(entry, "replacement"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn write_rpc_credential_refuses_installation_service() {
         assert_installation_write_refused(|entry| {
             write_rpc_credential(entry, &Zeroizing::new("replacement".to_owned()))
         });

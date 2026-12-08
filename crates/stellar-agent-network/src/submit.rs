@@ -947,7 +947,7 @@ where
             let (grant, restriction) = (*grant).detach_restriction();
             let SubmitGrant::Tx(authorization) = &grant;
             let now_ms = crate::clock::now_ms()?;
-            mainnet_submit_gate(
+            checked_submit_gate(
                 network_passphrase,
                 &client.url.authority(),
                 client.id(),
@@ -1521,7 +1521,7 @@ enum FailureWitness<'a> {
 /// The local gate of a checked submission, before any request: the chain,
 /// the consuming verb, the expiry at `now_ms`, and the endpoint, in that
 /// order.
-fn mainnet_submit_gate<C: CheckedChain>(
+fn checked_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,
@@ -3434,17 +3434,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mainnet_url_rejected_at_submit_layer() {
-        // Defence-in-depth URL guard. is_mainnet_url is tested directly above.
-        // Verify the guard fires for a mainnet-URL client with testnet passphrase.
-        // We cannot easily override the URL field from outside the crate;
-        // test is_mainnet_url directly above and rely on integration tests for
-        // the full guard stack.
-        assert!(is_mainnet_url("https://soroban.mainnet.stellar.org"));
-        assert!(!is_mainnet_url("https://soroban-testnet.stellar.org"));
-    }
-
-    #[tokio::test]
     async fn invalid_envelope_xdr_returns_protocol_error() {
         #[allow(clippy::unwrap_used, reason = "test-only construction")]
         let client = crate::StellarRpcClient::new("https://soroban-testnet.stellar.org").unwrap();
@@ -3647,14 +3636,10 @@ mod tests {
         // Must NOT be FeeBumpInnerRejected, the inner tx applied.
         // Maps to the defensive OpFailed arm.
         assert!(
-            !matches!(
-                err,
-                WalletError::Submission(
-                    stellar_agent_core::error::SubmissionError::FeeBumpInnerRejected { .. }
-                )
-            ),
-            "TxFeeBumpInnerSuccess must NOT map to FeeBumpInnerRejected, got: {err:?}"
+            matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
+            "TxFeeBumpInnerSuccess must map to LedgerError::OpFailed, got: {err:?}"
         );
+        assert_eq!(err.code(), "ledger.op_failed");
     }
 
     // ── Confirmation poll deadline ───────────────────────────────────────────
@@ -6036,8 +6021,8 @@ mod tests {
             .await;
         }
 
-        /// A `FAILED` confirmation with an oracle that cannot be reached, and
-        /// with no oracle at all, settles nothing.
+        /// A `FAILED` confirmation with an oracle whose read fails, and with
+        /// no oracle at all, settles nothing.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -6045,9 +6030,23 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let unreachable = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+            let oracle_server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({ "method": "getNetwork" })))
+                .respond_with(SubmissionEchoResponder::new(
+                    get_network_result(MAINNET_PASSPHRASE),
+                    MAINNET_PASSPHRASE,
+                ))
+                .mount(&oracle_server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({ "method": "getTransaction" })))
+                .respond_with(wiremock::ResponseTemplate::new(500))
+                .mount(&oracle_server)
+                .await;
+            let failing_oracle = oracle_client(&oracle_server);
             for (label, oracle) in [
-                ("submit-failed-oracle-unreachable", Some(&unreachable)),
+                ("submit-failed-oracle-unreachable", Some(&failing_oracle)),
                 ("submit-failed-no-oracle", None),
             ] {
                 let case = Case::new(label).await;
@@ -6068,6 +6067,11 @@ mod tests {
                 assert_submission_stands(&case, &recorder, result);
                 case.server.verify().await;
             }
+            assert_eq!(
+                methods_asked(&oracle_server).await,
+                ["getNetwork", "getTransaction"],
+                "the signed oracle must be contacted and its read failure observed"
+            );
         }
 
         /// An oracle that reports the testnet passphrase confirms nothing: its

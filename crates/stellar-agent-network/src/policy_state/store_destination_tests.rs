@@ -193,14 +193,15 @@ fn contract_provenance_selects_and_retains_version_nineteen() {
         .record_pending(&profile, &[destination_entry(7)], &hold)
         .unwrap();
     let current = store.read_for_inspection(&profile).unwrap().unwrap();
-    assert_eq!(current.version, 19);
+    assert_eq!(WIRE_VERSION_CONTRACT_DESTINATION, 19);
+    assert_eq!(current.version, WIRE_VERSION_CONTRACT_DESTINATION);
     assert_eq!(
         collect_pending(&current).unwrap()[0].destinations,
         hold.destinations
     );
     let (state_key, _) = store.load_or_mint_key(&profile).unwrap();
     let before = fs::read(&store.path).unwrap();
-    for cap in [16, 18] {
+    for cap in [WIRE_VERSION_TOTAL_INTENTS, WIRE_VERSION_NATIVE_COVERAGE] {
         READER_VERSION_CAP.set(Some(cap));
         let read = store.read_for_inspection(&profile);
         let write = store.record_and_persist(&profile, &[]);
@@ -217,11 +218,15 @@ fn contract_provenance_selects_and_retains_version_nineteen() {
     let reloaded = store.verify_with_key(&state_key, &before).unwrap();
     store.write_atomic(&state_key, &reloaded).unwrap();
     assert_eq!(fs::read(&store.path).unwrap(), before, "whole new file");
-    for version in [16, 17, 18] {
+    for version in [
+        WIRE_VERSION_TOTAL_INTENTS,
+        WIRE_VERSION_CANONICAL_LINEAGE,
+        WIRE_VERSION_NATIVE_COVERAGE,
+    ] {
         let mut legacy = current.clone();
         legacy.version = version;
         legacy.entries[0].records[0].destinations = StoredDestinations::Missing;
-        if version < 18 {
+        if version < WIRE_VERSION_NATIVE_COVERAGE {
             strip_native_coverage_for_test(&mut legacy);
         }
         let body = serde_json::to_vec(&legacy).unwrap();
@@ -239,14 +244,20 @@ fn contract_provenance_selects_and_retains_version_nineteen() {
     }
     let mut pruned = current.clone();
     pruned.entries.clear();
-    assert_eq!(select_wire_version(&pruned, Some(19)), 19);
-    assert_eq!(select_wire_version(&pruned, Some(18)), 18);
+    assert_eq!(
+        select_wire_version(&pruned, Some(WIRE_VERSION_CONTRACT_DESTINATION)),
+        WIRE_VERSION_CONTRACT_DESTINATION
+    );
+    assert_eq!(
+        select_wire_version(&pruned, Some(WIRE_VERSION_NATIVE_COVERAGE)),
+        WIRE_VERSION_NATIVE_COVERAGE
+    );
     store
         .commit_generation(&state_key, &generation_entry_ref(&profile), current, pruned)
         .unwrap();
     assert_eq!(
         store.read_for_inspection(&profile).unwrap().unwrap().version,
-        19
+        WIRE_VERSION_CONTRACT_DESTINATION
     );
 }
 
@@ -278,13 +289,17 @@ fn contract_provenance_version_sources() {
                     }));
             }
         }
-        assert_eq!(select_wire_version(&wire, None), 19, "source {source}");
+        assert_eq!(
+            select_wire_version(&wire, None),
+            WIRE_VERSION_CONTRACT_DESTINATION,
+            "source {source}"
+        );
     }
     let mut invalid = legacy.clone();
     invalid.entries[0].records[0].destinations =
         StoredDestinations::Value(serde_json::json!("C-invalid"));
     assert_eq!(select_wire_version(&invalid, None), 14);
-    assert_eq!(select_wire_version(&legacy, None), 12);
+    assert_eq!(select_wire_version(&legacy, None), WIRE_VERSION_TOTAL_EPOCH);
 }
 
 #[test]
@@ -621,7 +636,7 @@ fn every_rebuilt_receipt_keeps_its_destination() {
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
-fn a_destination_commit_survives_every_cut() {
+fn a_destination_commit_survives_cut_after_prepared() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -631,7 +646,7 @@ fn a_destination_commit_survives_every_cut() {
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
-fn a_destination_commit_survives_every_cut_after_counter() {
+fn a_destination_commit_survives_cut_after_counter() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -655,7 +670,7 @@ fn destination_commit_survives_cut(fault: u8) {
     );
     drop(armed);
     let before = fs::read(&store.path).unwrap();
-    for cap in [16, 18] {
+    for cap in [WIRE_VERSION_TOTAL_INTENTS, WIRE_VERSION_NATIVE_COVERAGE] {
         READER_VERSION_CAP.set(Some(cap));
         let refused = store.record_and_persist(&profile, &[]);
         READER_VERSION_CAP.set(None);

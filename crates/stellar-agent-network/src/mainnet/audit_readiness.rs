@@ -88,23 +88,11 @@ use crate::submission_record::AuditWriterHandle;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.profile; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-/// fn need(_: Option<AuditReadiness>) {}
-/// need(None);
-/// ```
-///
 /// The `facts` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.facts; }
-/// ```
-///
-/// ```
-/// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-/// fn need(_: Option<AuditReadiness>) {}
-/// need(None);
 /// ```
 ///
 /// The `verified_at_ms` field cannot be projected outside this crate.
@@ -114,12 +102,6 @@ use crate::submission_record::AuditWriterHandle;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.verified_at_ms; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-/// fn need(_: Option<AuditReadiness>) {}
-/// need(None);
-/// ```
-///
 /// The `writer` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
@@ -127,23 +109,11 @@ use crate::submission_record::AuditWriterHandle;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.writer; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-/// fn need(_: Option<AuditReadiness>) {}
-/// need(None);
-/// ```
-///
 /// The `expected` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
 /// fn inspect(p: &AuditReadiness) { let _ = &p.expected; }
-/// ```
-///
-/// ```
-/// use stellar_agent_network::mainnet::audit_readiness::AuditReadiness;
-/// fn need(_: Option<AuditReadiness>) {}
-/// need(None);
 /// ```
 ///
 pub struct AuditReadiness {

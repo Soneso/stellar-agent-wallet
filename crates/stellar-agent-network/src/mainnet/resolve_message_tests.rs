@@ -397,7 +397,7 @@ async fn message_mint_binds_actual_chain_and_scoped_authority() {
         assert!(p.methods().await.is_empty());
     }
 
-    // Rule 2 stages on protected Testnet: policy_body, approval_scope,
+    // Protected-Testnet stages: policy_body, approval_scope,
     // audit profile/age, enablement_agreement, paired precedence, and store
     // duplicate-open / policy-pin refusals.
     const RULE2_PROFILE: &str = "message-r2-rules";

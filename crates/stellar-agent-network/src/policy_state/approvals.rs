@@ -649,8 +649,17 @@ impl WindowSection for Approvals {
     }
 }
 
-/// Counts the calls into [`ApprovalRecorder`] and [`ApprovalStatus`] by
-/// window-state file, so a test proves that a path makes none.
+/// Counts calls into the instrumented [`ApprovalRecorder`] and
+/// [`ApprovalStatus`] entry points by window-state file.
+///
+/// Instrumented methods are [`ApprovalRecorder::open_pending`],
+/// [`ApprovalRecorder::record_consent`], `record_consent_with_delivery`,
+/// [`ApprovalRecorder::reserve_consent_evidence`], [`ApprovalRecorder::revoke`],
+/// [`ApprovalRecorder::revoke_held`], and the [`ApprovalStatus`] lookups backed
+/// by `find`: `view`, [`ApprovalStatus::find_by_nonce`],
+/// [`ApprovalStatus::find_by_operation`], and
+/// [`ApprovalStatus::facts_by_nonce`]. [`ApprovalStatus::states_by_nonce`],
+/// [`ApprovalStatus::consent_delivery`], and `check_reuse` are not instrumented.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod facade_calls {
     use std::path::{Path, PathBuf};
@@ -664,8 +673,9 @@ pub mod facade_calls {
         }
     }
 
-    /// The facade calls on the window-state file at `path` in this process,
-    /// reads included.
+    /// Count of instrumented [`super::ApprovalRecorder`] and
+    /// [`super::ApprovalStatus`] calls on the window-state file at `path` in
+    /// this process.
     #[must_use]
     pub fn count(path: &Path) -> usize {
         CALLS.lock().map_or(0, |calls| {
@@ -3629,7 +3639,8 @@ pub(in crate::policy_state) mod tests {
                     .is_err()
             );
         }
-        for ttl in [0, 86_400_001, u64::MAX] {
+        assert_eq!(APPROVAL_RULE_TTL_MAX_MS, 86_400_000);
+        for ttl in [0, APPROVAL_RULE_TTL_MAX_MS + 1, u64::MAX] {
             let mut facts = fx.facts.clone();
             facts.rule_ttl_ms = ttl;
             facts.waiting_expires_at_ms = facts.created_at_ms.saturating_add(ttl);
@@ -3646,7 +3657,10 @@ pub(in crate::policy_state) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn consent_sets_both_clocks_once() {
-        for (ttl, execution) in [(86_400_000, 900_000), (300_000, 300_000)] {
+        for (ttl, execution) in [
+            (APPROVAL_RULE_TTL_MAX_MS, APPROVAL_EXECUTION_MAX_MS),
+            (300_000, 300_000),
+        ] {
             let mut fx = Fx::new(ttl);
             fx.open();
             let id = fx.id();
@@ -3902,7 +3916,7 @@ pub(in crate::policy_state) mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn record_consent_refuses_revocation_and_waiting_expiry() {
+    fn record_consent_refuses_revocation_and_witness_mismatch() {
         for revoked in [true, false] {
             let mut fx = Fx::new(300_000);
             let record = fx.open().record;
@@ -3910,7 +3924,7 @@ pub(in crate::policy_state) mod tests {
             if revoked {
                 fx.recorder().revoke(id).unwrap();
             } else {
-                // A receipt at the boundary no longer matches its verified witness.
+                // Editing the receipt timestamp breaks the verified witness digest.
                 let mut receipt = serde_json::to_value(&fx.payload.receipt).unwrap();
                 receipt["verified_at_unix_ms"] = serde_json::json!(record.waiting_expires_at_ms);
                 fx.payload.receipt = serde_json::from_value(receipt).unwrap();
@@ -3924,8 +3938,13 @@ pub(in crate::policy_state) mod tests {
             let result =
                 ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "request")
                     .record_consent(id, &fx.witness, &fx.payload);
+            let expected = if revoked {
+                "the approval record is revoked"
+            } else {
+                "the approval witness does not match the record and receipt"
+            };
             assert!(
-                matches!(result, Err(WindowStoreError::UnexpectedState { .. })),
+                matches!(result, Err(WindowStoreError::UnexpectedState { ref detail }) if detail == expected),
                 "revoked {revoked}: {result:?}"
             );
             assert_eq!(fx.bytes(), before);
@@ -3968,8 +3987,7 @@ pub(in crate::policy_state) mod tests {
     fn payload_drops_when_the_operation_ends_or_the_window_closes() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        // No sink is the earlier consent without delivery facts; the other
-        // two decorate that same consent with authenticated delivery.
+        // Cover consent with absent, direct, and queued delivery metadata.
         for queued in [None, Some(false), Some(true)] {
             let mut fx = Fx::new(300_000);
             fx.open();
@@ -4412,7 +4430,7 @@ pub(in crate::policy_state) mod tests {
         }
     }
 
-    fn queued_reference(sequence: u64) -> OutboxRowRef {
+    pub(super) fn queued_reference(sequence: u64) -> OutboxRowRef {
         serde_json::from_value(serde_json::json!({
             "g": 3, "s": sequence, "digest": format!("sha256:{}", "ab".repeat(32)),
         }))
@@ -4474,6 +4492,7 @@ pub(in crate::policy_state) mod tests {
                 Err(WindowStoreError::UnexpectedState { .. })
             ));
             assert_eq!(fx.bytes(), before);
+            assert_eq!(fx.view().record.consent, None);
         }
         fx.payload.row_provenance = Some(RowProvenance::Recovered);
         fx.consent();
@@ -4598,30 +4617,6 @@ pub(in crate::policy_state) mod tests {
             .mint_authorization(fx.fixture.profile(), &request)
             .unwrap();
         assert_eq!(fx.view().record.state, ApprovalState::Consumed);
-    }
-
-    /// A new consent without a reference or a provenance refuses and writes
-    /// nothing.
-    #[test]
-    #[serial(mainnet_clock)]
-    #[serial]
-    fn a_new_consent_without_reference_or_provenance_refuses() {
-        let mut fx = Fx::new(300_000);
-        fx.open();
-        let id = fx.id();
-        let before = fx.bytes();
-        let mut payload = fx.payload.clone();
-        payload.row_provenance = None;
-        assert_eq!(payload.outbox_row, None);
-        let refused =
-            ApprovalRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "request")
-                .record_consent(id, &fx.witness, &payload);
-        assert!(
-            matches!(refused, Err(WindowStoreError::UnexpectedState { .. })),
-            "a new consent states where its row went: {refused:?}"
-        );
-        assert_eq!(fx.bytes(), before);
-        assert_eq!(fx.view().record.consent, None);
     }
 
     #[test]

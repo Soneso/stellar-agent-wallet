@@ -1016,7 +1016,7 @@ mod tests {
             "origin-synth-unminted",
             ProfileOrigin::Synthesized,
         )
-        .expect("a synthesized profile must never refuse, even with no audit key");
+        .expect("a synthesized profile without an acquirable audit key returns Ok(None)");
         assert!(
             result.is_none(),
             "with no audit key acquirable, the synthesized-origin path returns Ok(None)"

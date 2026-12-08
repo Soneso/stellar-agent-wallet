@@ -1,10 +1,4 @@
-#[derive(Default)]
-struct ApprovalRows;
-impl crate::policy_state::OperationAudit for ApprovalRows {
-    fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-        Ok(())
-    }
-}
+use super::super::fixtures::FixtureRows as ApprovalRows;
 
 fn current_record_fixture(soroban: bool) -> ResolverFixture {
     let mut f = if soroban {

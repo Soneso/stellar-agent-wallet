@@ -721,6 +721,44 @@ pub fn inject_no_logon_session(service: &str, account: &str) -> Result<(), keyri
     )
 }
 
+/// Derives the G-strkey for a 32-byte Ed25519 seed.
+#[cfg(feature = "test-helpers")]
+#[must_use]
+pub fn gstrkey_for_seed(seed: [u8; 32]) -> String {
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
+    stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
+        .to_string()
+        .to_string()
+}
+
+/// Encodes a 32-byte Ed25519 seed as an unredacted S-strkey.
+#[cfg(feature = "test-helpers")]
+#[must_use]
+pub fn sstrkey_for_seed(seed: [u8; 32]) -> String {
+    stellar_strkey::ed25519::PrivateKey(seed)
+        .as_unredacted()
+        .to_string()
+        .to_string()
+}
+
+/// Stores an S-strkey password in the active mock keyring store at
+/// `(service, account)`.
+///
+/// # Panics
+///
+/// Panics if constructing the keyring entry or setting its password fails.
+#[allow(
+    clippy::expect_used,
+    reason = "test fixture write failure fails the calling test"
+)]
+pub fn store_sstrkey(service: &str, account: &str, sstrkey: &str) {
+    let entry =
+        keyring_core::Entry::new(service, account).expect("mock entry construction must succeed");
+    entry
+        .set_password(sstrkey)
+        .expect("mock store set_password must succeed");
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(

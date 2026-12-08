@@ -34,6 +34,7 @@ use serde_json::json;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_network::{Asset, AssetType, StellarRpcClient, fetch_account};
 use stellar_agent_test_support::EchoIdResponder;
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
@@ -53,20 +54,6 @@ const FUNDED_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXF
 /// Derived from key bytes [0xfe, 0x00, ..., 0x00] — a valid public key
 /// but not associated with any real account.
 const UNFUNDED_ADDRESS: &str = "GD7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2HQ";
-
-/// Builds the XDR-base64 `LedgerKey::Account` for an address.
-fn account_ledger_key_xdr(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// Builds the XDR-base64 `LedgerKey::Trustline` for an account + asset.
 fn trustline_ledger_key_xdr(

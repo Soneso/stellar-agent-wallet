@@ -1252,6 +1252,8 @@ mod tests {
             .unwrap(),
         ));
         assert_eq!(classify_read(&error), ReadFailure::Transport);
+        assert_eq!(ReadFailure::Transport.label(), "transport");
+        assert_eq!(ReadFailure::InvalidAnswer.label(), "invalid_answer");
         let (result, requests) = busy_witness(1, false, false).await;
         assert!(
             matches!(result, Ok(CrossCheckOutcome::Passed(_))),
@@ -1318,23 +1320,6 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(requests, 2);
-    }
-    #[test]
-    fn skipped_without_threshold_renders_its_own_line() {
-        let view = CrossCheckOutcome::Skipped(CrossCheckSkip::NoThresholdForAsset).view();
-        assert_eq!(
-            view.text_line(),
-            "Cross-check: skipped (no threshold for asset)"
-        );
-        assert_eq!(
-            serde_json::to_value(view).ok(),
-            Some(serde_json::json!({
-            "status": "skipped", "reason": "no_threshold_for_asset"}))
-        );
-        assert_eq!(
-            CrossCheckOutcome::NotRequired.view().text_line(),
-            "Cross-check: not required (below threshold)"
-        );
     }
     #[test]
     fn text_line_renders_the_four_forms() {

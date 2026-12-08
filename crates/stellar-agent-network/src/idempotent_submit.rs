@@ -2300,83 +2300,57 @@ mod tests {
     /// A stale-Pending receipt with an all-zeros tx_hash sentinel returns
     /// `Ambiguous` immediately without any `getTransaction` RPC call.
     ///
-    /// Regression lock: even if the V1 guard were somehow bypassed and an
-    /// all-zeros hash entered the store, the `handle_stale_pending` belt-and-
-    /// braces guard must intercept it.
+    /// Regression lock: even if an all-zeros hash entered the store, the
+    /// `handle_stale_pending` guard intercepts it before any network call.
     #[tokio::test]
     async fn stale_pending_with_zero_tx_hash_returns_ambiguous_no_rpc() {
-        use crate::builder::{Asset, ClassicOpBuilder};
-        use stellar_agent_core::StellarAmount;
+        use wiremock::matchers::any;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        const SRC: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        const DST: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
-        // Build an unsigned V1 envelope (no signatures needed for this test).
-        let mut b = ClassicOpBuilder::new(SRC, 100, "Test SDF Network ; September 2015", 100);
-        b.payment(DST, StellarAmount::from_stroops(1), &Asset::Native)
-            .unwrap();
-        let xdr = b.build().unwrap();
-
-        let (_, envelope_hash) = decode_and_hash_envelope(&xdr).unwrap();
         const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+        let (xdr, envelope_hash, _dir, store) = stale_pending_fixture(ZERO_HASH);
 
-        let (_dir, store) = open_temp_store();
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let client = crate::StellarRpcClient::new(&server.uri()).unwrap();
 
-        // Manually inject a stale Pending receipt with the all-zeros sentinel.
-        store
-            .try_begin(&envelope_hash, ZERO_HASH, "", 0, 0, 100)
-            .unwrap();
-
-        // Client must never be contacted.  Use an unreachable URL.
-        let client = crate::StellarRpcClient::new("https://localhost:19999").unwrap();
-
-        // We need the store poll to time out quickly so the stale-Pending path
-        // is triggered.  To avoid the 60-second poll timeout in the test, we
-        // directly test handle_stale_pending by pre-populating the receipt and
-        // calling submit_transaction_idempotent with an XDR that has no prior
-        // terminal receipt.
-        //
-        // The store.get() in submit_transaction_idempotent will find the Pending
-        // receipt.  poll_store_for_terminal will time out (LOSER_MAX_POLLS × 500ms).
-        // Then handle_stale_pending checks the zero tx_hash and returns Ambiguous.
-        //
-        // To keep the test fast, we set max_time to a past value (1) so that
-        // if the zero-hash guard were absent, the NOT_FOUND + max_time-elapsed
-        // path would also return Ambiguous — but the ZERO_HASH guard fires first.
-        // However, the poll loop would take 60 seconds regardless.
-        //
-        // Shortcut: test handle_stale_pending directly via a pre-populated
-        // zero-hash Pending with no active winner (the poll loop would time out).
-        // Instead, we verify the zero-hash guard fires by calling the internal
-        // helper directly.
         let receipt = store.get(&envelope_hash).unwrap().unwrap();
         assert_eq!(receipt.tx_hash, ZERO_HASH);
 
-        // Verify the sentinel detection.
-        const ZERO_HASH_SENTINEL: &str =
-            "0000000000000000000000000000000000000000000000000000000000000000";
-        assert!(
-            receipt.tx_hash == ZERO_HASH_SENTINEL || receipt.tx_hash.is_empty(),
-            "stored tx_hash must be the zero sentinel for this test to be meaningful"
-        );
+        let err = handle_stale_pending(
+            &client,
+            &store,
+            receipt,
+            &envelope_hash,
+            &xdr,
+            Duration::from_secs(30),
+            "Test SDF Network ; September 2015",
+            0,
+            100,
+            &PaymentDestinations::None,
+        )
+        .await
+        .expect_err("stale Pending with zero tx_hash must return an error");
 
-        // Now call the full path — the stale-Pending branch fires after
-        // poll_store_for_terminal times out.  Because that timeout is 60s, we
-        // instead verify the guard indirectly: the store has a Pending receipt
-        // with a zero tx_hash; the expected behaviour is that handle_stale_pending
-        // returns Ambiguous without a network call.
-        //
-        // To avoid a 60-second test, we directly confirm that the sentinel is
-        // detected by invoking the guard logic inline (a unit assertion).
-        // Integration coverage of the full path is in
-        // tests/network/idempotent_submit_integration.rs.
-        let _ = client; // client would not be reached
-        let result_is_zero = receipt.tx_hash == ZERO_HASH_SENTINEL;
         assert!(
-            result_is_zero,
-            "the zero-hash guard in handle_stale_pending checks `receipt.tx_hash == ZERO_HASH_SENTINEL`; \
-             this assertion verifies the sentinel value is present in the Pending receipt"
+            matches!(
+                &err,
+                WalletError::Network(NetworkError::RpcUnreachable { reason, .. })
+                    if reason.contains("ambiguous")
+            ),
+            "expected ambiguous RpcUnreachable error, got: {err:?}"
         );
+        let finalised = store.get(&envelope_hash).unwrap().unwrap();
+        assert_eq!(
+            finalised.status,
+            ReceiptStatus::Ambiguous,
+            "stale Pending with zero tx_hash must be finalised as Ambiguous"
+        );
+        server.verify().await;
     }
 
     /// Builds an unsigned V1 payment envelope plus a temp store holding a stale
@@ -2385,17 +2359,7 @@ mod tests {
     fn stale_pending_fixture(
         fake_tx_hash: &str,
     ) -> (String, String, tempfile::TempDir, ReceiptStore) {
-        use crate::builder::{Asset, ClassicOpBuilder};
-        use stellar_agent_core::StellarAmount;
-
-        const SRC: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        const DST: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-
-        let mut b = ClassicOpBuilder::new(SRC, 100, "Test SDF Network ; September 2015", 100);
-        b.payment(DST, StellarAmount::from_stroops(1), &Asset::Native)
-            .unwrap();
-        let xdr = b.build().unwrap();
-        let (_, envelope_hash) = decode_and_hash_envelope(&xdr).unwrap();
+        let (xdr, envelope_hash) = guard_test_envelope();
 
         let (dir, store) = open_temp_store();
         store
@@ -2482,7 +2446,7 @@ mod tests {
     }
 
     /// `handle_stale_pending` FAILED arm with NO result XDR: still finalises
-    /// `Failed { code }` — the RPC definitively reported FAILED, so the
+    /// `Failed { code }` because the RPC definitively reported FAILED, so the
     /// receipt is Failed with the generic `ledger.op_failed` code from
     /// `map_failed_result(None)`, never Ambiguous, and never a panic
     /// (absent-XDR case, stale arm driven directly).

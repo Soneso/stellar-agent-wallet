@@ -442,7 +442,19 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     #[test]
+    fn operational_readiness_constants_match_contract() {
+        assert_eq!(MAX_LEDGER_CLOSE_LAG, Duration::from_secs(60));
+        assert_eq!(LEDGER_READ_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(
+            LEDGER_READ_RETRY_PAUSES,
+            [Duration::from_millis(250), Duration::from_millis(500)]
+        );
+        assert_eq!(LEDGER_READ_MAX_ATTEMPTS, 3);
+    }
+
+    #[test]
     fn recovery_oracle_report_applies_readiness_rules() {
+        let max_lag = MAX_LEDGER_CLOSE_LAG.as_secs();
         let healthy: stellar_rpc_client::GetHealthResponse =
             serde_json::from_value(health("healthy", 100)).unwrap();
         let valid: stellar_rpc_client::GetLedgersResponse =
@@ -463,15 +475,21 @@ mod tests {
             ("oldestLedgerCloseTime", json!(NOW + 1)),
             ("latestLedger", json!(99)),
             ("oldestLedger", json!(101)),
-            ("latestLedgerCloseTime", json!((NOW - 61).to_string())),
-            ("latestLedgerCloseTime", json!((NOW + 61).to_string())),
+            (
+                "latestLedgerCloseTime",
+                json!((NOW - (max_lag + 1)).to_string()),
+            ),
+            (
+                "latestLedgerCloseTime",
+                json!((NOW + (max_lag + 1)).to_string()),
+            ),
         ] {
             let mut answer = ledgers(100, NOW);
             answer[key] = value;
             let answer = serde_json::from_value(answer).unwrap();
             assert!(check(&healthy, &answer).is_err(), "{key}");
         }
-        for close in [NOW - 60, NOW + 60] {
+        for close in [NOW - max_lag, NOW + max_lag] {
             assert!(
                 check(
                     &healthy,
@@ -622,40 +640,43 @@ mod tests {
 
     #[tokio::test]
     async fn a_stale_close_time_refuses() {
+        let over_lag = MAX_LEDGER_CLOSE_LAG.as_secs() + 1;
         let server = server(
             health("healthy", 100),
-            Some((ledgers(100, NOW - 61), Duration::ZERO)),
+            Some((ledgers(100, NOW - over_lag), Duration::ZERO)),
         )
         .await;
         let reason = reason(check(&server, Duration::from_secs(5)).await);
         assert_eq!(
             reason,
-            "ledger 100 closed 61 s ago; the endpoint or the host clock is behind"
+            format!("ledger 100 closed {over_lag} s ago; the endpoint or the host clock is behind")
         );
     }
 
     #[tokio::test]
     async fn a_close_time_at_the_bound_passes() {
+        let max_lag = MAX_LEDGER_CLOSE_LAG.as_secs();
         let server = server(
             health("healthy", 100),
-            Some((ledgers(100, NOW - 60), Duration::ZERO)),
+            Some((ledgers(100, NOW - max_lag), Duration::ZERO)),
         )
         .await;
         let report = check(&server, Duration::from_secs(5)).await.unwrap();
-        assert_eq!(report.close_lag_seconds, 60);
+        assert_eq!(report.close_lag_seconds, max_lag);
     }
 
     #[tokio::test]
     async fn a_future_close_time_refuses() {
+        let over_lag = MAX_LEDGER_CLOSE_LAG.as_secs() + 1;
         let server = server(
             health("healthy", 100),
-            Some((ledgers(100, NOW + 61), Duration::ZERO)),
+            Some((ledgers(100, NOW + over_lag), Duration::ZERO)),
         )
         .await;
         let reason = reason(check(&server, Duration::from_secs(5)).await);
         assert_eq!(
             reason,
-            "ledger 100 closed 61 s in the future of the host clock"
+            format!("ledger 100 closed {over_lag} s in the future of the host clock")
         );
     }
 
@@ -699,14 +720,26 @@ mod tests {
         let server = server(health("healthy", 100), Some((ledgers(100, NOW - 4), delay))).await;
         let started = std::time::Instant::now();
         let reason = reason(check(&server, Duration::from_secs(30)).await);
-        assert_eq!(reason, "getLedgers did not answer within 2s (3 attempts)");
-        let elapsed = started.elapsed();
-        let min_expected = LEDGER_READ_TIMEOUT * 3 + Duration::from_millis(750);
-        assert!(
-            elapsed >= min_expected && elapsed < delay * 3,
-            "three bounded attempts and pauses end the read: {elapsed:?}"
+        assert_eq!(
+            reason,
+            format!(
+                "getLedgers did not answer within {}s ({LEDGER_READ_MAX_ATTEMPTS} attempts)",
+                LEDGER_READ_TIMEOUT.as_secs()
+            )
         );
-        assert_eq!(rpc_request_count(&server, "getLedgers").await, 3);
+        let elapsed = started.elapsed();
+        let total_pauses: Duration = LEDGER_READ_RETRY_PAUSES.iter().copied().sum();
+        let min_expected =
+            LEDGER_READ_TIMEOUT * u32::try_from(LEDGER_READ_MAX_ATTEMPTS).unwrap() + total_pauses;
+        assert!(
+            elapsed >= min_expected
+                && elapsed < delay * u32::try_from(LEDGER_READ_MAX_ATTEMPTS).unwrap(),
+            "bounded attempts and pauses end the read: {elapsed:?}"
+        );
+        assert_eq!(
+            rpc_request_count(&server, "getLedgers").await,
+            LEDGER_READ_MAX_ATTEMPTS
+        );
     }
 
     /// A first `getLedgers` attempt that times out followed by a prompt answer
@@ -762,10 +795,14 @@ mod tests {
         let started = std::time::Instant::now();
         let report = check(&recovering, Duration::from_secs(10)).await.unwrap();
         assert_eq!(report.latest_ledger, 100);
-        assert_eq!(rpc_request_count(&recovering, "getLedgers").await, 3);
+        assert_eq!(
+            rpc_request_count(&recovering, "getLedgers").await,
+            LEDGER_READ_MAX_ATTEMPTS
+        );
+        let total_pauses: Duration = LEDGER_READ_RETRY_PAUSES.iter().copied().sum();
         assert!(
-            started.elapsed() >= Duration::from_millis(750),
-            "both pauses (250ms + 500ms) run before the third attempt: {:?}",
+            started.elapsed() >= total_pauses,
+            "all retry pauses ({total_pauses:?}) run before the final attempt: {:?}",
             started.elapsed()
         );
 
@@ -777,10 +814,15 @@ mod tests {
             .await;
         let reason = reason(check(&failing, Duration::from_secs(10)).await);
         assert!(
-            reason.starts_with("getLedgers failed (3 attempts): "),
+            reason.starts_with(&format!(
+                "getLedgers failed ({LEDGER_READ_MAX_ATTEMPTS} attempts): "
+            )),
             "{reason}"
         );
-        assert_eq!(rpc_request_count(&failing, "getLedgers").await, 3);
+        assert_eq!(
+            rpc_request_count(&failing, "getLedgers").await,
+            LEDGER_READ_MAX_ATTEMPTS
+        );
     }
 
     /// A rejected credential ends readiness after one ledger request.
@@ -829,7 +871,7 @@ mod tests {
             "{reason}"
         );
         assert!(
-            elapsed < Duration::from_millis(250),
+            elapsed < LEDGER_READ_RETRY_PAUSES[0],
             "retry pause must not sleep past caller deadline: {elapsed:?}"
         );
         assert_eq!(rpc_request_count(&server, "getLedgers").await, 1);
@@ -868,7 +910,10 @@ mod tests {
 
         let stale_server = server(
             health("healthy", 100),
-            Some((ledgers(100, NOW - 61), Duration::ZERO)),
+            Some((
+                ledgers(100, NOW - (MAX_LEDGER_CLOSE_LAG.as_secs() + 1)),
+                Duration::ZERO,
+            )),
         )
         .await;
         let _ = reason(check(&stale_server, Duration::from_secs(10)).await);
@@ -949,12 +994,18 @@ mod tests {
         }
         assert_eq!(rpc_request_count(&server, "getLedgers").await, 1);
 
-        tokio::time::advance(Duration::from_millis(250)).await;
+        tokio::time::advance(LEDGER_READ_RETRY_PAUSES[0]).await;
         assert!(Instant::now() >= deadline);
 
         let err = reason(read.await);
         assert_eq!(rpc_request_count(&server, "getLedgers").await, 1);
-        assert_eq!(err, "getLedgers did not answer within 2s (1 attempt)");
+        assert_eq!(
+            err,
+            format!(
+                "getLedgers did not answer within {}s (1 attempt)",
+                LEDGER_READ_TIMEOUT.as_secs()
+            )
+        );
     }
 
     /// Error classification retries transport errors and timeouts, and never
@@ -1054,9 +1105,10 @@ mod tests {
     /// of zero; `a_future_close_time_refuses` pins one second further.
     #[tokio::test]
     async fn a_close_time_at_the_future_bound_passes_with_lag_zero() {
+        let max_lag = MAX_LEDGER_CLOSE_LAG.as_secs();
         let server = server(
             health("healthy", 100),
-            Some((ledgers(100, NOW + 60), Duration::ZERO)),
+            Some((ledgers(100, NOW + max_lag), Duration::ZERO)),
         )
         .await;
         let report = check(&server, Duration::from_secs(5)).await.unwrap();
@@ -1064,7 +1116,7 @@ mod tests {
             report,
             OperationalReport {
                 latest_ledger: 100,
-                close_time_unix: NOW + 60,
+                close_time_unix: NOW + max_lag,
                 close_lag_seconds: 0,
             }
         );

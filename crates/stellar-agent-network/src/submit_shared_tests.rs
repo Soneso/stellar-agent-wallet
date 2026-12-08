@@ -1746,41 +1746,6 @@ async fn local_refusals_precede_decode_record_and_rpc() {
     local_refusal_cases(None).await;
 }
 
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn chain_precedes_consumer_and_decode() {
-    local_refusal_cases(Some("chain")).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn consumer_precedes_expiry() {
-    local_refusal_cases(Some("consumer")).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn expiry_precedes_endpoint() {
-    local_refusal_cases(Some("expiry")).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn authority_is_bound_before_decode() {
-    local_refusal_cases(Some("authority")).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn client_identity_is_bound_before_decode() {
-    local_refusal_cases(Some("client")).await;
-}
-
 async fn local_refusal_cases(only: Option<&str>) {
     use MainnetConsumer::*;
     for consumer in [
@@ -2173,20 +2138,6 @@ async fn authorized_envelope_refusals_precede_reads_and_consumption() {
 #[serial_test::serial]
 async fn consume_and_record_complete_before_any_send() {
     proof_mismatch_cases(None).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn content_proof_mismatch_prevents_send() {
-    proof_mismatch_cases(Some(1)).await;
-}
-
-#[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
-#[serial_test::serial]
-async fn authorization_proof_mismatch_prevents_send() {
-    proof_mismatch_cases(Some(2)).await;
 }
 
 async fn proof_mismatch_cases(only: Option<u8>) {

@@ -223,7 +223,9 @@ impl Fixture {
                 )
                 .unwrap();
             let minted = started.minted.unwrap();
-            recovery::claim_fixture_authorization(&window, &profile, &mint, &minted).unwrap();
+            window
+                .claim_minted_for_test(&profile, &mint, &minted)
+                .unwrap();
             let mut recorder = OperationRecorder::new(&window, &profile, &mut audit, "request");
             recorder
                 .expose(
@@ -288,8 +290,9 @@ impl Fixture {
     }
 }
 
-/// An endpoint at `ledger` whose `getTransaction` answers `transaction`.
-async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
+/// Starts a mock endpoint at `ledger` with `getNetwork`, `getHealth`, and
+/// `getLedgers` responders mounted.
+async fn endpoint_prefix(ledger: u32) -> MockServer {
     let server = MockServer::start().await;
     let close = (DUE / 1_000).to_string();
     for (name, answer) in [
@@ -306,7 +309,6 @@ async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
                 "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
             }),
         ),
-        ("getTransaction", transaction),
     ] {
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method":name})))
@@ -314,6 +316,17 @@ async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
             .mount(&server)
             .await;
     }
+    server
+}
+
+/// An endpoint at `ledger` whose `getTransaction` answers `transaction`.
+async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
+    let server = endpoint_prefix(ledger).await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getTransaction"})))
+        .respond_with(EchoIdResponder::new(transaction))
+        .mount(&server)
+        .await;
     server
 }
 
@@ -343,29 +356,7 @@ impl wiremock::Respond for Inclusion {
 /// An endpoint at `ledger` that answers every transaction as included after
 /// `delay`.
 async fn including(ledger: u32, delay: std::time::Duration) -> MockServer {
-    let server = MockServer::start().await;
-    let close = (DUE / 1_000).to_string();
-    for (name, answer) in [
-        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
-        (
-            "getHealth",
-            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
-        ),
-        (
-            "getLedgers",
-            json!({
-                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
-                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
-                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
-            }),
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":name})))
-            .respond_with(EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
-    }
+    let server = endpoint_prefix(ledger).await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(Inclusion { delay })
@@ -404,29 +395,7 @@ async fn including_gated(
     arrived: Arc<std::sync::atomic::AtomicUsize>,
     gates: Vec<std::sync::mpsc::Receiver<()>>,
 ) -> MockServer {
-    let server = MockServer::start().await;
-    let close = (DUE / 1_000).to_string();
-    for (name, answer) in [
-        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
-        (
-            "getHealth",
-            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
-        ),
-        (
-            "getLedgers",
-            json!({
-                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
-                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
-                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
-            }),
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":name})))
-            .respond_with(EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
-    }
+    let server = endpoint_prefix(ledger).await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(GatedInclusion {
@@ -440,30 +409,7 @@ async fn including_gated(
 
 /// An endpoint at `ledger` whose transaction reads fail in transport.
 async fn transaction_unreachable(ledger: u32) -> MockServer {
-    let server = including(ledger, std::time::Duration::ZERO).await;
-    server.reset().await;
-    let close = (DUE / 1_000).to_string();
-    for (name, answer) in [
-        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
-        (
-            "getHealth",
-            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
-        ),
-        (
-            "getLedgers",
-            json!({
-                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
-                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
-                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
-            }),
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":name})))
-            .respond_with(EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
-    }
+    let server = endpoint_prefix(ledger).await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(wiremock::ResponseTemplate::new(500))

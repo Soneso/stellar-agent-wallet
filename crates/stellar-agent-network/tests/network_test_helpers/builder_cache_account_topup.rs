@@ -29,6 +29,7 @@ use stellar_agent_network::counterparty::cache::{StellarTomlResolver, read_cache
 use stellar_agent_network::{
     AssetView, BASE_RESERVE_STROOPS, BalanceView, StellarRpcClient, ThresholdsView, fetch_account,
 };
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -44,20 +45,6 @@ const FUNDED_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXF
 /// A second valid G-strkey used as the asset issuer in trustline tests.
 /// Seed [1u8;32] via ed25519-dalek as in the builder.rs unit tests.
 const ISSUER_ADDRESS: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-
-/// Precomputed LedgerKey::Account XDR (base64) for FUNDED_ADDRESS.
-fn account_ledger_key_b64(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// Precomputed valid LedgerEntryData::Account XDR for FUNDED_ADDRESS.
 /// Value taken from the existing `account_client_coverage.rs` fixture.
@@ -194,7 +181,7 @@ async fn fetch_account_with_trustline_appends_balance() {
 
     let mock_server = MockServer::start().await;
 
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     // Build the LedgerKey::Trustline XDR for the USDC trustline.
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
@@ -334,7 +321,7 @@ async fn fetch_account_with_trustline_appends_balance() {
 #[tokio::test]
 async fn fetch_account_absent_trustline_is_silently_omitted() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     // Return only the account entry; no trustline entry.
     Mock::given(method("POST"))
@@ -749,28 +736,31 @@ ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 // cache.rs: truncation at fetched_at and body_len fields -> CacheInvalid
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A cache file that is truncated exactly at the `fetched_at` field boundary
-/// (after HMAC tag + u16_hd_len + hd_bytes) must return `CacheInvalid`.
+/// A cache file truncated at the `fetched_at` field boundary (at least
+/// `CACHE_HEADER_MIN_LEN` bytes total so the length check reaches the
+/// `fetched_at` guard) must return `CacheInvalid` naming `fetched_at`.
 #[test]
 fn read_cache_file_truncated_at_fetched_at_returns_cache_invalid() {
     let dir = TempDir::new().expect("tmpdir");
     let path = dir.path().join("truncated.toml.cache");
     let key = [0xAB_u8; 32];
-    let home_domain = b"circle.com";
+    let home_domain = b"truncated-fetched-at.example.com";
 
-    // Write: HMAC tag (32) + u16 hd_len (2) + hd_bytes (10)
-    // → 44 bytes total.  The `fetched_at` field (8 bytes) is missing.
+    // Write: HMAC tag (32) + u16 hd_len (2) + hd_bytes (32) = 66 bytes (>= 47).
+    // The `fetched_at` field (8 bytes) is missing.
     let mut buf = vec![0u8; 32]; // fake HMAC tag
     let hd_len: u16 = home_domain.len() as u16;
     buf.extend_from_slice(&hd_len.to_be_bytes());
     buf.extend_from_slice(home_domain);
-    // Total: 44 bytes; fetched_at (8) + body_len (4) + body → truncated.
     std::fs::write(&path, &buf).expect("write truncated file");
 
     let result = read_cache_entry(&path, &key, Duration::from_secs(3600));
     assert!(
-        matches!(result, Err(CounterpartyError::CacheInvalid { .. })),
-        "truncation at fetched_at must return CacheInvalid, got: {result:?}"
+        matches!(
+            result,
+            Err(CounterpartyError::CacheInvalid { ref detail }) if detail.contains("fetched_at")
+        ),
+        "truncation at fetched_at must return CacheInvalid naming fetched_at, got: {result:?}"
     );
 }
 
@@ -829,24 +819,28 @@ fn read_cache_file_body_shorter_than_declared_returns_cache_invalid() {
 }
 
 /// A cache file where `hd_len` claims more bytes than follow the 2-byte length
-/// field must return `CacheInvalid`.
+/// field (padded past `CACHE_HEADER_MIN_LEN` so the check reaches the
+/// home-domain length guard) must return `CacheInvalid` naming `home_domain bytes`.
 #[test]
 fn read_cache_file_hd_len_too_large_returns_cache_invalid() {
     let dir = TempDir::new().expect("tmpdir");
     let path = dir.path().join("hd_too_large.toml.cache");
     let key = [0xAB_u8; 32];
 
-    // Write: HMAC tag (32) + u16 hd_len = 255 (but no hd_bytes follow).
+    // Write: HMAC tag (32) + u16 hd_len = 255 (2) + 20 valid domain bytes = 54 bytes (>= 47).
     let mut buf = vec![0u8; 32]; // fake HMAC tag
     let hd_len: u16 = 255; // claims 255 bytes of home_domain
     buf.extend_from_slice(&hd_len.to_be_bytes());
-    // Do NOT write any hd_bytes → truncated in home_domain bytes.
+    buf.extend_from_slice(b"aaaaaaaaaaaaaaaaaaaa");
     std::fs::write(&path, &buf).expect("write file");
 
     let result = read_cache_entry(&path, &key, Duration::from_secs(3600));
     assert!(
-        matches!(result, Err(CounterpartyError::CacheInvalid { .. })),
-        "hd_len pointing past end of file must return CacheInvalid, got: {result:?}"
+        matches!(
+            result,
+            Err(CounterpartyError::CacheInvalid { ref detail }) if detail.contains("home_domain bytes")
+        ),
+        "hd_len pointing past end of file must return CacheInvalid naming home_domain bytes, got: {result:?}"
     );
 }
 

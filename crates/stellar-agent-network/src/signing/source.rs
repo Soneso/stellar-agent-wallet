@@ -412,12 +412,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn signer_from_env_missing_var_returns_secret_env_not_set() {
-        // A var name that is guaranteed to be unset in CI. No set_var needed.
         let var = "STELLAR_AGENT_SOURCE_MISSING_VAR_ABCDEFGH12345";
-        // The variable should not be set; if somehow it is, the test may give
-        // a different error. This variable name is chosen to be distinctive
-        // enough to not collide with real env vars.
+        let _guard = stellar_agent_test_support::env_guard::ScopedEnvVar::new(var, None);
         let result = signer_from_env(var, "GDUMMY").await;
         assert!(result.is_err(), "unset env var must fail");
         // Extract the WalletError via explicit match to avoid the Debug
@@ -427,10 +425,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("expected Err for unset env var"),
         };
-        // If the var happens to be set in the environment with invalid content,
-        // the error is a validation.secret_env_* code either way (not-set OR
-        // invalid-strkey).
-        // A valid S-strkey that matches GDUMMY is astronomically unlikely.
         assert_eq!(err.category(), ErrorCategory::Validation);
+        assert_eq!(err.code(), "validation.secret_env_not_set");
     }
 }

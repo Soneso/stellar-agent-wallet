@@ -392,13 +392,6 @@ fn reserved(fx: &Fixture) -> i128 {
         .unwrap()
 }
 
-fn install_run(fx: &Fixture, run: &WireRecoveryRun) {
-    fx.fx.rewrite(|wire| {
-        wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run =
-            Some(serde_json::from_str(&serde_json::to_string(run).unwrap()).unwrap());
-    });
-}
-
 async fn absent_accounts(pair: &[MockServer; 2]) {
     for server in pair {
         override_answer(
@@ -792,7 +785,7 @@ async fn driver_configuration_reopen_respects_run_cap() {
     let mut run = fx.run_record(0);
     run.automatic_runs = 16;
     run.consecutive_stops = 16;
-    install_run(&fx, &run);
+    fx.store_run(&run);
     fx.fx.profile.oracle_provider_url = Some("http://127.0.0.2".parse().unwrap());
     let bytes = std::fs::read(fx.fx.store.path()).unwrap();
     let result = fx.run(&pair).await;

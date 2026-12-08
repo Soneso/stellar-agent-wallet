@@ -23,23 +23,12 @@ use stellar_agent_network::{
     Signer,
     keyring::{rotate_keyring_secret_32, signer_from_keyring},
 };
-use stellar_agent_test_support::{CaptureWriter, keyring_mock};
+use stellar_agent_test_support::{
+    CaptureWriter,
+    keyring_mock::{self, gstrkey_for_seed, sstrkey_for_seed, store_sstrkey},
+};
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
-
-fn gstrkey_for_seed(seed: [u8; 32]) -> String {
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
-        .to_string()
-        .to_string()
-}
-
-fn sstrkey_for_seed(seed: [u8; 32]) -> String {
-    stellar_strkey::ed25519::PrivateKey(seed)
-        .as_unredacted()
-        .to_string()
-        .to_string()
-}
 
 fn unique_ref(tag: &str) -> KeyringEntryRef {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,14 +37,6 @@ fn unique_ref(tag: &str) -> KeyringEntryRef {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     KeyringEntryRef::new(format!("stellar-agent-ext-test-{tag}-{ts}"), "default")
-}
-
-fn store_sstrkey(entry_ref: &KeyringEntryRef, sstrkey: &str) {
-    let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
-        .expect("mock entry construction must succeed");
-    entry
-        .set_password(sstrkey)
-        .expect("mock store set_password must succeed");
 }
 
 // ─── sign_auth_digest ────────────────────────────────────────────────────────
@@ -70,7 +51,11 @@ async fn sign_auth_digest_happy_path_and_verify() {
     let seed = [0x11u8; 32];
     let entry_ref = unique_ref("auth-digest-happy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -102,7 +87,11 @@ async fn sign_auth_digest_after_entry_deletion_returns_keyring_not_found() {
     let seed = [0x22u8; 32];
     let entry_ref = unique_ref("auth-digest-deleted");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -131,7 +120,11 @@ async fn sign_soroban_address_auth_payload_happy_path_and_verify() {
     let seed = [0x33u8; 32];
     let entry_ref = unique_ref("soroban-auth-happy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -161,7 +154,11 @@ async fn sign_soroban_address_auth_payload_host_swap_detected() {
     let original_seed = [0x44u8; 32];
     let entry_ref = unique_ref("soroban-auth-swap");
     let expected_g = gstrkey_for_seed(original_seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(original_seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(original_seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -195,7 +192,11 @@ async fn signer_trait_sign_tx_payload() {
     let seed = [0x66u8; 32];
     let entry_ref = unique_ref("trait-tx");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -205,7 +206,12 @@ async fn signer_trait_sign_tx_payload() {
     let signer: &dyn Signer = &handle;
     let payload = crate::payload_fixtures::tx_payload(0x01);
     let sig = signer.sign_tx_payload(&payload).await.expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        payload.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait tx payload signature must verify");
 }
 
 /// `Signer::sign_auth_digest` via trait dispatch.
@@ -217,7 +223,11 @@ async fn signer_trait_sign_auth_digest() {
     let seed = [0x77u8; 32];
     let entry_ref = unique_ref("trait-auth");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -226,7 +236,12 @@ async fn signer_trait_sign_auth_digest() {
     let signer: &dyn Signer = &handle;
     let digest = crate::payload_fixtures::auth_digest(0x02);
     let sig = signer.sign_auth_digest(&digest).await.expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        digest.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait auth digest signature must verify");
 }
 
 /// `Signer::sign_soroban_address_auth_payload` via trait dispatch.
@@ -238,7 +253,11 @@ async fn signer_trait_sign_soroban_address_auth_payload() {
     let seed = [0x88u8; 32];
     let entry_ref = unique_ref("trait-soroban");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -250,7 +269,12 @@ async fn signer_trait_sign_soroban_address_auth_payload() {
         .sign_soroban_address_auth_payload(&payload)
         .await
         .expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        payload.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait soroban auth payload signature must verify");
 }
 
 /// `Signer::public_key()` via trait dispatch returns the cached key.
@@ -262,7 +286,11 @@ async fn signer_trait_public_key() {
     let seed = [0x99u8; 32];
     let entry_ref = unique_ref("trait-pubkey");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -297,7 +325,11 @@ async fn no_storage_access_maps_to_keyring_platform_error() {
     let seed = [0xC1u8; 32];
     let entry_ref = unique_ref("no-storage-access");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -341,7 +373,11 @@ async fn bad_encoding_maps_to_keyring_platform_error_via_mock() {
     let seed = [0xD2u8; 32];
     let entry_ref = unique_ref("bad-encoding");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -439,7 +475,11 @@ async fn signer_from_keyring_with_short_service_name_logs_unredacted() {
     let seed = [0xA0u8; 32];
     let entry_ref = KeyringEntryRef::new(short_service, "default");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let writer = CaptureWriter::new();
     let subscriber = tracing_subscriber::fmt()
@@ -482,7 +522,11 @@ async fn sign_tx_payload_platform_error_is_logged_as_keyring_platform_error() {
     let seed = [0xB0u8; 32];
     let entry_ref = unique_ref("platform-error-kind");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await

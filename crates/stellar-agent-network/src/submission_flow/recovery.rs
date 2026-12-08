@@ -866,19 +866,19 @@ pub(crate) mod tests {
         ));
         assert_eq!(
             detail, &expected,
-            "the repair detail has the exact bounded text"
+            "count={count}: the repair detail has the exact bounded text"
         );
         for decision in &decisions[REPAIR_DECISION_DETAIL_LIMIT..] {
             assert!(
                 !error.to_string().contains(&decision.commit_id.to_hex()),
-                "no decision beyond the stored prefix appears in the error"
+                "count={count}: no decision beyond the stored prefix appears in the error"
             );
         }
     }
 
     #[test]
     #[serial]
-    fn recovery_repair_detail_bounds_17_refusals() {
+    fn recovery_repair_detail_bounds_refusals() {
         assert_eq!(REPAIR_DECISION_DETAIL_LIMIT, 16);
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
@@ -889,22 +889,9 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        assert_bounded_repair_detail(17);
-    }
-
-    #[test]
-    #[serial]
-    fn recovery_repair_detail_bounds_40_refusals() {
-        let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            guard_home
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        assert_bounded_repair_detail(40);
+        for count in [17, 40] {
+            assert_bounded_repair_detail(count);
+        }
     }
 
     #[test]
@@ -2146,11 +2133,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A projection that carries a destination other than the stored one,
-    /// or one for a receipt stored without a destination, refuses with
-    /// `submission.record_unavailable` and the conflicting-identity detail,
-    /// and leaves the receipt bytes and the marker. A projection that
-    /// carries the stored destination repairs.
+    /// A projection that carries a destination other than the stored one
+    /// refuses with `submission.record_unavailable` and the
+    /// conflicting-identity detail, leaving the receipt bytes and the marker
+    /// unchanged. A projection for a receipt stored without a destination
+    /// backfills the destination idempotently, and a projection that carries
+    /// the stored destination repairs.
     #[test]
     #[serial]
     fn recovery_projection_refuses_another_destination() {
@@ -3114,6 +3102,18 @@ pub(crate) mod tests {
         );
     }
 
+    /// A rig under a marked wallet home. The tuple drops the rig first,
+    /// then the home guard, then the sandbox.
+    fn homed() -> (
+        Rig,
+        StellarAgentHomeGuard,
+        stellar_agent_test_support::sandbox::StateSandbox,
+    ) {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let guard = StellarAgentHomeGuard::new(home.path());
+        (Rig::new(), guard, home)
+    }
+
     /// Native obligations scheduled by dispatch and targeted status.
     mod obligations {
         use super::*;
@@ -3127,18 +3127,6 @@ pub(crate) mod tests {
 
         /// The fixture clock's latest close time, in seconds.
         const CLOSE: u64 = T0 / 1_000;
-
-        /// A rig under a marked wallet home. The tuple drops the rig first,
-        /// then the home guard, then the sandbox.
-        fn homed() -> (
-            Rig,
-            StellarAgentHomeGuard,
-            stellar_agent_test_support::sandbox::StateSandbox,
-        ) {
-            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let guard = StellarAgentHomeGuard::new(home.path());
-            (Rig::new(), guard, home)
-        }
 
         /// A mainnet endpoint at `ledger` whose latest ledger closed at
         /// `close` seconds; it answers every hash with `NOT_FOUND`.
@@ -3176,21 +3164,7 @@ pub(crate) mod tests {
             ]
         }
 
-        /// The method of every request `server` received, in order.
-        async fn methods(server: &MockServer) -> Vec<String> {
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .map(|r| {
-                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
-        }
+        use crate::poll_test_support::rpc_methods as methods;
 
         async fn count(server: &MockServer, name: &str) -> usize {
             methods(server).await.iter().filter(|m| *m == name).count()

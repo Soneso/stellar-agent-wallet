@@ -32,6 +32,7 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+use crate::counterparty_cache_fixture::build_test_resolver;
 use crate::raw_http_server::{
     AfterResponse, STREAM_GUARD, serve_raw_response, text_response_broken_mid_body,
     unsized_text_response,
@@ -61,28 +62,15 @@ fn unique_profile(tag: &str) -> String {
     format!("test-fetchext-{tag}-{ts}")
 }
 
-fn test_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test HTTP client must build")
-}
-
 fn build_resolver(
     profile: &str,
     cache_dir: &std::path::Path,
     mock_server_uri: &str,
 ) -> StellarTomlResolver {
-    StellarTomlResolver::with_test_base_url(
+    build_test_resolver(
         profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
         cache_dir,
         std::time::Duration::from_secs(3600),
-        test_http_client(),
         mock_server_uri,
     )
 }
@@ -526,20 +514,41 @@ fn validate_home_domain_at_sign_rejected() {
 /// URLs.
 #[tokio::test]
 async fn build_fetch_client_succeeds_and_is_https_only() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(VALID_TOML))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
     let client = build_fetch_client().expect("build_fetch_client must succeed");
 
     // The client must reject plain HTTP URLs (https_only enforcement).
     let err = client
-        .get("http://127.0.0.1:9/.well-known/stellar.toml")
+        .get(format!("{}/.well-known/stellar.toml", mock_server.uri()))
         .send()
         .await
         .expect_err("https_only client must reject http:// URLs");
 
-    // reqwest returns an error for scheme rejection.
-    let msg = err.to_string();
     assert!(
-        msg.contains("URL scheme is not allowed") || msg.contains("http"),
-        "rejection must mention scheme; got: {msg}"
+        err.is_builder(),
+        "https_only rejection must be a builder error; got: {err:?}"
+    );
+    let source_msg = std::error::Error::source(&err)
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(
+        source_msg.contains("URL scheme is not allowed"),
+        "rejection source must report disallowed scheme; got: {err:?}"
+    );
+    assert!(
+        mock_server
+            .received_requests()
+            .await
+            .expect("wiremock request log")
+            .is_empty(),
+        "https_only client must issue zero HTTP requests"
     );
 }
 

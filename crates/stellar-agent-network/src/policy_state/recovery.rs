@@ -3354,37 +3354,6 @@ async fn oracle_latest_ledger(client: &StellarRpcClient, deadline: Instant) -> O
         .then_some(answer.latest_ledger)
 }
 
-/// Claims a fixture authorization through the store's normal validation.
-///
-/// # Errors
-/// Returns the store's authorization refusal or persistence error.
-#[cfg(all(feature = "mainnet-write", feature = "test-helpers"))]
-#[doc(hidden)]
-pub fn claim_fixture_authorization(
-    store: &PersistedWindowStore,
-    profile: &Profile,
-    request: &super::MintRequest,
-    minted: &super::MintedRecord,
-) -> Result<(), WindowStoreError> {
-    store
-        .claim_authorization(
-            profile,
-            minted.id,
-            &super::ClaimExpect {
-                operation: request.operation,
-                intent_digest: request.intent_digest,
-                predecessor: request.predecessor,
-                domain: request.binding.domain(),
-                consumer: request.consumer,
-                bindings_digest: minted.bindings_digest,
-                policy_sequence: request.policy_sequence,
-                policy_digest: request.policy_digest,
-                authority: request.authority.clone(),
-            },
-        )
-        .map(|_| ())
-}
-
 /// Leaves a canonical operation under `business_id` whose one attempt ended
 /// in a checked, projected non-inclusion, and a sent receipt of that attempt
 /// holding `nonce`, so the attempt carries the nonce to a successor of the
@@ -3409,9 +3378,9 @@ pub fn canonical_retry_fixture(
     nonce: &str,
 ) -> Result<super::OperationHandle, WindowStoreError> {
     use super::{
-        AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, ClaimExpect,
-        DomainBinding, EndpointCoverage, IntentSlot, MintAuthority, MintRequest, OpenOutcome,
-        OpenRequest, OperationAudit, OperationKind, OperationLink, OperationState, OperationTool,
+        AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, DomainBinding,
+        EndpointCoverage, IntentSlot, MintAuthority, MintRequest, OpenOutcome, OpenRequest,
+        OperationAudit, OperationKind, OperationLink, OperationState, OperationTool,
         TransitionEvidence,
     };
     use stellar_agent_core::policy::pin::{self, PinScope, PinState};
@@ -3485,7 +3454,7 @@ pub fn canonical_retry_fixture(
         consumer: crate::mainnet::MainnetConsumer::CliPay,
         policy_sequence: pinned.sequence(),
         policy_digest: pinned.digest(),
-        authority: authority.clone(),
+        authority,
         chain_deadline_ms: None,
         restriction_end_ms: None,
         authorization_ttl_ms: 60_000,
@@ -3523,21 +3492,7 @@ pub fn canonical_retry_fixture(
     let minted = started
         .minted
         .ok_or_else(|| invalid("the fixture begin minted nothing".to_owned()))?;
-    store.claim_authorization(
-        profile,
-        minted.id,
-        &ClaimExpect {
-            operation: Some(link),
-            intent_digest: mint.intent_digest,
-            predecessor: None,
-            domain: mint.binding.domain(),
-            consumer: mint.consumer,
-            bindings_digest: minted.bindings_digest,
-            policy_sequence: mint.policy_sequence,
-            policy_digest: mint.policy_digest,
-            authority,
-        },
-    )?;
+    store.claim_minted_for_test(profile, &mint, &minted)?;
     recorder.expose(
         handle.id(),
         1,
@@ -6607,19 +6562,7 @@ mod tests {
             .with_borrow(|trace| assert_eq!(trace, &["expire", "legacy", "recovery", "release"]));
     }
 
-    /// The methods `server` receives, in order.
-    async fn methods(server: &MockServer) -> Vec<String> {
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                body["method"].as_str().unwrap().to_owned()
-            })
-            .collect()
-    }
+    use crate::poll_test_support::rpc_methods as methods;
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
@@ -9206,44 +9149,7 @@ mod tests {
         assert!(control.record.is_some(), "{control:?}");
         assert_eq!(fx.record(id).attempts[0].recovery, None);
         // An owed accounting expiry, so the drain has a row to deliver.
-        let expired = super::super::SubmissionHold {
-            destinations: Default::default(),
-            chain_scope: super::super::ChainScope::for_chain(fx.profile.chain_id),
-            id: "e1".repeat(32),
-            tx_hash: "e2".repeat(32),
-            source: crate::mainnet::fixtures::account([1; 32]),
-            sequence: 9,
-            max_time: NOW / 1_000 - 120,
-            pending_since_ms: NOW - 200_000,
-            submission_ledger: 1,
-            submission_anchor: None,
-            operator_required: false,
-        };
-        fx.store
-            .record_pending(
-                &fx.profile,
-                &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry::new(
-                    stellar_agent_core::policy::v1::criteria::state_store::StateKey::new(
-                        "ops", 1, "native", 60,
-                    ),
-                    NOW - 200_000,
-                    300,
-                    stellar_agent_core::policy::v1::criteria::state_store::WindowLimit::Amount {
-                        asset: "native".to_owned(),
-                        window: "1d".to_owned(),
-                        max_stroops: 1_000_000,
-                    },
-                )],
-                &expired,
-            )
-            .unwrap();
-        fx.store
-            .expire_accounting(&fx.profile, None, &expired, NOW)
-            .unwrap();
-        let owed = fx.store.owed_accounting_expiries(&fx.profile).unwrap();
-        let [decision_id] = owed.unacknowledged.as_slice() else {
-            panic!("one owed decision required: {owed:?}")
-        };
+        let decision_id = owe_one_accounting_expiry(&fx);
         let audit_log = || std::fs::read_to_string(&fx.profile.audit_log_path).unwrap_or_default();
         assert!(!audit_log().contains(decision_id.as_str()));
         let mut sink = Sink::default();
@@ -9550,21 +9456,12 @@ mod tests {
         )
     }
 
-    fn tx_result_xdr(success: bool) -> String {
-        use stellar_xdr::{
-            Limits, TransactionResult, TransactionResultExt, TransactionResultResult, WriteXdr as _,
-        };
-        TransactionResult {
-            fee_charged: 100,
-            result: if success {
-                TransactionResultResult::TxSuccess(Default::default())
-            } else {
-                TransactionResultResult::TxFailed(Default::default())
-            },
-            ext: TransactionResultExt::V0,
+    struct NoUnsigned;
+
+    impl stellar_agent_core::profile::receipt::SequenceReleases for NoUnsigned {
+        fn sequence_released(&self, _: &stellar_agent_core::profile::receipt::AttemptRef) -> bool {
+            false
         }
-        .to_xdr_base64(Limits::none())
-        .unwrap()
     }
 
     /// Claimed post-sign/pre-receipt owners (both `operation: None` and
@@ -9660,7 +9557,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_fee_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9668,7 +9565,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_fee_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9680,7 +9577,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_source_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9688,7 +9585,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_source_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9700,7 +9597,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_seq_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9708,7 +9605,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_seq_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9720,7 +9617,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_bound_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9728,7 +9625,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &wrong_bound_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9740,7 +9637,7 @@ mod tests {
                 ok_tx_json(
                     &tx_hash,
                     &signed_xdr,
-                    &tx_result_xdr(true),
+                    &result_text(true, 100),
                     40,
                     max_time_s - 5,
                     true,
@@ -9870,7 +9767,7 @@ mod tests {
             let ok_body = ok_tx_json(
                 &tx_hash,
                 &signed_xdr,
-                &tx_result_xdr(true),
+                &result_text(true, 100),
                 40,
                 max_time_s - 5,
                 true,
@@ -10127,7 +10024,14 @@ mod tests {
             let primary = endpoint(55, close).await;
             let oracle = endpoint(55, close).await;
             let body = if inclusion {
-                ok_tx_json(&tx_hash, &signed_xdr, &tx_result_xdr(true), 52, close, true)
+                ok_tx_json(
+                    &tx_hash,
+                    &signed_xdr,
+                    &result_text(true, 100),
+                    52,
+                    close,
+                    true,
+                )
             } else {
                 json!({"status": "NOT_FOUND", "latestLedger": 55, "oldestLedger": 1, "latestLedgerCloseTime": close.to_string(), "oldestLedgerCloseTime": "1"})
             };
@@ -10313,7 +10217,7 @@ mod tests {
                     "createdAt": (max_time_s - 5).to_string(),
                     "txHash": tx_hex,
                     "envelopeXdr": signed_xdr,
-                    "resultXdr": tx_result_xdr(true),
+                    "resultXdr": result_text(true, 100),
                     "latestLedger": 60,
                     "oldestLedger": 1,
                 }),
@@ -10444,7 +10348,7 @@ mod tests {
                         "createdAt": close.to_string(),
                         "txHash": tx_hex,
                         "envelopeXdr": signed_xdr,
-                        "resultXdr": tx_result_xdr(true),
+                        "resultXdr": result_text(true, 100),
                         "latestLedger": 70,
                         "oldestLedger": 1,
                     })
@@ -11059,7 +10963,7 @@ mod tests {
             "createdAt": (max_time_s - 5).to_string(),
             "txHash": tx_hex,
             "envelopeXdr": signed_xdr,
-            "resultXdr": tx_result_xdr(true),
+            "resultXdr": result_text(true, 100),
             "latestLedger": 60,
             "oldestLedger": 1,
         });
@@ -11161,7 +11065,7 @@ mod tests {
                 status: "SUCCESS".to_owned(),
                 ledger: 61,
                 created_at: max_time_s - 5,
-                result_xdr: tx_result_xdr(true),
+                result_xdr: result_text(true, 100),
                 envelope_xdr_sha256: signed_sha_2,
             }),
             super::super::operations::RecoveryUpdate::default(),
@@ -11271,15 +11175,8 @@ mod tests {
             StateKey, WindowEntry, WindowLimit,
         };
         use stellar_agent_core::profile::receipt::{
-            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
-            ReceiptStore, SequenceReleases,
+            BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
         };
-        struct NoUnsigned;
-        impl SequenceReleases for NoUnsigned {
-            fn sequence_released(&self, _: &AttemptRef) -> bool {
-                false
-            }
-        }
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -11407,7 +11304,7 @@ mod tests {
             "createdAt": (max_time_s - 5).to_string(),
             "txHash": tx_hex,
             "envelopeXdr": signed_xdr,
-            "resultXdr": tx_result_xdr(true),
+            "resultXdr": result_text(true, 100),
             "latestLedger": 70,
             "oldestLedger": 1,
         });
@@ -11461,15 +11358,8 @@ mod tests {
             StateKey, WindowEntry, WindowLimit,
         };
         use stellar_agent_core::profile::receipt::{
-            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
-            ReceiptStore, SequenceReleases,
+            BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
         };
-        struct NoUnsigned;
-        impl SequenceReleases for NoUnsigned {
-            fn sequence_released(&self, _: &AttemptRef) -> bool {
-                false
-            }
-        }
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -11703,15 +11593,8 @@ mod tests {
     #[serial_test::serial]
     async fn legacy_stateless_consumed_orphan_releases_legacy_signed_receipt() {
         use stellar_agent_core::profile::receipt::{
-            AttemptRef, BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy,
-            ReceiptStore, SequenceReleases,
+            BeginSubmissionOutcome, EnvelopeIdentity, PairExclusionPolicy, ReceiptStore,
         };
-        struct NoUnsigned;
-        impl SequenceReleases for NoUnsigned {
-            fn sequence_released(&self, _: &AttemptRef) -> bool {
-                false
-            }
-        }
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -11819,7 +11702,7 @@ mod tests {
             "createdAt": (max_time_s - 5).to_string(),
             "txHash": tx_hex,
             "envelopeXdr": signed_xdr,
-            "resultXdr": tx_result_xdr(true),
+            "resultXdr": result_text(true, 100),
             "latestLedger": 70,
             "oldestLedger": 1,
         });
@@ -11868,16 +11751,6 @@ mod tests {
         use stellar_agent_core::profile::receipt::{
             BeginSubmissionOutcome, PairExclusionPolicy, ReceiptStore,
         };
-
-        struct NoUnsigned;
-        impl stellar_agent_core::profile::receipt::SequenceReleases for NoUnsigned {
-            fn sequence_released(
-                &self,
-                _: &stellar_agent_core::profile::receipt::AttemptRef,
-            ) -> bool {
-                false
-            }
-        }
 
         let max_time_s = (NOW / 1_000) + 60;
         let (source, _unsigned_xdr, unsigned_sha, signed_sha, tx_hash, _signed_xdr) =

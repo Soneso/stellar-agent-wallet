@@ -226,54 +226,10 @@ mod tests {
     }
 
     use crate::StellarRpcClient;
+    use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
     use stellar_xdr::{Limits, WriteXdr};
 
     const SEP29_TEST_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
-
-    fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
-        use stellar_xdr::{
-            AccountId, LedgerKey, LedgerKeyData, PublicKey, String64, StringM, Uint256,
-        };
-
-        let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-            .expect("valid address")
-            .0;
-        let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-        let data_name = String64::from(
-            StringM::<64>::try_from(data_key.as_bytes().to_vec()).expect("key fits in 64 bytes"),
-        );
-        LedgerKey::Data(LedgerKeyData {
-            account_id: xdr_account_id,
-            data_name,
-        })
-        .to_xdr_base64(Limits::none())
-        .expect("valid XDR")
-    }
-
-    fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> String {
-        use stellar_xdr::{
-            AccountId, BytesM, DataEntry, DataEntryExt, DataValue, LedgerEntryData, PublicKey,
-            String64, StringM, Uint256,
-        };
-
-        let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-            .expect("valid address")
-            .0;
-        let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-        let data_name = String64::from(
-            StringM::<64>::try_from(data_key.as_bytes().to_vec()).expect("key fits in 64 bytes"),
-        );
-        let data_value = DataValue(BytesM::<64>::try_from(value.to_vec()).expect("value fits"));
-        let entry = DataEntry {
-            account_id: xdr_account_id,
-            data_name,
-            data_value,
-            ext: DataEntryExt::V0,
-        };
-        LedgerEntryData::Data(entry)
-            .to_xdr_base64(Limits::none())
-            .expect("valid XDR")
-    }
 
     #[test]
     fn memo_none_when_all_none() {
