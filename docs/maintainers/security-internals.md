@@ -3438,7 +3438,7 @@ The MCP toolset entry checks its clipped candidate before leasing or consuming t
 Clock failures keep `wallet.clock_error`; refused preconditions are logged under `canonical_commit` before their public error is rendered.
 A begin mint whose intent digest differs from the stored slot refuses with `intent_divergence` too.
 That precondition renders `simulation.divergence` from the resolver error and from `operation_refusal`; every other precondition keeps `network.mainnet_authorization_refused`.
-Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity as `lookup_classic` does, with its stored envelope or its replay.
+Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity with its stored envelope or its replay.
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.

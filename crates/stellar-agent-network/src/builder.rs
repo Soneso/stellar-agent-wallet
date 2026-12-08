@@ -42,10 +42,10 @@ use stellar_xdr::{Limits, Memo as BaselibMemo, WriteXdr};
 
 use crate::signing::Signer;
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Public re-export of attach_signature for multi-signer use
-// ─────────────────────────────────────────────────────────────────────────────
 pub(crate) use crate::signing::envelope_signing::attach_signature;
+
+/// Maximum byte length of a classic Stellar asset code (`stellar_xdr::AssetCode12`).
+const MAX_ASSET_CODE_LEN: usize = 12;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Asset
@@ -106,6 +106,33 @@ fn plain_issuer(issuer: &str, field: &'static str) -> Result<(), WalletError> {
     Err(WalletError::Validation(ValidationError::AssetInvalid {
         field: text,
     }))
+}
+
+/// Validates a credit asset's code and issuer; each caller passes the field
+/// names (`code_field`, `issuer_field`) its refusals carry.
+fn validate_credit_asset(
+    code: &str,
+    issuer: &str,
+    code_field: &'static str,
+    issuer_field: &'static str,
+) -> Result<Asset, WalletError> {
+    let code_len = code.len();
+    if code_len == 0
+        || code_len > MAX_ASSET_CODE_LEN
+        || !code.chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return Err(WalletError::Validation(ValidationError::AssetInvalid {
+            field: code_field.into(),
+        }));
+    }
+
+    // The issuer is an AccountId, so it must be a plain G-strkey.
+    plain_issuer(issuer, issuer_field)?;
+
+    Ok(Asset::Credit {
+        code: code.to_owned(),
+        issuer: issuer.to_owned(),
+    })
 }
 
 impl Asset {
@@ -172,20 +199,7 @@ impl Asset {
             }));
         };
 
-        let code_len = code.len();
-        if code_len == 0 || code_len > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(WalletError::Validation(ValidationError::AssetInvalid {
-                field: "asset".into(),
-            }));
-        }
-
-        // The issuer is an AccountId, so it must be a plain G-strkey.
-        plain_issuer(issuer, "asset")?;
-
-        Ok(Self::Credit {
-            code: code.to_owned(),
-            issuer: issuer.to_owned(),
-        })
+        validate_credit_asset(code, issuer, "asset", "asset")
     }
 
     /// Constructs an [`Asset::Credit`] from a code and issuer string without a
@@ -212,17 +226,7 @@ impl Asset {
     /// assert!(Asset::from_code_and_issuer("US-DC", ISSUER).is_err());
     /// ```
     pub fn from_code_and_issuer(code: &str, issuer: &str) -> Result<Self, WalletError> {
-        let code_len = code.len();
-        if code_len == 0 || code_len > 12 || !code.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err(WalletError::Validation(ValidationError::AssetInvalid {
-                field: "code".into(),
-            }));
-        }
-        plain_issuer(issuer, "issuer")?;
-        Ok(Self::Credit {
-            code: code.to_owned(),
-            issuer: issuer.to_owned(),
-        })
+        validate_credit_asset(code, issuer, "code", "issuer")
     }
 
     /// The trustlines an account read requests so its view tells whether the
@@ -241,7 +245,7 @@ impl Asset {
     ///
     /// Returns [`WalletError::Protocol`] if the baselib `Asset::new` rejects the
     /// input (should not occur when `Asset::parse` was used, but defensive).
-    pub(crate) fn to_baselib(&self) -> Result<BaselibAsset, WalletError> {
+    fn to_baselib(&self) -> Result<BaselibAsset, WalletError> {
         match self {
             Self::Native => Ok(BaselibAsset::native()),
             Self::Credit { code, issuer } => BaselibAsset::new(code, Some(issuer)).map_err(|e| {
@@ -305,8 +309,8 @@ impl Asset {
                         asset_code: AssetCode4(arr),
                         issuer: xdr_issuer,
                     }))
-                } else if code_bytes.len() <= 12 {
-                    let mut arr = [0u8; 12];
+                } else if code_bytes.len() <= MAX_ASSET_CODE_LEN {
+                    let mut arr = [0u8; MAX_ASSET_CODE_LEN];
                     arr[..code_bytes.len()].copy_from_slice(code_bytes);
                     Ok(TrustLineAsset::CreditAlphanum12(AlphaNum12 {
                         asset_code: AssetCode12(arr),
@@ -388,17 +392,17 @@ pub const SHORT_TIMEBOUNDS_DELTA_SECS: u64 = 30;
 /// ```
 #[non_exhaustive]
 pub struct ClassicOpBuilder {
-    pub(crate) source_account: String,
-    pub(crate) sequence_number: i64,
-    pub(crate) network_passphrase: String,
-    pub(crate) fee: u32,
+    source_account: String,
+    sequence_number: i64,
+    network_passphrase: String,
+    fee: u32,
     /// Operations stored as XDR operations (workspace stellar_xdr types, re-exported by baselib).
-    pub(crate) operations: Vec<stellar_baselib::xdr::Operation>,
-    pub(crate) memo: Option<BaselibMemo>,
+    operations: Vec<stellar_baselib::xdr::Operation>,
+    memo: Option<BaselibMemo>,
     /// Optional time bounds set by `with_time_bounds` / `with_short_timebounds`.
     ///
     /// `None` → `Preconditions::None` in the built envelope.
-    pub(crate) time_bounds: Option<stellar_baselib::xdr::TimeBounds>,
+    time_bounds: Option<stellar_baselib::xdr::TimeBounds>,
 }
 
 impl ClassicOpBuilder {
@@ -888,6 +892,7 @@ impl ClassicOpBuilder {
     /// );
     /// builder.set_options_flags(0x2 | 0x8, None).unwrap();
     /// ```
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn set_options_flags(
         &mut self,
         set_flags: u32,
@@ -1170,9 +1175,8 @@ impl ClassicOpBuilder {
     /// builder.with_short_timebounds(close_time);
     /// ```
     pub fn with_short_timebounds(&mut self, close_time: u64) -> &mut Self {
-        // saturating_add prevents overflow for a near-u64::MAX close_time.
-        // The method rustdoc says "Never panics"; a wrapping add would silently
-        // set max_time = DELTA - 1 (an already-expired window).
+        // Saturate on overflow so a near-u64::MAX close_time does not panic or
+        // wrap to an already-expired bound.
         self.with_time_bounds(
             0,
             close_time.saturating_add(crate::builder::SHORT_TIMEBOUNDS_DELTA_SECS),
@@ -1372,7 +1376,14 @@ mod tests {
 
     #[test]
     fn asset_parse_invalid_bad_issuer() {
-        assert!(Asset::parse("USDC:NOTASTRKEY").is_err());
+        let err = Asset::parse("USDC:NOTASTRKEY").unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                WalletError::Validation(ValidationError::AssetInvalid { field }) if field == "asset"
+            ),
+            "expected AssetInvalid with field 'asset', got: {err:?}"
+        );
     }
 
     #[test]
@@ -1573,7 +1584,10 @@ mod tests {
                     panic!("deadline expected")
                 };
                 assert_eq!(bounds.min_time.0, 0);
-                assert_eq!(bounds.max_time.0, now / 1000 + 120);
+                assert_eq!(
+                    bounds.max_time.0,
+                    now / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+                );
             } else {
                 assert_eq!(tx.tx.cond, Preconditions::None);
             }
@@ -1618,7 +1632,11 @@ mod tests {
                             panic!("classic envelope expected")
                         };
                         let expected = if protected {
-                            Some((0, now / 1000 + 120))
+                            Some((
+                                0,
+                                now / 1000
+                                    + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+                            ))
                         } else {
                             existing
                         };
@@ -1723,7 +1741,10 @@ mod tests {
         };
         assert_eq!(
             (bounds.min_time.0, bounds.max_time.0),
-            (0, now / 1000 + 120)
+            (
+                0,
+                now / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+            )
         );
         assert_eq!(bounded.tx.operations.len(), 1);
         assert!(bounded.signatures.is_empty());
@@ -2069,8 +2090,8 @@ mod tests {
         }
     }
 
-    /// `set_options_flags` with `clear_flags = Some(0x2)` sets the clear_flags
-    /// field and does not set set_flags.
+    /// `set_options_flags` sets both `set_flags` and `clear_flags` when
+    /// `clear_flags` is `Some`.
     #[test]
     fn set_options_flags_with_clear_flags() {
         use stellar_xdr::{OperationBody, ReadXdr, TransactionEnvelope};
@@ -2126,10 +2147,10 @@ mod tests {
         let err = Asset::parse(&input).unwrap_err();
         assert!(
             matches!(
-                err,
-                WalletError::Validation(ValidationError::AssetInvalid { .. })
+                &err,
+                WalletError::Validation(ValidationError::AssetInvalid { field }) if field == "asset"
             ),
-            "expected AssetInvalid for empty code, got: {err:?}"
+            "expected AssetInvalid with field 'asset' for empty code, got: {err:?}"
         );
     }
 
@@ -2176,10 +2197,10 @@ mod tests {
         let err = Asset::from_code_and_issuer("", TEST_SOURCE).unwrap_err();
         assert!(
             matches!(
-                err,
-                WalletError::Validation(ValidationError::AssetInvalid { .. })
+                &err,
+                WalletError::Validation(ValidationError::AssetInvalid { field }) if field == "code"
             ),
-            "expected AssetInvalid for empty code, got: {err:?}"
+            "expected AssetInvalid with field 'code' for empty code, got: {err:?}"
         );
     }
 
@@ -2215,10 +2236,10 @@ mod tests {
         let err = Asset::from_code_and_issuer("USDC", "NOTASTRKEY").unwrap_err();
         assert!(
             matches!(
-                err,
-                WalletError::Validation(ValidationError::AssetInvalid { .. })
+                &err,
+                WalletError::Validation(ValidationError::AssetInvalid { field }) if field == "issuer"
             ),
-            "expected AssetInvalid for bad issuer, got: {err:?}"
+            "expected AssetInvalid with field 'issuer' for bad issuer, got: {err:?}"
         );
     }
 
@@ -2295,6 +2316,22 @@ mod tests {
             }
             other => panic!("expected CreditAlphanum12, got: {other:?}"),
         }
+        let max_asset = Asset::from_code_and_issuer("ABCDEFGHIJKL", TEST_SOURCE).unwrap();
+        let max_tla = max_asset.to_xdr_trust_line_asset().unwrap();
+        match max_tla {
+            TrustLineAsset::CreditAlphanum12(an12) => {
+                assert_eq!(&an12.asset_code.0, b"ABCDEFGHIJKL");
+            }
+            other => panic!("expected CreditAlphanum12 for 12-char code, got: {other:?}"),
+        }
+        let over_max = Asset::Credit {
+            code: "ABCDEFGHIJKLM".to_owned(),
+            issuer: TEST_SOURCE.to_owned(),
+        };
+        assert!(matches!(
+            over_max.to_xdr_trust_line_asset().unwrap_err(),
+            WalletError::Protocol(ProtocolError::XdrCodecFailed { .. })
+        ));
     }
 
     // ─────────────────────────────────────────────────────────────────────────

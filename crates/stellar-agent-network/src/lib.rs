@@ -100,9 +100,8 @@ pub use redact::{
 pub use account::{
     AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,
     BalanceReadError, BalanceView, LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView,
-    ThresholdsView, fetch_account, fetch_account_observed, fetch_claimable_balance_entry,
-    fetch_data_entry, fetch_trustline_entry, prepare_balance_assets, read_balances,
-    validate_balance_read,
+    ThresholdsView, fetch_account, fetch_claimable_balance_entry, fetch_data_entry,
+    fetch_trustline_entry, read_balances,
 };
 pub use builder::{Asset, ClassicOpBuilder};
 pub(crate) use client::ObservedTransaction;
@@ -140,10 +139,7 @@ pub use keyring::{
     write_rpc_credential,
 };
 pub use rpc_endpoint::{ReadClientError, ReadEndpoint, is_credential_error, profile_rpc_client};
-pub use sequence_floor::{
-    CATCHUP_MAX_POLLS, CATCHUP_POLL_INTERVAL, SequenceFloorHook,
-    fetch_account_with_sequence_catchup,
-};
+pub use sequence_floor::{SequenceFloorHook, fetch_account_with_sequence_catchup};
 pub use signing::source::{signer_from_env, signer_from_ledger};
 pub use signing::wallet::signer_from_wallet;
 pub use signing::{
@@ -156,10 +152,12 @@ pub use simulation_audit::{
 };
 pub use stellar_rpc_client::{GetLedgerEntriesResponse, LedgerEntryResult};
 pub mod signed_intent;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use signed_intent::intent_xdr_hash;
 pub use signed_intent::{
     AuthSubject, BindFacts, ExposedIntent, IntentBinding, IntentProof, IntentPurpose,
     IntentSubject, NoValueAdmission, PermittedSigning, PlannedPayload, SignedIntentPlan,
-    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind, intent_xdr_hash,
+    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind,
 };
 pub use submission_record::{
     ApprovalTombstone, AttemptEnd, AuditWriterHandle, OperationAttempt, SubmissionIntent,

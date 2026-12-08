@@ -278,9 +278,10 @@ mod tests {
             close_time_unix: 1_700_000_100,
             close_lag_seconds: 1,
         };
-        let observed = crate::fetch_account_observed(&client, OWNER, &report)
-            .await
-            .unwrap();
+        let observed =
+            crate::account::fetch_account_observed_requesting(&client, OWNER, &[], &report)
+                .await
+                .unwrap();
         let adapter = AccountViewAdapter::new(observed.view());
         assert_eq!(observed.balance_stroops().unwrap(), 70_000_000);
         assert_eq!(

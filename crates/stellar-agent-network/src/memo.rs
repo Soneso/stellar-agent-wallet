@@ -7,8 +7,9 @@
 //!
 //! # Memo field mutual exclusivity
 //!
-//! At most ONE of the four memo fields may be `Some` at a time.  The CLI
-//! enforces this via a `clap` `ArgGroup`; the MCP handler validates it
+//! An empty `memo_text` (`Some("")`) is omitted before exclusivity is checked;
+//! at most one remaining memo field may be set. The CLI enforces mutual
+//! exclusivity via a `clap` `ArgGroup`; the MCP handler validates it
 //! programmatically using this helper's `MemoMutuallyExclusive` error variant.
 //!
 //! # Unit label scope
@@ -64,12 +65,13 @@ pub fn parse_memo_with_fact(
 
 /// Parses up to four optional memo fields into a single [`Memo`].
 ///
-/// At most one of the four arguments may be `Some`; providing more than one
-/// returns [`WalletError::Validation`] wrapping
-/// [`ValidationError::MemoMutuallyExclusive`].  When all are `None`, returns
-/// [`Memo::None`].  `memo_text = Some("")` is treated the same as `None`:
-/// an empty text memo represents operator omission and must not make the
-/// SEP-29 `memo_present` check pass.
+/// `memo_text = Some("")` is omitted before exclusivity is checked: an empty
+/// text memo represents operator omission and must not make the SEP-29
+/// `memo_present` check pass. After that normalization, at most one remaining
+/// memo field may be set; providing more than one returns
+/// [`WalletError::Validation`] wrapping
+/// [`ValidationError::MemoMutuallyExclusive`]. When none remain, returns
+/// [`Memo::None`].
 ///
 /// # Errors
 ///
@@ -109,7 +111,6 @@ pub fn parse_memo_fields(
 ) -> Result<Memo, WalletError> {
     let memo_text = memo_text.filter(|text| !text.is_empty());
 
-    // Count how many variants are set; reject anything > 1.
     let set_count = [
         memo_text.is_some(),
         memo_id.is_some(),
@@ -128,7 +129,7 @@ pub fn parse_memo_fields(
 
     if let Some(text) = memo_text {
         let bytes = text.as_bytes();
-        if bytes.len() > 28 {
+        if bytes.len() > stellar_agent_core::amount::MCP_MEMO_TEXT_MAX_BYTES {
             return Err(WalletError::Validation(ValidationError::MemoInvalidType {
                 memo_type: format!("TEXT (length {} exceeds 28-byte maximum)", bytes.len()).into(),
             }));
@@ -168,14 +169,14 @@ pub fn parse_memo_fields(
 /// Returns [`WalletError::Validation`] wrapping [`ValidationError::MemoInvalidType`]
 /// if `hex_str` is not exactly 64 ASCII hex characters.
 ///
-/// This is a crate-internal helper; callers outside this module use
+/// This is a module-internal helper; callers outside this module use
 /// [`parse_memo_fields`] instead.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Validation`] if the input length is not 64 or contains
 ///   non-hex characters.
-pub(crate) fn decode_32_hex_bytes(hex_str: &str, memo_type: &str) -> Result<[u8; 32], WalletError> {
+fn decode_32_hex_bytes(hex_str: &str, memo_type: &str) -> Result<[u8; 32], WalletError> {
     // Redaction invariant: this field MUST NOT contain raw key/seed/signature
     // bytes; the mapped error never echoes attacker-supplied memo bytes.
     stellar_agent_core::hex::decode_hex32(hex_str).map_err(|_| {
@@ -348,10 +349,12 @@ mod tests {
     #[test]
     fn memo_text_29_bytes_fails() {
         let s = "a".repeat(29);
-        let result = parse_memo_fields(Some(&s), None, None, None);
-        assert!(result.is_err());
-        let code = result.unwrap_err().code().to_owned();
-        assert_eq!(code, "validation.memo_invalid_type");
+        let err = parse_memo_fields(Some(&s), None, None, None).unwrap_err();
+        assert_eq!(err.code(), "validation.memo_invalid_type");
+        assert!(
+            err.to_string().contains("exceeds 28-byte maximum"),
+            "expected length-limit error, got: {err}"
+        );
     }
 
     #[test]

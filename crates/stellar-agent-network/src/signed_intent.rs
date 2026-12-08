@@ -44,7 +44,7 @@ pub enum SignerDescriptor {
 }
 
 impl SignerDescriptor {
-    pub(crate) fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         match self {
             Self::AccountKey { public_key } => {
@@ -89,6 +89,7 @@ pub struct AuthSubject {
 
 impl AuthSubject {
     /// Returns the credential domain.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn kind(&self) -> SubjectKind {
         self.kind
@@ -140,13 +141,13 @@ impl AuthSubject {
 #[serde(deny_unknown_fields)]
 pub(crate) struct SubjectFacts {
     pub kind: SubjectKind,
-    pub credential: String,
-    pub nonce: Option<i64>,
-    pub signature_expiration_ledger: Option<u32>,
+    pub(crate) credential: String,
+    pub(crate) nonce: Option<i64>,
+    pub(crate) signature_expiration_ledger: Option<u32>,
     #[serde(with = "hash_hex")]
-    pub invocation_sha256: [u8; 32],
-    pub context_rule_ids: Vec<u32>,
-    pub signers: Vec<SignerDescriptor>,
+    invocation_sha256: [u8; 32],
+    pub(crate) context_rule_ids: Vec<u32>,
+    pub(crate) signers: Vec<SignerDescriptor>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -445,9 +446,10 @@ fn classic_signers(signature: &ScVal) -> Result<Vec<SignerDescriptor>, &'static 
         else {
             return Err("auth_subjects");
         };
+        // Ed25519 signature byte length (RFC 8032 Section 5.1.6).
         if key.0.as_slice() != b"public_key"
             || sig.0.as_slice() != b"signature"
-            || sig_bytes.0.len() != 64
+            || sig_bytes.0.len() != ed25519_dalek::SIGNATURE_LENGTH
         {
             return Err("auth_subjects");
         }
@@ -618,7 +620,7 @@ impl PlanFacts {
         )
     }
 
-    pub(crate) fn compare(&self, other: &Self) -> Result<(), &'static str> {
+    fn compare(&self, other: &Self) -> Result<(), &'static str> {
         const STAGES: [(SubjectStage, &str); 6] = [
             (SubjectStage::Credential, "auth_subjects"),
             (SubjectStage::Nonce, "nonce"),
@@ -865,7 +867,7 @@ impl SignedIntentPlan {
         )?;
         self.compare_bound(&facts)
     }
-    pub(crate) fn compare_bound(&self, facts: &BindFacts) -> Result<(), &'static str> {
+    fn compare_bound(&self, facts: &BindFacts) -> Result<(), &'static str> {
         facts.compare_to(&self.facts)
     }
 }
@@ -937,10 +939,6 @@ impl BindFacts {
             .map(|subject| subject.facts.clone())
             .collect();
         subject_facts.sort_by_key(SubjectFacts::encode);
-        let greatest_expiration_ledger = subject_facts
-            .iter()
-            .filter_map(|s| s.signature_expiration_ledger)
-            .max();
         let envelope_max_ledger = match &v1.tx.cond {
             stellar_xdr::Preconditions::V2(v2) => match &v2.ledger_bounds {
                 Some(bounds) if bounds.min_ledger != 0 => return Err("expiration"),
@@ -962,7 +960,7 @@ impl BindFacts {
             envelope_sequence,
             host_invocation_sha256: xdr_hash(&op.host_function)?,
             subjects: subject_facts,
-            greatest_expiration_ledger,
+            greatest_expiration_ledger: None,
             purpose: classify_purpose(&op.host_function, &subjects, None)?,
             envelope_max_ledger,
         };
@@ -1125,6 +1123,7 @@ fn contract_key(address: &str) -> Result<[u8; 32], &'static str> {
 ///
 /// # Errors
 /// Refuses a value that cannot encode.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn intent_xdr_hash(value: &impl WriteXdr) -> Result<[u8; 32], &'static str> {
     xdr_hash(value)
 }
@@ -1514,6 +1513,42 @@ mod tests {
         assert_eq!(
             exposure.plan().facts.intent_id(),
             "intent-81fe93946f940554a2cf311403afec303ebd5bfa92c70e1862c2a06ae0646e51"
+        );
+    }
+
+    #[test]
+    fn classic_signers_requires_ed25519_signature_length() {
+        use stellar_xdr::{ScBytes, ScMapEntry, ScSymbol};
+        let make_sig = |sig_len: usize| {
+            let entry = ScVal::Map(Some(
+                vec![
+                    ScMapEntry {
+                        key: ScVal::Symbol(ScSymbol::try_from("public_key").unwrap()),
+                        val: ScVal::Bytes(ScBytes(vec![7u8; 32].try_into().unwrap())),
+                    },
+                    ScMapEntry {
+                        key: ScVal::Symbol(ScSymbol::try_from("signature").unwrap()),
+                        val: ScVal::Bytes(ScBytes(vec![9u8; sig_len].try_into().unwrap())),
+                    },
+                ]
+                .try_into()
+                .unwrap(),
+            ));
+            ScVal::Vec(Some(vec![entry].try_into().unwrap()))
+        };
+        assert_eq!(
+            classic_signers(&make_sig(ed25519_dalek::SIGNATURE_LENGTH)).unwrap(),
+            vec![SignerDescriptor::AccountKey {
+                public_key: [7; 32]
+            }]
+        );
+        assert_eq!(
+            classic_signers(&make_sig(ed25519_dalek::SIGNATURE_LENGTH - 1)),
+            Err("auth_subjects")
+        );
+        assert_eq!(
+            classic_signers(&make_sig(ed25519_dalek::SIGNATURE_LENGTH + 1)),
+            Err("auth_subjects")
         );
     }
 }

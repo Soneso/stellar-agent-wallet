@@ -122,6 +122,7 @@ impl Preparation {
     ///
     /// # Errors
     /// Refuses a conflicting business id, an invalid stored intent or a store error.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn lookup(
         &self,
         recorder: &mut OperationRecorder<'_>,
@@ -205,9 +206,9 @@ impl Preparation {
 /// Looks up canonical lasting facts, filling a partial claim only from a retained slot.
 /// A compacted partial claim refuses because its asset and amount are no longer stored.
 /// No ledger client is needed, including after the balance or its predicate expires.
-/// An envelope record of the same identity answers as [`lookup_classic`] does: the
-/// caller signs its stored envelope or replays it, and the record stays an envelope
-/// record, so a rebuilt envelope with a fresh sequence refuses at its attempt.
+/// An envelope record of the same identity answers `Resume` or `Replay`. The caller
+/// signs its stored envelope or replays it. The record stays an envelope record, so
+/// a rebuilt envelope with a fresh sequence refuses at its attempt.
 ///
 /// # Errors
 /// Returns `operation.business_id_conflict` for another binding or invalid intent,
@@ -291,7 +292,7 @@ pub fn lookup_canonical(
 /// # Errors
 /// Returns `approval.wrong_kind` for inconsistent bindings or malformed intent,
 /// `approval.revoked` for revocation, and the store's typed refusals.
-pub fn intent_for_consent(
+pub(crate) fn intent_for_consent(
     store: &PersistedWindowStore,
     profile: &Profile,
     entry: &PendingApproval,

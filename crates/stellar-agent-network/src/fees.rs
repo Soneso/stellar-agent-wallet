@@ -124,7 +124,7 @@ impl FeeStatsView {
     ///
     /// Returns [`NetworkError::RpcResponseMalformed`] if any string fee field
     /// fails to parse as a `u64`.
-    pub fn from_rpc(response: &GetFeeStatsResponse) -> Result<Self, NetworkError> {
+    pub(crate) fn from_rpc(response: &GetFeeStatsResponse) -> Result<Self, NetworkError> {
         Ok(Self {
             inclusion_fee: FeeDistribution::from_rpc(&response.inclusion_fee)?,
             soroban_inclusion_fee: FeeDistribution::from_rpc(&response.soroban_inclusion_fee)?,
@@ -755,7 +755,7 @@ mod tests {
                 assert_eq!(
                     selected,
                     ContractTransferFeeCap {
-                        stroops: cap.unwrap_or(1_000_000),
+                        stroops: cap.unwrap_or(DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
                         signed: cap.is_some()
                     }
                 );

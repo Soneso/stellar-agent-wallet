@@ -18,9 +18,7 @@ const METHOD: &str = "getTransaction";
 
 /// One endpoint's `getTransaction` answer.
 ///
-/// Built by [`crate::StellarRpcClient::get_transaction_raw`]. The raw
-/// response stays reachable through [`Self::raw`] for fields no accessor
-/// covers.
+/// Built by [`crate::StellarRpcClient::get_transaction_raw`].
 #[derive(Debug, Clone)]
 pub struct TransactionRecord {
     raw: GetTransactionResponseRaw,
@@ -60,6 +58,7 @@ impl TransactionRecord {
     }
 
     /// The raw response, for fields no accessor covers.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn raw(&self) -> &GetTransactionResponseRaw {
         &self.raw
@@ -72,7 +71,7 @@ impl TransactionRecord {
     /// [`NetworkError::RpcResponseMalformed`] naming `resultXdr` when the
     /// field does not decode under the untrusted-decode limits; no other
     /// error is returned.
-    pub fn result(&self) -> Result<Option<TransactionResult>, NetworkError> {
+    pub(crate) fn result(&self) -> Result<Option<TransactionResult>, NetworkError> {
         self.raw
             .result_xdr
             .as_deref()
