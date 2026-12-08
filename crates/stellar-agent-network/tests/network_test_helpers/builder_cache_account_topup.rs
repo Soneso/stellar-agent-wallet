@@ -1,43 +1,15 @@
-//! Coverage top-up for builder.rs, counterparty/cache.rs, and account.rs.
+//! Account-query, view-helper, and counterparty cache-read tests.
 //!
-//! Targets specific branches not yet reached by the existing test suite:
-//!
-//! builder.rs
-//! - `Asset::to_xdr_trust_line_asset` with a 12-char Alphanum12 code (full padding).
-//! - `Asset::to_xdr_trust_line_asset` issuer round-trip verifies the G-strkey
-//!   encoded into the XDR `AccountId` matches the original issuer.
-//! - `fetch_account` returning trustline entries via a mock RPC response
-//!   exercises the `LedgerKey::Trustline` classify-and-lookup path.
-//! - `fetch_account` where the RPC returns an empty `entries` list (no
-//!   account entry) → `AccountNotFound`.
-//! - `fetch_account` where `RpcError::TransactionSubmissionTimeout` maps to
-//!   `WalletError::Network(RpcTimeout)` via `map_rpc_error_generic`.
-//! - `fetch_data_entry` where the RPC returns no entries → `Ok(None)`.
-//! - `fetch_data_entry` where the RPC returns an unexpected entry type
-//!   → `Protocol(XdrCodecFailed)`.
-//! - `fetch_data_entry` with a 64-byte `data_key` (max allowed) → no error.
-//!
-//! cache.rs (pure, no keyring)
-//! - `base64_decode_key` with wrong-length decoded bytes returns
-//!   `KeyringUnavailable`.
-//! - `fetched_at_unix_s_to_i64` saturation path (u64 > i64::MAX) encodes
-//!   as `i64::MAX` in the wire format.
-//! - `fetched_at_i64_to_unix_s` with zero → 0.
-//! - `fetched_at_i64_to_unix_s` with negative → 0 (clamped to epoch).
-//! - Truncated cache at the `fetched_at` field offset → `CacheInvalid`.
-//! - Truncated cache at the `body_len` field offset → `CacheInvalid`.
-//! - Truncated cache in the body bytes → `CacheInvalid`.
-//! - Cache file where `home_domain_len` implies reading past end → `CacheInvalid`.
-//! - `list_cached` with a non-`.toml.cache` file in the directory silently
-//!   skips it and returns an empty binding list.
-//!
-//! account.rs (pure unit tests)
-//! - `format_stroops` with a negative stroop value produces a signed string.
-//! - `AccountFlagsView::from_raw(0x2)` — `AUTH_REVOCABLE_FLAG` only.
-//! - `ThresholdsView::new` positional order (master=2, low=3, med=4, high=5).
-//! - `SignerView::new` field accessors.
-//! - `BalanceView::balance_stroops` with a non-numeric fractional part.
-//! - `AccountView::reserves_stroops` with `base_reserve_stroops = 0` → 0.
+//! Covers:
+//! - `fetch_account` HTTP 408 error category, empty and null entry lists,
+//!   trustline projection, and absent trustlines.
+//! - `fetch_data_entry` empty responses, 64-byte keys, wrong entry variants,
+//!   and unreachable RPC errors.
+//! - `BalanceView::balance_stroops`, `AccountFlagsView`, `ThresholdsView`,
+//!   `SignerView`, and `AccountView::reserves_stroops`.
+//! - `StellarTomlResolver` wrong-length keyring keys, `list_cached` skipping
+//!   non-`.toml.cache` files, and `read_cache_entry` truncation and epoch-zero
+//!   cases.
 
 #![allow(
     clippy::unwrap_used,
@@ -92,30 +64,16 @@ fn account_ledger_key_b64(address: &str) -> String {
 const FUNDED_ACCOUNT_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
 
 // ─────────────────────────────────────────────────────────────────────────────
-// builder.rs — Asset::to_xdr_trust_line_asset additional paths
+// account.rs: fetch_account HTTP 408 error category
 // ─────────────────────────────────────────────────────────────────────────────
 
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account with RPC timeout → RpcTimeout
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// When the RPC returns `TransactionSubmissionTimeout`, `fetch_account` maps it
-/// to `WalletError::Network(NetworkError::RpcTimeout)`.
-///
-/// This exercises the `RpcError::TransactionSubmissionTimeout` arm in
-/// `map_rpc_error_generic`.  The mock server closes the connection without
-/// sending a response, causing the rpc-client to emit a transport error.
-/// We trigger this via an HTTP 408 response which the rpc-client converts to
-/// a timeout-shaped error — or more directly, by checking the error category.
-///
-/// Because the mock-RPC client may surface the timeout differently depending on
-/// the transport, the test asserts the `Network` error category rather than a
-/// specific variant.
+/// When the RPC endpoint responds with HTTP 408, `fetch_account` returns an
+/// error in the `Network` error category.
 #[tokio::test]
 async fn fetch_account_server_timeout_maps_to_network_error() {
     let mock_server = MockServer::start().await;
 
-    // Return a JSON-RPC level error that the rpc-client interprets as an error.
+    // Return HTTP 408 so the RPC client returns a transport error.
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(ResponseTemplate::new(408))
@@ -137,7 +95,7 @@ async fn fetch_account_server_timeout_maps_to_network_error() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account with empty entries list → AccountNotFound
+// account.rs: fetch_account with empty entries list -> AccountNotFound
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns `entries: []` (no account entry found), `fetch_account`
@@ -179,7 +137,7 @@ async fn fetch_account_empty_entries_returns_account_not_found() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account with null entries → AccountNotFound
+// account.rs: fetch_account with null entries -> AccountNotFound
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns `entries: null`, `fetch_account` treats it as an empty
@@ -212,7 +170,7 @@ async fn fetch_account_null_entries_returns_account_not_found() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account with valid account entry and a trustline
+// account.rs: fetch_account with valid account entry and a trustline
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `fetch_account` with a non-empty `trustline_assets` slice must correctly
@@ -257,7 +215,7 @@ async fn fetch_account_with_trustline_appends_balance() {
         .to_xdr_base64(stellar_xdr::Limits::none())
         .expect("valid XDR");
 
-    // Build the LedgerEntryData::Trustline body: 500 USDC (5_000_000 stroops),
+    // Build the LedgerEntryData::Trustline body: 0.5 USDC (5_000_000 stroops),
     // unlimited limit (i64::MAX), with V1 liabilities.
     let tl_entry = TrustLineEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
@@ -372,7 +330,7 @@ async fn fetch_account_with_trustline_appends_balance() {
 
 /// When `trustline_assets` contains an asset that is not returned by the RPC
 /// (the account does not trust it), `fetch_account` silently omits it from
-/// `balances` — no zero-balance placeholder.
+/// `balances` without a zero-balance placeholder.
 #[tokio::test]
 async fn fetch_account_absent_trustline_is_silently_omitted() {
     let mock_server = MockServer::start().await;
@@ -419,11 +377,11 @@ async fn fetch_account_absent_trustline_is_silently_omitted() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_data_entry returning no entries → Ok(None)
+// account.rs: fetch_data_entry returning no entries -> Ok(None)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When `getLedgerEntries` returns an empty (or null) `entries` list,
-/// `fetch_data_entry` must return `Ok(None)` — the key does not exist.
+/// `fetch_data_entry` must return `Ok(None)` because the key does not exist.
 #[tokio::test]
 async fn fetch_data_entry_no_entries_returns_ok_none() {
     let mock_server = MockServer::start().await;
@@ -465,7 +423,7 @@ async fn fetch_data_entry_exactly_64_byte_key_succeeds() {
 
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
 
-    // Exactly 64 bytes — the protocol maximum for String64.
+    // Exactly 64 bytes: the protocol maximum for String64.
     let exactly_64 = "x".repeat(64);
     let result = fetch_data_entry(&client, FUNDED_ADDRESS, &exactly_64).await;
 
@@ -557,23 +515,14 @@ async fn fetch_data_entry_rpc_unreachable_maps_to_network_error() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — format_stroops negative value
+// account.rs: BalanceView::balance_stroops negative value
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `format_stroops` with a negative stroop value must produce a string with a
-/// leading `-` sign.  This exercises the `sign = if stroops < 0 { "-" }` branch.
-///
-/// The function is `pub(crate)`, so this is exercised indirectly through the
-/// `BalanceView::balance_stroops` parser — specifically by examining the error
-/// message produced for a negative-balance `BalanceView`, which internally calls
-/// `format_stroops` in the production path via `project_account_entry`.
-///
-/// We test the negative-sign branch directly using a sub-stroop negative amount
-/// formatted as `"-0.0000001"` (= -1 stroop).
+/// `BalanceView::balance_stroops` rejects a negative balance string such as
+/// `"-0.0000001"` with `validation.amount_out_of_range`.
 #[test]
 fn balance_view_balance_stroops_negative_stroop_string_parses_to_error() {
-    // "-0.0000001" represents -1 stroop.  The parser must reject this because
-    // `balance_stroops` treats negative results as malformed RPC responses.
+    // "-0.0000001" represents -1 stroop; negative amounts fail parsing.
     let b = BalanceView::new(
         AssetView::native(),
         "-0.0000001".to_owned(),
@@ -591,10 +540,10 @@ fn balance_view_balance_stroops_negative_stroop_string_parses_to_error() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountFlagsView AUTH_REVOCABLE_FLAG only (0x2)
+// account.rs: AccountFlagsView AUTH_REVOCABLE_FLAG only (0x2)
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `AccountFlagsView::from_raw(0x2)` — `AUTH_REVOCABLE_FLAG` only.
+/// `AccountFlagsView::from_raw(0x2)`: `AUTH_REVOCABLE_FLAG` only.
 /// `auth_required`, `auth_immutable`, and `auth_clawback_enabled` must all
 /// be `false`; only `auth_revocable` is set.
 #[test]
@@ -619,7 +568,7 @@ fn account_flags_from_raw_revocable_only() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — ThresholdsView::new positional order
+// account.rs: ThresholdsView::new positional order
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `ThresholdsView::new(master, low, med, high)` stores each argument in the
@@ -635,7 +584,7 @@ fn thresholds_view_new_positional_order() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — SignerView::new field accessors
+// account.rs: SignerView::new field accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `SignerView::new` stores key, weight, and signer_type correctly.
@@ -648,7 +597,7 @@ fn signer_view_new_field_accessors() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountView::reserves_stroops with base_reserve_stroops = 0
+// account.rs: AccountView::reserves_stroops with base_reserve_stroops = 0
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `reserves_stroops(0)` always returns 0 regardless of subentry count,
@@ -709,7 +658,7 @@ fn reserves_stroops_protocol_default_base_reserve() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — base64_decode_key with wrong-length decoded bytes
+// cache.rs: base64_decode_key with wrong-length decoded bytes
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A base64-encoded value that decodes to fewer than 32 bytes (here: 16 bytes)
@@ -797,7 +746,7 @@ ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — truncation at fetched_at and body_len fields → CacheInvalid
+// cache.rs: truncation at fetched_at and body_len fields -> CacheInvalid
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A cache file that is truncated exactly at the `fetched_at` field boundary
@@ -902,7 +851,7 @@ fn read_cache_file_hd_len_too_large_returns_cache_invalid() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached skips non-`.toml.cache` files
+// cache.rs: list_cached skips non-`.toml.cache` files
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` must enumerate only `*.toml.cache` files.  A plain file with
@@ -960,8 +909,7 @@ async fn list_cached_ignores_non_toml_cache_files() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — fetched_at_unix_s_to_i64 saturation / fetched_at_i64_to_unix_s
-// clamping — exercised via write_cache_atomic + read_and_verify_cache
+// cache.rs: read_cache_entry with fetched_at = 0 (UNIX epoch)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Writing a cache file with `fetched_at_unix_s = 0` (UNIX epoch) must be

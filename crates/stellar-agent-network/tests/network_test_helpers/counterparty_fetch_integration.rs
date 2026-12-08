@@ -396,7 +396,10 @@ async fn fetch_refuses_an_unended_body_over_the_limit() {
             ref detail,
         } => {
             assert!(!transient, "a body over the limit must not be transient");
-            assert_eq!(detail, "response body exceeds the limit of 65536 bytes");
+            assert_eq!(
+                detail,
+                &format!("response body exceeds the limit of {MAX_BODY_BYTES} bytes")
+            );
         }
         other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
     }

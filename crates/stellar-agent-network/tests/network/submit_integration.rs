@@ -161,8 +161,8 @@ async fn send_pending_then_get_success_returns_ok_with_correct_ledger() {
         Some(SubmissionSignerKind::Software),
         "signer_kind must be forwarded unchanged"
     );
-    // tx_hash is the hex-encoded 32-byte SHA-256 that the RPC client decodes
-    // from the `hash` field in the sendTransaction response.
+    // `tx_hash` is the hex of the transaction hash the client computes locally
+    // from the network and the transaction.
     assert_eq!(
         sub.tx_hash.len(),
         64,
@@ -917,7 +917,7 @@ async fn transient_poll_error_falls_through_to_not_found_then_success() {
         .await;
 
     // First getTransaction poll: return HTTP 500 (maps to JsonRpc error in jsonrpsee).
-    // Transient — treated as NOT_FOUND by the poll loop.
+    // Transient: treated as NOT_FOUND by the poll loop.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "getTransaction"})))
@@ -966,8 +966,8 @@ async fn transient_poll_error_falls_through_to_not_found_then_success() {
 #[tokio::test]
 async fn mainnet_url_pattern_rejected_at_submit() {
     // Only the URL check applies; using testnet passphrase to isolate the guard.
-    // We point at a localhost server to avoid real network calls — the URL check
-    // fires before any XDR decode or RPC call.
+    // No network request is sent because the mainnet URL guard refuses before
+    // any XDR decode or RPC call.
     let client = StellarRpcClient::new("https://mainnet.stellar.org:8001/rpc").unwrap();
 
     let envelope = build_envelope(9999);
@@ -1032,11 +1032,8 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
     let server = MockServer::start().await;
     mount_probe_and_signers(&server, &envelope).await;
 
-    // Serve an empty JSON body — jsonrpsee will produce a deserialization error
-    // that maps to a JsonRpc client error, but we actually want to simulate
-    // TransactionSubmissionFailed, which requires the sendTransaction response
-    // to have `status: "ERROR"`.  The stellar-rpc-client maps status:ERROR to
-    // TransactionSubmissionFailed.
+    // `stellar-rpc-client` maps a `sendTransaction` response with
+    // `status: "ERROR"` to `TransactionSubmissionFailed`.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "sendTransaction"})))
@@ -1078,7 +1075,7 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (j) inner_result_code_name — via RPC-driven getTransaction FAILED path
+// (j) inner_result_code_name: via RPC-driven getTransaction FAILED path
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A fee-bump outer envelope submitted via mock RPC that returns FAILED with
@@ -1277,7 +1274,7 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (k) redact_tx_hash — via public API
+// (k) redact_tx_hash: via public API
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `redact_tx_hash` truncates a 64-char hash to first-8-last-8 with "..." separator.
@@ -1457,13 +1454,13 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
     )
     .await;
 
-    // Must return an error — no panic.
+    // Must return an error, without panicking.
     assert!(
         result.is_err(),
         "FAILED with null resultXdr must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    // Must NOT be a transport error (RpcUnreachable) — must be a ledger/submission code.
+    // Must NOT be a transport error (RpcUnreachable); it must be a ledger or submission code.
     assert_ne!(
         err.code(),
         "network.rpc_unreachable",
