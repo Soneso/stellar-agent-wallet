@@ -245,11 +245,10 @@ pub use operations::{
     AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope, AttemptRequest,
     AttemptStarted, BusinessId, CapacityDetail, ClearForm, CommitBinding, CommitId, CommitTarget,
     CommittedDecision, EndpointCoverage, ExposureIdentity, IntentSlot, LookupOutcome,
-    NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest, OperationAudit, OperationHandle,
-    OperationId, OperationKind, OperationLink, OperationProjection, OperationRecorder,
-    OperationResult, OperationState, OperationStatus, OperationTool, OperationView, RecoveryUpdate,
-    ReleaseObligation, SlotKind, StatusSelectors, StatusTarget, TransitionEvidence,
-    WindowObservation, X402Intent,
+    NotIncludedProof, OpenOutcome, OpenRequest, OperationAudit, OperationHandle, OperationId,
+    OperationKind, OperationLink, OperationProjection, OperationRecorder, OperationResult,
+    OperationState, OperationStatus, OperationTool, OperationView, RecoveryUpdate, SlotKind,
+    StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
 };
 pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{

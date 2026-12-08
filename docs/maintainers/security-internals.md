@@ -3209,7 +3209,10 @@ successor permission, receipt claim or stored schema. A later successful
 unreadable authenticated state returns the existing typed status error.
 Missing history, expired authority and the eight-attempt limit cannot be
 repaired by editing receipts. The CLI and MCP payloads do not carry this
-progress. It is returned to library callers only.
+progress. Library callers receive `SubmissionProgress` with its `operation`,
+`attempt`, `max_time` and `names_envelope` members. Its transaction-hash,
+exposure, recovery, projection, retry and disagreement fields are
+crate-internal.
 
 `OperationStatus::select` resolves the status selectors before recovery from
 one authenticated image, and `OperationStatus::projection` reads one more

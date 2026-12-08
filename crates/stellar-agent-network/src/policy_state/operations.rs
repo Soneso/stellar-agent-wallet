@@ -131,6 +131,12 @@ const MAX_ATTEMPTS: usize = 8;
 /// with the lowest observed ledger.
 pub(super) const MAX_EVIDENCE_ROWS: usize = 8;
 
+/// The most exposed classic attempts one untargeted recovery pass selects.
+/// The 24-request attempt budget in `policy_state::recovery` fits four
+/// ordinary timed checks at six requests each; a history scan can use the
+/// whole budget, leaving later attempts unevaluated in that pass.
+const MAX_RECOVERY_SELECTION: usize = 4;
+
 /// The most history entries one record keeps: the initial transition and
 /// the latest 31.
 const HISTORY_MAX: usize = 32;
@@ -1166,22 +1172,22 @@ pub struct RecoveryUpdate {
     /// The primary endpoint's scan cursor.
     pub(crate) primary_cursor: Option<u32>,
     /// The witness endpoint's scan cursor.
-    pub witness_cursor: Option<u32>,
+    pub(crate) witness_cursor: Option<u32>,
     /// The primary endpoint's upper bound.
-    pub primary_upper: Option<u32>,
+    pub(crate) primary_upper: Option<u32>,
     /// The witness endpoint's upper bound.
-    pub witness_upper: Option<u32>,
+    pub(crate) witness_upper: Option<u32>,
     /// The count of endpoint disagreements; it saturates at 255.
-    pub disagreements: u8,
+    pub(crate) disagreements: u8,
     /// When the last pass ran, in Unix milliseconds.
-    pub last_pass_at_ms: Option<u64>,
+    pub(crate) last_pass_at_ms: Option<u64>,
     /// The last pass's outcome class name.
-    pub last_outcome: Option<String>,
+    pub(crate) last_outcome: Option<String>,
     /// Whether history loss or a missing lower bound was recorded; once set,
     /// no update clears it.
-    pub history_incomplete: bool,
+    pub(crate) history_incomplete: bool,
     /// A replaceable diagnostic text.
-    pub diagnostic: Option<String>,
+    pub(crate) diagnostic: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1190,17 +1196,17 @@ pub(super) struct WireRecovery {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) primary_cursor: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) witness_cursor: Option<u32>,
+    witness_cursor: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) primary_upper: Option<u32>,
+    primary_upper: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) witness_upper: Option<u32>,
+    witness_upper: Option<u32>,
     #[serde(default)]
     pub(super) disagreements: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) last_pass_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) last_outcome: Option<String>,
+    last_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) history_incomplete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1268,16 +1274,16 @@ impl WireRecovery {
 pub(super) struct WireDecision {
     pub(super) commit_id: CommitId,
     #[serde(with = "hex32")]
-    pub(super) evidence_digest: [u8; 32],
-    pub(super) primary_ledger: u32,
-    pub(super) witness_ledger: u32,
+    evidence_digest: [u8; 32],
+    primary_ledger: u32,
+    witness_ledger: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) fee_charged: Option<i64>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub(super) projected: bool,
     /// A failure's stable code, derived from its complete result XDR.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) failure_code: Option<String>,
+    failure_code: Option<String>,
 }
 
 /// Whether `code` fits a stored error code: 1 to 64 printable ASCII bytes.
@@ -1306,8 +1312,8 @@ pub(super) struct WireAttempt {
     pub(super) authorization_id: AuthorizationId,
     authority: OperationAuthority,
     pub(super) send_by_ms: u64,
-    pub(super) request_id: String,
-    pub(super) started_at_ms: u64,
+    request_id: String,
+    started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) outcome: Option<OperationState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1319,7 +1325,7 @@ pub(super) struct WireAttempt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) not_included: Option<NotIncludedProof>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) agreed_outcome: Option<WireAgreedOutcome>,
+    agreed_outcome: Option<WireAgreedOutcome>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) evidence: Vec<WireEvidenceRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1374,11 +1380,11 @@ pub(super) struct WireOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) provenance: Option<OperationProvenance>,
     pub(super) state: OperationState,
-    pub(super) tool: OperationTool,
-    pub(super) kind: OperationKind,
+    tool: OperationTool,
+    kind: OperationKind,
     pub(super) intent: IntentSlot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) envelope_xdr: Option<String>,
+    envelope_xdr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) prepared_decision: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1393,16 +1399,16 @@ pub(super) struct WireOperation {
     holds: Vec<HoldRef>,
     pub(super) history: Vec<HistoryEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) last_commit_id: Option<CommitId>,
+    last_commit_id: Option<CommitId>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(super) commit_ids: Vec<CommitId>,
+    commit_ids: Vec<CommitId>,
     #[serde(default)]
-    pub(super) evidence_committed_seq: u64,
+    evidence_committed_seq: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) attempts: Vec<WireAttempt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) result: Option<OperationResult>,
-    pub(super) created_at_ms: u64,
+    created_at_ms: u64,
     pub(super) updated_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) closed_at_ms: Option<u64>,
@@ -1619,9 +1625,9 @@ impl ReleaseRow {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct AdmissibleFloors {
     /// The lowest admissible observed ledger.
-    pub ledger: Option<u32>,
+    pub(super) ledger: Option<u32>,
     /// The lowest admissible observed close time, in Unix milliseconds.
-    pub close_time_ms: Option<u64>,
+    pub(super) close_time_ms: Option<u64>,
 }
 
 /// Removes every authorization `remove` selects. Each removed release row
@@ -2758,7 +2764,7 @@ pub enum CapacityDetail {
 impl CapacityDetail {
     /// The detail's wire label.
     #[must_use]
-    pub fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::EnvelopeSize => "envelope_size",
             Self::FileSize => "file_size",
@@ -2829,7 +2835,7 @@ pub enum LookupOutcome {
 impl LookupOutcome {
     /// The slot kind and intent digest the business id is bound to.
     #[must_use]
-    pub fn binding(&self) -> (SlotKind, [u8; 32]) {
+    pub(crate) fn binding(&self) -> (SlotKind, [u8; 32]) {
         match self {
             Self::Replay(view) => (view.slot_kind, view.intent_digest),
             Self::Resumable(handle) => (handle.intent().kind(), handle.intent().intent_digest()),
@@ -2938,11 +2944,11 @@ pub(crate) struct EvidenceRowInput {
     /// The answering endpoint.
     pub(super) endpoint: EvidenceEndpoint,
     /// The ledger the endpoint reported.
-    pub observed_ledger: u32,
+    pub(super) observed_ledger: u32,
     /// The answer.
     pub(super) answer: EvidenceAnswer,
     /// The answer's digest.
-    pub digest: [u8; 32],
+    pub(super) digest: [u8; 32],
 }
 
 /// A proof that an attempt's sequence was released; a later matched proof
@@ -2950,11 +2956,11 @@ pub(crate) struct EvidenceRowInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SequenceReleaseInput {
     /// The primary endpoint's release ledger.
-    pub primary_ledger: u32,
+    pub(crate) primary_ledger: u32,
     /// The witness endpoint's release ledger.
-    pub witness_ledger: u32,
+    pub(crate) witness_ledger: u32,
     /// The release's minimum close time, in Unix milliseconds.
-    pub min_close_time_ms: u64,
+    pub(crate) min_close_time_ms: u64,
 }
 
 /// Authenticated recovery material for a claim or exposure without a recoverable operation attempt.
@@ -2964,8 +2970,8 @@ pub(crate) struct SequenceReleaseInput {
 pub(super) struct DetachedRecovery {
     #[serde(with = "hex32")]
     pub(super) key: [u8; 32],
-    pub(super) authorization: Option<AuthorizationId>,
-    pub(super) operation: Option<OperationLink>,
+    authorization: Option<AuthorizationId>,
+    operation: Option<OperationLink>,
     pub(super) binding: Option<DomainBinding>,
     pub(super) source: String,
     pub(super) sequence: i64,
@@ -2975,8 +2981,8 @@ pub(super) struct DetachedRecovery {
     #[serde(with = "super::ledger::opt_hex32")]
     pub(super) signed: Option<[u8; 32]>,
     pub(super) send_by_ms: u64,
-    pub(super) pre_exposure_ledger: Option<u32>,
-    pub(super) approval_nonce: Option<String>,
+    pre_exposure_ledger: Option<u32>,
+    approval_nonce: Option<String>,
     pub(super) run: Option<super::WireRecoveryRun>,
     pub(super) decision: Option<DetachedDecision>,
     pub(super) sequence_release: Option<SequenceReleaseInput>,
@@ -3277,9 +3283,9 @@ pub(crate) struct EvidenceInput {
     /// release upgrades an unmatched one.
     pub(crate) sequence_released: Option<SequenceReleaseInput>,
     /// The attempt's replaceable recovery state.
-    pub recovery: Option<RecoveryUpdate>,
+    pub(crate) recovery: Option<RecoveryUpdate>,
     /// The pass's chain observation.
-    pub observation: Option<WindowObservation>,
+    pub(crate) observation: Option<WindowObservation>,
 }
 
 /// A capability to continue one operation, from [`OperationRecorder::open`].
@@ -3325,7 +3331,7 @@ impl OperationHandle {
 
     /// Normalized opening chain and protection provenance.
     #[must_use]
-    pub const fn provenance(&self) -> OperationProvenance {
+    pub(crate) const fn provenance(&self) -> OperationProvenance {
         self.provenance
     }
 
@@ -3349,7 +3355,7 @@ impl OperationHandle {
 
     /// The number of attempts made.
     #[must_use]
-    pub fn attempts(&self) -> u32 {
+    pub(crate) fn attempts(&self) -> u32 {
         self.attempts
     }
 
@@ -3388,7 +3394,7 @@ pub enum CommitTarget {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CommitBinding {
     /// The record or tombstone under the commit's business id.
-    pub target: Option<CommitTarget>,
+    pub(crate) target: Option<CommitTarget>,
     /// Every retained record that binds the commit's envelope. Two records
     /// under different ids bind the same bytes when two preparations of one
     /// intent build at the same sequence and second.
@@ -3444,32 +3450,32 @@ pub struct SubmissionProgress {
     /// The exposed attempt selected by the hash.
     pub attempt: u32,
     /// The authenticated transaction hash.
-    pub tx_hash: [u8; 32],
+    pub(crate) tx_hash: [u8; 32],
     /// The exposed transaction's `max_time` in Unix seconds; zero for none.
     pub max_time: u64,
     /// Whether the selected attempt retains its exposure.
-    pub exposure_present: bool,
+    pub(crate) exposure_present: bool,
     /// Whether ordinary evidence recovery is runnable at this read's time and configuration.
-    pub outcome_recoverable: bool,
+    pub(crate) outcome_recoverable: bool,
     /// Whether the checked decision needs projection, including a current status repair refusal.
-    pub projection_pending: bool,
+    pub(crate) projection_pending: bool,
     /// The first missing authenticated receipt fact, when projection cannot be reconstructed.
-    pub projection_missing_fact: Option<String>,
+    pub(crate) projection_missing_fact: Option<String>,
     /// Whether stored predecessor constraints permit trying a properly authorized successor.
     /// A suitable prospective authorization, current policy and envelope are still required;
     /// admission revalidates them and the predecessor under its mutation lock.
     /// A fresh Approval successor remains possible after a spent predecessor approval.
-    pub retry_eligible: bool,
+    pub(crate) retry_eligible: bool,
     /// The applicable existing refusal code when the predecessor does not permit a successor.
-    pub retry_refusal: Option<String>,
+    pub(crate) retry_refusal: Option<String>,
     /// The selected attempt's retained endpoint disagreement count.
-    pub disagreements: u8,
+    pub(crate) disagreements: u8,
     /// The exact decision a current repair result can overlay.
     pub(crate) decision: Option<CommitId>,
     /// The authenticated exposure's envelope digest.
-    pub(crate) envelope_sha256: [u8; 32],
+    envelope_sha256: [u8; 32],
     /// The authenticated exposure's receipt key.
-    pub(crate) receipt: String,
+    receipt: String,
 }
 
 impl SubmissionProgress {
@@ -4981,7 +4987,7 @@ fn predecessor_authorization(
 
 /// What one exposed authorization still owes its native release row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObligationKind {
+pub(super) enum ObligationKind {
     /// Signed x402 entries, due strictly past their expiration ledger.
     X402Expired {
         /// The ledger after which the signatures expire.
@@ -5000,13 +5006,13 @@ pub enum ObligationKind {
 
 /// An exposed authorization of a retained record without a release row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReleaseObligation {
+pub(crate) struct ReleaseObligation {
     /// The owning operation.
-    pub operation_id: OperationId,
+    pub(crate) operation_id: OperationId,
     /// The exposed attempt.
-    pub attempt_index: u32,
+    pub(super) attempt_index: u32,
     /// What the obligation needs.
-    pub kind: ObligationKind,
+    pub(super) kind: ObligationKind,
 }
 
 /// The obligation `attempt` in `record` owes before any proof: the attempt
@@ -5090,23 +5096,23 @@ fn attempt_account(wire: &WireFile, attempt: &WireAttempt) -> Option<String> {
 /// signed identity, and the writer its row is appended to.
 pub(crate) struct ConsumptionExposure<'a> {
     /// The operation the consumed authorization serves.
-    pub operation_id: OperationId,
+    pub(crate) operation_id: OperationId,
     /// The attempt the consumed authorization serves.
-    pub attempt_index: u32,
+    pub(crate) attempt_index: u32,
     /// The signed identity the attempt is about to send.
-    pub identity: ExposureIdentity,
+    pub(crate) identity: ExposureIdentity,
     /// The independently observed lower bound before exposure.
-    pub pre_exposure_ledger: Option<u32>,
+    pub(crate) pre_exposure_ledger: Option<u32>,
     /// The account whose sequence the transaction consumes, recorded on the
     /// exposure as a receipt projection fact.
-    pub source: Option<String>,
+    pub(crate) source: Option<String>,
     /// The ledger the submission recorded, stored on the exposure as a
     /// receipt projection fact.
-    pub submission_ledger: Option<u32>,
+    pub(crate) submission_ledger: Option<u32>,
     /// The writer the exposure row is appended to, before the window write.
-    pub audit: &'a mut dyn OperationAudit,
+    pub(crate) audit: &'a mut dyn OperationAudit,
     /// The caller's request identifier on the exposure row.
-    pub request_id: &'a str,
+    pub(crate) request_id: &'a str,
 }
 
 /// The receipt projection facts an exposure records beside its identity.
@@ -5487,7 +5493,7 @@ impl<'a> OperationRecorder<'a> {
     /// Under the lock it runs the sweep, the adoption and the expiry edges
     /// [`Self::open`] runs. The state it reports is thus the state an open or
     /// an attempt would act on. It compares no intent: the caller compares
-    /// [`LookupOutcome::binding`] with its own. `None` for an unknown id.
+    /// `LookupOutcome::binding` with its own. `None` for an unknown id.
     ///
     /// # Errors
     ///
@@ -5507,7 +5513,8 @@ impl<'a> OperationRecorder<'a> {
     /// Opens the next attempt of `handle`'s operation and commits it with
     /// `Sending` in one lock acquisition.
     ///
-    /// The envelope's size is checked first, before any read or write. After
+    /// Mint approval-identity checks and the envelope-size check run before any
+    /// read or write. After
     /// the sweep and adoption, a waiting record past its waiting expiry refuses
     /// unless retained intent consent still grants an execution window. A record
     /// past its execution expiry refuses. Then an `Envelope` record
@@ -6058,7 +6065,7 @@ impl<'a> OperationRecorder<'a> {
     /// obligation or its proof does not hold; `internal.unexpected_state`
     /// for an edge outside the table; `audit.append_failed`; and every store
     /// error. Nothing is written on a refusal.
-    pub fn release_obligation(
+    pub(crate) fn release_obligation(
         &mut self,
         operation_id: OperationId,
         attempt_index: u32,
@@ -6078,7 +6085,7 @@ impl<'a> OperationRecorder<'a> {
     ///
     /// [`WindowStoreError::Invalid`] unless the attempt holds a decision
     /// committed under `commit_id`, and every store error.
-    pub fn acknowledge_projection(
+    pub(crate) fn acknowledge_projection(
         &mut self,
         operation_id: OperationId,
         attempt_index: u32,
@@ -6108,7 +6115,7 @@ impl<'a> OperationRecorder<'a> {
     /// # Errors
     ///
     /// Every store error.
-    pub fn record_observation(
+    pub(crate) fn record_observation(
         &mut self,
         observation: WindowObservation,
     ) -> Result<(), WindowStoreError> {
@@ -6213,39 +6220,38 @@ pub struct OperationStatus<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedDecision {
     /// The owning operation.
-    pub operation_id: OperationId,
+    pub(crate) operation_id: OperationId,
     /// The decided attempt.
-    pub attempt_index: u32,
+    pub(crate) attempt_index: u32,
     /// The decided state: `Succeeded`, `Failed` or `NotIncluded`.
-    pub state: OperationState,
+    pub(super) state: OperationState,
     /// The decision's commit identifier.
-    pub commit_id: CommitId,
+    pub(crate) commit_id: CommitId,
     /// The digest of the ordered endpoint answers that decided it.
-    pub evidence_digest: [u8; 32],
+    evidence_digest: [u8; 32],
     /// The primary and oracle deciding ledgers.
-    pub ledgers: (u32, u32),
+    ledgers: (u32, u32),
     /// The exposed signed envelope's hash.
-    pub envelope_sha256: [u8; 32],
+    envelope_sha256: [u8; 32],
     /// The exposed network transaction hash.
-    pub tx_hash: [u8; 32],
+    pub(super) tx_hash: [u8; 32],
     /// The agreed including ledger of a success or failure.
-    pub ledger: Option<u32>,
+    pub(super) ledger: Option<u32>,
     /// The fee a failure charged, in stroops.
-    pub fee_charged: Option<i64>,
+    fee_charged: Option<i64>,
     /// The non-inclusion proof.
-    pub not_included: Option<NotIncludedProof>,
+    pub(super) not_included: Option<NotIncludedProof>,
     /// Whether the caller acknowledged the decision's receipt projection.
-    pub projected: bool,
+    pub(crate) projected: bool,
     /// The attempt's receipt identity, when every authenticated fact it
     /// needs is present.
-    pub projection_identity: Option<ReceiptProjectionIdentity>,
+    pub(crate) projection_identity: Option<ReceiptProjectionIdentity>,
     /// The name of the first required projection fact absent from
-    /// authenticated state: `source`, `submission_ledger`, `approval_nonce`
-    /// or `failure_code`.
-    pub missing_projection_fact: Option<String>,
+    /// authenticated state: `source`, `submission_ledger` or `failure_code`.
+    pub(crate) missing_projection_fact: Option<String>,
     /// A failure's stable code, from the committed decision or from its
     /// retained complete result XDR.
-    pub failure_code: Option<String>,
+    pub(crate) failure_code: Option<String>,
 }
 
 /// The receipt identity of one committed attempt, assembled on read from
@@ -6263,21 +6269,21 @@ pub struct CommittedDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReceiptProjectionIdentity {
     /// The original unsigned envelope identity, when authenticated material retains it.
-    pub unsigned_envelope_sha256: Option<[u8; 32]>,
+    pub(crate) unsigned_envelope_sha256: Option<[u8; 32]>,
     /// Payment provenance from agreeing authenticated sources.
-    pub destinations: stellar_agent_core::profile::receipt::PaymentDestinations,
+    pub(crate) destinations: stellar_agent_core::profile::receipt::PaymentDestinations,
     /// The account whose sequence the transaction consumes.
-    pub source: String,
+    pub(crate) source: String,
     /// The sequence the transaction consumes.
-    pub sequence: i64,
+    pub(crate) sequence: i64,
     /// The transaction's `max_time` in Unix seconds; zero for none.
-    pub max_time: u64,
+    pub(crate) max_time: u64,
     /// The receipt's key: the exposure's receipt reference.
-    pub receipt_reference: String,
+    pub(crate) receipt_reference: String,
     /// The ledger the submission recorded.
-    pub submission_ledger: u32,
+    pub(crate) submission_ledger: u32,
     /// The approval nonce; `None` under a policy authority.
-    pub approval_nonce: Option<String>,
+    pub(crate) approval_nonce: Option<String>,
 }
 
 /// The refusal of a projection whose required fact `field` is absent from
@@ -6303,7 +6309,7 @@ impl CommittedDecision {
     /// `submission.record_unavailable` with detail
     /// `missing_projection_fact:<field>` when a required fact is absent, and
     /// for a state with no checked receipt.
-    pub fn receipt_projection(
+    pub(crate) fn receipt_projection(
         &self,
     ) -> Result<CheckedReceiptProjection, stellar_agent_core::error::WalletError> {
         if let Some(field) = &self.missing_projection_fact {
@@ -6965,30 +6971,30 @@ pub(super) fn committed_exposure_matches(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RecoveryAttempt {
     /// The owning operation.
-    pub operation_id: OperationId,
+    pub(super) operation_id: OperationId,
     /// The exposed attempt's index.
-    pub attempt_index: u32,
+    pub(super) attempt_index: u32,
     /// The signed identity committed before transmission.
-    pub exposure: ExposureIdentity,
+    pub(super) exposure: ExposureIdentity,
     /// The attempt's opening time in Unix milliseconds.
-    pub started_at_ms: u64,
+    pub(super) started_at_ms: u64,
     /// The exclusive send deadline in Unix milliseconds.
-    pub send_by_ms: u64,
+    pub(super) send_by_ms: u64,
     /// The independent lower bound observed before exposure.
-    pub pre_exposure_ledger: Option<u32>,
+    pub(super) pre_exposure_ledger: Option<u32>,
     /// Both cursors, upper bounds and mutable recovery facts.
-    pub recovery: RecoveryUpdate,
+    pub(super) recovery: RecoveryUpdate,
     /// The authenticated run identity and interpreted metadata, when present.
     pub(super) recovery_run: Option<RecoveryRunSnapshot>,
     /// Whether a sequence release exists; a commit refuses when its stored release changes.
-    pub sequence_released: bool,
+    pub(super) sequence_released: bool,
     /// Whether the attempt's authorization names a window reservation.
-    pub reservation_present: bool,
+    pub(super) reservation_present: bool,
     /// The generation of the verified snapshot that holds the attempt.
-    pub generation: u64,
+    pub(super) generation: u64,
     /// The account whose sequence the attempt consumes, from its
     /// authenticated authorization's transaction binding.
-    pub account: Option<String>,
+    pub(super) account: Option<String>,
     /// The committed facts of the attempt's stored sequence release.
     pub(super) sequence_release: Option<SequenceReleaseInput>,
 }
@@ -7123,7 +7129,7 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     /// Returns integrity and storage errors without falling back to an endpoint.
-    pub fn owns_transaction(&self, tx_hash: &[u8; 32]) -> Result<bool, WindowStoreError> {
+    pub(crate) fn owns_transaction(&self, tx_hash: &[u8; 32]) -> Result<bool, WindowStoreError> {
         let Some(wire) = self.read_raw()? else {
             return Ok(false);
         };
@@ -7372,7 +7378,7 @@ impl<'a> OperationStatus<'a> {
         }
         candidates.sort();
         let mut selected = Vec::new();
-        for (_, _, _, hash) in candidates.into_iter().take(4) {
+        for (_, _, _, hash) in candidates.into_iter().take(MAX_RECOVERY_SELECTION) {
             selected.extend(self.outcome_snapshot(Some(&hash))?);
         }
         Ok(selected)
@@ -7413,7 +7419,7 @@ impl<'a> OperationStatus<'a> {
     /// attempt, released or not.
     ///
     /// # Errors
-    /// Returns every integrity, keyring and I/O error of the verified window read.
+    /// Returns every integrity, keyring, clock and I/O error of the verified window read.
     pub(crate) fn outcome_snapshot(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -7503,7 +7509,11 @@ impl<'a> OperationStatus<'a> {
             )
         });
         if !reporting {
-            attempts.truncate(if tx_hash.is_some() { 1 } else { 4 });
+            attempts.truncate(if tx_hash.is_some() {
+                1
+            } else {
+                MAX_RECOVERY_SELECTION
+            });
         }
         Ok(attempts)
     }
@@ -7518,7 +7528,7 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the verified window read.
+    /// Every integrity, keyring, clock and I/O error of the verified window read.
     pub fn committed_decisions(
         &self,
         tx_hash: Option<&[u8; 32]>,
@@ -7549,8 +7559,8 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the verified window read.
-    pub fn release_obligations(
+    /// Every integrity, keyring, clock and I/O error of the verified window read.
+    pub(super) fn release_obligations(
         &self,
         observation: Option<WindowObservation>,
     ) -> Result<Vec<ReleaseObligation>, WindowStoreError> {
@@ -7581,8 +7591,8 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the verified window read.
-    pub fn release_candidates(
+    /// Every integrity, keyring, clock and I/O error of the verified window read.
+    pub(crate) fn release_candidates(
         &self,
         tx_hash: Option<&[u8; 32]>,
     ) -> Result<Vec<ReleaseObligation>, WindowStoreError> {
@@ -7614,7 +7624,7 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the store's reads.
+    /// Every integrity, keyring, clock and I/O error of the store's reads.
     pub fn view(
         &self,
         business_id: &BusinessId,
@@ -7640,7 +7650,7 @@ impl<'a> OperationStatus<'a> {
     ///
     /// # Errors
     ///
-    /// Every integrity, keyring and I/O error of the store's reads.
+    /// Every integrity, keyring, clock and I/O error of the store's reads.
     pub fn commit_binding(
         &self,
         business_id: &BusinessId,
