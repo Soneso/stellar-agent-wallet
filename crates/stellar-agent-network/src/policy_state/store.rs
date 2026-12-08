@@ -17815,7 +17815,9 @@ mod tests {
                     super::super::OperationRecorder::new(&store, &profile, &mut sink, "late")
                         .commit_decision(&decide(
                             &attempt,
-                            super::super::DecidedTransition::NotIncluded(not_included_proof()),
+                            super::super::recovery::DecidedTransition::NotIncluded(
+                                not_included_proof(),
+                            ),
                         ))
                         .unwrap();
                     crate::submission_flow::recovery::repair_committed_receipts(

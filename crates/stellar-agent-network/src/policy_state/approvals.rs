@@ -3555,9 +3555,9 @@ pub(in crate::policy_state) mod tests {
         for linked in [false, true] {
             let mut fx = Fx::new(300_000);
             if linked {
-                OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "request")
-                    .link_approval(fx.operation, [9; 32])
-                    .unwrap();
+                fx.edit(|wire| {
+                    wire.operations.as_mut().unwrap().records[0].approval_record_id = Some([9; 32]);
+                });
             } else {
                 OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "request")
                     .transition(
@@ -4889,7 +4889,7 @@ pub(in crate::policy_state) mod tests {
             let origin = opened.record.provenance.unwrap();
             assert_eq!(origin.chain(), profile.chain_id);
             assert_eq!(origin.setting(), ProtectionSetting::MainnetEquivalent);
-            assert_eq!(origin.version(), 1);
+            assert_eq!(serde_json::to_value(origin).unwrap()["version"], 1);
             let bytes = std::fs::read(store.path()).unwrap();
             let repeated = ApprovalRecorder::new(&store, &profile, &mut rows, "repeat")
                 .open_pending(handle.id(), &fx.facts, PolicyDecision::RequireApproval)
@@ -5431,7 +5431,17 @@ pub(in crate::policy_state) mod tests {
                 else {
                     panic!("new decoy operation");
                 };
-                recorder.link_approval(decoy.id(), id).unwrap();
+                let decoy_id = decoy.id();
+                fx.edit(|wire| {
+                    wire.operations
+                        .as_mut()
+                        .unwrap()
+                        .records
+                        .iter_mut()
+                        .find(|r| r.id == decoy_id)
+                        .unwrap()
+                        .approval_record_id = Some(id);
+                });
             }
             if matches!(ending, "terminal" | "tombstone") {
                 OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "end")

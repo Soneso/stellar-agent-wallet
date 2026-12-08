@@ -12673,12 +12673,14 @@ mod tests {
                     .record_evidence(
                         attempt_a.operation_id,
                         attempt_a.attempt_index,
-                        &crate::policy_state::EvidenceInput {
-                            sequence_released: Some(crate::policy_state::SequenceReleaseInput {
-                                primary_ledger: 300,
-                                witness_ledger: 300,
-                                min_close_time_ms: NOW,
-                            }),
+                        &crate::policy_state::operations::EvidenceInput {
+                            sequence_released: Some(
+                                crate::policy_state::operations::SequenceReleaseInput {
+                                    primary_ledger: 300,
+                                    witness_ledger: 300,
+                                    min_close_time_ms: NOW,
+                                },
+                            ),
                             ..Default::default()
                         },
                     )

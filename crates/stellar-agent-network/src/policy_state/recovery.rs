@@ -608,7 +608,7 @@ impl OutcomeAnswer {
     /// The observed ledger is the answer's latest ledger, otherwise
     /// `fallback`, the endpoint's shared observation; with neither, no row.
     #[must_use]
-    pub fn row(
+    pub(super) fn row(
         &self,
         endpoint: EvidenceEndpoint,
         digest: [u8; 32],
@@ -647,7 +647,7 @@ impl AccountAnswer {
     /// The persisted evidence row, observed at the answer's latest ledger,
     /// otherwise at `fallback`; with neither, no row.
     #[must_use]
-    pub fn row(
+    pub(super) fn row(
         self,
         endpoint: EvidenceEndpoint,
         digest: [u8; 32],
@@ -987,7 +987,7 @@ fn sequence_from_scans(primary: &Scan, oracle: &Scan) -> Option<SequenceReleaseI
 
 /// The transition a checked recovery decision commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecidedTransition {
+pub(crate) enum DecidedTransition {
     /// Both endpoints report the same successful inclusion of the envelope.
     Succeeded(AgreedOutcome),
     /// Both endpoints report the same failed inclusion of the envelope.
@@ -1009,7 +1009,7 @@ pub enum DecidedTransition {
 /// rechecks the generation and identity before any accounting, so a
 /// decision from a stale snapshot or for another attempt commits nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CheckedRecoveryDecision {
+pub(crate) struct CheckedRecoveryDecision {
     operation_id: OperationId,
     attempt_index: u32,
     envelope_sha256: [u8; 32],

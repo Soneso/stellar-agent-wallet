@@ -242,32 +242,29 @@ pub use ledger::{
 pub use notices::{CommittedBatch, CommittedTransition};
 pub(crate) use operations::ConsumptionExposure;
 pub use operations::{
-    AdmissibleFloors, AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope,
-    AttemptRequest, AttemptStarted, BoundedText, BusinessId, CapacityDetail, ClearForm,
-    CommitBinding, CommitId, CommitTarget, CommittedDecision, EndpointCoverage, EvidenceAnswer,
-    EvidenceAuditFacts, EvidenceClassification, EvidenceEndpoint, EvidenceInput, EvidenceRowInput,
-    EvidenceSequenceClass, EvidenceVerdict, ExposureIdentity, IntentSlot, LookupOutcome,
-    NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest, OperationAudit, OperationAuthority,
-    OperationHandle, OperationId, OperationKind, OperationLink, OperationProjection,
-    OperationRecorder, OperationResult, OperationState, OperationStatus, OperationTool,
-    OperationView, RecoveryUpdate, ReleaseObligation, SequenceReleaseInput, SlotKind,
-    StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
+    AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope, AttemptRequest,
+    AttemptStarted, BusinessId, CapacityDetail, ClearForm, CommitBinding, CommitId, CommitTarget,
+    CommittedDecision, EndpointCoverage, ExposureIdentity, IntentSlot, LookupOutcome,
+    NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest, OperationAudit, OperationHandle,
+    OperationId, OperationKind, OperationLink, OperationProjection, OperationRecorder,
+    OperationResult, OperationState, OperationStatus, OperationTool, OperationView, RecoveryUpdate,
+    ReleaseObligation, SlotKind, StatusSelectors, StatusTarget, TransitionEvidence,
+    WindowObservation, X402Intent,
 };
 pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
-    CheckedRecoveryDecision, DecidedTransition, EndpointPair, RecoveryAction,
-    RecoveryAttemptResult, RecoveryError, RecoveryInclusion, RecoveryRefusal, RecoveryReport,
-    RecoveryRequests, RecoveryResult, RecoverySubjectResult, SubmissionObservation,
-    submission_observation,
+    EndpointPair, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
+    RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
+    SubmissionObservation, submission_observation,
 };
 #[cfg(any(test, feature = "test-helpers"))]
 pub use recovery::{recover_outcomes, recover_sequences};
 pub(crate) use recovery_run::recovery_expiry;
 pub use recovery_run::{
-    RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase, RecoveryRunSnapshot,
-    RecoveryRunState, RecoveryRunView, RecoveryStage, RecoveryStop, RecoveryStopReason,
-    WireRecoveryRun, normalize_recovery_run,
+    RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunState, RecoveryRunView,
+    RecoveryStage, RecoveryStop, RecoveryStopReason,
 };
+use recovery_run::{RecoveryRunSnapshot, WireRecoveryRun, normalize_recovery_run};
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,

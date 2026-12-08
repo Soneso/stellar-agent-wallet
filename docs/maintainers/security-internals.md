@@ -3282,11 +3282,12 @@ expiry the reset counted is committed by the next operation step with its
 audit row. It also keeps every linked authorization without a release row.
 
 Each step appends an `operation_transition` audit row, and each commit that
-adds evidence or a first sequence release appends one `operation_evidence`
-row, before the window write. A failed append refuses with
-`audit.append_failed` and commits nothing. Each try draws a fresh 16-byte
-random commit identifier. Evidence rows take contiguous sequence numbers from
-the record's watermark. A chain observation writes no audit row.
+adds evidence or stores a sequence release (a first release, or a matched
+release that upgrades an unmatched one) appends one `operation_evidence` row,
+before the window write. A failed append refuses with `audit.append_failed`
+and commits nothing. Each try draws a fresh 16-byte random commit identifier.
+Evidence rows take contiguous sequence numbers from the record's watermark. A
+chain observation writes no audit row.
 
 Recovery releases a classic source sequence only when both independent endpoints observe a ledger closing strictly after its positive time bound in one pass.
 The operation keeps its unknown outcome and budget hold.

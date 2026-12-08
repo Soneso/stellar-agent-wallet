@@ -142,7 +142,7 @@ pub enum RecoveryClass {
 /// The stored ownership phase.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum RecoveryRunPhase {
+pub(super) enum RecoveryRunPhase {
     /// A reservation owns a live or expired lease.
     Running,
     /// A reservation ends with a contextual stop.
@@ -182,13 +182,13 @@ pub struct RecoveryStop {
 /// The interpreted run record, with an optional paired scan in version two.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct WireRecoveryRun {
+pub(super) struct WireRecoveryRun {
     /// The record version, one without a scan or two with a scan.
     pub(super) version: u8,
     /// The lowercase SHA-256 exposure binding.
     pub(super) exposure: String,
     /// The ownership phase.
-    pub phase: RecoveryRunPhase,
+    pub(super) phase: RecoveryRunPhase,
     /// The reservation timestamp in Unix milliseconds.
     pub(super) run_started_ms: u64,
     /// The checked reservation timestamp plus 20,000 milliseconds.
@@ -272,7 +272,7 @@ pub(super) fn deserialize_run<'de, D: serde::Deserializer<'de>>(
 
 /// An authenticated run snapshot. Unusable data retains its exact stored identity.
 #[derive(Debug, Clone)]
-pub struct RecoveryRunSnapshot {
+pub(super) struct RecoveryRunSnapshot {
     raw: RawRecoveryRun,
     run: Option<WireRecoveryRun>,
     spent: Option<u8>,
@@ -315,7 +315,7 @@ impl RecoveryRunSnapshot {
     }
     /// The interpreted record, absent when its metadata is unusable.
     #[must_use]
-    pub fn record(&self) -> Option<&WireRecoveryRun> {
+    pub(super) fn record(&self) -> Option<&WireRecoveryRun> {
         self.run.as_ref()
     }
 
@@ -752,7 +752,7 @@ pub struct RecoveryRunView {
 /// Normalizes an authenticated snapshot into scheduling advice.
 /// A valid committed decision takes precedence over run metadata.
 #[must_use]
-pub fn normalize_recovery_run(
+pub(super) fn normalize_recovery_run(
     snapshot: Option<&RecoveryRunSnapshot>,
     max_time: u64,
     send_by_ms: u64,

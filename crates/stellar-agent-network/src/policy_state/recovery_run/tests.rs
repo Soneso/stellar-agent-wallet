@@ -881,7 +881,7 @@ fn run_decisions_preserve_bytes_and_win_over_spent_runs() {
                 .remove(0);
             let decision = decide(
                 &snapshot,
-                crate::policy_state::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+                crate::policy_state::recovery::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
             );
             let first = fx.recorder().commit_decision(&decision).unwrap();
             assert_eq!(fx.recorder().commit_decision(&decision).unwrap(), first);
@@ -1494,7 +1494,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
             id,
             1,
             &EvidenceInput {
-                sequence_released: Some(crate::policy_state::SequenceReleaseInput {
+                sequence_released: Some(crate::policy_state::operations::SequenceReleaseInput {
                     primary_ledger: 300,
                     witness_ledger: 300,
                     min_close_time_ms: later,
@@ -1513,7 +1513,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
         .recorder()
         .commit_decision(&crate::policy_state::operations::tests::decide(
             &attempt,
-            crate::policy_state::DecidedTransition::NotIncluded(
+            crate::policy_state::recovery::DecidedTransition::NotIncluded(
                 crate::policy_state::operations::tests::not_included_proof(),
             ),
         ))

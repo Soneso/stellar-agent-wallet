@@ -2988,7 +2988,8 @@ pub(crate) mod tests {
         use crate::policy_state::operations::tests::{
             decide, not_included_proof, policy_authority,
         };
-        use crate::policy_state::{DecidedTransition, EvidenceInput, SequenceReleaseInput};
+        use crate::policy_state::operations::{EvidenceInput, SequenceReleaseInput};
+        use crate::policy_state::recovery::DecidedTransition;
         use crate::{MainnetSubmitGrant, SubmissionOutcome, SubmissionRecorder};
         let fx = LedgerFixture::new("zero-entry", T0);
         let unsigned = fixtures::unsigned_envelope();

@@ -255,7 +255,7 @@ impl From<RecoveryStopReason> for RecoveryReason {
 }
 
 impl RecoveryAttemptResult {
-    pub(super) fn project(
+    fn project(
         attempt: &RecoveryAttempt,
         selectable: bool,
         decision: Option<CommittedDecision>,

@@ -37,12 +37,6 @@ impl OperationProvenance {
         }
     }
 
-    /// Provenance version (`1` explicit, `0` legacy mainnet).
-    #[must_use]
-    pub const fn version(self) -> u32 {
-        self.version
-    }
-
     /// Actual Stellar chain under which the operation opened.
     #[must_use]
     pub const fn chain(self) -> Caip2 {
