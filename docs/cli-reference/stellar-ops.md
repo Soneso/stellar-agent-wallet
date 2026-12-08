@@ -408,10 +408,10 @@ Argument groups (enforced by the parser):
 | `[ASSET]` (positional) | `native`, `XLM`, or `CODE:ISSUER_GSTRKEY` | optional | `native` |
 | `--profile <NAME>` | Profile to evaluate operator policy against | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--source <G_STRKEY>` | Source account; required in every mode except `--submit-only` | conditional | none |
-| `--memo-text <STRING>` | Memo text (UTF-8, up to 28 bytes; control characters, Unicode format characters, and line or paragraph separators are refused with `validation.memo_control_character`) | one of the memo group | none |
-| `--memo-id <U64>` | Memo ID (u64 decimal) | one of the memo group | none |
-| `--memo-hash <64_HEX>` | Memo hash (64 hex chars / 32 bytes) | one of the memo group | none |
-| `--memo-return <64_HEX>` | Memo return hash (64 hex chars / 32 bytes) | one of the memo group | none |
+| `--memo-text <STRING>` | Text memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-id <U64>` | ID memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-hash <64_HEX>` | Hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-return <64_HEX>` | Return-hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
 | `--secret-env <VAR>` | Env-var name holding the source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | signer group | none |
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
@@ -425,6 +425,15 @@ Argument groups (enforced by the parser):
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 | `--use-oz-relayer` | Opt into the OZ Relayer path (not implemented; declines) | optional | `false` |
+
+<a id="common-memo-rules"></a>
+Common memo rules: text is UTF-8 with a maximum of 28 bytes, checked before character validation.
+CLI rejects overlong text with `validation.memo_invalid_type`; within the byte limit, forbidden characters return `validation.memo_control_character`.
+Text excludes controls (U+0000 to U+001F and U+007F to U+009F), Unicode format characters (category Cf), line separators (U+2028) and paragraph separators (U+2029).
+Format characters include the zero-width non-joiner (U+200C) and joiner (U+200D); other non-ASCII text is accepted within the byte limit.
+IDs are unsigned 64-bit decimal integers from 0 to 18446744073709551615.
+Hash and return-hash values require exactly 64 hexadecimal characters encoding 32 bytes.
+Memo parsing treats empty text as no memo; supplying `--memo-text ""` to a C/W contract destination still returns `validation.contract_payment_memo_unsupported`. CLI memo flags remain mutually exclusive even when `--memo-text` is empty.
 
 Example: send 10 XLM with a text memo. Run this line on its own, paste the source-account seed when prompted, and press Enter:
 

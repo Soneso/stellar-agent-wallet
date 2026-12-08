@@ -1,25 +1,23 @@
-//! Mock-RPC integration tests for the `pay` command pipeline.
+//! Library payment tests with mock RPC responses.
 //!
 //! Uses `wiremock` to serve deterministic JSON-RPC responses without a live
 //! Stellar network.
 //!
 //! # jsonrpsee request-ID echoing
 //!
-//! `stellar-rpc-client` uses `jsonrpsee-http-client` which sends JSON-RPC 2.0
-//! requests with incrementing numeric IDs and validates that the response `id`
-//! matches the request `id`. We use the shared test-support `EchoIdResponder`
-//! to echo the request ID back in the response.
+//! The shared test-support `EchoIdResponder` copies each request ID into
+//! its response so the RPC client can match them.
 //!
 //! # Coverage
 //!
-//! - Three-stage round-trip: `build` produces decodable XDR.
+//! - `build` produces decodable unsigned transaction-envelope XDR.
 //! - `AccountNotFound` error code is stable.
-//! - `MemoRequired` error code and message are stable.
-//! - `TxTimeout` error code is stable; invalid XDR returns protocol error.
+//! - `MemoRequired` has the expected code, category and destination in its message.
+//! - Invalid XDR returns a protocol error.
 //! - Mock send+poll: `sendTransaction` success followed by `getTransaction SUCCESS`.
 //! - Mock NOT_FOUND then SUCCESS polling.
 //! - SEP-29 fast-path: `memo_present=true` returns `Ok` without any RPC call.
-//! - Mainnet URL rejected at submit layer.
+//! - The submit layer refuses the mainnet passphrase before RPC calls.
 
 #![allow(
     clippy::unwrap_used,
@@ -229,7 +227,7 @@ fn build_test_signed_envelope(seq: i64) -> SignedTestEnvelope {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Pure-logic tests (no mock server)
+// Builder, refusal and SEP-29 fast-path tests
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies that `build` produces a decodable `TransactionEnvelope`.
@@ -240,7 +238,7 @@ fn build_produces_decodable_envelope() {
     assert!(env.is_ok(), "build must produce decodable XDR: {env:?}");
 }
 
-/// Verifies that the `MemoRequired` error code and message are stable.
+/// Checks the `MemoRequired` code, category and destination in its message.
 #[test]
 fn memo_required_error_code_is_stable() {
     let err = WalletError::Validation(ValidationError::MemoRequired {
@@ -251,7 +249,7 @@ fn memo_required_error_code_is_stable() {
     assert!(err.message().contains(DST_ACCOUNT));
 }
 
-/// Verifies that the `AccountNotFound` error code and message are stable.
+/// Checks the `AccountNotFound` code and account in its message.
 #[test]
 fn account_not_found_error_code() {
     let err = WalletError::Network(NetworkError::AccountNotFound {
@@ -284,7 +282,6 @@ async fn submit_invalid_xdr_returns_protocol_error() {
 #[tokio::test]
 async fn mainnet_rejected_zero_rpc_calls() {
     let mock_server = MockServer::start().await;
-    // Point client at mock server — any request would be recorded.
     let client = StellarRpcClient::new(&mock_server.uri()).expect("valid URL");
     let result = submit_transaction_and_wait(
         &client,
@@ -302,7 +299,6 @@ async fn mainnet_rejected_zero_rpc_calls() {
         ),
         "mainnet passphrase must be rejected: {result:?}"
     );
-    // Zero RPC calls must have been made.
     let received = mock_server.received_requests().await;
     assert!(
         received.is_none() || received.unwrap().is_empty(),

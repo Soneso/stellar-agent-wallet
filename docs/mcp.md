@@ -1246,11 +1246,12 @@ This check precedes trustline lookup and witnessing.
 Ordinary testnet keeps skipped comparisons; legacy preparation obtains no witness.
 Protected-testnet public execution remains unavailable.
 
-`stellar_pay` and `stellar_pay_commit` take at most one memo: `memo_text`, `memo_id`, `memo_hash_hex`, or `memo_return_hex`.
-`memo_text` is UTF-8 text of at most 28 bytes.
-On every network, a `memo_text` holding a control character (U+0000 to U+001F, U+007F to U+009F) or a Unicode format character (category Cf), line separator (U+2028), or paragraph separator (U+2029) is refused as invalid parameters whose message names `validation.memo_control_character` and the character, before any request is sent.
-The format characters include the zero-width non-joiner (U+200C) and joiner (U+200D), so a memo cannot carry them.
-Other non-ASCII text is accepted.
+`stellar_pay` and `stellar_pay_commit` accept `memo_text`, `memo_id`, `memo_hash_hex`, or `memo_return_hex`.
+Empty `memo_text` is omitted before checking that at most one memo field remains; it can accompany another variant.
+See [common memo rules](cli-reference/stellar-ops.md#common-memo-rules) for text, ID and hash constraints.
+When argument validation runs for direct `tools/call` payment calls, invalid `memo_text` returns a tool error with the server's fixed argument-refusal message before the payment handler runs.
+Through `stellar_toolset_invoke`, the same validation failure returns a JSON-RPC `invalid_params` error with a `toolset.args_deserialise: stellar_pay:` or `toolset.gated_args_deserialise: stellar_pay_commit:` prefix.
+Length validation precedes character validation; the dispatched response does not expose the character-specific validation detail.
 Besides SEP-29, a version 2 policy's `memo_binding` criterion can require an exact memo kind and value for a destination and its muxed addresses.
 `stellar_pay` evaluates the parsed memo argument; `stellar_pay_commit` evaluates the memo encoded in the envelope, which caller fields cannot replace.
 A missing or different memo refuses `policy.deny.memo_binding_mismatch`, which names only the required kind.
