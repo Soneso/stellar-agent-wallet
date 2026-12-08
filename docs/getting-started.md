@@ -695,11 +695,8 @@ Review it before you sign it with `profile sign-policy`:
   the allocation.
 - Floor: `stellar_pay` and `stellar_pay_commit` carry a native balance floor.
   Mainnet `stellar-agent pay` reads the operating account for it.
-  A matched floor refuses `account.unread` before comparing the balance
-  until the window store carries its native coverage marker.
-  With usable observed facts and covered reservations, a breach refuses
-  `account.floor_refused`. The next store write sets the marker, and floor
-  use resumes with a balance read that closes 300 seconds later.
+  See [balance-floor coverage](concepts.md#balance-floor-coverage) for the
+  store marker, required observations and retained obligations that permit floor use.
 - Approval: shop and business presets request approval for a payment above
   their threshold.
 

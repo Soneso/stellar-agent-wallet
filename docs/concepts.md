@@ -340,21 +340,26 @@ tools also read the payer and its reservations, so a breach refuses with
 The SEP-43 transaction tools supply a plain account view for payment legs, and
 a matched floor refuses there with `account.unread` too.
 
-The store can recheck bound floor facts under the mint lock against its latest
-authenticated reservations. A retained value obligation with missing amounts,
-or a zero Soroban reservation without a bound non-native payment intent,
-refuses floor use. Listing and recovery remain available. Retention and reset
-keep every value obligation without a release row, and the store records this
-with a native coverage marker. A store without the marker, or a balance read
-that closed before its admissible floors, refuses with `account.unread`. The
-first write that sets the marker requires a read closed at least 300 seconds
-later, past any envelope signed earlier. A transaction signed before the marker
-by a host whose clock later moved backward lies outside the coverage guarantee.
-A claimed obligation stored without amounts keeps floor use refused on its
-profile; use a new profile. On mainnet, a passing floor also needs the mint's
-locked check against the latest retained reservations.
-Re-signing and resetting do not reconstruct
-missing exposure.
+<a id="balance-floor-coverage"></a>
+
+The store rechecks bound floor facts under the mint lock against its latest
+authenticated reservations. It applies release evidence before requiring amounts.
+An unreleased value or fee obligation with unknown amounts refuses floor use.
+A zero Soroban debit also refuses without a linked non-native payment intent.
+Listing and recovery remain available.
+
+A passing floor requires a native coverage marker and a balance observation
+at or above both retained ledger and close-time floors. Missing coverage or
+an observation below either floor refuses with `account.unread`.
+Retention and reset preserve unreleased value and fee obligations;
+reset sweeps expired, unclaimed, unexposed authorizations before removing eligible records and commits with retained or newly established coverage.
+Establishing coverage raises the close-time floor to at least 300 seconds
+after the store clock, bounding earlier signed obligations.
+A transaction signed before the marker by a host whose clock later moves
+backward lies outside that guarantee.
+An unreleased legacy claim whose amounts cannot be established continues to
+refuse floor use; use checked recovery or a new profile.
+Re-signing and reset do not reconstruct missing exposure.
 
 `memo_binding` requires the memo a destination expects, such as an exchange
 deposit's customer memo:
@@ -457,16 +462,20 @@ the endpoint identity check runs before the intent is minted.
 A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
 Windowed value caps, unlisted budgets, and call limits account for submissions as follows:
 
-- Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+<a id="accounting-horizons"></a>
+
+- Timed exposure's horizon starts with the later of its recorded execution bound and first local success observation. Add the longest of the admitted, stored bucket and queried window durations, then retain any larger stored horizon. Expiry checks each affected stored window; every horizon must pass before it removes exposure from all windows. A longer query can extend counting while exposure remains open. Equality still counts. Accounting expiry leaves `total_budget` charged.
 - Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 - Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 - Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
 - An operator override leaves timed exposure charged through its horizon; accounting expiry and operator clears never release `total_budget` debits.
 - A reported ledger close time alone never backdates the horizon or releases spending.
 
-In the durable ledger on either Stellar chain, unclaimed authorization holds reserve capacity until consumed, invalidated, or swept as expired; consumption records the debit.
-Signed smart-account intents remain exposed until checked ledger progress proves their execution bound has passed, with a terminal-state witness also required for timelock schedules.
-Closed intents' window charges last through the later of the witnessed expiry observation plus the queried window and their admitted accounting horizon, also after an operator clear; their total-budget charges remain.
+Authorization holds follow the [ledger lifecycle](maintainers/security-internals.md#authorization-records-and-recovery) on either Stellar chain.
+Signed smart-account intents use witnessed ledger progress to close their execution bounds.
+Timelock schedules also require a terminal-state witness.
+Closed intents count through the later of witnessed expiry observation plus the queried window and their admitted accounting horizon.
+Equality and operator clear preserve that counting; total-budget charges remain after intent collection.
 Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.

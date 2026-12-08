@@ -1,9 +1,5 @@
-//! The single-writer lock of the persisted policy window-state store.
-//!
-//! The lock is defined in core, where the policy pin operations take the
-//! same guard; this module re-exports it beside the store. The lock file is
-//! named by the window-state keyring entry, in the directory of the store
-//! file, and [`WindowStoreLock::acquire_for`] answers
-//! [`StateLockError::WriterLocked`] while another holder owns it.
+//! Re-exports the window-state lock shared with policy pin operations.
+//! [`stellar_agent_core::policy::state_lock`] defines its scope, shared and
+//! exclusive guards, and immediate or retrying acquisition.
 
 pub use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};

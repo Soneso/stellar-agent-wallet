@@ -991,7 +991,7 @@ under a new `--business-id`. A rebuilt transaction that no longer matches the
 stored intent, such as a claimable balance whose amount changed, refuses with
 `simulation.divergence` before any signature.
 
-A reported failure or missing transaction alone does not release possible spending. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+A reported failure or missing transaction alone does not release possible spending. See [accounting horizons](../concepts.md#accounting-horizons) for timed exposure's formula and expiry rules.
 
 A reported success time does not backdate accounting. Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries remain reserved after every endpoint report, including success, until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 An untimed operator clear releases the window capacity of unlinked untimed entries; every operator clear keeps `total_budget` debits charged. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely.

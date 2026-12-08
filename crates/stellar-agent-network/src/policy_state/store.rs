@@ -357,11 +357,9 @@ fn has_contract_destination(wire: &WireFile) -> bool {
 
 /// Selects the format required by stored fields and retains each committed floor.
 ///
-/// Every committed write carries the native coverage marker, so it selects
-/// at least version 18. Canonical C provenance requires version 19. Explicit
-/// operation provenance requires version 20; approval provenance requires version 21;
-/// pair ownership and checked sequence release provenance require version 22.
-/// The lower branches serve only an unmarked image.
+/// The `WIRE_VERSION_*` constants name field requirements. Successor commits
+/// that establish native coverage select at least `WIRE_VERSION_NATIVE_COVERAGE`.
+/// Re-signing preserves the existing body and does not use this selector.
 pub(in crate::policy_state) fn select_wire_version(wire: &WireFile, committed: Option<u32>) -> u32 {
     if committed.is_some_and(|version| version >= WIRE_VERSION_PAIR_OWNERSHIP)
         || ledger::has_pair_material(wire)
@@ -1056,8 +1054,9 @@ impl WireRecord {
 
 /// The identity of a submission whose pending records hold window headroom.
 ///
-/// Every record one submission writes carries this identity, so a
-/// reconciliation pass settles them together from one round trip.
+/// Reconciliation groups bucket records by this reservation identity.
+/// Settlement can require several endpoint reads; protected or ambiguous
+/// exposure sends no legacy chain requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubmissionHold {
     /// Payment provenance for receipt reconstruction; it grants no authority.
@@ -1265,35 +1264,16 @@ pub(super) struct WireTotalSum {
     pub(super) settled_until_ms: u64,
 }
 
-/// The canonical JSON body. `version` is the wire-format version, distinct
-/// from any criterion or policy-document version — bumped only if this
-/// store's own wire shape changes. `generation` is the anti-rollback counter
-/// — see the module docs' "Anti-rollback" section; it MUST equal the
-/// keyring-held generation counter for the file to be accepted.
+/// The canonical JSON body of an authenticated window image.
+/// `version` describes this store's format, independently of policy versions.
+/// The selected current or prepared snapshot must match the keyring's
+/// generation commitment; see the module's "Anti-rollback" section.
 ///
-/// Version 5 binds the accounting network on every snapshot. Version 6 carries
-/// durable signing claims. Version 7 carries conservative exposure accounting,
-/// and version 8 carries accounting-expiry audit obligations. Version 9
-/// carries signed intents, and version 10 policy authorities. Version 11
-/// carries operation records, authorization links, dispositions and release
-/// rows, the admissible floors and the stored observation. Version 12 carries
-/// total-budget epochs and the retired digest. [`WIRE_VERSION_RECOVERY_RUN`]
-/// carries recovery runs at version 13. [`WIRE_VERSION_DESTINATION`] carries
-/// payment destination provenance at version 14. [`WIRE_VERSION_TOTAL_SUMS`]
-/// carries final total-budget charges and their settled sums at version 15.
-/// [`WIRE_VERSION_TOTAL_INTENTS`] carries epoch-bearing intent legs at version 16.
-/// [`WIRE_VERSION_CANONICAL_LINEAGE`] carries canonical intent digests and
-/// attempt predecessors at version 17, and [`WIRE_VERSION_NATIVE_COVERAGE`]
-/// the native coverage marker at version 18.
-/// [`WIRE_VERSION_CONTRACT_DESTINATION`] carries C provenance at version 19.
-/// [`WIRE_VERSION_OPERATION_PROVENANCE`] carries explicit operation provenance
-/// at version 20.
-/// [`WIRE_VERSION_APPROVAL_PROVENANCE`] carries retained approval origin at version 21.
-/// [`WIRE_VERSION_PAIR_OWNERSHIP`] carries pair ownership, envelope identities,
-/// detached recovery obligations, and checked pair releases at version 22.
-/// Optional fields
-/// preserve the serialized shape of legacy snapshots for integrity checks;
-/// missing network provenance refuses at the authenticated read boundary.
+/// `WIRE_VERSION_*` constants own format numbers. `select_wire_version`
+/// chooses field requirements and committed floors; `check_snapshot` validates
+/// reader support and field invariants. Optional fields preserve legacy
+/// serialization for integrity checks. Missing network provenance refuses
+/// at the authenticated read boundary.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct WireFile {
     /// Recovery and projection obligations independent of business-operation retention.
@@ -1689,8 +1669,7 @@ pub(super) mod i128_decimal_str {
 /// not previously exist).
 ///
 /// Callers use this to decide whether to emit a `keyring_key_written` audit
-/// row — the store itself has no audit-writer handle, so minting is reported
-/// back rather than logged internally.
+/// row. The store reports minting because it has no audit-writer handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MintOutcome {
     /// `true` when this call minted the HMAC key (it was absent beforehand).
@@ -1750,7 +1729,9 @@ impl std::fmt::Display for StateDefect {
 /// The consent a reset presents to the store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ResetConsent {
-    /// The pinned owner's signature over the reset statement, when presented.
+    /// The selected owner's signature over the reset statement, when presented.
+    /// A nonce requires a pin; otherwise the pin takes precedence over enrollment.
+    /// Only absent authority permits unsigned consent; a signature then refuses.
     pub owner_signature: Option<OwnerResetSignature>,
 }
 
@@ -2256,21 +2237,19 @@ impl PersistedWindowStore {
         &self.path
     }
 
-    /// Loads every persisted entry into `dest`, verifying the HMAC tag AND
-    /// the anti-rollback generation under `profile.policy_window_state_key_id`.
+    /// Hydrates persisted accounting into `dest`, verifying the HMAC tag and
+    /// anti-rollback generation under `profile.policy_window_state_key_id`.
+    /// [`Self::load_into_at`] defines which rows, holds and intent legs count.
     ///
     /// `profile_name` is the same profile-name string the caller passes to
-    /// `PolicyEngineV1::new(_with_store)` / criterion evaluation — used to
-    /// reconstruct each [`StateKey`] so a hydrated entry's key is identical to
-    /// the key a criterion derives at `evaluate` time. Read from the profile
-    /// struct itself, NOT re-derived from `policy_window_state_key_id`: an
-    /// operator-overridden (non-name-derived) keyring coordinate must not
-    /// change which profile a hydrated entry's `StateKey` belongs to.
+    /// `PolicyEngineV1::new(_with_store)` and criterion evaluation.
+    /// It reconstructs each [`StateKey`] using that profile name.
+    /// Read the name from the profile, not its overridable keyring coordinate.
     ///
     /// A missing store file with no keyring generation counter minted is
-    /// treated as empty history (`Ok(())`, no entries appended) — a genuine
-    /// first run for this profile. A missing file WITH a minted generation
-    /// counter is deletion — see [`WindowStoreError::GenerationMismatch`].
+    /// treated as empty history (`Ok(())`, no entries appended).
+    /// A missing file with a minted generation counter refuses;
+    /// see [`WindowStoreError::GenerationMismatch`].
     ///
     /// Hydration may lock and write a one-time retirement for a committed
     /// earlier-version snapshot. Lock, policy-pin, and write errors can refuse
@@ -2632,11 +2611,12 @@ impl PersistedWindowStore {
             .collect())
     }
 
-    /// Locks, re-reads and fully verifies the current on-disk state (HMAC +
-    /// generation — the source of truth, correct even if another process
-    /// wrote since this process last hydrated), appends `new_entries`, prunes
-    /// entries older than the 1-week retention ceiling, bumps the generation
-    /// counter, HMAC-signs under the NEW generation, and atomically writes.
+    /// Records settled ordinary entries against the current authenticated state
+    /// under the exclusive lock, including writes since the caller's hydration.
+    /// It prunes eligible ordinary history, advances the generation and writes
+    /// the signed snapshot atomically. Total-budget entries require durable
+    /// admission through [`Self::record_authorized`], pending reservations, signed intents,
+    /// or authorization minting; this method bypasses admission and refuses them.
     ///
     /// Lazily mints the HMAC key on the first write for a profile (the
     /// caller should emit a `keyring_key_written` audit row when
@@ -3779,18 +3759,16 @@ impl PersistedWindowStore {
         Ok(report)
     }
 
-    /// Settles one named submission, with no budget and no minimum age.
+    /// Reconciles one named submission without the background minimum-age filter.
     ///
-    /// The operator or the agent asked about this submission by name, so the
-    /// bound a background pass needs does not apply: the work covers one
-    /// requested submission. The release rule is the same one
-    /// [`Self::reconcile_due`] applies.
+    /// The single-reservation allowance covers three per-reservation reads and
+    /// two shared reads, each subject to its endpoint bound.
+    /// It is an allowance, not a required request count.
+    /// The release rule is the same one [`Self::reconcile_due`] applies.
     ///
-    /// Works whether or not the submission holds a reservation. An action the
-    /// policy engine sized no value for takes none, and its receipt is still
-    /// the handle the agent reconciles with, so the identity is taken from the
-    /// receipt when the window file holds no record for it. Settling the
-    /// window is then a no-op.
+    /// Works whether or not the submission holds a reservation. Without a
+    /// window record, reconciliation uses the receipt's identity and changes
+    /// no window reservation.
     ///
     /// A mainnet reservation, and a testnet one the exposure classification
     /// keeps, settles no chain answer here, so `oracle` is not read; see
@@ -3900,18 +3878,20 @@ impl PersistedWindowStore {
     /// store draws for this reset, and returns the consent. The store verifies
     /// that consent under the same lock.
     ///
-    /// An installation with a mainnet enablement nonce requires the pinned
-    /// owner's signature over [`ResetRecord::statement_digest`]. A presented
-    /// signature is verified with or without a nonce: the pin must name the
-    /// signing owner and accept the signature under strict verification.
-    /// `record` runs only after verification and receives the verified consent.
+    /// A mainnet enablement nonce requires the pinned owner's signature over
+    /// [`ResetRecord::statement_digest`]. Without a nonce, a present pin takes
+    /// precedence over the enrolled owner. Unreadable authority refuses.
+    /// Only absent authority permits unsigned consent; a supplied signature
+    /// without authority refuses. Signatures must name the selected owner and
+    /// pass strict verification before `record` receives the consent.
     ///
     /// Both callbacks run under the store lock. A caller that appends an audit
     /// row acquires its writer before calling, because the writer lock precedes
     /// the store lock.
     ///
-    /// The successor keeps every authorization record whose approval can still
-    /// be presented on the store clock. A kept record holds no window capacity.
+    /// The successor keeps records whose authority remains presentable on the
+    /// store clock, plus the survivors described below. It preserves total-budget
+    /// usage, including converted claimed or exposed total holds.
     ///
     /// Both callbacks run before minting a key or writing either durable state.
     /// Unverifiable state refuses before either callback and all state writes.
@@ -3937,9 +3917,9 @@ impl PersistedWindowStore {
     /// clears the marker.
     ///
     /// Any verifiable store in either build also refuses while an effective
-    /// open or claimed authorization remains. Expiry releases unclaimed holds
-    /// and converts claimed holds to confirmed spend in memory; nothing
-    /// persists before both callbacks succeed. A missing file with no
+    /// open or claimed authorization remains. Expiry releases unclaimed,
+    /// unexposed holds and converts claimed or exposed holds to confirmed spend.
+    /// Nothing persists before both callbacks succeed. A missing file with no
     /// committed generation is a genuine first run and carries no defect.
     ///
     /// A verified file is replaced through the generation commit, so a failed
@@ -4256,19 +4236,17 @@ impl PersistedWindowStore {
         })
     }
 
-    /// Verifies the store file's HMAC tag under `key` WITHOUT checking the
-    /// generation counter or parsing the body — a pure content-integrity
-    /// check used before a key rotation destroys the OLD key, so a tampered
-    /// file cannot be silently re-signed (and thereby laundered) under the
-    /// new one. A missing file is `Ok(())` (nothing to verify).
+    /// Verifies the store file's HMAC tag under `key` without parsing the body
+    /// or checking the generation counter. Call this before rotation replaces
+    /// the old key. A missing file returns `Ok(())`.
     ///
     /// # Errors
     ///
-    /// - [`WindowStoreError::HmacMismatch`] — the file's tag does not match
+    /// - [`WindowStoreError::HmacMismatch`]: the file's tag does not match
     ///   `key`.
-    /// - [`WindowStoreError::Invalid`] — the file is shorter than the tag
+    /// - [`WindowStoreError::Invalid`]: the file is shorter than the tag
     ///   prefix.
-    /// - [`WindowStoreError::Io`] — the file could not be read for a reason
+    /// - [`WindowStoreError::Io`]: the file could not be read for a reason
     ///   other than not existing.
     pub fn verify_tag(&self, key: &[u8; 32]) -> Result<(), WindowStoreError> {
         let bytes = match fs::read(&self.path) {
@@ -4279,22 +4257,14 @@ impl PersistedWindowStore {
         verify_tag_bytes(key, &bytes).map(|_| ())
     }
 
-    /// Re-signs the store file under `new_key`, WITHOUT requiring the old
-    /// key: the body bytes (including the unchanged `generation` field) are
-    /// read as-is (the same content any reader would see) and a fresh tag is
-    /// computed over them with `new_key` — the same "recompute over the
-    /// identical body" shape as [`stellar_agent_core::audit_log`]'s
-    /// `resign_chain_root_sidecars`. Does NOT touch the generation counter:
-    /// rotation is not a write in the anti-rollback sense, so it must not
-    /// look like one.
+    /// Re-signs the existing body under `new_key`, preserving its bytes,
+    /// version and generation commitment. It parses the body and checks scope
+    /// and committed generation before writing the new tag.
     ///
-    /// Callers MUST verify the file's tag under the OLD key via
-    /// [`Self::verify_tag`] BEFORE rotating that key (see the `rotate-policy-state-key`
-    /// CLI command) — this method itself performs no such check, so calling
-    /// it directly on a tampered file would launder the tamper under the new
-    /// key.
+    /// Callers must verify the old tag through [`Self::verify_tag`] before
+    /// rotating the key. This method does not verify that tag.
     ///
-    /// A missing store file is a no-op (`Ok(())`) — nothing to re-sign.
+    /// A missing store file returns `Ok(())` without re-signing.
     ///
     /// # Errors
     ///
@@ -5641,27 +5611,15 @@ fn authenticated_scope(wire: &WireFile) -> Result<ChainScope, WindowStoreError> 
 /// Checks one snapshot's version, its authorization history and its
 /// accounting-expiry records.
 ///
-/// Versions 1 through [`WIRE_VERSION_MAX`] decode.
-/// Snapshots below version 4 carry no authorization
-/// history; usable snapshots also require complete authenticated scope.
-/// Accounting-expiry records need version 8, the file's own scope, the
-/// accounting-expired disposition, a generation no later than the file's, and
-/// a unique identifier that recomputes from their fields.
-/// Signed intents and their links need version 9. An authorization under
-/// policy authority needs version 10. Operation records, authorization links,
-/// dispositions, release rows, floors and the stored observation need
-/// version 11. Total-budget epochs, links, and the retired digest need
-/// version 12; see [`check_total_fields`].
-/// Recovery run objects need [`WIRE_VERSION_RECOVERY_RUN`] (13).
-/// Destination fields require at least [`WIRE_VERSION_DESTINATION`] (14).
-/// Final total-budget charges and settled sums select
-/// [`WIRE_VERSION_TOTAL_SUMS`] (15). Builds capped at 12 refuse version 13;
-/// builds capped at 13 refuse version 14; builds capped at 14 refuse 15.
-/// Total-budget intent legs require version 16, which readers capped at 15 refuse.
-/// Canonical lineage requires version 17 and the native coverage marker 18.
-/// Canonical C destination provenance requires version 19.
-/// Explicit operation protection provenance requires version 20.
-/// Explicit approval protection provenance requires version 21.
+/// Accepts versions from 1 through `WIRE_VERSION_MAX`, subject to the version
+/// gates and record validators below. Authenticated reads check
+/// both current and prepared snapshots and require complete network scope.
+/// `select_wire_version` owns successor selection and committed floors.
+///
+/// Accounting-expiry records must match the snapshot's scope and generation
+/// bounds, carry the accounting-expired disposition, and have unique,
+/// recomputable identifiers. Intent, authorization, operation, approval,
+/// reset-consent and total-budget validators enforce their required fields.
 pub(super) fn check_snapshot(wire: &WireFile) -> Result<(), WindowStoreError> {
     let max_version = WIRE_VERSION_MAX;
     #[cfg(test)]
@@ -6686,8 +6644,8 @@ pub struct DeliveryReport {
     pub acknowledged: usize,
     /// Expiry projection obligations completed and recorded, including recovery-owned routing.
     pub projected: usize,
-    /// Receipt projections that did not complete: a receipt-store error, or
-    /// no receipt store. Each stays owed for a later drain.
+    /// Incomplete projection obligations from missing receipt storage, receipt
+    /// errors or window-state failures. Each stays owed for a later drain.
     projection_pending: usize,
     /// The first receipt-store error of a projection.
     projection_error: Option<String>,
@@ -28331,7 +28289,7 @@ mod tests {
     }
 }
 
-/// Shared recorder fixtures for intent-total adapter tests.
+/// Total-usage fixtures and recorder refusal and binding helpers for adapter tests.
 #[cfg(any(test, feature = "test-helpers"))]
 #[path = "store_total_intent_test_helpers.rs"]
 pub mod total_intent_test_helpers;

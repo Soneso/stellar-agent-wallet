@@ -619,12 +619,10 @@ removed, and the reservation stays until the URL is restored. A mainnet profile 
 signed policy has no `[mainnet]` table runs no reconciliation either; `tx
 status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
-A time-bounded reservation ends when examined after its accounting horizon.
-Without checked recovery, an unlinked untimed window entry
-stays until the operator clears its receipt with `stellar-agent tx receipt clear
---acknowledge --acknowledge-unbounded`.
-Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
-Intents without an authenticated purpose or execution bound never close and count indefinitely. An eligible clear cancels a linked mainnet unknown
+See [accounting horizons](concepts.md#accounting-horizons) for exposure expiry,
+untimed entries and signed-intent counting.
+Clear eligible untimed entries with `stellar-agent tx receipt clear --acknowledge --acknowledge-unbounded`.
+An eligible clear cancels a linked mainnet unknown
 operation but leaves its total-budget debit and any pending value-action row.
 Its receipt and operation record remain, and approval is not restored.
 
@@ -1091,7 +1089,7 @@ on error.
 | `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags). |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
 | `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. |
-| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves stored total-budget entries exactly. Reset creates no epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. The pin takes precedence; absent pins use the enrolled owner. Only genuine ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased reservations survive; open authorizations, nonterminal operations, and pending approvals still refuse. |
+| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves total-budget usage without creating an epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. A nonce requires the pin; otherwise the pin takes precedence over enrollment. Only ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased obligations survive. Effective open or claimed authorizations, nonterminal operations and approvals inside pending waiting windows refuse reset. See the [reset command contract](cli-reference/profile-and-governance.md#profile-reset-window-state-name---reason-reason) for retained usage and lifecycle details. |
 
 ### Enroll the MCP signer
 

@@ -1,11 +1,9 @@
 //! Persisted per-profile policy window-state store.
 //!
 //! Backs the stateful policy criteria (`per_period_cap`, `rate_limit`,
-//! `bundle_per_period_cap`, `bundle_rate_limit`): the in-memory
-//! [`stellar_agent_core::policy::v1::PolicyStateStore`] `PolicyEngineV1` owns
-//! is reconstructed fresh at process start with no accumulated history, so
-//! without a durable backing store those criteria evaluate every call against
-//! zero history and never actually cap anything across calls.
+//! `bundle_per_period_cap`, `bundle_rate_limit`).
+//! [`stellar_agent_core::policy::v1::PolicyStateStore`] holds the engine's
+//! in-memory history; hydration supplies persisted accounting across process lifetimes.
 //!
 //! [`PersistedWindowStore`] closes that gap: one HMAC-protected, single-writer
 //! JSON file per profile at
@@ -15,34 +13,24 @@
 //!
 //! # Crate placement
 //!
-//! This store lives in `stellar-agent-network`, not `stellar-agent-core`,
-//! because it needs [`crate::keyring::rotate_keyring_secret_32`] /
-//! [`crate::keyring::load_hmac_key_32`] to mint and load its HMAC key, and
-//! `stellar-agent-core` does not (and must not) depend on
-//! `stellar-agent-network` (the dependency runs the other way — verified via
-//! the workspace `Cargo.toml` dependency graph). [`stellar_agent_core::policy::v1::PolicyStateStore`]
-//! stays the engine-facing in-memory type, unchanged.
+//! This store needs [`crate::keyring::rotate_keyring_secret_32`] and
+//! [`crate::keyring::load_hmac_key_32`] to mint and load its HMAC key.
+//! Those primitives live in `stellar-agent-network`, which depends on
+//! `stellar-agent-core`. The core crate owns the engine-facing in-memory type.
 //!
-//! # Refresh shape (per-process-lifetime discipline)
+//! # Snapshot evaluation
 //!
-//! The CLI is a fresh process per invocation: `PolicyEngineV1::new_with_store`
-//! is constructed once, hydrated once via [`PersistedWindowStore::load_into`],
-//! evaluates, and — on a confirmed commit — records and exits. There is
-//! nothing to go stale within that lifetime.
+//! [`PersistedWindowStore::load_into`] hydrates a policy snapshot.
+//! Another process can commit after hydration, so admission rereads and
+//! verifies durable state under the window lock before reserving capacity.
 //!
-//! MCP gates hydrate a private image through
-//! [`PersistedWindowStore::load_into_at`] at their policy instant. Paired
-//! checks reuse that image without clearing or repopulating the shared engine.
-//! A later gate sees newly committed history. Startup hydration remains a
-//! separate integrity check, so a corrupt store also refuses server startup.
-//! Hydration can perform earlier-version retirement and must propagate errors.
-//! The gate evaluates its captured frame, final resolution reads the shared
-//! store refreshed at each gate, and mint rechecks durable headroom under the
-//! window lock.
+//! [`PersistedWindowStore::load_into_at`] hydrates at the caller's policy
+//! instant. Callers must propagate hydration errors and discard partial state.
+//! Hydration can retire an earlier-version snapshot under the lock.
 //!
 //! # Admission
 //!
-//! A call passes through the window in three steps.
+//! Submission accounting separates evaluation, reservation and settlement.
 //!
 //! 1. **Evaluation at dispatch.** The policy gate reads this store into the
 //!    evaluation's private image and evaluates the call against it, before the
@@ -59,14 +47,14 @@
 //!    entry carries the limit that governs it
 //!    ([`stellar_agent_core::policy::v1::criteria::state_store::WindowLimit`]),
 //!    which is policy rather than history and is never persisted.
-//! 3. **Settlement on confirmation.** The reservation counts against every
-//!    window criterion while it stands and becomes confirmed spend, or is
-//!    released, when the chain answers.
+//! 3. **Settlement and reporting.** A reservation retains its accounting
+//!    obligations until checked settlement or an applicable expiry or clear.
+//!    Ordinary testnet success records an observation; other endpoint answers
+//!    leave it pending. Protected or ambiguous exposure bypasses legacy chain
+//!    settlement. See "Reservation settlement" below.
 //!
-//! Admission is whole-batch: the entries of one submission are written
-//! together or not at all, and entries of one batch on one key are measured
-//! against each other, so a single call cannot overshoot a bucket by spreading
-//! its spend across legs.
+//! Admission is whole-batch: submission entries are written together or not
+//! at all. Entries sharing a key count against each other within the batch.
 //!
 //! Evaluations of the same payment can compose their holds through
 //! `crate::mainnet::holds::size_evaluated_holds`. Each descriptor uses its own
@@ -103,15 +91,12 @@
 //!
 //! # Wire format
 //!
-//! `[32-byte HMAC-SHA256 tag] || [canonical JSON body]`, mirroring
-//! [`crate::counterparty::cache`]'s embedded-tag convention (tag prefix, not a
-//! sidecar file) — chosen because, like the counterparty cache, this store has
-//! exactly one file per profile and no cross-file chain to protect, so an
-//! embedded tag needs no extra file-discovery bookkeeping. `i128` amounts
-//! serialise as decimal strings (the `wire_stroops::i128` / audit
-//! `i128_decimal_str` convention), never a bare JSON number, so no value is
-//! silently truncated by a JSON-number-as-f64 reader. The body also carries a
-//! `generation: u64` field; see "Anti-rollback" below.
+//! `[32-byte HMAC-SHA256 tag] || [canonical JSON body]` follows
+//! [`crate::counterparty::cache`]'s embedded-tag convention.
+//! Each profile has one file, so the tag needs no separate discovery.
+//! `i128` amounts serialize as decimal strings, preserving precision for
+//! readers that represent JSON numbers as `f64`.
+//! The body also carries `generation: u64`; see "Anti-rollback" below.
 //!
 //! Version 5 authenticates a [`ChainScope`] on the snapshot, each pending
 //! debit, and each transaction consumption binding. Its canonical chain and
@@ -131,56 +116,40 @@
 //! HMAC-SHA256 over a context-separation label plus the exact JSON body
 //! bytes, keyed by the profile's `policy_window_state_key_id` keyring
 //! coordinate ([`stellar_agent_core::profile::schema::KeyringEntryRef::default_policy_window_state_key`]).
-//! A verification failure (mismatched tag, truncated file, or unparseable
-//! JSON) is fail-closed: [`load_into`](PersistedWindowStore::load_into)
-//! returns an error rather than a partial or empty read, so the stateful
-//! criteria that would consult it deny via
-//! [`stellar_agent_core::policy::PolicyError::CriterionEvaluationFailed`]
-//! instead of silently under-counting.
+//! A mismatched tag, truncated file or unparseable JSON makes
+//! [`load_into`](PersistedWindowStore::load_into) return an error.
+//! Callers must discard failed hydration rather than evaluate partial history.
 //!
 //! # Anti-rollback: the generation counter
 //!
-//! HMAC integrity alone does not detect a VALID-LOOKING file from the wrong
-//! point in time: an attacker (or an operator's backup/restore tooling) with
-//! filesystem access can delete the store file (silently resetting
-//! accumulated history to empty) or restore an older, genuinely-signed
-//! snapshot (silently rewinding accumulated history) — both bypass every cap
-//! without ever failing the HMAC check, because the restored bytes are
-//! authentic.
+//! A valid HMAC authenticates bytes but does not establish their recency.
+//! The protected generation commitment detects deleted or restored state.
 //!
-//! A second keyring entry — derived from `policy_window_state_key_id` by
-//! suffixing `-generation` onto its `account` field, same `service` — holds a
-//! monotonic generation and a SHA-256 commitment to its canonical body, updated
-//! together. Numeric counters remain readable for version 1 and 2 files.
+//! A second keyring entry appends `-generation` to the window key's account
+//! under the same service. It holds a monotonic generation and SHA-256 body
+//! commitment, updated together. Numeric counters remain readable for version
+//! 1 and 2 files.
 //! A settled debit, recorded by
 //! [`record_and_persist`](PersistedWindowStore::record_and_persist) or
 //! [`record_authorized`](PersistedWindowStore::record_authorized), commits the
 //! trusted state before replacing the file, so a failed write refuses later
-//! spends. A pending record, the settlement of a reservation and a verified
-//! reset commit through the prepared image: they write both the current and
-//! candidate snapshots before committing the candidate's generation and digest,
-//! so a failed write leaves an authenticated, readable store at either crash
-//! checkpoint. An abandoned candidate cannot substitute for a different committed
+//! spends. Pending records, reservation settlement and verified resets write
+//! current and candidate snapshots before committing the candidate's generation
+//! and digest. A failed write leaves an authenticated, readable store at either
+//! crash checkpoint. An abandoned candidate cannot substitute for a different committed
 //! body sharing its generation. Readers reject missing, rolled-back, or
-//! substituted state. Initialisation also commits the counter first and fails
+//! substituted state. Initialization also commits the counter first and fails
 //! closed if its file write fails. Key rotation re-signs the existing body while
 //! preserving its trusted commitment.
 //!
 //! # Concurrency
 //!
-//! `lock::WindowStoreLock` is an OFD-advisory exclusive lock on a file in the
-//! policy-state directory named by the window-state keyring entry, because the
-//! HMAC key, the generation commitment, and the policy pin are named by that
-//! entry. It serialises every read-modify-write (record, reset, resign, and
-//! every authorization transition) across every store handle over the entry,
-//! whatever store path a handle names. It lives in
-//! [`stellar_agent_core::policy::state_lock`] and is re-exported internally, so the
-//! policy pin of [`stellar_agent_core::policy::pin`] is read, written, and
-//! compared under the same guard. [`load_into`](PersistedWindowStore::load_into) does not take the
-//! lock: the file is only ever replaced via atomic rename (temp file +
-//! `sync_data` + rename, plus parent-directory fsync on Unix, mirroring
-//! [`stellar_agent_core::audit_log`]'s rotation `write_sidecar_atomic`
-//! precedent), so a concurrent reader never observes a torn write.
+//! [`stellar_agent_core::policy::state_lock`] owns lock scope and acquisition
+//! rules. Store transitions and [`stellar_agent_core::policy::pin`] operations
+//! share its entry-scoped guards.
+//! Ordinary snapshot reads rely on atomic file replacement to avoid torn
+//! writes. [`PersistedWindowStore::load_into`] can acquire the exclusive lock,
+//! reread and commit when retiring an earlier-version snapshot.
 //!
 //! # Retention
 //!
@@ -193,17 +162,15 @@
 //! A signed intent counts from its admission before the first signature.
 //! Envelope cancellation, unwinding and reconciliation never release it.
 //!
-//! Operation records follow [`operations`]: a terminal record keeps its full
-//! form for seven days, at most 256 such records stay, and older ones become
-//! tombstones kept for 30 days, at most 1,024. A record whose authorization
-//! has no release row stays whatever its age, and so does that authorization.
+//! [`operations`] owns operation and tombstone retention. Unreleased linked
+//! authorizations, unresolved pair ownership and owed projections can keep
+//! terminal records beyond ordinary retention limits.
 //! Removing an authorization with a ledger or close-time release bound raises
 //! the window's admissible floors in the same commit.
 //!
-//! Approval records retain consent payloads until the operation ends or execution expires.
-//! Identity, disposition, clocks and receipt digests remain for seven days after both windows end.
-//! At most 256 closed records stay; records inside either window remain protected.
-//! Reset refuses pending approvals inside their waiting windows and preserves every other approval record.
+//! [`approvals`] owns consent-payload and closed-record retention.
+//! Reset refuses pending approvals inside their waiting windows and preserves
+//! every other approval record.
 
 mod accounting;
 pub(crate) use accounting::uncovered_floor_use;
@@ -410,15 +377,15 @@ pub enum WindowStoreError {
     )]
     UnsupportedVersion,
 
-    /// The store file's HMAC tag does not match the recomputed value —
-    /// tampering, corruption, or a stale key.
+    /// The store file's HMAC tag does not match the recomputed value.
+    /// Possible causes include tampering, corruption or a stale key.
     #[error("policy window-state store HMAC mismatch — possible tampering or rotation")]
     HmacMismatch,
 
-    /// The store file's `generation` does not match the keyring-held
-    /// generation counter, or one of the two is present without the other —
-    /// a deleted-and-recreated file, a restored older snapshot, or a deleted
-    /// generation counter. See the module docs' "Anti-rollback" section.
+    /// The file's generation or body differs from the keyring commitment,
+    /// or the file and counter do not both exist.
+    /// Deletion or restoration can cause this mismatch.
+    /// See the module docs' "Anti-rollback" section.
     ///
     /// For a profile with mainnet protections in either build, this condition,
     /// like every other unverifiable state, refuses as

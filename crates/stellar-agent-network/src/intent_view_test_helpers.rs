@@ -48,10 +48,11 @@ pub struct IntentViewFixture {
 }
 
 impl IntentViewFixture {
-    /// Seeds an invocation, terminal schedule, or unclassified intent.
+    /// Seeds an intent with mode `invoke`, `done`, `unset`, or `unclassified`.
+    /// The schedule modes are `done` and `unset`; `invoke` seeds an invocation.
     ///
     /// # Panics
-    /// Panics if fixture construction or observation fails.
+    /// Panics for an unsupported mode, or if fixture construction or observation fails.
     pub async fn new(mode: &'static str) -> Self {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

@@ -987,9 +987,12 @@ describe an attempted reset that did not take effect.
 
 The `policy_window_state_reset` row carries the profile's chain, reason and
 `wiped` record. The JSON result carries the same record. A verified store reports
-live confirmed and pending counts and totals, scope specificity, bucket and
-window, plus generations before and after. Pending records count regardless of
-age. At most eight buckets appear, with bounded identifiers and a truncation flag;
+live ordinary confirmed and pending counts and totals, scope specificity, bucket
+and window, plus generations before and after.
+Untimed pending exposure counts regardless of age.
+Timed pending and exposure rows count through their conservative horizon,
+including equality; see [accounting horizons](../concepts.md#accounting-horizons).
+At most eight buckets appear, with bounded identifiers and a truncation flag;
 the entry count covers all live records. An absent file with no protected
 generation establishes a new empty store and reports no totals.
 
