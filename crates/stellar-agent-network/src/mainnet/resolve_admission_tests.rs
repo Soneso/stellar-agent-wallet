@@ -6,8 +6,9 @@
     reason = "test assertions"
 )]
 
+use super::final_tests::{checked, refused};
 use super::{checks::*, *};
-use crate::{MainnetEndpointFlags, NetworkContext, Testnet};
+use crate::{MainnetEndpointFlags, NetworkContext};
 use stellar_agent_core::{
     approval::mainnet_fixtures::{ENABLEMENT_NONCE, MainnetConsentFixture},
     mainnet::enablement::verify_enablement,
@@ -19,16 +20,6 @@ use stellar_agent_core::{
 };
 use stellar_agent_test_support::webauthn::fixture_authenticator;
 
-fn checked(f: &MainnetConsentFixture) -> CheckedWriteContext<Testnet> {
-    NetworkContext::testnet_write(
-        f.profile(),
-        &ResolvedProfileName::from_flag(f.name()),
-        &f.home().join("profiles"),
-        MainnetEndpointFlags::default(),
-    )
-    .unwrap()
-}
-
 fn enabled(f: &MainnetConsentFixture, policy: &VerifiedPolicy) -> EnablementRecord {
     verify_enablement(
         policy,
@@ -39,14 +30,6 @@ fn enabled(f: &MainnetConsentFixture, policy: &VerifiedPolicy) -> EnablementReco
         &|_| Ok(ENABLEMENT_NONCE.into()),
     )
     .unwrap()
-}
-
-fn refused<T>(result: Result<T, MainnetAuthorizationError>, expected: MainnetPrecondition) {
-    match result {
-        Err(MainnetAuthorizationError::Refused(actual)) => assert_eq!(actual, expected),
-        Err(other) => panic!("expected {expected:?}, got {other:?}"),
-        Ok(_) => panic!("expected {expected:?}, succeeded"),
-    }
 }
 
 #[test]

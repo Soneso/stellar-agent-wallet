@@ -53,7 +53,7 @@ pub(super) fn enabled(
     .unwrap()
 }
 
-fn refused<T>(result: Result<T, MainnetAuthorizationError>, expected: P) {
+pub(super) fn refused<T>(result: Result<T, MainnetAuthorizationError>, expected: P) {
     match result {
         Err(MainnetAuthorizationError::Refused(actual)) => assert_eq!(actual, expected),
         Err(other) => panic!("expected {expected:?}, got {other:?}"),
@@ -131,11 +131,13 @@ fn resolver_final_agreement_refuses_mixed_enablement_and_future_audit() {
         stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
     );
     let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+    assert_eq!(MAINNET_AUDIT_READINESS_TTL_SECONDS, 120);
+    let ttl_ms = i64::try_from(MAINNET_AUDIT_READINESS_TTL_SECONDS * 1000).unwrap();
     for (offset, expected) in [
         (0, None),
-        (-119_999, None),
-        (-120_000, None),
-        (-120_001, Some(P::AuditStale)),
+        (-(ttl_ms - 1), None),
+        (-ttl_ms, None),
+        (-(ttl_ms + 1), Some(P::AuditStale)),
         (1, Some(P::AuditStale)),
         (3_600_000, Some(P::AuditStale)),
     ] {
@@ -187,7 +189,7 @@ fn resolver_final_agreement_refuses_mixed_enablement_and_future_audit() {
     let other = fixture("foreign-audit");
     let other_agent = signer(&other, EnrolledRole::Agent);
     let other_fee = signer(&other, EnrolledRole::FeePayer);
-    for offset in [-120_001, 3_600_000] {
+    for offset in [-(ttl_ms + 1), 3_600_000] {
         clock.set(now.checked_add_signed(offset).unwrap());
         let wrong = audit(&other);
         refused(
@@ -1548,9 +1550,8 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
     )
     .unwrap();
     let foreign_source = bytes(&foreign_intent, sequence, 100);
-    // The witness producer refuses a stale sequence itself, so this case
-    // keeps the rebuilt bytes' witness; the resolver checks the source's
-    // sequence before the witness.
+    // The witness producer refuses stale sequence bytes, so this case keeps
+    // the original witness and expects its subject mismatch.
     let stale = bytes(&case.intent, sequence - 1, 100);
     let fee_payer = consumer_signer(&case.f, EnrolledRole::FeePayer);
     let other_network = wiremock::MockServer::start().await;
@@ -1878,7 +1879,7 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
             .unwrap_err();
     assert!(format!("{error:?}").contains("ChainMismatch"), "{error:?}");
     // The resolver's store mapper renders the store's chain refusal as
-    // `StoreUnavailable` (the brief leaves that residual, A08).
+    // `StoreUnavailable`.
     refused(
         resolve_tx_sign(chain_case.request(None)).await,
         P::StoreUnavailable,
@@ -3176,125 +3177,6 @@ fn run_message_shared_checks(
     enablement_agreement(req.context, body, req.enablement)
 }
 
-async fn run_intent_shared_checks(
-    req: SorobanIntentRequest<'_, Testnet>,
-) -> Result<(), MainnetAuthorizationError> {
-    use stellar_agent_core::{
-        approval::{
-            store::governing_ttl_ms,
-            subject::{
-                approval_subject_x402, approval_subject_x402_authenticated, soroban_intent_digest,
-            },
-        },
-        asset_id::CanonicalAsset,
-        cross_check::CrossCheckValue,
-        policy::{
-            PolicyEngine as _,
-            v1::{ActionKind, ValueClass, ValueLeg},
-        },
-    };
-    use stellar_xdr::{ScAddress, ScVal, SorobanAuthorizedFunction};
-    let now = crate::clock::now_ms()
-        .map_err(|_| MainnetAuthorizationError::Refused(P::ClockUnavailable))?;
-    let deadline = tokio::time::Instant::now() + req.probe_deadline;
-    let body = policy_body(req.context, req.policy, req.enablement)?;
-    let identity = OperationContext::intent(req.context, req.intent.consumer, req.authenticated)?;
-    let _endpoint = endpoint(req.context, req.client, deadline, req.enablement).await?;
-    identity.network(req.intent.network_id)?;
-    let root = req.intent.root_invocation;
-    assert!(root.sub_invocations.is_empty());
-    let SorobanAuthorizedFunction::ContractFn(function) = &root.function else {
-        return Err(MainnetAuthorizationError::Refused(P::IntentShape));
-    };
-    assert_eq!(function.function_name.0.as_slice(), b"transfer");
-    let [
-        ScVal::Address(from),
-        ScVal::Address(to),
-        ScVal::I128(amount),
-    ] = function.args.as_slice()
-    else {
-        return Err(MainnetAuthorizationError::Refused(P::IntentShape));
-    };
-    let payer = identity.payer(from, req.signer.public_key())?;
-    let amount = (i128::from(amount.hi) << 64) | i128::from(amount.lo);
-    let ScAddress::Contract(_) = function.contract_address else {
-        return Err(MainnetAuthorizationError::Refused(P::IntentShape));
-    };
-    let asset =
-        stellar_agent_core::sc_address::scaddress_destination_strkey(&function.contract_address)
-            .map_err(|_| MainnetAuthorizationError::Refused(P::IntentShape))?;
-    let destination = stellar_agent_core::sc_address::scaddress_destination_strkey(to)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::IntentShape))?;
-    let canonical = CanonicalAsset::contract(&asset)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::IntentShape))?;
-    let digest = soroban_intent_digest(&req.intent.network_id, root)
-        .map_err(|_| MainnetAuthorizationError::Refused(P::IntentShape))?;
-    let view = crate::account::fetch_account(req.client, &payer, &[])
-        .await
-        .map_err(|_| MainnetAuthorizationError::Refused(P::AccountUnavailable))?;
-    let value = ValueClass::single(ValueLeg {
-        kind: ActionKind::X402Payment,
-        amount: Some(amount),
-        asset: Some(asset),
-        destination: Some(destination),
-    });
-    let policy_tool = if req.authenticated.is_some() {
-        "stellar_x402_authenticated_payment"
-    } else {
-        "stellar_x402_create_payment"
-    };
-    let tool = descriptor(req.context, policy_tool);
-    assert_eq!(tool.name, policy_tool);
-    assert_eq!(tool.chain_id, "stellar:testnet");
-    let engine = req.policy.engine();
-    let adapter = crate::policy_view::AccountViewAdapter::new(&view);
-    let evaluation = engine
-        .evaluate_with_value_full(
-            &tool,
-            &serde_json::json!({"chain_id": req.context.chain().caip2_str()}),
-            req.context.profile(),
-            value,
-            Some(&adapter),
-            None,
-            None,
-            None,
-            None,
-            now,
-        )
-        .map_err(|error| engine_refusal(&error))?;
-    assert_eq!(evaluation.rule_ordinal, Some(0));
-    check_evaluation(&engine, &evaluation, req.authority, &adapter)?;
-    witness(
-        req.context,
-        body,
-        CrossCheckValue::Amount {
-            asset: &canonical,
-            base_units: amount,
-        },
-        false,
-        digest,
-        req.witness,
-    )?;
-    let subject = req.authenticated.map_or_else(
-        || approval_subject_x402(&digest),
-        |receipt| approval_subject_x402_authenticated(&digest, receipt.home_domain()),
-    );
-    final_checks(
-        req.context,
-        req.policy,
-        req.authority,
-        subject,
-        ApprovedKind::X402Payment,
-        governing_ttl_ms(&evaluation),
-        &req.audit,
-        req.signer,
-        now,
-        req.store,
-        req.operation,
-    )?;
-    enablement_agreement(req.context, body, req.enablement)
-}
-
 pub(super) fn testnet_x402_root(
     signer: [u8; 32],
     destination: &str,
@@ -3659,7 +3541,7 @@ async fn consumer_final_case(consumer: MainnetConsumer, future: bool) {
             authenticated: receipt.as_ref(),
             operation: Some(link),
         };
-        refused(run_intent_shared_checks(req).await, expected);
+        refused(resolve_soroban_intent(req).await, expected);
         assert_eq!(std::fs::read(store.path()).unwrap(), before);
     }
     let methods: Vec<String> = server

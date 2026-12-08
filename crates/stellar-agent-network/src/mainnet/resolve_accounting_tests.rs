@@ -162,71 +162,90 @@ fn restriction_binding_requires_exact_chain_scope_and_payment() {
         bound.fact_digest(),
         evidence.facts().fact_digest(&CanonicalAsset::Native)
     );
-    for field in [
-        "profile",
-        "chain",
-        "requirements",
-        "destination",
-        "asset",
-        "malformed",
-        "amount",
-        "action",
-    ] {
-        let mut changed = evidence.clone();
-        match field {
-            "profile" => changed.profile.push('x'),
-            "chain" => changed.chain = "stellar:mainnet".into(),
-            "requirements" => {
-                changed.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
-                    "restriction-scope",
-                    "s",
-                    "a",
-                    "n",
-                    "a",
-                )
-                .build()
-                .protection_requirements()
-            }
-            "destination" => {
-                changed.destination = stellar_strkey::ed25519::PublicKey([19; 32])
-                    .to_string()
-                    .to_string()
-            }
-            "asset" => changed.asset = format!("USD:{ALLOWED_DESTINATION}"),
-            "malformed" => changed.asset = "invalid".into(),
-            "amount" => changed.amount += 1,
-            "action" => changed.action = "stellar_pay".into(),
-            _ => unreachable!(),
-        }
-        // A scope fault keeps precedence over expiry; consumer precedes scope.
-        let expected = if field == "action" {
-            P::ToolsetRestrictionConsumer
-        } else {
-            P::ToolsetRestrictionMismatch
+    for profile_name in ["restriction-scope", "restriction-comparator"] {
+        let f = MainnetConsentFixture::on_chain(profile_name, Caip2::Testnet);
+        let context = checked(&f);
+        let evidence = Evidence::new(&context, 1000);
+        let bind = |evidence: Evidence, consumer, args: &serde_json::Value, now| {
+            evidence
+                .restriction()
+                .bind(&context, consumer, args, now, &mut None)
         };
         assert_eq!(
-            bind(changed.clone(), MainnetConsumer::McpPay, &args(), 999),
-            Err(MainnetAuthorizationError::Refused(expected)),
-            "{field} before expiry"
-        );
-        assert_eq!(
-            bind(changed.clone(), MainnetConsumer::McpPay, &args(), 1000),
-            Err(MainnetAuthorizationError::Refused(expected)),
-            "{field}"
-        );
-        assert_eq!(
-            bind(changed, MainnetConsumer::CliPay, &args(), 1000),
+            bind(evidence.clone(), MainnetConsumer::CliPay, &args(), 999),
             Err(MainnetAuthorizationError::Refused(
                 P::ToolsetRestrictionConsumer
             )),
-            "{field}"
+            "{profile_name} consumer before expiry"
         );
-    }
-    for now in [1000, 1001] {
-        assert_eq!(
-            bind(evidence.clone(), MainnetConsumer::McpPay, &args(), now),
-            Err(MainnetAuthorizationError::Refused(P::ToolsetGrantExpired))
-        );
+        for field in [
+            "profile",
+            "chain",
+            "requirements",
+            "destination",
+            "asset",
+            "malformed",
+            "amount",
+            "action",
+        ] {
+            let mut changed = evidence.clone();
+            match field {
+                "profile" => changed.profile.push('x'),
+                "chain" => changed.chain = "stellar:mainnet".into(),
+                "requirements" => {
+                    changed.requirements =
+                        stellar_agent_core::profile::Profile::builder_testnet_named(
+                            profile_name,
+                            "s",
+                            "a",
+                            "n",
+                            "a",
+                        )
+                        .build()
+                        .protection_requirements()
+                }
+                "destination" => {
+                    changed.destination = stellar_strkey::ed25519::PublicKey([19; 32])
+                        .to_string()
+                        .to_string()
+                }
+                "asset" => changed.asset = format!("USD:{ALLOWED_DESTINATION}"),
+                "malformed" => changed.asset = "invalid".into(),
+                "amount" => changed.amount += 1,
+                "action" => changed.action = "stellar_pay".into(),
+                _ => unreachable!(),
+            }
+            // A scope fault keeps precedence over expiry; consumer precedes scope.
+            let expected = if field == "action" {
+                P::ToolsetRestrictionConsumer
+            } else {
+                P::ToolsetRestrictionMismatch
+            };
+            assert_eq!(
+                bind(changed.clone(), MainnetConsumer::McpPay, &args(), 999),
+                Err(MainnetAuthorizationError::Refused(expected)),
+                "{profile_name} {field} before expiry"
+            );
+            assert_eq!(
+                bind(changed.clone(), MainnetConsumer::McpPay, &args(), 1000),
+                Err(MainnetAuthorizationError::Refused(expected)),
+                "{profile_name} {field}"
+            );
+            assert_eq!(
+                bind(changed, MainnetConsumer::CliPay, &args(), 1000),
+                Err(MainnetAuthorizationError::Refused(
+                    P::ToolsetRestrictionConsumer
+                )),
+                "{profile_name} {field}"
+            );
+        }
+        for now in [1000, 1001] {
+            assert_eq!(
+                bind(evidence.clone(), MainnetConsumer::McpPay, &args(), now),
+                Err(MainnetAuthorizationError::Refused(P::ToolsetGrantExpired)),
+                "{profile_name} end {now}"
+            );
+        }
     }
     let mut equivalent = evidence.clone();
     equivalent.asset = "XLM".into();
@@ -2106,125 +2125,6 @@ fn composed_floor_rejects_foreign_scope_and_bad_observation() {
         &readiness,
         &request,
     ));
-}
-
-// Each comparator has an isolated assertion for compiled scope-removal probes.
-fn restriction_fault(field: &str) {
-    let f = MainnetConsentFixture::on_chain("restriction-comparator", Caip2::Testnet);
-    let context = checked(&f);
-    let mut evidence = Evidence::new(&context, 1000);
-    let mut consumer = MainnetConsumer::McpPay;
-    let mut now = 999;
-    let expected = match field {
-        "consumer" => {
-            consumer = MainnetConsumer::CliPay;
-            P::ToolsetRestrictionConsumer
-        }
-        "action" => {
-            evidence.action = "stellar_pay".into();
-            P::ToolsetRestrictionConsumer
-        }
-        "profile" => {
-            evidence.profile.push('x');
-            P::ToolsetRestrictionMismatch
-        }
-        "chain" => {
-            evidence.chain = "stellar:mainnet".into();
-            P::ToolsetRestrictionMismatch
-        }
-        "requirements" => {
-            evidence.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
-                "restriction-comparator",
-                "s",
-                "a",
-                "n",
-                "a",
-            )
-            .build()
-            .protection_requirements();
-            P::ToolsetRestrictionMismatch
-        }
-        "destination" => {
-            evidence.destination = stellar_strkey::ed25519::PublicKey([19; 32])
-                .to_string()
-                .to_string();
-            P::ToolsetRestrictionMismatch
-        }
-        "asset" => {
-            evidence.asset = format!("USD:{ALLOWED_DESTINATION}");
-            P::ToolsetRestrictionMismatch
-        }
-        "amount" => {
-            evidence.amount += 1;
-            P::ToolsetRestrictionMismatch
-        }
-        "end" => {
-            now = 1000;
-            P::ToolsetGrantExpired
-        }
-        _ => unreachable!(),
-    };
-    assert_eq!(
-        evidence
-            .restriction()
-            .bind(&context, consumer, &args(), now, &mut None),
-        Err(MainnetAuthorizationError::Refused(expected)),
-        "{field}"
-    );
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_consumer() {
-    restriction_fault("consumer");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_action() {
-    restriction_fault("action");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_profile() {
-    restriction_fault("profile");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_chain() {
-    restriction_fault("chain");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_requirements() {
-    restriction_fault("requirements");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_destination() {
-    restriction_fault("destination");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_asset() {
-    restriction_fault("asset");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_amount() {
-    restriction_fault("amount");
-}
-
-#[test]
-#[serial_test::serial]
-fn restriction_binding_checks_end() {
-    restriction_fault("end");
 }
 
 #[test]

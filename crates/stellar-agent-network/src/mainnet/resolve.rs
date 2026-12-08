@@ -3263,14 +3263,24 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn tx_refuses_a_deadline_beyond_the_ceiling() {
-        deadline_refusal(0, Some(121), P::DeadlineTooFar).await;
+        deadline_refusal(
+            0,
+            Some(i64::try_from(MAINNET_CLASSIC_DEADLINE_SECONDS).unwrap() + 1),
+            P::DeadlineTooFar,
+        )
+        .await;
     }
 
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn tx_refuses_a_min_time_bound() {
-        deadline_refusal(1, Some(120), P::DeadlineMissing).await;
+        deadline_refusal(
+            1,
+            Some(i64::try_from(MAINNET_CLASSIC_DEADLINE_SECONDS).unwrap()),
+            P::DeadlineMissing,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -3442,9 +3452,7 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn classic_identity_reaches_fee_stage_for_each_consumer() {
-        use stellar_xdr::{
-            MuxedAccount, ReadXdr as _, TransactionEnvelope, Uint256, WriteXdr as _,
-        };
+        use stellar_xdr::{TransactionEnvelope, WriteXdr as _};
         let f = ResolverFixture::new();
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
@@ -3452,16 +3460,6 @@ mod tests {
         let approval = f.approval(&f.envelope, f.now, 600_000);
         let authority = f.approval_authority(&approval);
         let signer = f.signer.public_key();
-        let source = stellar_strkey::ed25519::PublicKey(signer)
-            .to_string()
-            .to_string();
-        let destination = stellar_strkey::ed25519::PublicKey([63; 32])
-            .to_string()
-            .to_string();
-        let issuer = stellar_strkey::ed25519::PublicKey([64; 32])
-            .to_string()
-            .to_string();
-        let credit = crate::Asset::from_code_and_issuer("USD", &issuer).unwrap();
         let mut foreign = signer;
         foreign[0] ^= 1;
         let before = f.wire();
@@ -3477,47 +3475,12 @@ mod tests {
             MainnetConsumer::McpTrustline,
         ] {
             for variant in 0..3 {
-                let mut builder =
-                    crate::ClassicOpBuilder::new(&source, 7, context.network_passphrase(), 100);
-                match consumer {
-                    MainnetConsumer::CliPay | MainnetConsumer::McpPay => {
-                        builder
-                            .payment(
-                                &destination,
-                                stellar_agent_core::StellarAmount::from_stroops(12),
-                                if variant == 0 {
-                                    &crate::Asset::Native
-                                } else {
-                                    &credit
-                                },
-                            )
-                            .unwrap();
-                    }
-                    MainnetConsumer::CliCreateAccount | MainnetConsumer::McpCreateAccount => {
-                        builder
-                            .create_account(
-                                &destination,
-                                stellar_agent_core::StellarAmount::from_stroops(12),
-                            )
-                            .unwrap();
-                    }
-                    MainnetConsumer::CliClaim | MainnetConsumer::McpClaim => {
-                        builder.claim_claimable_balance(&"01".repeat(32)).unwrap();
-                    }
-                    MainnetConsumer::CliTrustline | MainnetConsumer::McpTrustline => {
-                        builder
-                            .change_trust(&credit, [None, Some(99), Some(0)][variant])
-                            .unwrap();
-                    }
-                    _ => unreachable!(),
-                }
-                let TransactionEnvelope::Tx(mut original) = TransactionEnvelope::from_xdr_base64(
-                    builder.build().unwrap(),
-                    stellar_xdr::Limits::none(),
-                )
-                .unwrap() else {
-                    unreachable!()
-                };
+                let mut original = super::identity_tests::classic_identity_base(
+                    consumer,
+                    variant,
+                    context.network_passphrase(),
+                    signer,
+                );
                 original.tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
                     min_time: stellar_xdr::TimePoint(0),
                     max_time: stellar_xdr::TimePoint(
@@ -3527,41 +3490,9 @@ mod tests {
                 // A deliberate later fault identifies the boundary reached without minting.
                 original.tx.fee = u32::MAX;
                 for case in 0..7 {
-                    let mut tx = original.clone();
-                    let mut operations = tx.tx.operations.to_vec();
-                    if variant == 2
-                        && let stellar_xdr::OperationBody::Payment(payment) =
-                            &mut operations[0].body
-                    {
-                        payment.destination =
-                            MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                                id: 9,
-                                ed25519: Uint256([63; 32]),
-                            });
-                    }
-                    operations[0].source_account = match case {
-                        0 | 6 => None,
-                        1 | 2 => Some(MuxedAccount::Ed25519(Uint256(signer))),
-                        3 => Some(MuxedAccount::Ed25519(Uint256(foreign))),
-                        4 | 5 => Some(MuxedAccount::MuxedEd25519(
-                            stellar_xdr::MuxedAccountMed25519 {
-                                id: 7,
-                                ed25519: Uint256(if case == 4 { signer } else { foreign }),
-                            },
-                        )),
-                        _ => unreachable!(),
-                    };
-                    tx.tx.operations = operations.try_into().unwrap();
-                    if case == 2 {
-                        tx.tx.source_account = MuxedAccount::Ed25519(Uint256(foreign));
-                    }
-                    if case == 6 {
-                        tx.tx.source_account =
-                            MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                                id: 7,
-                                ed25519: Uint256(signer),
-                            });
-                    }
+                    let tx = super::identity_tests::classic_identity_case(
+                        &original, case, signer, foreign,
+                    );
                     let envelope = TransactionEnvelope::Tx(tx)
                         .to_xdr_base64(stellar_xdr::Limits::none())
                         .unwrap();
@@ -4004,7 +3935,13 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn allow_rule_bounds_approval_to_confirmation_ttl() {
-        approval_time_refusal(0, 601_000, P::ApprovalTtlExceedsRule).await;
+        approval_time_refusal(
+            0,
+            stellar_agent_core::approval::store::MAINNET_POLICY_AUTHORITY_TTL_SECONDS * 1000
+                + 1_000,
+            P::ApprovalTtlExceedsRule,
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -4021,7 +3958,9 @@ mod tests {
         f.envelope = changed_envelope(&f, |tx| {
             tx.tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
                 min_time: stellar_xdr::TimePoint(0),
-                max_time: stellar_xdr::TimePoint(crate::clock::now_ms().unwrap() / 1000 + 120),
+                max_time: stellar_xdr::TimePoint(
+                    crate::clock::now_ms().unwrap() / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
+                ),
             });
         });
         let approval = f.approval(&f.envelope, created, 600_000);
@@ -4053,7 +3992,9 @@ mod tests {
         f.envelope = changed_envelope(&f, |tx| {
             tx.tx.cond = Preconditions::Time(stellar_xdr::TimeBounds {
                 min_time: stellar_xdr::TimePoint(0),
-                max_time: stellar_xdr::TimePoint((f.now + 600_000) / 1000 + 120),
+                max_time: stellar_xdr::TimePoint(
+                    (f.now + 600_000) / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
+                ),
             });
         });
         let approval = f.approval(&f.envelope, f.now, 600_000);
@@ -5550,38 +5491,6 @@ mod tests {
             &f,
             &before,
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    async fn resolver_fetches_account_from_checked_client() {
-        let f = ResolverFixture::new();
-        let server = f.server().await;
-        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
-        let client = context.primary_client().unwrap();
-        let approval = f.approval(&f.envelope, f.now, 600_000);
-        resolve_tx_sign(request(
-            &f,
-            &context,
-            &client,
-            &f.approval_authority(&approval),
-        ))
-        .await
-        .unwrap();
-        let methods: Vec<String> = server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|r| {
-                r.body_json::<serde_json::Value>().unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect();
-        assert_eq!(methods, ["getNetwork", "getLedgerEntries"]);
     }
 
     /// A resolved native payment stores the payment amount as its native
@@ -7913,7 +7822,7 @@ mod tests {
             assert_eq!(header.consumer, MainnetConsumer::X402Authenticated);
             assert_eq!(header.issued_at_ms, minted_at, "{case}");
             let ttl = if case == "default_ttl" {
-                120_000
+                u64::from(MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT) * 1000
             } else {
                 60_000
             };
@@ -8599,34 +8508,6 @@ mod tests {
             "store_binding",
             "unknown",
         ]);
-    }
-
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn message_consume_profile_precedes_poisoned_audit() {
-        message_consume_identity_cases(&["profile_poison"]);
-    }
-
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn message_consume_foreign_store_has_no_effect() {
-        message_consume_identity_cases(&["store"]);
-    }
-
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn message_consume_unknown_skips_cleanup_entry() {
-        message_consume_identity_cases(&["unknown"]);
-    }
-
-    #[test]
-    #[serial_test::serial(mainnet_clock)]
-    #[serial_test::serial]
-    fn message_consume_chain_precedes_binding() {
-        message_consume_identity_cases(&["chain_binding"]);
     }
 
     #[tokio::test]
@@ -10585,8 +10466,10 @@ mod deadline_tests {
             check_classic_deadline(&Preconditions::V2(Default::default()), 1000),
             Err(P::DeadlineMissing)
         );
+        let min_valid_s = 1 + MAINNET_SEND_MARGIN_SECONDS + 1;
+        let ceiling_s = 1 + MAINNET_CLASSIC_DEADLINE_SECONDS;
         assert_eq!(
-            check_classic_deadline(&time(1, 121), 1000),
+            check_classic_deadline(&time(1, ceiling_s), 1000),
             Err(P::DeadlineMissing)
         );
         assert_eq!(
@@ -10597,10 +10480,16 @@ mod deadline_tests {
             check_classic_deadline(&time(0, 1), 1000),
             Err(P::DeadlineElapsed)
         );
-        assert_eq!(check_classic_deadline(&time(0, 32), 1000), Ok(32));
-        assert_eq!(check_classic_deadline(&time(0, 121), 1000), Ok(121));
         assert_eq!(
-            check_classic_deadline(&time(0, 122), 1000),
+            check_classic_deadline(&time(0, min_valid_s), 1000),
+            Ok(min_valid_s)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, ceiling_s), 1000),
+            Ok(ceiling_s)
+        );
+        assert_eq!(
+            check_classic_deadline(&time(0, ceiling_s + 1), 1000),
             Err(P::DeadlineTooFar)
         );
         assert_eq!(

@@ -267,7 +267,7 @@ async fn canonical_begin_rechecks_lineage_store_profile_and_pin() {
                     ),
                 }),
                 authorization: AttemptAuthorization::Mint(Box::new(mint)),
-                send_by_ms: case.rebuilt.max_time_s * 1000 - 30_000,
+                send_by_ms: (case.rebuilt.max_time_s - MAINNET_SEND_MARGIN_SECONDS) * 1000,
             },
         )
     };
@@ -586,7 +586,7 @@ async fn canonical_begin_rejects_half_set_restrictions_without_floor() {
                         ),
                     }),
                     authorization: AttemptAuthorization::Mint(Box::new(mint)),
-                    send_by_ms: case.rebuilt.max_time_s * 1000 - 30_000,
+                    send_by_ms: (case.rebuilt.max_time_s - MAINNET_SEND_MARGIN_SECONDS) * 1000,
                 },
             );
             assert!(
@@ -650,7 +650,7 @@ async fn canonical_begin_assembly_refusal_keeps_committed_obligations() {
                 ),
             }),
             authorization: AttemptAuthorization::Mint(Box::new(pending.request().clone())),
-            send_by_ms: case.rebuilt.max_time_s * 1000 - 30_000,
+            send_by_ms: (case.rebuilt.max_time_s - MAINNET_SEND_MARGIN_SECONDS) * 1000,
         },
     )
     .unwrap();

@@ -263,39 +263,3 @@ fn changed_fee_enablement(f: &ResolverFixture) -> EnablementRecord {
     )
     .unwrap()
 }
-
-#[test]
-#[serial_test::serial(mainnet_clock)]
-#[serial_test::serial]
-fn message_refuses_mixed_enablement_before_mint() {
-    let f = x402_fixture();
-    let root = x402_root(&f);
-    let intent = x402_intent(&root, MainnetConsumer::X402Authenticated);
-    let message = message_facts([1; 32], EPHEMERAL);
-    let decision = MainnetDecision::for_test(
-        stellar_agent_core::policy::Decision::Allow,
-        None,
-        f.policy.digest(),
-        f.policy.sequence(),
-        0,
-        "operator",
-        "stellar:mainnet",
-        f.now,
-        600_000,
-        AuthorityScope::X402Authenticated {
-            home_domain: MESSAGE_HOME_DOMAIN.into(),
-            tool: "stellar_x402_authenticated_payment".into(),
-        },
-    );
-    let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
-    let enablement = changed_fee_enablement(&f);
-    let mut req = f.message_request(&intent, &message, &authority);
-    req.enablement = &enablement;
-    let before = f.wire();
-    assert_refused(
-        resolve_message_sign(req),
-        P::EnablementMismatch,
-        &f,
-        &before,
-    );
-}

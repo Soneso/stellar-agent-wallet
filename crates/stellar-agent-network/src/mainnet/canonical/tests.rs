@@ -875,6 +875,7 @@ fn canonical_fee_bound_is_inclusive() {
 /// precondition, a nonzero minimum and a deadline inside the send margin.
 #[test]
 fn canonical_deadline_uses_check_time() {
+    use crate::mainnet::resolve::{MAINNET_CLASSIC_DEADLINE_SECONDS, MAINNET_SEND_MARGIN_SECONDS};
     use MainnetPrecondition as P;
     let stored = intent(
         pay_payload(DESTINATION, IntentAsset::Native, 10),
@@ -896,10 +897,13 @@ fn canonical_deadline_uses_check_time() {
         })
     };
     assert_eq!(
-        match_envelope(&with_cond(bounds(0, now_s + 120)), &check(&stored))
-            .unwrap()
-            .max_time_s,
-        now_s + 120
+        match_envelope(
+            &with_cond(bounds(0, now_s + MAINNET_CLASSIC_DEADLINE_SECONDS)),
+            &check(&stored),
+        )
+        .unwrap()
+        .max_time_s,
+        now_s + MAINNET_CLASSIC_DEADLINE_SECONDS
     );
     let v2 = Preconditions::V2(PreconditionsV2 {
         time_bounds: Some(TimeBounds {
@@ -915,7 +919,7 @@ fn canonical_deadline_uses_check_time() {
     for (name, cond, expected) in [
         (
             "over the ceiling",
-            bounds(0, now_s + 121),
+            bounds(0, now_s + MAINNET_CLASSIC_DEADLINE_SECONDS + 1),
             P::DeadlineTooFar,
         ),
         ("far future", bounds(0, u64::MAX), P::DeadlineTooFar),
@@ -924,7 +928,7 @@ fn canonical_deadline_uses_check_time() {
         ("nonzero minimum", bounds(1, now_s + 90), P::DeadlineMissing),
         (
             "inside the margin",
-            bounds(0, now_s + 30),
+            bounds(0, now_s + MAINNET_SEND_MARGIN_SECONDS),
             P::DeadlineWithinMargin,
         ),
         ("elapsed", bounds(0, now_s), P::DeadlineElapsed),
@@ -935,7 +939,13 @@ fn canonical_deadline_uses_check_time() {
             "{name}"
         );
     }
-    assert!(match_envelope(&with_cond(bounds(0, now_s + 31)), &check(&stored)).is_ok());
+    assert!(
+        match_envelope(
+            &with_cond(bounds(0, now_s + MAINNET_SEND_MARGIN_SECONDS + 1)),
+            &check(&stored),
+        )
+        .is_ok()
+    );
 }
 
 /// Limits of each numeric field: the fee bound at `u32::MAX`, a trustline
