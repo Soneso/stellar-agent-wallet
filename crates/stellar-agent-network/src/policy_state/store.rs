@@ -5513,12 +5513,7 @@ fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, 
                 serde_json::from_str(&value).map_err(|_| WindowStoreError::Keyring {
                     detail: "the generation value must be a valid generation commitment".to_owned(),
                 })?;
-            if committed.body_sha256.len() != 64
-                || !committed
-                    .body_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !operations::is_lower_hex(&committed.body_sha256, super::SHA256_HEX_LEN) {
                 return Err(WindowStoreError::Keyring {
                     detail: "generation commitment digest is invalid".to_owned(),
                 });
@@ -6633,7 +6628,7 @@ pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
     ledger::prune_history(wire, cutoff, now_ms);
     super::approvals::Approvals::prune(wire, now_ms);
     operations::Operations::prune(wire, now_ms);
-    super::reset_consent::ResetConsents::prune(wire, now_ms);
+    // reset_consent is never pruned.
 }
 
 /// Whether the receipt for `envelope_hash` already records an outcome the
@@ -15484,6 +15479,21 @@ mod tests {
                 assert_eq!(wire.reset_consent, Some(record));
                 assert!(serde_json::to_value(&wire).unwrap()["reset_consent"].is_object());
             }
+            let before = fs::read(&f.store.path).unwrap();
+            let mut recorded = 0;
+            let result = authorized_reset(&f, &"a".repeat(129), |_, _| {
+                recorded += 1;
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(ResetError::Store {
+                    error: WindowStoreError::Invalid { ref detail },
+                    minted: false,
+                }) if detail == "invalid reset consent record"
+            ));
+            assert_eq!(recorded, 0);
+            assert_eq!(fs::read(&f.store.path).unwrap(), before);
         }
     }
 
@@ -16196,7 +16206,42 @@ mod tests {
                     );
                 }
             }
+            for (field, bad) in [
+                ("request_id", serde_json::json!("a".repeat(129))),
+                ("statement_digest", serde_json::json!("A".repeat(64))),
+                ("statement_digest", serde_json::json!("a".repeat(63))),
+                (
+                    "owner_key_fingerprint",
+                    serde_json::json!(format!("sha256:{}", "a".repeat(31))),
+                ),
+                (
+                    "owner_key_fingerprint",
+                    serde_json::json!(format!("sha256:{}", "A".repeat(32))),
+                ),
+            ] {
+                let mut value = serde_json::to_value(&good).unwrap();
+                if prepared {
+                    value["prepared"] = serde_json::to_value(&good).unwrap();
+                }
+                let section = if prepared {
+                    &mut value["prepared"]["reset_consent"]
+                } else {
+                    &mut value["reset_consent"]
+                };
+                section[field] = bad;
+                let body = serde_json::to_vec(&value).unwrap();
+                let tag = compute_tag(key.as_ref(), &body).unwrap();
+                let encoded = [tag.as_slice(), body.as_slice()].concat();
+                assert!(
+                    matches!(
+                        f.store.verify_with_key(&key, &encoded),
+                        Err(WindowStoreError::Invalid { ref detail }) if detail == "invalid reset consent record"
+                    ),
+                    "{prepared} {field} boundary"
+                );
+            }
             let mut invalid = good.clone();
+            strip_native_coverage_for_test(&mut invalid);
             invalid.version = 10;
             if prepared {
                 let mut parent = good.clone();
@@ -16205,11 +16250,11 @@ mod tests {
             }
             let body = serde_json::to_vec(&invalid).unwrap();
             let tag = compute_tag(key.as_ref(), &body).unwrap();
-            assert!(
+            assert!(matches!(
                 f.store
-                    .verify_with_key(&key, &[tag.as_slice(), body.as_slice()].concat())
-                    .is_err()
-            );
+                    .verify_with_key(&key, &[tag.as_slice(), body.as_slice()].concat()),
+                Err(WindowStoreError::Invalid { ref detail }) if detail == "invalid reset consent record"
+            ));
         }
         assert_eq!(fs::read(&f.store.path).unwrap(), bytes);
     }
@@ -16921,6 +16966,22 @@ mod tests {
         ));
         assert_eq!((authorized, recorded), (0, 0));
         assert!(get_raw(&f.profile.policy_window_state_key_id).is_none());
+        for bad_digest in ["A".repeat(64), "a".repeat(63)] {
+            put_raw(
+                &generation_entry_ref(&f.profile),
+                &format!(r#"{{"generation":1,"body_sha256":"{bad_digest}"}}"#),
+            );
+            let (result, authorized, recorded) =
+                counted_reset(&f.store, &f.profile, owner_name(&f.profile), unsigned);
+            assert!(matches!(
+                result,
+                Err(ResetError::Store {
+                    error: WindowStoreError::Keyring { ref detail },
+                    minted: false,
+                }) if detail == "generation commitment digest is invalid"
+            ));
+            assert_eq!((authorized, recorded), (0, 0));
+        }
     }
 
     #[test]

@@ -255,17 +255,18 @@ pub use operations::{
 };
 pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
-    AccountAnswer, CheckedRecoveryDecision, DecidedTransition, EndpointPair, LedgerAnswer,
-    OutcomeAnswer, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
-    RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
-    SubmissionObservation, recover_outcomes, recover_sequences, submission_observation,
+    CheckedRecoveryDecision, DecidedTransition, EndpointPair, RecoveryAction,
+    RecoveryAttemptResult, RecoveryError, RecoveryInclusion, RecoveryRefusal, RecoveryReport,
+    RecoveryRequests, RecoveryResult, RecoverySubjectResult, SubmissionObservation,
+    submission_observation,
 };
+#[cfg(any(test, feature = "test-helpers"))]
+pub use recovery::{recover_outcomes, recover_sequences};
+pub(crate) use recovery_run::recovery_expiry;
 pub use recovery_run::{
-    RECOVERY_RUN_MAX, RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase,
-    RecoveryRunSnapshot, RecoveryRunState, RecoveryRunView, RecoveryStage, RecoveryStop,
-    RecoveryStopReason, WireRecoveryRun, classify_recovery_stop, normalize_recovery_run,
-    recovery_backoff, recovery_deadline, recovery_expiry, recovery_exposure_digest,
-    recovery_retry_time,
+    RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase, RecoveryRunSnapshot,
+    RecoveryRunState, RecoveryRunView, RecoveryStage, RecoveryStop, RecoveryStopReason,
+    WireRecoveryRun, normalize_recovery_run,
 };
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
@@ -278,6 +279,9 @@ pub use store::{
     project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
+
+/// Hex-encoded length of a 32-byte SHA-256 digest (FIPS 180-4).
+const SHA256_HEX_LEN: usize = 64;
 
 /// Records authorized external-settlement value before payment signing and
 /// propagates every failure to the caller.

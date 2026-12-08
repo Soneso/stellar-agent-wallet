@@ -2,8 +2,12 @@
 
 use stellar_agent_core::profile::owner_key::owner_key_fingerprint;
 
-use super::WindowStoreError;
+use super::operations::is_lower_hex;
 use super::store::{ResetRecord, WIRE_VERSION_OPERATIONS, WireFile};
+use super::{SHA256_HEX_LEN, WindowStoreError};
+
+/// Maximum byte length of an operator reset request identifier.
+const RESET_REQUEST_ID_MAX_BYTES: usize = 128;
 
 /// One committed reset authorization, with no retained history.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -17,9 +21,9 @@ pub(super) struct ResetConsentRecord {
 
 /// Consent that passes owner matching and strict signature verification.
 pub(super) struct VerifiedResetConsent {
-    pub(super) request_id: String,
-    pub(super) statement_digest: [u8; 32],
-    pub(super) owner: [u8; 32],
+    request_id: String,
+    statement_digest: [u8; 32],
+    owner: [u8; 32],
 }
 
 impl VerifiedResetConsent {
@@ -40,28 +44,10 @@ impl ResetConsents {
         let Some(record) = &wire.reset_consent else {
             return Ok(());
         };
-        let hex = |value: &str, len: usize| {
-            value.len() == len
-                && value
-                    .bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        };
-        if wire.version < WIRE_VERSION_OPERATIONS
-            || record.request_id.is_empty()
-            || record.request_id.len() > 128
-            || !record.request_id.bytes().all(|c| c.is_ascii_graphic())
-            || !hex(&record.statement_digest, 64)
-            || !record
-                .owner_key_fingerprint
-                .strip_prefix("sha256:")
-                .is_some_and(|value| hex(value, 32))
-            || record.consumed_at_ms == 0
-        {
-            return Err(WindowStoreError::Invalid {
-                detail: "invalid reset consent record".into(),
-            });
+        if wire.version < WIRE_VERSION_OPERATIONS {
+            return Err(invalid_reset_consent());
         }
-        Ok(())
+        validate_record(record)
     }
 
     pub(super) fn on_reset(
@@ -82,14 +68,29 @@ impl ResetConsents {
             owner_key_fingerprint: owner_key_fingerprint(&verified.owner),
             consumed_at_ms: now_ms,
         };
-        let wire = WireFile {
-            version: WIRE_VERSION_OPERATIONS,
-            reset_consent: Some(record),
-            ..WireFile::default()
-        };
-        Self::validate(&wire)?;
-        Ok(wire.reset_consent)
+        validate_record(&record)?;
+        Ok(Some(record))
     }
+}
 
-    pub(super) fn prune(_wire: &mut WireFile, _now_ms: u64) {}
+fn invalid_reset_consent() -> WindowStoreError {
+    WindowStoreError::Invalid {
+        detail: "invalid reset consent record".into(),
+    }
+}
+
+fn validate_record(record: &ResetConsentRecord) -> Result<(), WindowStoreError> {
+    if record.request_id.is_empty()
+        || record.request_id.len() > RESET_REQUEST_ID_MAX_BYTES
+        || !record.request_id.bytes().all(|c| c.is_ascii_graphic())
+        || !is_lower_hex(&record.statement_digest, SHA256_HEX_LEN)
+        || !record
+            .owner_key_fingerprint
+            .strip_prefix("sha256:")
+            .is_some_and(|value| is_lower_hex(value, 32))
+        || record.consumed_at_ms == 0
+    {
+        return Err(invalid_reset_consent());
+    }
+    Ok(())
 }

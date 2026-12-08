@@ -737,7 +737,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     stellar_agent_core::hex::encode(&Sha256::digest(bytes))
 }
 
-fn is_lower_hex(text: &str, len: usize) -> bool {
+pub(super) fn is_lower_hex(text: &str, len: usize) -> bool {
     text.len() == len
         && text
             .bytes()
@@ -10126,7 +10126,7 @@ pub(crate) mod tests {
         }
         let before_valid = serialized_len(&record);
         for attempt in &mut record.attempts {
-            let exposure = super::super::recovery_exposure_digest(
+            let exposure = super::super::recovery_run::recovery_exposure_digest(
                 record.id,
                 attempt.index,
                 &attempt.exposure.as_ref().unwrap().identity,

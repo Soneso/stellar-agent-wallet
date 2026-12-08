@@ -1,4 +1,4 @@
-//! Bounded two-endpoint evidence for classic sequence availability.
+//! Bounded two-endpoint outcome recovery, sequence release, detached subjects, and native obligation release.
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ use super::operations::{
     WindowObservation,
 };
 use super::recovery_run::{
+    MAX_AUTOMATIC_RECOVERY_RUNS, RECOVERY_RUN_VERSION_BASE, RECOVERY_RUN_VERSION_SCAN,
     RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase, RecoveryRunState,
     RecoveryRunView, RecoveryStage, RecoveryStop, RecoveryStopReason, WireRecoveryRun,
     classify_recovery_stop, explicit_retry_eligible, explicit_retry_keeps_scan,
@@ -40,10 +41,21 @@ pub use report::{
 };
 
 const ATTEMPT_REQUESTS: usize = 24;
+/// Per-attempt RPC request budget for a timed classic exposure (hash, ledger, and account reads).
+const TIMED_ATTEMPT_REQUESTS: usize = 6;
+/// Per-attempt RPC request budget for an untimed classic exposure (two hash reads).
+const UNTIMED_ATTEMPT_REQUESTS: usize = 2;
 const SHARED_REQUESTS: usize = 4;
-const PASS_DURATION: Duration = Duration::from_secs(20);
+const PASS_DURATION: Duration =
+    Duration::from_millis(super::recovery_run::RECOVERY_LEASE_DURATION_MS);
 pub(crate) const OBSERVATION_AGE: Duration = Duration::from_secs(5);
 const PAGE_SIZE: usize = 1;
+/// HTTP 429 Too Many Requests (RFC 6585 section 4).
+const HTTP_TOO_MANY_REQUESTS: u16 = 429;
+/// HTTP 503 Service Unavailable (RFC 9110 section 15.6.4).
+const HTTP_SERVICE_UNAVAILABLE: u16 = 503;
+/// Stellar RPC provider rate-limit error code in the JSON-RPC server error range.
+const RPC_RATE_LIMIT_CODE: i32 = -32001;
 
 /// The evidence a bounded recovery read cannot obtain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -122,11 +134,11 @@ pub struct RecoveryFailure {
     /// The typed cause, without raw provider error text.
     pub reason: RecoveryReason,
     /// The configured endpoint role.
-    pub endpoint: RecoveryEndpoint,
+    pub(crate) endpoint: RecoveryEndpoint,
     /// The method whose evidence is missing.
-    pub method: RecoveryMethod,
+    pub(crate) method: RecoveryMethod,
     /// The requested ledger when the method names one.
-    pub ledger: Option<u32>,
+    pub(crate) ledger: Option<u32>,
 }
 
 fn stream_is_length_limit(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
@@ -148,12 +160,14 @@ fn rpc_failure(error: &stellar_rpc_client::Error) -> RecoveryReason {
                     RecoveryReason::ResponseTooLarge
                 }
                 Some(HttpTransportError::Rejected {
-                    status_code: 429 | 503,
+                    status_code: HTTP_TOO_MANY_REQUESTS | HTTP_SERVICE_UNAVAILABLE,
                 }) => RecoveryReason::RateLimited,
                 _ => RecoveryReason::Transport,
             }
         }
-        stellar_rpc_client::Error::JsonRpc(ClientError::Call(error)) if error.code() == -32001 => {
+        stellar_rpc_client::Error::JsonRpc(ClientError::Call(error))
+            if error.code() == RPC_RATE_LIMIT_CODE =>
+        {
             RecoveryReason::RateLimited
         }
         stellar_rpc_client::Error::JsonRpc(ClientError::ParseError(_)) => {
@@ -207,7 +221,7 @@ impl<'a> EndpointPair<'a> {
         Self { primary, oracle }
     }
 
-    async fn verify(&self, budget: &mut Budget) -> Result<(), IdentityFailure> {
+    async fn verify(&self, budget: &mut Budget) -> Result<&'a StellarRpcClient, IdentityFailure> {
         let oracle = self.oracle.ok_or_else(|| {
             budget.context(RecoveryEndpoint::Oracle, RecoveryMethod::GetNetwork, None);
             budget.failed(RecoveryReason::MissingField);
@@ -219,7 +233,7 @@ impl<'a> EndpointPair<'a> {
         budget
             .identity(MainnetOracle::verify_once(oracle, budget.deadline))
             .await?;
-        Ok(())
+        Ok(oracle)
     }
 }
 
@@ -259,7 +273,7 @@ pub enum RecoveryError {
 impl RecoveryError {
     /// The stable error code of the refusal.
     #[must_use]
-    pub fn code(&self) -> &'static str {
+    pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::Store(error) => error.submission_code(),
             Self::EndpointIdentity(error) | Self::Writer(error) => error.code(),
@@ -278,7 +292,7 @@ impl RecoveryError {
 
     /// The verified results carried with a refusal, when state remains readable.
     #[must_use]
-    pub fn report(&self) -> Option<&RecoveryReport> {
+    pub(crate) fn report(&self) -> Option<&RecoveryReport> {
         match self {
             Self::Context { report, source, .. } => report.as_deref().or_else(|| source.report()),
             _ => None,
@@ -452,13 +466,13 @@ impl Budget {
 
 /// A canonical ledger answer, including explicit missing values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct LedgerAnswer {
+struct LedgerAnswer {
     /// The ledger that supplies the expiry observation.
-    pub expiry_ledger: Option<u32>,
+    expiry_ledger: Option<u32>,
     /// Its close time in Unix seconds.
-    pub close_time: Option<u64>,
+    close_time: Option<u64>,
     /// The endpoint's latest ledger.
-    pub latest_ledger: Option<u32>,
+    latest_ledger: Option<u32>,
 }
 
 impl LedgerAnswer {
@@ -523,26 +537,26 @@ fn canonical_time(raw: Option<&serde_json::Value>) -> Result<Option<u64>, &'stat
 /// fields keep the endpoint's text byte for byte. A creation time that is
 /// not valid serializes as `null` and sets [`Self::time_defect`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
-pub struct OutcomeAnswer {
+pub(super) struct OutcomeAnswer {
     /// The status text.
-    pub status: Option<String>,
+    pub(super) status: Option<String>,
     /// The including ledger.
-    pub ledger: Option<u32>,
+    pub(super) ledger: Option<u32>,
     /// The canonical creation time in Unix seconds.
-    pub created_at: Option<u64>,
+    pub(super) created_at: Option<u64>,
     /// The transaction hash text.
-    pub tx_hash: Option<String>,
+    pub(super) tx_hash: Option<String>,
     /// The envelope XDR text.
-    pub envelope_xdr: Option<String>,
+    pub(super) envelope_xdr: Option<String>,
     /// The result XDR text.
-    pub result_xdr: Option<String>,
+    pub(super) result_xdr: Option<String>,
     /// The endpoint's latest ledger.
-    pub latest_ledger: Option<u32>,
+    pub(super) latest_ledger: Option<u32>,
     /// The endpoint's oldest retained ledger.
-    pub oldest_ledger: Option<u32>,
+    pub(super) oldest_ledger: Option<u32>,
     /// `invalid_time` when the raw creation time is present and invalid.
     #[serde(skip)]
-    pub time_defect: Option<&'static str>,
+    pub(super) time_defect: Option<&'static str>,
 }
 
 impl OutcomeAnswer {
@@ -622,11 +636,11 @@ impl OutcomeAnswer {
 
 /// A canonical account answer, in its fixed field order.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
-pub struct AccountAnswer {
+pub(super) struct AccountAnswer {
     /// The account's sequence.
-    pub sequence: Option<i64>,
+    pub(super) sequence: Option<i64>,
     /// The endpoint's latest ledger.
-    pub latest_ledger: Option<u32>,
+    pub(super) latest_ledger: Option<u32>,
 }
 
 impl AccountAnswer {
@@ -1496,7 +1510,7 @@ pub struct RecoveryReport {
     pub refusal: Option<RecoveryRefusal>,
     /// Verified chain result or missing-evidence advice for a wallet-owned
     /// mainnet subject without a retained operation attempt.
-    pub subject: Option<RecoverySubjectResult>,
+    pub(crate) subject: Option<RecoverySubjectResult>,
 }
 
 /// An attempt's verified state or an ephemeral refusal before reservation.
@@ -1506,21 +1520,21 @@ pub struct RecoveryAttemptResult {
     /// The authenticated transaction hash.
     pub tx_hash: [u8; 32],
     /// The chain result or evidence collection advice.
-    pub result: RecoveryResult,
+    pub(crate) result: RecoveryResult,
     /// The existing authenticated decision and projection acknowledgement.
-    pub settlement: Option<super::operations::CommittedDecision>,
+    pub(crate) settlement: Option<super::operations::CommittedDecision>,
     /// Spent reservations, when interpreted authenticated metadata supplies them.
-    pub reservations: Option<u8>,
+    pub(crate) reservations: Option<u8>,
     /// The next unread ledger, when an authenticated scan supplies it.
-    pub next_unread: Option<u32>,
+    next_unread: Option<u32>,
     /// The owning operation.
-    pub operation_id: OperationId,
+    operation_id: OperationId,
     /// The attempt index.
-    pub attempt_index: u32,
+    attempt_index: u32,
     /// The authenticated lower bound needed by a future complete-history proof.
-    pub history_start: Option<u32>,
+    history_start: Option<u32>,
     /// Normalized scheduling state, including resolved decisions.
-    pub view: RecoveryRunView,
+    pub(crate) view: RecoveryRunView,
     /// The contextual stop; prefix stops are advice and are not persisted.
     pub stop: Option<RecoveryStop>,
     // Whether the driver can select the attempt: an undecided classic exposure
@@ -1544,6 +1558,7 @@ impl RecoveryReport {
 ///
 /// # Errors
 /// Returns the errors of [`recover_outcomes`].
+#[cfg(any(test, feature = "test-helpers"))]
 pub async fn recover_sequences(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2138,13 +2153,10 @@ async fn collect_outcomes(
         missing: budget.failure,
         unreached: budget.failure,
     };
-    match pair.verify(budget).await {
-        Ok(()) => {}
+    let oracle_client = match pair.verify(budget).await {
+        Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => return Err(RecoveryError::EndpointIdentity(error)),
         Err(IdentityFailure::Read) => return Ok(prefix(budget)),
-    }
-    let Some(oracle_client) = pair.oracle else {
-        return Ok(prefix(budget));
     };
     budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetHealth, None);
     let primary = match shared_observation(pair.primary, budget, now_ms).await {
@@ -2228,7 +2240,11 @@ async fn collect_outcomes(
                 .map_or(0, |r| r.automatic_runs)
         };
         let mut run = WireRecoveryRun {
-            version: if saved_scan.is_some() { 2 } else { 1 },
+            version: if saved_scan.is_some() {
+                RECOVERY_RUN_VERSION_SCAN
+            } else {
+                RECOVERY_RUN_VERSION_BASE
+            },
             exposure: recovery_exposure_digest(
                 attempt.operation_id,
                 attempt.attempt_index,
@@ -2237,11 +2253,12 @@ async fn collect_outcomes(
             phase: RecoveryRunPhase::Running,
             run_started_ms: started,
             run_deadline_ms: recovery_deadline(started)?,
-            automatic_runs: spent.checked_add(1).filter(|n| *n <= 16).ok_or_else(|| {
-                WindowStoreError::Invalid {
+            automatic_runs: spent
+                .checked_add(1)
+                .filter(|n| *n <= MAX_AUTOMATIC_RECOVERY_RUNS)
+                .ok_or_else(|| WindowStoreError::Invalid {
                     detail: "recovery_schedule_overflow".into(),
-                }
-            })?,
+                })?,
             consecutive_stops: if explicit { 0 } else { view.effective_stops },
             stop: None,
             scan: saved_scan,
@@ -2268,7 +2285,11 @@ async fn collect_outcomes(
         budget.attempt_limit = budget
             .used
             .attempt
-            .checked_add(if timed { 6 } else { 2 })
+            .checked_add(if timed {
+                TIMED_ATTEMPT_REQUESTS
+            } else {
+                UNTIMED_ATTEMPT_REQUESTS
+            })
             .ok_or_else(|| WindowStoreError::Invalid {
                 detail: "recovery_schedule_overflow".into(),
             })?;
@@ -2541,7 +2562,11 @@ async fn collect_outcomes(
         }
         let fresh = driver.fresh(&owned, &run)?;
         run.scan = scan_progress;
-        run.version = if run.scan.is_some() { 2 } else { 1 };
+        run.version = if run.scan.is_some() {
+            RECOVERY_RUN_VERSION_SCAN
+        } else {
+            RECOVERY_RUN_VERSION_BASE
+        };
         if budget
             .failure
             .is_some_and(|f| f.reason == RecoveryReason::HistoryLost)
@@ -2664,34 +2689,11 @@ fn not_found_covers(observed: &crate::ObservedTransaction, target: Option<u32>) 
     )
 }
 
-/// Runs bounded recovery over the four oldest runnable classic attempts.
-/// A hash selects one attempt, including its non-runnable scheduling result.
-/// Each reached attempt reserves a lease and can release and decide in this call.
-/// Reports also include retained classic attempts with no runnable work.
-///
-/// The same pass releases native obligations: x402 entries and terminal
-/// timed classic attempts that both endpoints prove due, at the smaller
-/// paired ledger and close time, before any classic attempt runs. A store
-/// with such candidates and no classic work still reads the shared
-/// prefix; untimed releases stay with the operator's clear. A hash selects
-/// only its own attempt's obligation. Obligations take no classic slot.
-///
-/// The shared prefix writes nothing. Production dispatch and targeted status
-/// recovery each call this driver once. Receipt replacement and
-/// acknowledgement remain separate.
-///
-/// The driver binds no host. On mainnet the caller passes a `pair` whose
-/// hosts the enablement verified in the same process.
+/// Runs `recover_outcomes_committed` with `retry = false` and a fresh committed batch.
 ///
 /// # Errors
-/// Returns snapshot, audit and commit errors. An endpoint on another network
-/// or protocol refuses the pass before any commit. A store refusal of the
-/// reservation, the release or stop, the decision write or a native release
-/// returns [`RecoveryError::Context`] around the store root, with the
-/// verified progress of the selected attempts, `; decided: N` when N of
-/// them hold a committed decision, and `; native releases: N of M` when
-/// the pass had M release candidates. Releases committed before a refusal
-/// stand.
+/// Returns the errors of `recover_outcomes_committed`.
+#[cfg(any(test, feature = "test-helpers"))]
 pub async fn recover_outcomes(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -2711,10 +2713,39 @@ pub async fn recover_outcomes(
     .await
 }
 
-/// [`recover_outcomes`], appending every transition its writes commit to
-/// `committed`. Transitions committed before a later refusal stay there.
-/// With `retry`, the hash-selected attempt may start an explicit run; the
-/// untargeted selection reads only runnable attempts and ignores it.
+/// Runs bounded recovery over the four oldest runnable classic attempts.
+/// A hash selects one attempt, including its non-runnable scheduling result.
+/// Each reached attempt reserves a lease and can release and decide in this call.
+/// Reports also include retained classic attempts with no runnable work.
+///
+/// The same pass releases native obligations: x402 entries and terminal
+/// timed classic attempts that both endpoints prove due, at the smaller
+/// paired ledger and close time, before any classic attempt runs. A store
+/// with such candidates and no classic work still reads the shared
+/// prefix; untimed releases stay with the operator's clear. A hash selects
+/// only its own attempt's obligation. Obligations take no classic slot.
+///
+/// The shared prefix writes nothing. Production dispatch and targeted status
+/// recovery each call this driver once. Receipt replacement and
+/// acknowledgement remain separate.
+///
+/// Appends every transition its writes commit to `committed`. Transitions
+/// committed before a later refusal stay there. With `retry`, the
+/// hash-selected attempt may start an explicit run; the untargeted
+/// selection reads only runnable attempts and ignores it.
+///
+/// The driver binds no host. On mainnet the caller passes a `pair` whose
+/// hosts the enablement verified in the same process.
+///
+/// # Errors
+/// Returns snapshot, audit and commit errors. An endpoint on another network
+/// or protocol refuses the pass before any commit. A store refusal of the
+/// reservation, the release or stop, the decision write or a native release
+/// returns [`RecoveryError::Context`] around the store root, with the
+/// verified progress of the selected attempts, `; decided: N` when N of
+/// them hold a committed decision, and `; native releases: N of M` when
+/// the pass had M release candidates. Releases committed before a refusal
+/// stand.
 pub(crate) async fn recover_outcomes_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
@@ -3023,8 +3054,8 @@ async fn recover_detached(
         }
         Ok(report)
     };
-    match pair.verify(&mut budget).await {
-        Ok(()) => {}
+    let oracle_client = match pair.verify(&mut budget).await {
+        Ok(oracle) => oracle,
         Err(IdentityFailure::Refused(error)) => {
             let mut report =
                 read_prefix_report(&budget, Some(RecoveryReason::ConfigurationRequired))?;
@@ -3037,9 +3068,6 @@ async fn recover_detached(
         Err(IdentityFailure::Read) => {
             return read_prefix_report(&budget, budget.failure.map(|f| f.reason));
         }
-    }
-    let Some(oracle_client) = pair.oracle else {
-        return read_prefix_report(&budget, Some(RecoveryReason::ConfigurationRequired));
     };
     budget.context(RecoveryEndpoint::Primary, RecoveryMethod::GetHealth, None);
     let primary = shared_observation(pair.primary, &mut budget, now).await;
@@ -3050,7 +3078,7 @@ async fn recover_detached(
     };
     let started = super::store::now_ms()?;
     let mut run = WireRecoveryRun {
-        version: 1,
+        version: RECOVERY_RUN_VERSION_BASE,
         exposure: binding,
         phase: RecoveryRunPhase::Running,
         run_started_ms: started,
@@ -3092,7 +3120,11 @@ async fn recover_detached(
         })?;
     let max_time = owned.max_time.unwrap_or(0);
     let timed = recovery_expiry(max_time).is_some();
-    budget.attempt_limit = if timed { 6 } else { 2 };
+    budget.attempt_limit = if timed {
+        TIMED_ATTEMPT_REQUESTS
+    } else {
+        UNTIMED_ATTEMPT_REQUESTS
+    };
     budget.deadline = budget.deadline.min(
         Instant::now()
             + Duration::from_millis(run.run_deadline_ms.saturating_sub(super::store::now_ms()?)),
@@ -7631,7 +7663,7 @@ mod tests {
                 .unwrap()
                 .remove(0);
             let mut run = json!({"version":1,
-                "exposure":super::super::recovery_exposure_digest(id,1,&selected.exposure).unwrap(),
+                "exposure":recovery_exposure_digest(id,1,&selected.exposure).unwrap(),
                 "phase":"running", "run_started_ms":NOW, "run_deadline_ms":NOW+20000,
                 "automatic_runs":1, "consecutive_stops":0});
             if shape == "stopped" {
@@ -8791,7 +8823,7 @@ mod tests {
                     .iter()
                     .map(|attempt| {
                         json!({"version":1,
-                            "exposure":super::super::recovery_exposure_digest(
+                            "exposure":recovery_exposure_digest(
                                 attempt.operation_id, 1, &attempt.exposure).unwrap(),
                             "phase":"stopped", "run_started_ms":NOW - 1_000,
                             "run_deadline_ms":NOW + 19_000, "automatic_runs":16,
@@ -9774,6 +9806,22 @@ mod tests {
                 Some(("UNKNOWN", None)),
                 "{label}: must remain UNKNOWN: {report:?}"
             );
+            if label == "single-primary-success" {
+                assert_eq!(
+                    report.subject.as_ref().map(|s| &s.result),
+                    Some(&RecoveryResult::NeedsEvidence {
+                        reason: RecoveryReason::Disagreement,
+                        missing: Some(RecoveryFailure {
+                            reason: RecoveryReason::Disagreement,
+                            endpoint: RecoveryEndpoint::Primary,
+                            method: RecoveryMethod::GetTransaction,
+                            ledger: None,
+                        }),
+                        next_action: RecoveryAction::Wait,
+                    }),
+                    "{label}: detached subject projection must carry stop failure and wait action"
+                );
+            }
             assert!(
                 !OperationStatus::new(&fx.store, &fx.profile).pair_released(
                     &source,

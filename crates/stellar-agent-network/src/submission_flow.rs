@@ -555,7 +555,7 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 /// Earlier committed work remains committed.
 ///
 /// After a completed legacy stage on mainnet, the recovery stage runs the
-/// bounded recovery driver of [`crate::policy_state::recover_outcomes`] once,
+/// bounded recovery driver `recover_outcomes_committed` once,
 /// then repairs the receipt of every retained committed recovery decision
 /// when `receipts` and the writer are available. Idle passes repair too. On
 /// testnet the paired recovery engine does not run, so the pass returns the

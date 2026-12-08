@@ -10,7 +10,28 @@ use super::operations::{ExposureIdentity, OperationId, WireAttempt};
 use super::recovery_scan::RecoveryScan;
 
 /// The largest stored run object, including its JSON framing.
-pub const RECOVERY_RUN_MAX: usize = 1_024;
+const RECOVERY_RUN_MAX: usize = 1_024;
+
+/// Maximum automatic recovery reservations per attempt (`docs/maintainers/security-internals.md`, section "Authorization records and recovery").
+pub(super) const MAX_AUTOMATIC_RECOVERY_RUNS: u8 = 16;
+
+/// `WireRecoveryRun` schema version 1 for records without a paired history scan.
+pub(super) const RECOVERY_RUN_VERSION_BASE: u8 = 1;
+
+/// `WireRecoveryRun` schema version 2 for records carrying a paired history scan.
+pub(super) const RECOVERY_RUN_VERSION_SCAN: u8 = 2;
+
+/// Recovery run lease duration in milliseconds, also used as the bounded pass duration.
+pub(super) const RECOVERY_LEASE_DURATION_MS: u64 = 20_000;
+
+/// Initial automatic recovery backoff delay in milliseconds.
+const RECOVERY_BACKOFF_INITIAL_MS: u64 = 30_000;
+
+/// Maximum automatic recovery backoff delay in milliseconds (one hour).
+const RECOVERY_BACKOFF_MAX_MS: u64 = 3_600_000;
+
+/// Grace margin in seconds added after signed `max_time` for one Stellar ledger close.
+const RECOVERY_EXPIRY_MARGIN_SECS: u64 = 6;
 
 /// A contextual recovery stop, including reasons available only in read views.
 #[non_exhaustive]
@@ -137,25 +158,25 @@ pub struct RecoveryStop {
     /// The underlying cause.
     pub reason: RecoveryStopReason,
     /// The stage that observes the cause.
-    pub stage: RecoveryStage,
+    pub(super) stage: RecoveryStage,
     /// The method, absent for a local stop.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub method: Option<RecoveryRunMethod>,
+    pub(super) method: Option<RecoveryRunMethod>,
     /// Zero, one or both roles, with primary before oracle.
-    pub roles: Vec<RecoveryRole>,
+    pub(super) roles: Vec<RecoveryRole>,
     /// The positive ledger named by the failed request.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub ledger: Option<u32>,
+    pub(super) ledger: Option<u32>,
     /// The positive target used by this run, for reporting only.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub target: Option<u32>,
+    pub(super) target: Option<u32>,
     /// The stable stop timestamp in Unix milliseconds.
-    pub stopped_at_ms: u64,
+    pub(super) stopped_at_ms: u64,
     /// The contextual classification.
-    pub class: RecoveryClass,
+    pub(super) class: RecoveryClass,
     /// The checked automatic retry time; explicit stops have none.
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    pub earliest_retry_ms: Option<u64>,
+    pub(super) earliest_retry_ms: Option<u64>,
 }
 
 /// The interpreted run record, with an optional paired scan in version two.
@@ -163,32 +184,44 @@ pub struct RecoveryStop {
 #[serde(deny_unknown_fields)]
 pub struct WireRecoveryRun {
     /// The record version, one without a scan or two with a scan.
-    pub version: u8,
+    pub(super) version: u8,
     /// The lowercase SHA-256 exposure binding.
-    pub exposure: String,
+    pub(super) exposure: String,
     /// The ownership phase.
     pub phase: RecoveryRunPhase,
     /// The reservation timestamp in Unix milliseconds.
-    pub run_started_ms: u64,
+    pub(super) run_started_ms: u64,
     /// The checked reservation timestamp plus 20,000 milliseconds.
-    pub run_deadline_ms: u64,
+    pub(super) run_deadline_ms: u64,
     /// The spent reservations, from one through sixteen.
-    pub automatic_runs: u8,
+    pub(super) automatic_runs: u8,
     /// The stops before a running reservation or including a stopped reservation.
-    pub consecutive_stops: u8,
+    pub(super) consecutive_stops: u8,
     /// The contextual stop, present only in the stopped phase.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_stop"
     )]
-    pub stop: Option<RecoveryStop>,
+    pub(super) stop: Option<RecoveryStop>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_scan"
     )]
     pub(super) scan: Option<RecoveryScan>,
+}
+
+impl WireRecoveryRun {
+    fn has_live_lease(&self, now: u64) -> bool {
+        self.phase == RecoveryRunPhase::Running && now < self.run_deadline_ms
+    }
+
+    fn latest_time_ms(&self) -> u64 {
+        self.stop
+            .as_ref()
+            .map_or(self.run_started_ms, |s| s.stopped_at_ms)
+    }
 }
 
 fn deserialize_scan<'de, D: serde::Deserializer<'de>>(
@@ -272,7 +305,7 @@ impl RecoveryRunSnapshot {
             max_time,
             Some(account),
             decided,
-            run.version == 1 && run.scan.is_none(),
+            run.version == RECOVERY_RUN_VERSION_BASE && run.scan.is_none(),
         );
         Some(Self {
             raw,
@@ -328,24 +361,31 @@ fn overflow() -> WindowStoreError {
 ///
 /// # Errors
 /// Returns `Invalid` with `recovery_schedule_overflow` when the sum is unrepresentable.
-pub fn recovery_deadline(started_ms: u64) -> Result<u64, WindowStoreError> {
-    started_ms.checked_add(20_000).ok_or_else(overflow)
+pub(super) fn recovery_deadline(started_ms: u64) -> Result<u64, WindowStoreError> {
+    started_ms
+        .checked_add(RECOVERY_LEASE_DURATION_MS)
+        .ok_or_else(overflow)
 }
 
 /// Computes capped exponential backoff from the count before a stop.
 #[must_use]
-pub fn recovery_backoff(pre_stop_count: u8) -> u64 {
+pub(super) fn recovery_backoff(pre_stop_count: u8) -> u64 {
     1_u64
         .checked_shl(u32::from(pre_stop_count))
-        .and_then(|factor| 30_000_u64.checked_mul(factor))
-        .map_or(3_600_000, |delay| delay.min(3_600_000))
+        .and_then(|factor| RECOVERY_BACKOFF_INITIAL_MS.checked_mul(factor))
+        .map_or(RECOVERY_BACKOFF_MAX_MS, |delay| {
+            delay.min(RECOVERY_BACKOFF_MAX_MS)
+        })
 }
 
 /// Computes a new retry time with checked arithmetic.
 ///
 /// # Errors
 /// Returns `Invalid` with `recovery_schedule_overflow` when the sum is unrepresentable.
-pub fn recovery_retry_time(stopped_ms: u64, pre_stop_count: u8) -> Result<u64, WindowStoreError> {
+pub(super) fn recovery_retry_time(
+    stopped_ms: u64,
+    pre_stop_count: u8,
+) -> Result<u64, WindowStoreError> {
     stopped_ms
         .checked_add(recovery_backoff(pre_stop_count))
         .ok_or_else(overflow)
@@ -353,16 +393,19 @@ pub fn recovery_retry_time(stopped_ms: u64, pre_stop_count: u8) -> Result<u64, W
 
 /// The finite expiry bound; absence selects hash-only untimed recovery.
 #[must_use]
-pub fn recovery_expiry(max_time: u64) -> Option<u64> {
+pub(crate) fn recovery_expiry(max_time: u64) -> Option<u64> {
     (max_time > 0 && max_time != u64::MAX)
         .then_some(max_time)?
-        .checked_add(6)?
+        .checked_add(RECOVERY_EXPIRY_MARGIN_SECS)?
         .checked_mul(1_000)
 }
 
 /// Classifies contextual failures without inferring configuration from answer quality.
 #[must_use]
-pub fn classify_recovery_stop(reason: RecoveryStopReason, stage: RecoveryStage) -> RecoveryClass {
+pub(super) fn classify_recovery_stop(
+    reason: RecoveryStopReason,
+    stage: RecoveryStage,
+) -> RecoveryClass {
     use RecoveryStopReason as R;
     if matches!(
         reason,
@@ -418,7 +461,7 @@ fn configuration_reopens(snapshot: Option<&RecoveryRunSnapshot>, configuration: 
     snapshot
         .and_then(RecoveryRunSnapshot::record)
         .is_some_and(|run| {
-            run.automatic_runs < 16
+            run.automatic_runs < MAX_AUTOMATIC_RECOVERY_RUNS
                 && run
                     .stop
                     .as_ref()
@@ -453,13 +496,8 @@ pub(super) fn explicit_retry_eligible(
     snapshot
         .and_then(RecoveryRunSnapshot::record)
         .is_some_and(|run| {
-            let live = run.phase == RecoveryRunPhase::Running && now < run.run_deadline_ms;
-            !live
-                && now
-                    >= run
-                        .stop
-                        .as_ref()
-                        .map_or(run.run_started_ms, |s| s.stopped_at_ms)
+            !run.has_live_lease(now)
+                && now >= run.latest_time_ms()
                 && match view.state {
                     RecoveryRunState::Stopped(reason) => {
                         reason != RecoveryStopReason::ClockRegression
@@ -474,14 +512,9 @@ pub(super) fn explicit_retry_eligible(
 /// unusable metadata, a live lease, or a clock before a stored time.
 pub(super) fn explicit_retry_refused(snapshot: Option<&RecoveryRunSnapshot>, now: u64) -> bool {
     snapshot.is_some_and(|snapshot| {
-        snapshot.record().is_none_or(|run| {
-            (run.phase == RecoveryRunPhase::Running && now < run.run_deadline_ms)
-                || now
-                    < run
-                        .stop
-                        .as_ref()
-                        .map_or(run.run_started_ms, |s| s.stopped_at_ms)
-        })
+        snapshot
+            .record()
+            .is_none_or(|run| run.has_live_lease(now) || now < run.latest_time_ms())
     })
 }
 
@@ -503,7 +536,7 @@ pub(super) fn explicit_retry_keeps_scan(view: &RecoveryRunView) -> bool {
 ///
 /// # Errors
 /// Returns `Invalid` for an unsupported exposure or an unrepresentable byte length.
-pub fn recovery_exposure_digest(
+pub(super) fn recovery_exposure_digest(
     id: OperationId,
     index: u32,
     exposure: &ExposureIdentity,
@@ -613,7 +646,7 @@ fn stop_schedule(
 }
 
 fn legacy_coverage(run: &WireRecoveryRun, stop: &RecoveryStop) -> bool {
-    run.version == 1
+    run.version == RECOVERY_RUN_VERSION_BASE
         && stop.reason == RecoveryStopReason::CoverageRequired
         && stop.class == RecoveryClass::Explicit
         && stop.earliest_retry_ms.is_none()
@@ -632,8 +665,8 @@ fn validate_run(
         return false;
     };
     let scan_valid = match (run.version, &run.scan) {
-        (1, None) => true,
-        (2, Some(scan)) => scan.valid(
+        (RECOVERY_RUN_VERSION_BASE, None) => true,
+        (RECOVERY_RUN_VERSION_SCAN, Some(scan)) => scan.valid(
             attempt.pre_exposure_ledger,
             attempt
                 .sequence_released
@@ -659,8 +692,8 @@ fn validate_run_fields(
     scan_valid: bool,
 ) -> bool {
     if !scan_valid
-        || !(1..=16).contains(&run.automatic_runs)
-        || run.consecutive_stops > 16
+        || !(1..=MAX_AUTOMATIC_RECOVERY_RUNS).contains(&run.automatic_runs)
+        || run.consecutive_stops > MAX_AUTOMATIC_RECOVERY_RUNS
         || binding != run.exposure
         || recovery_deadline(run.run_started_ms).ok() != Some(run.run_deadline_ms)
     {
@@ -748,12 +781,12 @@ pub fn normalize_recovery_run(
         r.stop.as_ref().map_or(R::Interrupted, |s| s.reason)
     });
     view.effective_stops = run.map_or(0, |r| r.consecutive_stops);
-    if snapshot.spent == Some(16) {
+    if snapshot.spent == Some(MAX_AUTOMATIC_RECOVERY_RUNS) {
         view.state = V::RetriesExhausted {
             last_reason: underlying,
         };
         view.class = Some(RecoveryClass::Explicit);
-        view.effective_stops = 16;
+        view.effective_stops = MAX_AUTOMATIC_RECOVERY_RUNS;
         return view;
     }
     let Some(run) = run else {
@@ -761,10 +794,7 @@ pub fn normalize_recovery_run(
         view.class = Some(RecoveryClass::Explicit);
         return view;
     };
-    let latest = run
-        .stop
-        .as_ref()
-        .map_or(run.run_started_ms, |s| s.stopped_at_ms);
+    let latest = run.latest_time_ms();
     let due = if let Some(stop) = &run.stop {
         view.state = V::Stopped(stop.reason);
         if legacy_coverage(run, stop) {
