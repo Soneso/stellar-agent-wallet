@@ -85,6 +85,7 @@ pub mod submit;
 mod transaction_record;
 pub mod wasm_hash;
 
+#[cfg(any(test, feature = "test-helpers"))]
 pub use counterparty::fetch::build_bounded_https_client;
 pub use counterparty::{
     CounterpartyCacheSnapshot, CounterpartyError, CounterpartyKindParseError, CounterpartyResolver,

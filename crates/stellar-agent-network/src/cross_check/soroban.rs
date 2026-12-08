@@ -581,11 +581,22 @@ mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let server =
-            oracle_answering(FailingThen::new(3, 503, answer(&[entry()], PRIMARY_LEDGER))).await;
+        let attempts = usize::try_from(super::super::WITNESS_READ_ATTEMPTS).unwrap();
+        let server = oracle_answering(FailingThen::new(
+            attempts,
+            503,
+            answer(&[entry()], PRIMARY_LEDGER),
+        ))
+        .await;
         let error = witness_from(&server).await.unwrap_err();
         assert_unavailable(&error, |reason| {
-            matches!(reason, Reason::Transport { attempts: 3, .. })
+            matches!(
+                reason,
+                Reason::Transport {
+                    attempts: super::super::WITNESS_READ_ATTEMPTS,
+                    ..
+                }
+            )
         });
         assert_eq!(
             methods(&server)
@@ -593,7 +604,7 @@ mod tests {
                 .iter()
                 .filter(|method| *method == "simulateTransaction")
                 .count(),
-            3
+            attempts
         );
     }
 
