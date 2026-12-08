@@ -27,6 +27,7 @@ use stellar_agent_network::counterparty::cache::{
     StellarTomlResolver, cache_file_path, read_cache_entry,
 };
 use stellar_agent_network::{AssetView, BalanceView, StellarRpcClient, fetch_account};
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -86,19 +87,6 @@ fn build_account_entry_xdr(home_domain: &str, flags: u32, account_id_address: &s
     LedgerEntryData::Account(entry)
         .to_xdr_base64(Limits::none())
         .expect("valid XDR")
-}
-
-fn account_ledger_key_b64(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
 }
 
 fn unique_profile(label: &str) -> String {
@@ -303,7 +291,7 @@ async fn fetch_account_trustline_v0_ext_has_zero_liabilities() {
     };
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
@@ -386,7 +374,7 @@ async fn fetch_account_unrequested_pool_share_trustline_returns_rpc_response_mal
     };
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
@@ -454,7 +442,7 @@ async fn fetch_account_unrequested_pool_share_trustline_returns_rpc_response_mal
 #[tokio::test]
 async fn fetch_account_home_domain_populated_when_set_on_chain() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("circle.com", 0x0, FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
@@ -485,7 +473,7 @@ async fn fetch_account_home_domain_populated_when_set_on_chain() {
 #[tokio::test]
 async fn fetch_account_home_domain_none_when_not_set_on_chain() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
@@ -515,7 +503,7 @@ async fn fetch_account_home_domain_none_when_not_set_on_chain() {
 #[tokio::test]
 async fn fetch_account_account_flags_decoded_correctly_from_xdr() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     // flags = 0x0A = AUTH_REVOCABLE (0x2) | AUTH_CLAWBACK_ENABLED (0x8)
     let account_xdr = build_account_entry_xdr("", 0x0A, FUNDED_ADDRESS);
 
@@ -596,7 +584,7 @@ async fn fetch_account_hash_x_signer_projects_correctly() {
         .expect("valid XDR");
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -660,7 +648,7 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
         .expect("valid XDR");
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -1131,38 +1119,14 @@ fn read_cache_entry_fresh_file_binding_stale_is_false() {
     let body = b"VERSION = \"2.0.0\"\nFEDERATION_SERVER = \"https://fed.anchor.example\"";
     let fetched_at_unix_s: u64 = 1_777_552_496; // 2026-04-30T12:34:56Z
 
-    // Compute HMAC.
-    let tag = {
-        use hmac::{KeyInit as _, Mac as _};
-        type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-        let mut mac = HmacSha256::new_from_slice(&key).expect("valid key");
-        mac.update(b"stellar-agent-counterparty/v2/stellar-toml-body\x00");
-        let hd = home_domain.as_bytes();
-        mac.update(&(hd.len() as u16).to_be_bytes());
-        mac.update(hd);
-        mac.update(&(fetched_at_unix_s as i64).to_be_bytes());
-        mac.update(&(body.len() as u32).to_be_bytes());
-        mac.update(body);
-        let bytes = mac.finalize().into_bytes();
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        arr
-    };
-
     let path = cache_file_path(dir.path(), home_domain);
-    {
-        use std::io::Write as _;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&tag);
-        let hd = home_domain.as_bytes();
-        buf.extend_from_slice(&(hd.len() as u16).to_be_bytes());
-        buf.extend_from_slice(hd);
-        buf.extend_from_slice(&(fetched_at_unix_s as i64).to_be_bytes());
-        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        buf.extend_from_slice(body);
-        let mut f = std::fs::File::create(&path).expect("create cache file");
-        f.write_all(&buf).expect("write");
-    }
+    let buf = crate::counterparty_cache_fixture::v2_cache_file_bytes(
+        &key,
+        home_domain,
+        fetched_at_unix_s as i64,
+        body,
+    );
+    std::fs::write(&path, &buf).expect("write");
 
     // TTL of 1 hour from the fetched_at timestamp.  Since this timestamp is
     // in the past, `expires_at = fetched_at + 1h` is also in the past.

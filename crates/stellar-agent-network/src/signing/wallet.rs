@@ -121,7 +121,12 @@ mod tests {
             .await
             .expect("signing must succeed");
 
-        assert_eq!(sig.len(), 64, "ed25519 signature must be 64 bytes");
+        let expected_pk =
+            stellar_strkey::ed25519::PublicKey::from_string(TEST_SEED_PUBLIC_KEY).unwrap();
+        let vk = ed25519_dalek::VerifyingKey::from_bytes(&expected_pk.0).unwrap();
+        let signature = ed25519_dalek::Signature::from_bytes(&sig);
+        vk.verify_strict(payload.as_bytes(), &signature)
+            .expect("signature must verify against TEST_SEED_PUBLIC_KEY and payload");
     }
 
     // ── signer_from_wallet error path ─────────────────────────────────────────

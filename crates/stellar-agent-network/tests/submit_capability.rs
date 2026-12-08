@@ -11,6 +11,5 @@ fn checked_submit_rejects_cross_chain_grants() {
 #[cfg(not(feature = "mainnet-write"))]
 fn mainnet_off_authority_has_no_constructor() {
     let cases = trybuild::TestCases::new();
-    cases.pass("tests/submit-capability/checked.rs");
     cases.compile_fail("tests/submit-capability/mainnet_off.rs");
 }

@@ -199,6 +199,14 @@ async fn friendbot_mainnet_rejected_zero_http_requests() {
 
     // Verify wiremock received zero requests.
     mock_server.verify().await;
+    assert!(
+        mock_server
+            .received_requests()
+            .await
+            .expect("wiremock request log")
+            .is_empty(),
+        "friendbot mainnet refusal must issue zero HTTP requests"
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -310,7 +310,6 @@ decision = "allow"
         String::from_utf8(canonical_bytes(V1).unwrap()).unwrap(),
         EXPECTED
     );
-    noop_has_no_proofs_and_v1_is_verified();
     for mainnet in [false, true] {
         keyring_mock::install().unwrap();
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

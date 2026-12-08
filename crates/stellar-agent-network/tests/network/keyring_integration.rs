@@ -54,26 +54,11 @@ use stellar_agent_core::{
     profile::schema::KeyringEntryRef,
 };
 use stellar_agent_network::keyring::signer_from_keyring;
-use stellar_agent_test_support::keyring_mock;
+use stellar_agent_test_support::keyring_mock::{
+    self, gstrkey_for_seed, sstrkey_for_seed, store_sstrkey,
+};
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
-
-/// Derive the G-strkey for a 32-byte seed.
-fn gstrkey_for_seed(seed: [u8; 32]) -> String {
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    let vk = signing_key.verifying_key();
-    stellar_strkey::ed25519::PublicKey(vk.to_bytes())
-        .to_string()
-        .to_string()
-}
-
-/// Build the S-strkey for a 32-byte seed.
-fn sstrkey_for_seed(seed: [u8; 32]) -> String {
-    stellar_strkey::ed25519::PrivateKey(seed)
-        .as_unredacted()
-        .to_string()
-        .to_string()
-}
 
 /// Generate a unique `KeyringEntryRef` for the given test name.
 ///
@@ -88,15 +73,6 @@ fn unique_ref(test_name: &str) -> KeyringEntryRef {
     KeyringEntryRef::new(format!("stellar-agent-test-{test_name}-{ts}"), "default")
 }
 
-/// Store an S-strkey in the mock keyring for the given `entry_ref`.
-fn store_sstrkey(entry_ref: &KeyringEntryRef, sstrkey: &str) {
-    let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
-        .expect("mock entry construction must succeed");
-    entry
-        .set_password(sstrkey)
-        .expect("mock store set_password must succeed");
-}
-
 // ─── tests ───────────────────────────────────────────────────────────────────
 
 /// 1. Happy path: store seed → look up → sign → verify.
@@ -108,7 +84,11 @@ async fn happy_path_sign_and_verify() {
     let seed = [0xAA_u8; 32];
     let entry_ref = unique_ref("happy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -144,7 +124,11 @@ async fn pubkey_mismatch_returns_signer_key_mismatch() {
 
     let seed = [0xBB_u8; 32];
     let entry_ref = unique_ref("mismatch");
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     // Supply an expected G-strkey that is completely unrelated to the seed.
     let wrong_g = "GDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMYDUMMY";
@@ -198,7 +182,11 @@ async fn invalid_sstrkey_in_keyring_returns_keyring_not_found() {
     keyring_mock::install().expect("mock store init");
 
     let entry_ref = unique_ref("invalid");
-    store_sstrkey(&entry_ref, "not-a-valid-s-strkey-garbage-value");
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        "not-a-valid-s-strkey-garbage-value",
+    );
 
     let result = signer_from_keyring(
         &entry_ref,
@@ -230,7 +218,11 @@ async fn lazy_load_delete_then_sign_returns_error() {
     let seed = [0xCC_u8; 32];
     let entry_ref = unique_ref("lazy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     // Construct the handle — this succeeds and caches the public key.
     let handle = signer_from_keyring(&entry_ref, &expected_g)
@@ -345,7 +337,11 @@ fn panic_unwinds_through_zeroizing_scope() {
     let seed = [0xDE_u8; 32];
     let entry_ref = unique_ref("panicb7");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = rt
         .block_on(signer_from_keyring(&entry_ref, &expected_g))
@@ -405,7 +401,11 @@ async fn public_key_is_cached_and_correct() {
     let seed = [0x07_u8; 32];
     let entry_ref = unique_ref("pubkey");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -442,7 +442,11 @@ async fn host_swap_detected_as_signer_key_mismatch() {
     let original_seed = [0x11_u8; 32];
     let entry_ref = unique_ref("hostswap");
     let expected_g = gstrkey_for_seed(original_seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(original_seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(original_seed),
+    );
 
     // Construct the handle with the original seed — caches the original pubkey.
     let handle = signer_from_keyring(&entry_ref, &expected_g)

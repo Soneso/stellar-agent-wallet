@@ -36,7 +36,6 @@
     reason = "test-only; panics and unwraps are acceptable in integration tests"
 )]
 
-use reqwest::redirect;
 use serial_test::serial;
 use stellar_agent_network::CounterpartyError;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
@@ -47,6 +46,8 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::counterparty_cache_fixture::{build_test_resolver, test_http_client};
 
 use crate::raw_http_server::{
     AfterResponse, STREAM_GUARD, serve_raw_response, text_response_broken_mid_body,
@@ -76,19 +77,6 @@ display_decimals = 2
 /// is routed to the wiremock server via `with_test_base_url`.
 const TEST_DOMAIN: &str = "testfetch.example";
 
-/// Builds a `reqwest::Client` with no redirects and no decompression, mirroring
-/// the production client settings of `build_fetch_client`.
-fn test_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test HTTP client must build")
-}
-
 /// Generates a unique profile name for keyring isolation between tests.
 fn unique_profile(tag: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -106,12 +94,10 @@ fn build_resolver(
     cache_dir: &std::path::Path,
     mock_server_uri: &str,
 ) -> StellarTomlResolver {
-    StellarTomlResolver::with_test_base_url(
+    build_test_resolver(
         profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
         cache_dir,
         std::time::Duration::from_secs(3600),
-        test_client(),
         mock_server_uri,
     )
 }
@@ -162,7 +148,7 @@ async fn happy_path_200_text_toml() {
     // focuses on the wiremock → parse pipeline using a direct reqwest call.
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("client build");
 
@@ -236,7 +222,7 @@ async fn fetch_404_returns_fetch_failed() {
     }
 
     let direct_err = fetch_url_with_client(
-        &test_client(),
+        &test_http_client(),
         &format!("{}/.well-known/stellar.toml", mock_server.uri()),
     )
     .await
@@ -268,7 +254,7 @@ async fn fetch_503_returns_transient_fetch_failed() {
         .await;
 
     let err = fetch_url_with_client(
-        &test_client(),
+        &test_http_client(),
         &format!("{}/.well-known/stellar.toml", mock_server.uri()),
     )
     .await
@@ -355,7 +341,7 @@ async fn fetch_oversized_body_returns_fetch_failed() {
         .await;
 
     let url = format!("{}{}", mock_server.uri(), "/.well-known/stellar.toml");
-    let err = fetch_url_with_client(&test_client(), &url)
+    let err = fetch_url_with_client(&test_http_client(), &url)
         .await
         .expect_err("an oversized body must be refused");
 
@@ -385,10 +371,13 @@ async fn fetch_refuses_an_unended_body_over_the_limit() {
     .await;
 
     let url = format!("{base_url}/.well-known/stellar.toml");
-    let err = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
-        .await
-        .expect("the refusal must not wait for the end of the body")
-        .expect_err("a body over the limit must be refused");
+    let err = tokio::time::timeout(
+        STREAM_GUARD,
+        fetch_url_with_client(&test_http_client(), &url),
+    )
+    .await
+    .expect("the refusal must not wait for the end of the body")
+    .expect_err("a body over the limit must be refused");
 
     match err {
         CounterpartyError::FetchFailed {
@@ -414,10 +403,13 @@ async fn fetch_accepts_a_streamed_body_of_exactly_the_limit() {
         serve_raw_response(unsized_text_response(MAX_BODY_BYTES), AfterResponse::Close).await;
 
     let url = format!("{base_url}/.well-known/stellar.toml");
-    let body = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
-        .await
-        .expect("a body that ends must be read within the bound")
-        .expect("a body of exactly the limit must be accepted");
+    let body = tokio::time::timeout(
+        STREAM_GUARD,
+        fetch_url_with_client(&test_http_client(), &url),
+    )
+    .await
+    .expect("a body that ends must be read within the bound")
+    .expect("a body of exactly the limit must be accepted");
 
     assert_eq!(body, "x".repeat(MAX_BODY_BYTES));
     server.abort();
@@ -431,10 +423,13 @@ async fn fetch_maps_a_body_broken_mid_stream_to_a_transient_read_failure() {
         serve_raw_response(text_response_broken_mid_body(), AfterResponse::Close).await;
 
     let url = format!("{base_url}/.well-known/stellar.toml");
-    let err = tokio::time::timeout(STREAM_GUARD, fetch_url_with_client(&test_client(), &url))
-        .await
-        .expect("a broken body must fail within the bound")
-        .expect_err("a broken body must be refused");
+    let err = tokio::time::timeout(
+        STREAM_GUARD,
+        fetch_url_with_client(&test_http_client(), &url),
+    )
+    .await
+    .expect("a broken body must fail within the bound")
+    .expect_err("a broken body must be refused");
 
     match err {
         CounterpartyError::FetchFailed {
@@ -464,7 +459,7 @@ async fn fetch_invalid_utf8_returns_non_transient_fetch_failed() {
         .await;
 
     let url = format!("{}/.well-known/stellar.toml", mock_server.uri());
-    let err = fetch_url_with_client(&test_client(), &url)
+    let err = fetch_url_with_client(&test_http_client(), &url)
         .await
         .expect_err("invalid UTF-8 must be refused");
     match err {
@@ -502,7 +497,7 @@ async fn fetch_non_text_content_type_returns_fetch_failed() {
         .await;
 
     let url = format!("{}{}", mock_server.uri(), "/.well-known/stellar.toml");
-    let err = fetch_url_with_client(&test_client(), &url)
+    let err = fetch_url_with_client(&test_http_client(), &url)
         .await
         .expect_err("a non-text content type must be refused");
 
@@ -543,7 +538,7 @@ async fn fetch_malformed_toml_returns_toml_invalid() {
         .mount(&mock_server)
         .await;
 
-    let client = test_client();
+    let client = test_http_client();
     let url = format!("{}{}", mock_server.uri(), "/.well-known/stellar.toml");
 
     let response = client.get(&url).send().await.expect("request must succeed");
@@ -591,7 +586,7 @@ async fn fetch_minimal_fields_parses_with_none_values() {
         .mount(&mock_server)
         .await;
 
-    let client = test_client();
+    let client = test_http_client();
     let url = format!("{}{}", mock_server.uri(), "/.well-known/stellar.toml");
 
     let response = client.get(&url).send().await.expect("request must succeed");

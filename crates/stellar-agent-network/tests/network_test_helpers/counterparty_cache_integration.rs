@@ -44,7 +44,6 @@
 
 use std::time::{Duration, UNIX_EPOCH};
 
-use reqwest::redirect;
 use serial_test::serial;
 use stellar_agent_network::CounterpartyError;
 use stellar_agent_network::counterparty::CounterpartyResolver as _;
@@ -54,7 +53,9 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use crate::counterparty_cache_fixture::plant_cache_entry;
+use crate::counterparty_cache_fixture::{
+    build_test_resolver, mount_stellar_toml_mock, plant_cache_entry,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -82,51 +83,6 @@ fn unique_profile(test_name: &str) -> String {
     format!("test-{test_name}-{ts}")
 }
 
-/// Mounts a stellar.toml mock on the given server.
-async fn mount_stellar_toml_mock(mock_server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/.well-known/stellar.toml"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(VALID_STELLAR_TOML)
-                .insert_header("content-type", "text/toml; charset=utf-8"),
-        )
-        .mount(mock_server)
-        .await;
-}
-
-/// Builds a test resolver that routes `/.well-known/stellar.toml` requests to
-/// the wiremock mock server's HTTP URL instead of `https://<TEST_DOMAIN>`.
-///
-/// Uses `StellarTomlResolver::with_test_base_url` which bypasses the HTTPS
-/// enforcement in `fetch_stellar_toml` in favour of the supplied base URL.
-fn build_test_resolver(
-    profile: &str,
-    cache_dir: &std::path::Path,
-    ttl: Duration,
-    mock_server_uri: &str,
-) -> StellarTomlResolver {
-    // Mirror production no-decompression settings so the test client exercises
-    // the same invariants as `build_fetch_client`.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test client build");
-
-    StellarTomlResolver::with_test_base_url(
-        profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
-        cache_dir,
-        ttl,
-        client,
-        mock_server_uri,
-    )
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // 1. First fetch mints HMAC key + writes cache
 // ─────────────────────────────────────────────────────────────────────────────
@@ -141,7 +97,7 @@ async fn first_fetch_mints_key_and_writes_cache() {
     let profile = unique_profile("first-fetch");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -207,7 +163,7 @@ async fn first_fetch_writes_v2_cache_file_format_invariants() {
     let profile = unique_profile("raw-format");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -361,17 +317,20 @@ async fn second_call_hits_cache_ttl_not_expired() {
 // 3. Cache HMAC mismatch (corruption) → skipped by list_cached
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Flipping a byte in the cache file body after a successful write causes:
-/// - `list_cached` to silently skip the corrupted entry (per spec).
+/// Flipping an HMAC tag byte after a successful write causes:
+/// - `read_cache_entry` to return `CounterpartyError::HmacMismatch`.
+/// - `list_cached` to skip the corrupted entry.
 #[tokio::test]
 #[serial]
 async fn hmac_mismatch_on_corrupted_cache() {
+    use base64::Engine as _;
+
     keyring_mock::install().expect("mock keyring init");
     let dir = TempDir::new().expect("tmpdir");
     let profile = unique_profile("hmac-mismatch");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -386,15 +345,30 @@ async fn hmac_mismatch_on_corrupted_cache() {
         .await
         .expect("first refresh must succeed");
 
-    // Flip a byte in the cache file body (after the 32-byte HMAC tag).
+    // Flip the first byte of the 32-byte HMAC tag while preserving file structure.
     let cache_path = cache_file_path(dir.path(), TEST_DOMAIN);
     let mut file_bytes = std::fs::read(&cache_path).expect("cache file read");
-    // Flip the first byte after the HMAC tag (index 32).
-    let hmac_tag_len: usize = 32;
-    if file_bytes.len() > hmac_tag_len {
-        file_bytes[hmac_tag_len] ^= 0xFF;
-    }
+    file_bytes[0] ^= 0xFF;
     std::fs::write(&cache_path, &file_bytes).expect("cache file write");
+
+    let key_ref =
+        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(&profile);
+    let key_b64 = keyring_core::Entry::new(&key_ref.service, &key_ref.account)
+        .expect("keyring entry")
+        .get_password()
+        .expect("minted cache key");
+    let hmac_key = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(key_b64)
+        .expect("valid base64 key");
+    let read_result = stellar_agent_network::counterparty::cache::read_cache_entry(
+        &cache_path,
+        &hmac_key,
+        Duration::from_secs(3600),
+    );
+    assert!(
+        matches!(read_result, Err(CounterpartyError::HmacMismatch)),
+        "corrupted tag must return HmacMismatch; got: {read_result:?}"
+    );
 
     // list_cached must skip the corrupted entry (silent skip per spec).
     let cached = resolver
@@ -631,7 +605,7 @@ async fn concurrent_refresh_second_gets_writer_locked() {
     let _lock = CacheLock::acquire(&lock_path).expect("manual lock acquire");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let profile = unique_profile("writer-locked");
     let resolver = build_test_resolver(
@@ -656,7 +630,7 @@ async fn explicit_reference_refresh_mints_at_the_profile_entry() {
     keyring_mock::install().unwrap();
     let dir = TempDir::new().unwrap();
     let server = MockServer::start().await;
-    mount_stellar_toml_mock(&server).await;
+    mount_stellar_toml_mock(&server, VALID_STELLAR_TOML).await;
     let name = "explicit-refresh";
     let reference = KeyringEntryRef::new("custom-cache", "custom-account");
     let resolver = StellarTomlResolver::with_test_base_url(

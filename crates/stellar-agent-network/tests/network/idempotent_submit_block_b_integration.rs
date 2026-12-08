@@ -256,10 +256,69 @@ async fn retention_outside_window_returns_ambiguous() {
     );
 
     // max_time must be surfaced in the receipt so the caller can reason about
-    // when a resubmit is safe.
-    // (Our test envelope has no explicit timebounds → max_time = 0, which is
-    // "unbounded"; the field is present and accessible.)
-    let _ = receipt.max_time; // field is accessible (not hidden)
+    // when a resubmit is safe. Unbounded timebounds record max_time = 0.
+    assert_eq!(
+        receipt.max_time, 0,
+        "unbounded envelope must record max_time = 0"
+    );
+
+    // Bounded timebounds record the exact max_time from the envelope.
+    let expected_max_time: u64 = 1_893_456_000;
+    let bounded_envelope = SignedTestEnvelope::builder(SOURCE_SEED)
+        .sequence(200)
+        .amount_stroops(5_000_000)
+        .time_bounds(0, expected_max_time)
+        .build();
+    let bounded_xdr = bounded_envelope.envelope_xdr();
+    let bounded_hash = envelope_hash_for(bounded_xdr);
+    let bounded_server = MockServer::start().await;
+    mount_probe_and_signers(&bounded_server, &bounded_envelope).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "sendTransaction"
+        })))
+        .respond_with(EchoIdResponder::new(send_transaction_pending_response(
+            bounded_envelope.tx_hash_hex(),
+        )))
+        .up_to_n_times(1)
+        .mount(&bounded_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "getTransaction"
+        })))
+        .respond_with(EchoIdResponder::new(get_transaction_not_found_response()))
+        .up_to_n_times(50)
+        .mount(&bounded_server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({
+            "method": "getHealth"
+        })))
+        .respond_with(EchoIdResponder::new(get_health_outside_window_response()))
+        .up_to_n_times(50)
+        .mount(&bounded_server)
+        .await;
+    let bounded_client = StellarRpcClient::new(&bounded_server.uri()).unwrap();
+    let bounded_result = submit_transaction_idempotent(
+        &bounded_client,
+        bounded_xdr,
+        Duration::from_secs(30),
+        TESTNET_PASSPHRASE,
+        &store,
+        RECORDED_AT_LEDGER,
+    )
+    .await;
+    assert!(bounded_result.is_err());
+    let bounded_receipt = store.get(&bounded_hash).unwrap().unwrap();
+    assert_eq!(bounded_receipt.status, ReceiptStatus::Ambiguous);
+    assert_eq!(
+        bounded_receipt.max_time, expected_max_time,
+        "bounded envelope must record its exact max_time in the receipt"
+    );
 }
 
 /// No-regression: when `getHealth` shows `oldest_ledger < recorded_at_ledger`
@@ -970,15 +1029,32 @@ async fn winner_path_failed_with_no_xdr_is_typed_error_no_panic() {
         "FAILED getTransaction with null XDR must return Err, not Ok; got: {result:?}"
     );
 
-    // The error must NOT be a connection/transport error.
+    // The error must be typed ledger.op_failed in the Ledger category, and the
+    // receipt must be finalized as Failed { code: "ledger.op_failed" }.
     let err = result.unwrap_err();
     let code = err.code();
     assert_ne!(
         code, "network.rpc_unreachable",
         "FAILED with null XDR must NOT map to rpc_unreachable; should be a ledger/submission code; got: {code}"
     );
-
-    // No panic is the main assertion — we reach this point if no panic occurred.
+    assert_eq!(
+        err.category(),
+        stellar_agent_core::error::ErrorCategory::Ledger,
+        "FAILED with null XDR must be in the Ledger category; got: {err:?}"
+    );
+    assert_eq!(
+        code, "ledger.op_failed",
+        "FAILED with null XDR must map to ledger.op_failed; got: {code}"
+    );
+    let receipt = store.get(&envelope_hash_for(signed_xdr)).unwrap().unwrap();
+    assert_eq!(
+        receipt.status,
+        ReceiptStatus::Failed {
+            code: "ledger.op_failed".to_owned()
+        },
+        "receipt must be finalized as Failed with ledger.op_failed; got: {:?}",
+        receipt.status
+    );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

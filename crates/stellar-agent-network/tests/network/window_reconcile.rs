@@ -973,6 +973,23 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         RECONCILE_BUDGET,
         "one round trip per settled reservation, and no more"
     );
+    let requested_hashes: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("wiremock request log")
+        .into_iter()
+        .filter_map(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+            (body.get("method")?.as_str()? == "getTransaction")
+                .then(|| body.get("params")?.get("hash")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    let expected_oldest_due: Vec<String> = (2..7_u8).rev().map(|i| format!("{i:064}")).collect();
+    assert_eq!(
+        requested_hashes, expected_oldest_due,
+        "pass must request the five oldest due reservations in oldest-first order"
+    );
 
     // The pass examines the oldest due reservations up to RECONCILE_BUDGET
     // while keeping every exposure held, leaving the two youngest due ones
@@ -988,6 +1005,45 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         open_ids.contains(&format!("{:064}", 1_u8).as_str())
             && open_ids.contains(&format!("{:064}", 0_u8).as_str()),
         "the two youngest due reservations are left for the next pass: {open_ids:?}"
+    );
+
+    // A second pass examines only the remaining two due reservations (1, 0)
+    // and never touches the young reservation.
+    let second_report = fx
+        .window
+        .reconcile_due(
+            &fx.profile,
+            &client,
+            None,
+            Some(&fx.receipts),
+            now,
+            RECONCILE_BUDGET,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second_report.examined, 2,
+        "only the remaining two due reservations are examined; young entry stays skipped: {second_report:?}"
+    );
+    let all_requested_hashes: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("wiremock request log")
+        .into_iter()
+        .filter_map(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+            (body.get("method")?.as_str()? == "getTransaction")
+                .then(|| body.get("params")?.get("hash")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    assert_eq!(
+        all_requested_hashes,
+        (0..7_u8)
+            .rev()
+            .map(|i| format!("{i:064}"))
+            .collect::<Vec<_>>(),
+        "both passes together examine only the seven due entries oldest-first, never the young entry"
     );
 }
 

@@ -23,6 +23,7 @@ use stellar_agent_network::counterparty::cache::{
     StellarTomlResolver, cache_file_path, read_cache_entry,
 };
 use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -43,20 +44,6 @@ const VALID_STELLAR_TOML: &str = r#"VERSION = "2.0.0"
 FEDERATION_SERVER = "https://fed.example.com/federation"
 ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
-
-/// Constructs a base64-encoded `LedgerKey::Account` XDR for the given address.
-fn account_ledger_key_b64(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// Constructs a base64-encoded `LedgerEntryData::Account` XDR with:
 /// - `AccountEntryExt::V1` carrying the given buying/selling liabilities.
@@ -203,7 +190,7 @@ async fn fetch_account_v1_extension_surfaces_liabilities() {
         selling_liabilities,
         false,
     );
-    let key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -261,7 +248,7 @@ async fn fetch_account_ed25519_signed_payload_signer_produces_correct_type() {
     let mock_server = MockServer::start().await;
 
     let account_xdr = build_account_entry_v1_xdr(FUNDED_ADDRESS, 0, 0, true);
-    let key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -351,7 +338,7 @@ async fn fetch_account_native_trustline_asset_returns_rpc_response_malformed() {
     let tl_limit: i64 = i64::MAX;
     let tl_xdr = build_native_trustline_xdr(FUNDED_ADDRESS, tl_balance, tl_limit);
 
-    let account_key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
     let tl_key_xdr = native_trustline_key_b64(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))

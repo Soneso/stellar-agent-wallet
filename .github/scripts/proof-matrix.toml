@@ -130,7 +130,7 @@
 # stellar-agent-mcp / lib / tools::common::tests::mainnet::mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows (on; all four commit tools)
 # stellar-agent-network / lib / submit::tests::authorized_deadline_milliseconds_do_not_saturate (both)
 # stellar-agent-network / submit_capability / checked_submit_rejects_cross_chain_grants (both; compile diagnostics and positive control)
-# stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics and positive control)
+# stellar-agent-network / submit_capability / mainnet_off_authority_has_no_constructor (off; compile diagnostics)
 # Ordinary public compatibility evidence, without protected-Testnet activation:
 # stellar-agent-cli / cli / proof_row_claims::legacy_adapters_preserve_surface_contracts (both; loopback)
 # stellar-agent-cli / bin stellar-agent / commands::pay::tests::mainnet_full::mainnet_pay_success_echoes_business_id (on; existing Mainnet public runner)

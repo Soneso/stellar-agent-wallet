@@ -26,6 +26,7 @@ use stellar_agent_test_support::signed_envelope::{
     MAINNET_PASSPHRASE, SignedTestEnvelope, TESTNET_PASSPHRASE, account_id_for_seed,
     get_network_result, public_key_for_seed,
 };
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -141,22 +142,6 @@ async fn received_methods(server: &MockServer) -> Vec<String> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Binding: the passing shape
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// An envelope signed by its own source account under the endpoint's network
-/// is submitted.
-#[tokio::test]
-async fn signed_by_source_under_endpoint_network_submits() {
-    let envelope = SignedTestEnvelope::for_source(SOURCE_SEED);
-    let server = MockServer::start().await;
-    mount_full_surface(&server, &envelope, TESTNET_PASSPHRASE).await;
-
-    let result = submit(&server, &envelope).await;
-
-    assert!(
-        result.is_ok(),
-        "an envelope bound to the endpoint's network must submit: {result:?}"
-    );
-}
 
 /// A successful submit issues exactly `getNetwork`, `getLedgerEntries`,
 /// `sendTransaction`, `getTransaction`, in that order.
@@ -607,21 +592,6 @@ async fn requested_ledger_keys(server: &MockServer) -> Vec<String> {
         .collect()
 }
 
-/// The base64 `LedgerKey::Account` XDR for `account_id`.
-fn account_ledger_key_b64(account_id: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let bytes = stellar_strkey::ed25519::PublicKey::from_string(account_id)
-        .unwrap()
-        .0;
-    LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes))),
-    })
-    .to_xdr_base64(Limits::none())
-    .unwrap()
-}
-
 /// An operation source the same transaction creates is verified against its own
 /// master key, without being demanded from the ledger.
 ///
@@ -698,11 +668,11 @@ async fn operation_source_created_by_the_transaction_verifies_against_its_master
     );
     let requested = requested_ledger_keys(&server).await;
     assert!(
-        requested.contains(&account_ledger_key_b64(&funder)),
+        requested.contains(&account_ledger_key_xdr(&funder)),
         "the funder's signer set is read from the ledger"
     );
     assert!(
-        !requested.contains(&account_ledger_key_b64(&created)),
+        !requested.contains(&account_ledger_key_xdr(&created)),
         "an account the transaction creates must not be demanded from the ledger"
     );
 }
@@ -922,7 +892,7 @@ async fn operation_source_created_by_a_later_operation_is_not_treated_as_created
     assert!(
         requested_ledger_keys(&server)
             .await
-            .contains(&account_ledger_key_b64(&account_id_for_seed(
+            .contains(&account_ledger_key_xdr(&account_id_for_seed(
                 OP_SOURCE_SEED
             ))),
         "an account created only by a later operation must still be demanded \

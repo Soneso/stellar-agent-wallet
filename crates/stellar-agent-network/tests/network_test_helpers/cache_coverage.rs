@@ -25,8 +25,10 @@ use stellar_agent_network::counterparty::cache::{
 };
 use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::counterparty_cache_fixture::{build_test_resolver, mount_stellar_toml_mock};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers (re-exported as pub under test-helpers)
@@ -58,43 +60,6 @@ fn unique_profile(label: &str) -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("cache-cov-{label}-{ts}")
-}
-
-fn build_test_resolver(
-    profile: &str,
-    cache_dir: &std::path::Path,
-    ttl: Duration,
-    mock_server_uri: &str,
-) -> StellarTomlResolver {
-    use reqwest::redirect;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test client build");
-    StellarTomlResolver::with_test_base_url(
-        profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
-        cache_dir,
-        ttl,
-        client,
-        mock_server_uri,
-    )
-}
-
-async fn mount_stellar_toml_mock(mock_server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/.well-known/stellar.toml"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(VALID_STELLAR_TOML)
-                .insert_header("content-type", "text/toml; charset=utf-8"),
-        )
-        .mount(mock_server)
-        .await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -143,7 +108,7 @@ async fn read_cache_entry_expired_ttl_returns_none() {
     let profile = unique_profile("expired-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     // Refresh with a large TTL so the file is written.
     let resolver = build_test_resolver(
@@ -195,7 +160,7 @@ async fn read_cache_entry_fresh_ttl_returns_some_with_correct_domain() {
     let profile = unique_profile("fresh-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -270,7 +235,7 @@ async fn read_cache_entry_wrong_key_returns_hmac_mismatch() {
     let profile = unique_profile("wrong-key-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -389,8 +354,14 @@ async fn stale_if_error_false_ignores_stale_cache_on_failure() {
         "fail-closed resolver must propagate fetch error even when stale cache exists"
     );
     assert!(
-        matches!(result.unwrap_err(), CounterpartyError::FetchFailed { .. }),
-        "expected FetchFailed, not a stale binding"
+        matches!(
+            result.unwrap_err(),
+            CounterpartyError::FetchFailed {
+                transient: true,
+                ..
+            }
+        ),
+        "expected transient FetchFailed, not a stale binding"
     );
 }
 
@@ -555,23 +526,4 @@ fn stellar_toml_resolver_with_client_succeeds() {
         client,
     );
     // This test checks construction without a panic.
-}
-
-/// `StellarTomlResolver::with_stale_if_error` returns a new resolver and does
-/// not panic.
-#[test]
-fn stellar_toml_resolver_with_stale_if_error_builder() {
-    let dir = TempDir::new().expect("tmpdir");
-    let client = reqwest::Client::new();
-    let resolver = StellarTomlResolver::with_client(
-        "default",
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default"),
-        dir.path(),
-        Duration::from_secs(3600),
-        client,
-    )
-    .with_stale_if_error(true);
-    // Verify the Debug impl does not panic.
-    let debug = format!("{resolver:?}");
-    assert!(debug.contains("StellarTomlResolver"));
 }
