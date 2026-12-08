@@ -7693,7 +7693,7 @@ impl<'a> OperationStatus<'a> {
     /// # Errors
     ///
     /// Every integrity, keyring and I/O error of the store's reads.
-    pub fn sequence_released_unlocked(
+    pub(super) fn sequence_released_unlocked(
         &self,
         attempt: &AttemptRef,
     ) -> Result<bool, WindowStoreError> {
@@ -7776,7 +7776,7 @@ impl<'a> OperationStatus<'a> {
     /// deficient release coverage, or an unquantifiable retained obligation;
     /// `policy.accounting_overflow` for an unrepresentable sum; and every
     /// verified read error.
-    pub fn floor_reserved_stroops(
+    pub(super) fn floor_reserved_stroops(
         &self,
         observation: Option<WindowObservation>,
     ) -> Result<u64, WindowStoreError> {
@@ -7883,7 +7883,10 @@ impl OperationStatus<'_> {
     ///
     /// Every integrity, keyring and I/O error of the store's read, and the
     /// clock's.
-    pub fn approval_kept_for_retry(&self, signed: &[u8; 32]) -> Result<bool, WindowStoreError> {
+    pub(crate) fn approval_kept_for_retry(
+        &self,
+        signed: &[u8; 32],
+    ) -> Result<bool, WindowStoreError> {
         let Some(wire) = self.read_raw()? else {
             return Ok(false);
         };
