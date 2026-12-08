@@ -8,12 +8,11 @@
 //! 4. Invalid S-strkey stored in the keyring — specific error.
 //! 5. Lazy-load timing — delete entry after handle construction, then sign → error.
 //! 6. Memory-residue — structural zeroize-on-drop contract (compile-time + type-level).
-//! 7. Panic-injected zeroisation — via production-side hook in
-//!    `sign_payload_verifying_pubkey`; Drop-sentinel counter proves Drop fired.
-//! 8. Signature length — `sign_tx_payload` returns exactly 64 bytes.
-//! 9. Cached public key — `public_key()` returns the correct key without keyring re-load.
-//! 10. Entry ref accessor — `entry_ref()` returns the stored reference.
-//! 11. Host-swap detection — construct handle, swap entry value, sign → `SignerKeyMismatch`.
+//! 7. Panic-injected zeroization: via production-side hook in
+//!    `sign_payload_verifying_pubkey_checked`; Drop-sentinel counter proves Drop fired.
+//! 8. Signature length: `sign_tx_payload` returns exactly 64 bytes.
+//! 9. Cached public key: `public_key()` returns the correct key without keyring re-load.
+//! 10. Host-swap detection: construct handle, swap entry value, sign -> `SignerKeyMismatch`.
 //!
 //! # Test isolation and serialisation
 //!
@@ -29,12 +28,13 @@
 //! The equivalent test in `signing/software.rs` (`secret_accessible_before_drop`)
 //! confirms `SoftwareSigningKey`'s zeroize-on-drop contract at the type level.
 //! For the keyring path, the same contract applies: the seed bytes exist only
-//! within `sign_payload_verifying_pubkey`'s stack frame.
+//! within `sign_payload_verifying_pubkey_checked`'s stack frame.
 //! All `Zeroizing<T>` wrappers fire `Drop` on every exit path including panic.
 //!
 //! Reading freed heap pointers without `unsafe` code is not possible in safe
 //! Rust, so the test verifies the structural contract:
-//! 1. `SoftwareSigningKey` has an explicit `impl Drop` (auditable anchor).
+//! 1. `SoftwareSigningKey` relies on field-owned cleanup (`SecretBox` or
+//!    `LockedSeed` inside `SeedHome`, each zeroizing on drop).
 //! 2. `ed25519_dalek::SigningKey` implements `ZeroizeOnDrop` (compile-time assert).
 //! 3. `Zeroizing<T>` from the `zeroize` crate is the established standard for
 //!    stack-variable clearing; its correctness is audited by the RustCrypto org.
@@ -212,8 +212,8 @@ async fn invalid_sstrkey_in_keyring_returns_keyring_not_found() {
     };
     assert_eq!(err.category(), ErrorCategory::Auth);
     assert_eq!(err.code(), "auth.keyring_not_found");
-    // error message must NOT contain the garbage value that was stored.
-    // It should only contain the service name or an explanation.
+    // Error message must NOT contain the garbage value that was stored.
+    // `KeyringNotFound` carries fixed text and echoes neither service nor account.
     assert!(
         !err.message().contains("not-a-valid-s-strkey-garbage-value"),
         "error must not echo stored secret-position content"
@@ -264,10 +264,9 @@ async fn lazy_load_delete_then_sign_returns_error() {
 #[test]
 #[serial]
 fn memory_residue_structural_contract() {
-    // Invariant 1: `SoftwareSigningKey` has an explicit `impl Drop`.
-    // This is verified by the existence of the impl in `signing/software.rs`
-    // (code review anchor; compile-time enforcement is not possible for
-    // user-defined `Drop` impls without a `const fn` or build-time check).
+    // Invariant 1: `SoftwareSigningKey` delegates cleanup to its seed home
+    // fields (`SecretBox::drop` zeroes the heap allocation; `LockedSeed::drop`
+    // zeroizes before unlocking).
 
     // Invariant 2: `ed25519_dalek::SigningKey` implements `ZeroizeOnDrop`.
     // The compile-time assertion below catches any future dep update that
@@ -303,7 +302,7 @@ fn memory_residue_structural_contract() {
 
 /// 7. Panic-injected zeroisation — production-side hook.
 ///
-/// Arms the `PANIC_AFTER_LOAD` hook inside `sign_payload_verifying_pubkey`
+/// Arms the `PANIC_AFTER_LOAD` hook inside `sign_payload_verifying_pubkey_checked`
 /// (compiled only under the `test-hooks` Cargo feature) and calls
 /// `KeyringSignHandle::sign_tx_payload` inside `std::panic::catch_unwind`.
 ///
@@ -371,11 +370,11 @@ fn panic_unwinds_through_zeroizing_scope() {
     let _guard = rt.enter();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         // The sentinel is on the stack alongside the signing call.
-        // When PANIC_AFTER_LOAD fires inside sign_payload_verifying_pubkey,
+        // When PANIC_AFTER_LOAD fires inside sign_payload_verifying_pubkey_checked,
         // the unwind drops the sentinel and all Zeroizing<T> bindings in scope.
         let _sentinel = DropSentinel;
         // sign_tx_payload is an async fn; we drive it synchronously here.
-        // The panic fires inside sign_payload_verifying_pubkey (after
+        // The panic fires inside sign_payload_verifying_pubkey_checked (after
         // drop(s_strkey), with seed_bytes live on the async stack).
         rt.block_on(handle.sign_tx_payload(&payload))
             .expect("unreachable — panic fires before Ok return");
@@ -387,7 +386,7 @@ fn panic_unwinds_through_zeroizing_scope() {
     // The closure must have panicked.
     assert!(result.is_err(), "sign_tx_payload must have panicked");
 
-    // DROP_COUNTER >= 2: the hook fired once (inside sign_payload_verifying_pubkey)
+    // DROP_COUNTER >= 2: the hook fired once (inside sign_payload_verifying_pubkey_checked)
     // and the DropSentinel fired once during unwind.
     let count = DROP_COUNTER.load(Ordering::SeqCst);
     assert!(
@@ -431,25 +430,7 @@ async fn public_key_is_cached_and_correct() {
     );
 }
 
-/// 10. `entry_ref()` returns the stored reference.
-#[tokio::test]
-#[serial]
-async fn entry_ref_returns_stored_reference() {
-    keyring_mock::install().expect("mock store init");
-
-    let seed = [0x03_u8; 32];
-    let entry_ref = unique_ref("entryref");
-    let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
-
-    let handle = signer_from_keyring(&entry_ref, &expected_g)
-        .await
-        .expect("handle construction");
-    assert_eq!(handle.entry_ref().service, entry_ref.service);
-    assert_eq!(handle.entry_ref().account, entry_ref.account);
-}
-
-/// 11. Host-swap detection: construct handle, replace the keyring entry with a
+/// 10. Host-swap detection: construct handle, replace the keyring entry with a
 ///     different seed between construction and signing.  `sign_tx_payload` must
 ///     return `SignerKeyMismatch` because the freshly-loaded seed's pubkey no
 ///     longer matches the cached pubkey from construction.

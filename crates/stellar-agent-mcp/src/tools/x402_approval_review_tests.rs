@@ -250,7 +250,7 @@ fn approval_public_text_names_the_contract() {
     for (source, sentence) in [
         (
             include_str!("../../../stellar-agent-network/src/keyring.rs"),
-            "Called from `sign_bytes` with an accepting check and from `sign_bytes_checked` with the caller's check.",
+            "Called from `sign_bytes_checked`: with an accepting check from `sign_bytes`, the interval check from `sign_tx_payload`, and the caller's check from `sign_soroban_address_auth_payload_checked`.",
         ),
         (
             include_str!("../../../stellar-agent-cli/src/commands/approve/list.rs"),

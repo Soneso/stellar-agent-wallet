@@ -1184,10 +1184,11 @@ pub(crate) fn accepted_hash(
 /// An endpoint identity checked for a signing path, bound to the client it
 /// was established through and to the deadline of the signing attempt.
 ///
-/// [`StellarRpcClient::prepare_signing_ledger_observation`] is the only
-/// constructor. The prepared read keeps its identity, client, and deadline
-/// bound together. Each read checks the client identity before requesting a
-/// height. A read takes no client, identity, or deadline of its own, so every
+/// Constructed by [`StellarRpcClient::prepare_signing_ledger_observation`] and
+/// [`StellarRpcClient::prepare_signing_ledger_observation_for_requirements`].
+/// The prepared read keeps its identity, client, and deadline bound together.
+/// Each read checks the client identity before requesting a height. A read
+/// takes no client, identity, or deadline of its own, so every
 /// [`SigningLedgerObservation`] it returns carries the identity of the
 /// endpoint that reported the height, read under the original deadline.
 ///

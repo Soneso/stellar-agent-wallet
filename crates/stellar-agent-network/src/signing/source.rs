@@ -108,19 +108,11 @@ pub(crate) fn signer_from_s_strkey_sync(
     expected_source_g: &str,
     source: SecretStrkeySource,
 ) -> Result<SoftwareSigningKey, WalletError> {
-    // stellar_strkey::ed25519::PrivateKey is Copy and has no Drop/Zeroize.
-    // Parse the S-strkey, immediately copy the 32-byte seed into a Zeroizing
-    // wrapper, then explicitly zeroize the original local before it drops.
-    // stellar-strkey's PrivateKey is Copy with no Drop/Zeroize, so the residue is
-    // zeroized explicitly here.
     let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(&s_strkey)
         .map_err(|_| source.invalid_strkey_error())?;
     let seed_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
-    // Two copies of the seed exist: `seed_bytes` (Zeroizing) and
-    // `private_key.0` (plain [u8; 32]). Explicitly zeroize the latter.
+    // `PrivateKey` is `Copy` without `Drop`/`Zeroize`, so erase the stack residue explicitly.
     zeroize::Zeroize::zeroize(&mut private_key.0);
-    // Release the heap String holding the raw S-strkey now that the seed
-    // has been captured in `seed_bytes`.
     drop(s_strkey);
 
     let signer = SoftwareSigningKey::new_from_zeroizing(seed_bytes);
@@ -135,7 +127,7 @@ pub(crate) fn signer_from_s_strkey_sync(
 
 /// Synchronous parse-verify-zeroise path wrapped as an async helper for callers
 /// already inside async signing flows.
-pub(crate) async fn signer_from_s_strkey(
+async fn signer_from_s_strkey(
     s_strkey: Zeroizing<String>,
     expected_source_g: &str,
     source: SecretStrkeySource,
@@ -315,14 +307,10 @@ mod tests {
         )
     }
 
-    // Note: tests for `signer_from_env` (the env-var wrapper) are not included
-    // here because `std::env::set_var` / `remove_var` are `unsafe` in Rust 2024
-    // edition, and this library crate carries `#![forbid(unsafe_code)]`. The env
-    // wrapper calls `signer_from_s_strkey`, which forwards to
-    // `signer_from_s_strkey_sync`; all parse-verify-zeroise logic lives in that
-    // synchronous inner function, which IS tested below. The env integration is
-    // covered by the CLI-layer integration tests in `stellar-agent-cli` where
-    // the test binary does not carry `forbid(unsafe_code)`.
+    // Tests that mutate process environment live in the CLI test layer because
+    // `std::env::set_var` / `remove_var` are `unsafe` in Rust 2024 and this
+    // library crate carries `#![forbid(unsafe_code)]`. The unset-variable test
+    // and synchronous parse tests live below.
 
     #[tokio::test]
     async fn env_source_invalid_sstrkey_returns_secret_env_invalid() {

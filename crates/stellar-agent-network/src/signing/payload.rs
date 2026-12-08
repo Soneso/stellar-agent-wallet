@@ -25,7 +25,7 @@
 //! A checked-chain payload exists only under a checked authorization of its
 //! sealed chain `C: CheckedChain`:
 //!
-//! - A checked transaction payload is built by this crate's crate-private
+//! - A checked transaction payload is built by `pub(in crate::signing)`
 //!   `TxSigningPayload::authorized` under an
 //!   [`Authorization<C, Transaction>`](crate::mainnet::authorization::Authorization).
 //!   It hashes under `C::CHAIN.network_passphrase()` and checks the bound
@@ -204,8 +204,8 @@
 //! }
 //! ```
 //!
-//! The authorized transaction constructor is private to this crate on both
-//! mainnet and testnet:
+//! The authorized transaction constructor is private to `crate::signing` on
+//! both mainnet and testnet:
 //!
 //! ```compile_fail,E0624
 //! use stellar_agent_network::mainnet::authorization::MainnetTxSignAuthorization;
@@ -640,7 +640,7 @@ impl TxSigningPayload {
     /// `C::CHAIN.network_passphrase()` (refusing legacy `TxV0` or encoding
     /// errors as XDR codec failures), and checks the bound transaction hash.
     /// The caller runs the authorization's remaining checks.
-    pub(crate) fn authorized<C: CheckedChain>(
+    pub(in crate::signing) fn authorized<C: CheckedChain>(
         envelope: &TransactionEnvelope,
         authorization: &Authorization<C, Transaction>,
     ) -> Result<Self, AuthorizedPathError> {
@@ -1198,14 +1198,14 @@ fn envelope_hash(
     tagged_hash(&tagged, network_passphrase)
 }
 
-/// The SEP-23 hash of `tagged` under `network_passphrase`:
+/// The SEP-23 hash of `tagged` under `network_id`:
 /// `SHA-256(TransactionSignaturePayload)`.
-fn tagged_hash(
+pub(in crate::signing) fn tagged_hash_for_network_id(
+    network_id: &Hash,
     tagged: &TransactionSignaturePayloadTaggedTransaction,
-    network_passphrase: &str,
 ) -> Result<[u8; 32], WalletError> {
     let payload = TransactionSignaturePayload {
-        network_id: Hash(Sha256::digest(network_passphrase.as_bytes()).into()),
+        network_id: network_id.clone(),
         tagged_transaction: tagged.clone(),
     };
     let bytes = payload.to_xdr(Limits::none()).map_err(|e| {
@@ -1214,6 +1214,16 @@ fn tagged_hash(
         })
     })?;
     Ok(Sha256::digest(&bytes).into())
+}
+
+/// The SEP-23 hash of `tagged` under `network_passphrase`:
+/// `SHA-256(TransactionSignaturePayload)`.
+fn tagged_hash(
+    tagged: &TransactionSignaturePayloadTaggedTransaction,
+    network_passphrase: &str,
+) -> Result<[u8; 32], WalletError> {
+    let network_id = Hash(Sha256::digest(network_passphrase.as_bytes()).into());
+    tagged_hash_for_network_id(&network_id, tagged)
 }
 
 // The fixtures and refusal cases live separately to keep the signing boundary readable.

@@ -28,7 +28,7 @@ test-loopback = []
 
 # Exposes `keyring::PANIC_AFTER_LOAD` and `keyring::DROP_COUNTER` for integration
 # tests that exercise the panic-injection path inside
-# `sign_payload_verifying_pubkey`, and `client::constructions_on_this_thread`,
+# `sign_payload_verifying_pubkey_checked`, and `client::constructions_on_this_thread`,
 # the per-thread count of `StellarRpcClient` constructions that shows whether a
 # command reads and sends through one client. These items are gated on this
 # feature and absent when `test-hooks` is disabled. The opt-in send counter of

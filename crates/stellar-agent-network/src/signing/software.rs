@@ -123,13 +123,13 @@ impl SoftwareSigningKey {
     }
 
     /// Take ownership of a wallet's stable seed home without copying its bytes.
-    pub(crate) fn from_locked_seed(seed: LockedSeed) -> Self {
+    pub(in crate::signing) fn from_locked_seed(seed: LockedSeed) -> Self {
         Self(SeedHome::Locked(seed))
     }
 
     /// Exposes the seed bytes of either home. Production signing calls it for
     /// a boxed home, to build a temporary key.
-    pub(crate) fn expose_secret_for_signing(&self) -> &[u8; 32] {
+    pub(in crate::signing) fn expose_secret_for_signing(&self) -> &[u8; 32] {
         match &self.0 {
             SeedHome::Boxed(seed) => seed.expose_secret(),
             SeedHome::Locked(seed) => seed.seed(),
@@ -176,13 +176,6 @@ impl SoftwareSigningKey {
             }
         };
         stellar_strkey::ed25519::PublicKey(vk.to_bytes())
-    }
-}
-
-/// Both seed homes zeroize through their field's drop implementation.
-impl Drop for SoftwareSigningKey {
-    fn drop(&mut self) {
-        // SecretBox zeroizes before freeing; LockedSeed zeroizes before unlocking.
     }
 }
 
@@ -435,12 +428,15 @@ mod tests {
     /// input — the positive-case assertion for the zeroize-on-drop contract.
     ///
     /// `secrecy::SecretBox` guarantees that the heap-allocated byte array is
-    /// zeroed when `drop` fires, via `zeroize::Zeroize::zeroize`. A classical
-    /// "read the freed pointer" volatile-read smoke check would require `unsafe
-    /// code`, which the workspace forbids (`#![forbid(unsafe_code)]`). Instead
-    /// this test verifies the behavioural contract at the type level:
+    /// zeroed when `drop` fires, via `zeroize::Zeroize::zeroize`, and
+    /// `LockedSeed::drop` zeroizes before unlocking. A classical "read the
+    /// freed pointer" volatile-read smoke check would require `unsafe code`,
+    /// which the workspace forbids (`#![forbid(unsafe_code)]`). The test asserts
+    /// item 2 below. It relies on the cleanup guarantees in items 1 and 3 without
+    /// asserting them:
     ///
-    /// 1. `SoftwareSigningKey` has an explicit `impl Drop` (audit point).
+    /// 1. `SoftwareSigningKey` delegates cleanup to its seed home fields
+    ///    (`SecretBox` and `LockedSeed`), each of which zeroizes on drop.
     /// 2. After construction from non-zero bytes, the secret bytes are
     ///    accessible before drop and match the input.
     /// 3. A `Zeroizing<[u8; 32]>` wrapper was used to construct the key,
@@ -461,12 +457,10 @@ mod tests {
             "bytes must be accessible before drop"
         );
         drop(key);
-        // After drop: SecretBox::drop called zeroize::Zeroize::zeroize.
-        // We cannot read the freed pointer without unsafe code; the contract
-        // is verified by code review of secrecy 0.10.x and the explicit
-        // `impl Drop for SoftwareSigningKey` audit point above this function.
-        // See also: `secret_accessible_before_drop` test name chosen to reflect
-        // what this test actually asserts (pre-drop access + value match).
+        // After drop, field-owned cleanup runs `SecretBox::drop`, which calls
+        // `zeroize::Zeroize::zeroize`. We cannot read the freed pointer
+        // without unsafe code; the contract relies on `secrecy` and
+        // `LockedSeed` field drops.
     }
 
     #[tokio::test]

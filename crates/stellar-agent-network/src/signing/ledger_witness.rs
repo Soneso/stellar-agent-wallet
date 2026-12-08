@@ -25,11 +25,15 @@ pub const MAX_SIGNING_LEDGER_SKEW: u32 = 2;
 pub const MAX_OBSERVATION_AGE: Duration = Duration::from_secs(10);
 /// The authorization lifetime beyond the lower witnessed ledger.
 pub const AUTH_VALIDITY_LEDGERS: u32 = 100;
+/// Headroom below `u32::MAX - AUTH_VALIDITY_LEDGERS` so operational ledger
+/// heights stay well clear of arithmetic overflow near the 32-bit sequence
+/// ceiling.
+const OPERATIONAL_LEDGER_HEADROOM: u32 = 1_000_000;
 
 /// Whether a ledger lies within the operational signing range.
 #[must_use]
 pub const fn operational_ledger(ledger: u32) -> bool {
-    ledger > 0 && ledger <= u32::MAX - AUTH_VALIDITY_LEDGERS - 1_000_000
+    ledger > 0 && ledger <= u32::MAX - AUTH_VALIDITY_LEDGERS - OPERATIONAL_LEDGER_HEADROOM
 }
 
 /// A fixed, credential safe witness refusal.
@@ -532,19 +536,19 @@ impl LedgerWitnessCapability {
     }
     /// The authenticated canonical chain scope.
     #[must_use]
-    pub fn scope(&self) -> ChainScope {
+    pub(crate) fn scope(&self) -> ChainScope {
         self.scope
     }
     /// The later endpoint arrival on the store clock.
     #[must_use]
-    pub fn arrived_at_ms(&self) -> u64 {
+    pub(crate) fn arrived_at_ms(&self) -> u64 {
         self.primary
             .arrived_at_ms()
             .max(self.secondary.arrived_at_ms())
     }
     /// The older observation instant, which bounds freshness.
     #[must_use]
-    pub fn oldest_observation(&self) -> Instant {
+    fn oldest_observation(&self) -> Instant {
         self.primary.observed_at().min(self.secondary.observed_at())
     }
     /// Whether either observation is stale or lies in the monotonic future.
@@ -559,7 +563,7 @@ impl LedgerWitnessCapability {
     ///
     /// # Errors
     /// Refuses stale observations or an elapsed deadline.
-    pub fn ensure_fresh(&self, now: Instant) -> Result<(), LedgerWitnessError> {
+    fn ensure_fresh(&self, now: Instant) -> Result<(), LedgerWitnessError> {
         if now >= self.deadline {
             return Err(unavailable(reason::DEADLINE_ELAPSED));
         }
@@ -570,7 +574,7 @@ impl LedgerWitnessCapability {
     }
     /// Checks exact stored endpoint provenance and local clock ordering.
     #[must_use]
-    pub fn authorizes(
+    pub(crate) fn authorizes(
         &self,
         endpoints: &OnDiskRpcEndpoints,
         scope: ChainScope,
@@ -693,7 +697,7 @@ fn observation_refusal(error: &WalletError, primary: bool) -> LedgerWitnessError
 }
 
 /// The maximum number of schedules one observation probes.
-pub const MAX_SCHEDULE_PROBES: usize = 8;
+const MAX_SCHEDULE_PROBES: usize = 8;
 
 /// The authenticated identity of an open schedule selected for observation.
 #[derive(Clone, Debug)]
@@ -777,7 +781,7 @@ pub(crate) fn operation_state_envelope(
         passphrase,
         None,
     );
-    builder.fee(100_u32);
+    builder.fee(stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS);
     builder.add_operation(Operation {
         source_account: None,
         body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
@@ -1113,6 +1117,16 @@ mod tests {
         assert_eq!(first.len(), MAX_SCHEDULE_PROBES);
         assert_eq!(first[0].operation_id, [0; 32]);
         assert_eq!(second[0].operation_id, [8; 32]);
+        let envelope = operation_state_envelope(
+            &first[0].timelock,
+            &first[0].operation_id,
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let stellar_xdr::TransactionEnvelope::Tx(v1) = envelope else {
+            panic!("expected V1 transaction envelope");
+        };
+        assert_eq!(v1.tx.fee, stellar_agent_core::DEFAULT_CLASSIC_FEE_STROOPS);
         let primary = server.uri();
         let secondary = primary.replace("127.0.0.1", "localhost");
         let now = Instant::now();
@@ -2624,7 +2638,7 @@ mod tests {
         let primary_url = "https://primary.example/rpc";
         let secondary_url = "https://secondary.example/rpc";
         let profile = protected_ledger_profile(Caip2::Testnet, primary_url, Some(secondary_url));
-        let max_operational = u32::MAX - AUTH_VALIDITY_LEDGERS - 1_000_000;
+        let max_operational = u32::MAX - AUTH_VALIDITY_LEDGERS - OPERATIONAL_LEDGER_HEADROOM;
 
         // Height boundaries: 0 and max+1 refuse; 1 and max pass.
         for (h1, h2, expect_ok) in [

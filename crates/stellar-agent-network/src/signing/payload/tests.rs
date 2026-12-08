@@ -2731,6 +2731,7 @@ fn assert_payload_constructors_have_no_signing_primitives() {
         "preimage_hash",
         "envelope_hash",
         "tagged_hash",
+        "tagged_hash_for_network_id",
     ]
     .into_iter()
     .collect();
