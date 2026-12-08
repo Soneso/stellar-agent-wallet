@@ -196,6 +196,7 @@ ci.yml	feature-on-test-extra	Free disk space	reclaims runner disk space
 ci.yml	feature-on-test-extra	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-test-extra	Run the feature-on doctests	the local unsharded Cargo command already runs doctests
 ci.yml	feature-discipline	Fetch the locked graph	CI prepares the cache; local preflight uses cached locked dependencies
+ci.yml	workflow-selftests	Set up the workflow self-tests	installs the hash-pinned PyYAML into a runner virtual environment
 changelog.yml	changelog	Fetch main for changelog protection	CI supplies the remote ancestry
 changelog.yml	changelog	Protect integration changelog	CI checks the pull request event SHAs
 ci.yml	release-shape	Install libudev (Linux hidapi)	the row requires libudev instead of installing it
