@@ -961,6 +961,8 @@ SELFTESTS = {
         "python3 .github/scripts/test-check-run-evidence.py --mutations": "scripts",
         "python3 .github/scripts/test-check-docs-reads.py": "scripts",
         "python3 .github/scripts/test-validate-unsigned-archive.py": "scripts",
+    },
+    "ci.yml:workflow-selftests": {
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-check-workflow-invariants.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-take-workflow.py": "scripts",
         "\"$RUNNER_TEMP/workflow-check/bin/python\" .github/scripts/test-take-workflow.py --mutations": "scripts",
@@ -3317,7 +3319,7 @@ class Checker:
                 continue
             if ((name == DOCS_TESTS_JOB and condition == DOCS_TESTS_CONDITION)
                     or (name != DOCS_TESTS_JOB and "if" not in jobs[name])
-                    or (name in ("feature-discipline", "release-contracts") and condition == "!cancelled()")):
+                    or (name in ("feature-discipline", "release-contracts", "workflow-selftests") and condition == "!cancelled()")):
                 docs_required.add(name)
             elif name == DOCS_TESTS_JOB or condition != DOCS_ONLY_CONDITION:
                 self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")

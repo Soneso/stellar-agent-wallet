@@ -20,7 +20,7 @@ SCRIPT = Path(__file__).with_name("ci-result.py")
 spec = importlib.util.spec_from_file_location("ci_result", SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}
+DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
@@ -79,7 +79,7 @@ def build_cases():
         "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
         "feature-on-doc", "feature-on-test", "feature-on-test-extra", "docs-tests",
         "feature-discipline", "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
-        "release-contracts", "windows-storage", "windows-libraries", "windows-console",
+        "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
         "platform-keyring", "deploy-scripts", "machete", "deny",
     }, "final jobs differ from aggregate"
     full = {job: {"result": "skipped" if job == "docs-tests" else "success"}
@@ -163,7 +163,7 @@ def run_case(script, case):
             assert "FAIL" not in result.stdout, result.stdout
         if label == "contradictory mode":
             assert "contradictory DOCS_ONLY=true and RUST_INPUTS=true" in result.stdout, result.stdout
-            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == 23, result.stdout
+            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == len(module.EXPECTED_JOBS - {"changes"}), result.stdout
         if label in ("docs-only success", "docs precedence"):
             for job in module.EXPECTED_JOBS - {"changes"}:
                 state = "success" if job in DOCS_REQUIRED else "skipped"

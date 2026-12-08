@@ -1,4 +1,4 @@
-# PyYAML for check-workflow-invariants.py in the CI release-contracts job,
+# PyYAML for the CI release-contracts and workflow-selftests jobs,
 # installed into a temporary virtual environment with
 # `pip install --require-hashes --only-binary :all:`. The hashes cover the
 # PyPI wheels for Linux x86_64 and aarch64 and macOS x86_64 and arm64,

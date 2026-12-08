@@ -43,7 +43,7 @@ env:
 jobs:
   ci-result:
     name: ci-result (${{ github.base_ref || github.ref_name }})
-    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, deny]
+    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, deny]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -705,6 +705,24 @@ jobs:
             --require-hashes --only-binary :all: \
             -r .github/scripts/workflow-check-requirements.txt
           "$RUNNER_TEMP/workflow-check/bin/python" .github/scripts/check-workflow-invariants.py
+
+  workflow-selftests:
+    needs: changes
+    if: ${{ !cancelled() }}
+    name: workflow self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up the workflow self-tests
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/workflow-check"
+          "$RUNNER_TEMP/workflow-check/bin/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary :all: \
+            -r .github/scripts/workflow-check-requirements.txt
       - name: Self-test the workflow structure and the label sync
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: |

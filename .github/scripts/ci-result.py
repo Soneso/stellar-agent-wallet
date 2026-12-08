@@ -9,12 +9,12 @@ EXPECTED_JOBS = {
     "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "docs-tests", "feature-discipline",
     "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
-    "release-contracts", "windows-storage", "windows-libraries", "windows-console",
+    "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
     "platform-keyring", "deploy-scripts",
     "machete", "deny",
     "feature-on-test-extra",
 }
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}
+DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
