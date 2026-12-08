@@ -9,7 +9,7 @@ use stellar_agent_core::profile::schema::Profile;
 /// The value an evaluation permits: its evaluated effects, or read-only
 /// when it carries none. Checking and sizing both read it.
 #[must_use]
-pub fn value_class(evaluation: &Evaluation) -> ValueClass {
+pub(in crate::mainnet) fn value_class(evaluation: &Evaluation) -> ValueClass {
     evaluation
         .value_effects
         .clone()
@@ -25,7 +25,7 @@ pub fn value_class(evaluation: &Evaluation) -> ValueClass {
 ///
 /// # Errors
 /// Returns the criterion sizing error or an inconsistent-composition error.
-pub fn size_evaluated_holds(
+pub(crate) fn size_evaluated_holds(
     engine: &PolicyEngineV1,
     profile: &Profile,
     routed: (&ToolDescriptor, &Evaluation),

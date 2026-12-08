@@ -1176,7 +1176,8 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     let expected_domain = auth.header.domain;
     let expected_consumer = auth.header.consumer;
     let expected_signer = auth.signer_public_key();
-    let expected_signer_role = auth.signer_role();
+    auth.check_signer(&expected_signer, crate::mainnet::SignerRole::AgentSigner)
+        .unwrap();
     let expected_bindings_digest = auth.header.bindings_digest;
     let expected_store_path = auth.header.claim.store.path().to_path_buf();
     let expected_nonce = auth.payload.nonce;
@@ -1229,7 +1230,9 @@ async fn checked_payload_types_preserve_chain_and_ownership() {
     assert_eq!(returned.header.domain, expected_domain);
     assert_eq!(returned.header.consumer, expected_consumer);
     assert_eq!(returned.signer_public_key(), expected_signer);
-    assert_eq!(returned.signer_role(), expected_signer_role);
+    returned
+        .check_signer(&expected_signer, crate::mainnet::SignerRole::AgentSigner)
+        .unwrap();
     assert_eq!(returned.header.bindings_digest, expected_bindings_digest);
     assert_eq!(
         returned.header.claim.store.path(),
@@ -2731,6 +2734,7 @@ fn assert_payload_constructors_have_no_signing_primitives() {
         "preimage_hash",
         "envelope_hash",
         "tagged_hash",
+        "tagged_hash_for_network_id",
     ]
     .into_iter()
     .collect();

@@ -49,7 +49,7 @@ use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
-// Timeout is observed between two-second confirmation polls.
+// Shorter than the confirmation poll interval.
 const TIMEOUT_DEADLINE: Duration = Duration::from_secs(1);
 const TIMEOUT_OUTER_BOUND: Duration = Duration::from_secs(4);
 const SUBMISSION_LEDGER: u32 = 1_000;
@@ -915,8 +915,7 @@ async fn a_second_submission_at_a_pending_sequence_is_refused() {
         "submission.tx_timeout"
     );
 
-    // A rebuilt envelope for the same intent: same source and sequence, a
-    // different fee, and therefore different bytes.
+    // The rebuilt envelope keeps the source and sequence but changes the payment amount.
     let rebuilt = SignedTestEnvelope::builder([0x27; 32])
         .amount_stroops(7_654_321)
         .build();

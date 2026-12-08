@@ -1,48 +1,14 @@
-//! Coverage top-up for builder.rs, counterparty/cache.rs, and account.rs
-//! (second pass).
+//! Integration tests for transaction building, account projection, and
+//! counterparty cache reading.
 //!
-//! Targets branches still under the 90% line threshold after the first round:
-//!
-//! builder.rs
-//! - `Asset::from_code_and_issuer` with a 4-char code stores exactly 4 chars.
-//! - `Asset::parse` with exactly 1-char code (minimum).
-//! - `Asset::to_xdr_trust_line_asset` with a 5-char code (`AlphaNum12`
-//!   zero-padded); verify bytes 5–11 are null.
-//! - `ClassicOpBuilder::memo()` with `Memo::Text` at exactly 28 bytes (max).
-//! - `ClassicOpBuilder::payment` with a credit asset — destination encodes
-//!   correctly in the `PaymentOp` XDR destination field.
-//! - `ClassicOpBuilder::create_account` encodes the correct `Thresholds`
-//!   source-account public key in the XDR `Account` entry round-trip test.
-//! - `with_short_timebounds` on `u64::MAX - 1` must produce `max_time = u64::MAX - 1 + 30`.
-//!
-//! cache.rs
-//! - `stale_if_error = true` path with a valid stale cache entry returns the
-//!   stale binding (opt-in stale-if-error fallback succeeds when cache exists).
-//! - `list_cached` with a valid cache file and matching keyring key returns
-//!   one binding for the correct home_domain.
-//! - `list_cached` with a HMAC-mismatch cache file silently skips it and
-//!   returns an empty list.
-//! - `list_cached` with a too-short (invalid) cache file silently skips it.
-//! - `fetched_at_i64_to_unix_s` clamping path via negative on-disk value
-//!   already covered by `read_cache_clamps_negative_fetched_at_to_epoch` in
-//!   the inline tests; the write-side saturation at `u64::MAX` is covered
-//!   by `write_cache_saturates_fetched_at_above_i64_max`. These are tested
-//!   from the integration side here via `read_cache_entry`.
-//!
-//! account.rs
-//! - `project_trustline_entry` with `TrustLineEntryExt::V0` (zero liabilities).
-//! - `project_trustline_entry` with `TrustLineAsset::Native` — produces a
-//!   native `AssetView` (edge case).
-//! - `project_trustline_entry` with `TrustLineAsset::PoolShare` — returns
-//!   `WalletError::Protocol(XdrCodecFailed)`.
-//! - Signer projection for `SignerKey::HashX` (produces `"hash_x"` type string).
-//! - Signer projection for `SignerKey::PreAuthTx` (produces `"pre_auth_tx"`).
-//! - `fetch_account` with a populated `home_domain` on the account entry — the
-//!   `home_domain` field on `AccountView` must carry the correct string.
-//! - `AccountView::account_flags` is `Some(...)` with the correct bits decoded
-//!   from the on-chain account entry fixture.
-//! - `map_rpc_error_generic` `RpcError::Xdr` arm via `fetch_data_entry` with
-//!   a malformed base64 `xdr` field in the RPC response.
+//! Covers:
+//! - `Asset` parsing and `ClassicOpBuilder` memo, credit payment, and short
+//!   timebound encoding.
+//! - `fetch_account` V0 trustlines, unrequested `PoolShare` refusal,
+//!   `home_domain`, `account_flags`, and `HashX`/`PreAuthTx` signers, plus
+//!   `fetch_data_entry` malformed XDR handling and view helpers.
+//! - `StellarTomlResolver` fallback on fetch failure with a fresh cached
+//!   entry, `list_cached` filtering, and `read_cache_entry` binding recovery.
 
 #![allow(
     clippy::unwrap_used,
@@ -150,7 +116,7 @@ ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// builder.rs — Asset additional paths
+// builder.rs: Asset and ClassicOpBuilder paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `Asset::from_code_and_issuer` with a 4-char code stores exactly that code
@@ -322,7 +288,7 @@ fn with_short_timebounds_below_max_u64_adds_exactly_30() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — project_trustline_entry additional paths (exercised via
+// account.rs: project_trustline_entry additional paths (exercised via
 // fetch_account mock)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -480,7 +446,7 @@ async fn fetch_account_unrequested_pool_share_trustline_returns_rpc_response_mal
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — `home_domain` and `account_flags` fields via mock RPC
+// account.rs: `home_domain` and `account_flags` fields via mock RPC
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the on-chain account entry carries a valid `home_domain`, the resulting
@@ -589,7 +555,7 @@ async fn fetch_account_account_flags_decoded_correctly_from_xdr() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — signer projection for HashX and PreAuthTx types
+// account.rs: signer projection for HashX and PreAuthTx types
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When an account entry contains a `SignerKey::HashX` signer, `fetch_account`
@@ -724,7 +690,7 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — map_rpc_error_generic Xdr arm via fetch_data_entry
+// account.rs: malformed XDR payload via fetch_data_entry
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `fetch_data_entry` with a malformed base64 `xdr` field in the RPC response
@@ -732,8 +698,8 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
 /// `WalletError::Protocol(XdrCodecFailed)`.
 ///
 /// This exercises the `LedgerEntryData::from_xdr_base64` failure path inside
-/// `fetch_data_entry` (not via `map_rpc_error_generic` — that is the transport
-/// error arm).
+/// `fetch_data_entry` (not via `map_rpc_error_generic`, which handles transport
+/// errors).
 #[tokio::test]
 async fn fetch_data_entry_malformed_xdr_payload_returns_xdr_codec_failed() {
     let mock_server = MockServer::start().await;
@@ -768,7 +734,7 @@ async fn fetch_data_entry_malformed_xdr_payload_returns_xdr_codec_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountFlagsView from_raw: zero flags and combined flags
+// account.rs: AccountFlagsView from_raw zero and combined flags
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `AccountFlagsView::from_raw(0xF)` sets all four protocol flags.
@@ -795,7 +761,7 @@ fn account_flags_from_raw_zero_bits_all_clear() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — BalanceView::balance_stroops exact boundary values
+// account.rs: BalanceView::balance_stroops exact boundary values
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `balance_stroops` for a half-XLM balance (5_000_000 stroops) must return
@@ -841,15 +807,15 @@ fn balance_view_trustline_limit_field_accessible_and_balance_parseable() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — stale_if_error = true path with a valid stale cache entry
+// cache.rs: stale_if_error = true fallback with a fresh cached entry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `stale_if_error = true` and a valid stale cache entry exists on disk,
-/// a fetch failure must return the stale binding (opt-in stale-if-error path).
+/// When `stale_if_error = true` and a fresh cached entry exists on disk, a
+/// transient fetch failure returns that cached binding with `stale = true`.
 ///
-/// The returned binding must have `stale = true`. The connect error to the
-/// closed port is transient, which is what permits the fallback; a resolver
-/// without the opt-in reports it as `FetchFailed { transient: true, .. }`.
+/// A resolver without the opt-in reports the same connect error as
+/// `FetchFailed { transient: true, .. }`. Expired-entry fallback is tested in
+/// `counterparty_cache_integration.rs`.
 #[tokio::test]
 #[serial_test::serial]
 async fn stale_if_error_true_returns_stale_binding_on_fetch_failure() {
@@ -938,7 +904,7 @@ async fn stale_if_error_true_returns_stale_binding_on_fetch_failure() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached with a valid single-entry cache
+// cache.rs: list_cached with a valid single-entry cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` with one valid cache file and a matching keyring key returns
@@ -998,7 +964,7 @@ async fn list_cached_with_valid_cache_returns_one_binding() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached silently skips HMAC-mismatch and invalid files
+// cache.rs: list_cached silently skips HMAC-mismatch and invalid files
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` with a HMAC-mismatch cache file (written with one key but
@@ -1086,7 +1052,7 @@ async fn list_cached_too_short_cache_file_is_silently_skipped() {
     let key_b64 = base64::engine::general_purpose::STANDARD.encode([0xAB_u8; 32]);
     entry.set_password(&key_b64).expect("set mock key");
 
-    // Write a too-short cache file (10 bytes — below the 47-byte minimum header).
+    // Write a too-short cache file (10 bytes, below the 47-byte minimum header).
     let cache_path = cache_file_path(dir.path(), "short.example");
     std::fs::write(&cache_path, [0u8; 10]).expect("write short cache file");
 
@@ -1111,7 +1077,7 @@ async fn list_cached_too_short_cache_file_is_silently_skipped() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached with no keyring key returns empty list (not an error)
+// cache.rs: list_cached with no keyring key returns empty list (not an error)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` when the HMAC key has never been minted (no keyring entry)
@@ -1148,7 +1114,7 @@ async fn list_cached_no_keyring_key_returns_empty_list() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — read_cache_entry with a fresh file confirms binding fields
+// cache.rs: read_cache_entry with a fresh file confirms binding fields
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `read_cache_entry` (test-helpers) on a freshly-written cache file must

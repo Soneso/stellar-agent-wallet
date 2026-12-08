@@ -75,30 +75,26 @@ pub async fn check_memo_required(
     // path surfaces the typed `AccountNotFound` error.
     let primary_value = fetch_data_entry(client, destination, "config.memo_required").await?;
 
-    match primary_value {
-        Some(ref bytes) if bytes == b"1" => {
-            Err(WalletError::Validation(ValidationError::MemoRequired {
-                destination: destination.to_owned(),
-            }))
-        }
-        Some(ref bytes) => {
-            // Warn when the entry exists with an unexpected value.
-            // Aids ops debugging of mis-configured counterparties without
-            // silently bypassing SEP-29 (the spec is strict: only b"1" triggers).
-            // The value is bytes the RPC endpoint chose, so the line carries
-            // only its length and the entry kind, never the bytes.
-            tracing::warn!(
-                destination = %stellar_agent_core::observability::redact_strkey_first5_last5(destination),
-                entry_kind = "data",
-                value_len = bytes.len(),
-                "sep29: config.memo_required entry exists with unexpected value (not b\"1\"); \
-                treating as memo-not-required per SEP-29 spec"
-            );
-            Ok(MemoObservation::Read(false))
-        }
-        // Entry absent — SEP-29 does not apply.
-        None => Ok(MemoObservation::Read(false)),
+    if normalise_memo_required(&primary_value) {
+        return Err(WalletError::Validation(ValidationError::MemoRequired {
+            destination: destination.to_owned(),
+        }));
     }
+    if let Some(ref bytes) = primary_value {
+        // Warn when the entry exists with an unexpected value.
+        // Aids ops debugging of mis-configured counterparties without
+        // silently bypassing SEP-29 (the spec is strict: only b"1" triggers).
+        // The value is bytes the RPC endpoint chose, so the line carries
+        // only its length and the entry kind, never the bytes.
+        tracing::warn!(
+            destination = %stellar_agent_core::observability::redact_strkey_first5_last5(destination),
+            entry_kind = "data",
+            value_len = bytes.len(),
+            "sep29: config.memo_required entry exists with unexpected value (not b\"1\"); \
+            treating as memo-not-required per SEP-29 spec"
+        );
+    }
+    Ok(MemoObservation::Read(false))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

@@ -15,7 +15,7 @@ use stellar_agent_core::mainnet::enablement::EnablementRecord;
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
 )]
-pub(crate) fn header<C: crate::CheckedChain>(
+pub(in crate::mainnet) fn header<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     store: &crate::policy_state::PersistedWindowStore,
     request: &MintRequest,
@@ -26,7 +26,7 @@ pub(crate) fn header<C: crate::CheckedChain>(
     witness: Option<&crate::cross_check::CrossCheckWitness>,
     audit: super::audit_readiness::AuditReadiness,
 ) -> Result<Header<C>, MainnetAuthorizationError> {
-    let mut header = assemble(
+    let mut header = Header::assemble(
         context,
         store,
         request,
@@ -39,7 +39,7 @@ pub(crate) fn header<C: crate::CheckedChain>(
             public_key: signer.public_key(),
             role: SignerRole::AgentSigner,
         },
-        enablement,
+        *enablement.nonce_digest(),
         witness.and_then(|w| w.subject()),
         audit,
     )?;
@@ -74,7 +74,7 @@ pub(crate) fn header<C: crate::CheckedChain>(
     clippy::too_many_arguments,
     reason = "the header binds every independently checked proof"
 )]
-pub(crate) fn message<C: crate::CheckedChain>(
+pub(in crate::mainnet) fn message<C: crate::CheckedChain>(
     context: &crate::CheckedWriteContext<C>,
     store: &crate::policy_state::PersistedWindowStore,
     request: MintRequest,
@@ -87,7 +87,7 @@ pub(crate) fn message<C: crate::CheckedChain>(
     MainnetAuthorizationError,
 > {
     use super::authorization::{Authorization, MessageSignInner};
-    let header = assemble(
+    let header = Header::assemble(
         context,
         store,
         &request,
@@ -97,7 +97,7 @@ pub(crate) fn message<C: crate::CheckedChain>(
             public_key: ephemeral_public_key,
             role: SignerRole::Sep10Ephemeral,
         },
-        enablement,
+        *enablement.nonce_digest(),
         None,
         audit,
     )?;
@@ -107,35 +107,4 @@ pub(crate) fn message<C: crate::CheckedChain>(
             binding: request.binding,
         },
     })
-}
-
-/// Delegates assembly to the checked chain's existing Header boundary.
-/// The verified enablement supplies its nonce digest; the remaining proofs
-/// and minted record pass through unchanged.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "the header binds every independently checked proof"
-)]
-fn assemble<C: crate::CheckedChain>(
-    context: &crate::CheckedWriteContext<C>,
-    store: &crate::policy_state::PersistedWindowStore,
-    request: &MintRequest,
-    minted: MintedRecord,
-    endpoint: Option<EndpointBinding>,
-    signer: SignerBinding,
-    enablement: &EnablementRecord,
-    witness_subject: Option<[u8; 32]>,
-    audit: super::audit_readiness::AuditReadiness,
-) -> Result<Header<C>, MainnetAuthorizationError> {
-    Header::assemble(
-        context,
-        store,
-        request,
-        minted,
-        endpoint,
-        signer,
-        *enablement.nonce_digest(),
-        witness_subject,
-        audit,
-    )
 }

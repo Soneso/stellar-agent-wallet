@@ -143,17 +143,19 @@ fn approval_status_durable_lifecycle_and_clock_views() {
                 .unwrap()
                 .pop()
                 .unwrap();
-            let decision = crate::policy_state::CheckedRecoveryDecision::new(
+            let decision = crate::policy_state::recovery::CheckedRecoveryDecision::new(
                 &attempt,
                 [0xd1; 32],
                 (101, 101),
-                crate::policy_state::DecidedTransition::Succeeded(operations::AgreedOutcome {
-                    status: "SUCCESS".to_owned(),
-                    ledger: 101,
-                    created_at: consent.consent_at_ms / 1_000,
-                    result_xdr: "AAAB".to_owned(),
-                    envelope_xdr_sha256: [3; 32],
-                }),
+                crate::policy_state::recovery::DecidedTransition::Succeeded(
+                    operations::AgreedOutcome {
+                        status: "SUCCESS".to_owned(),
+                        ledger: 101,
+                        created_at: consent.consent_at_ms / 1_000,
+                        result_xdr: "AAAB".to_owned(),
+                        envelope_xdr_sha256: [3; 32],
+                    },
+                ),
                 operations::RecoveryUpdate {
                     last_outcome: Some("concurring".to_owned()),
                     ..attempt.recovery.clone()

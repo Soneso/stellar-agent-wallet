@@ -344,7 +344,7 @@ fn submission_progress_matches_runnability_and_clock() {
     assert!(!progress(&fx, 6).retry_eligible);
     let record = fx.record(released.id());
     let attempt = &record.attempts[0];
-    let exposure = crate::policy_state::recovery_exposure_digest(
+    let exposure = crate::policy_state::recovery_run::recovery_exposure_digest(
         released.id(),
         1,
         &attempt.exposure.as_ref().unwrap().identity,

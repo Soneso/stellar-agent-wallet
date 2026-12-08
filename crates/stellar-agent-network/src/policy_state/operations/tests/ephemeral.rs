@@ -92,7 +92,7 @@ fn ephemeral_operations_use_the_same_edges_without_storage() {
         );
         assert!(h1.business_id().is_none());
         assert_eq!(h1.provenance(), expected_prov);
-        assert_eq!(h1.provenance().version(), 1);
+        assert_eq!(serde_json::to_value(h1.provenance()).unwrap()["version"], 1);
         assert_eq!(h1.provenance().chain(), Caip2::Testnet);
         assert_eq!(h1.provenance().setting(), ProtectionSetting::Standard);
 
@@ -175,8 +175,7 @@ fn ephemeral_operations_use_the_same_edges_without_storage() {
 }
 
 /// Retention mismatches, profile switches, ephemeral minting, run_held,
-/// linked attempts without authority, and require_business_id all refuse
-/// before side effects.
+/// and linked attempts without authority all refuse before side effects.
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
@@ -359,21 +358,16 @@ fn retention_mismatch_refuses_before_effects() {
     assert_eq!(sink.entries.len(), audit_after_open);
     assert_keyring_absent(&standard);
 
-    // 6. require_business_id refuses None with BusinessIdMismatch.
     let any_id = BusinessId::parse("any-id").unwrap();
-    assert!(matches!(
-        handle.require_business_id(&any_id),
-        Err(WindowStoreError::BusinessIdMismatch)
-    ));
 
-    // 7. Overlong profile name refuses EphemeralOperations::new.
+    // 6. Overlong profile name refuses EphemeralOperations::new.
     let overlong = testnet_profile(&dir, &"a".repeat(NAME_MAX + 1), ProtectionSetting::Standard);
     assert!(matches!(
         EphemeralOperations::new(&overlong),
         Err(WindowStoreError::Invalid { .. })
     ));
 
-    // 8. Ephemeral section validator refuses bad version/scope, tombstones,
+    // 7. Ephemeral section validator refuses bad version/scope, tombstones,
     // retained business_ids, and protected provenance.
     let base_ephem = ephemeral.snapshot().clone();
     assert!(validate_section(&base_ephem, RetentionMode::Ephemeral).is_ok());

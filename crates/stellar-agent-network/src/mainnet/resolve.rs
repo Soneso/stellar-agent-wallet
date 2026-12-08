@@ -445,7 +445,7 @@ use stellar_agent_core::mainnet::{enablement::EnablementRecord, verified_policy:
 use stellar_xdr::{Preconditions, SorobanAuthorizationEntry, SorobanAuthorizedInvocation};
 
 /// Default lifetime of a mainnet authorization, in seconds.
-pub const MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
+const MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
 /// On-chain lifetime of a classic mainnet envelope, counted from its build time.
 /// This equals the authorization ceiling that `authorization_ttl_seconds` may not exceed.
 pub const MAINNET_CLASSIC_DEADLINE_SECONDS: u64 = MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT as u64;
@@ -494,7 +494,7 @@ pub fn check_classic_deadline(
 /// Maximum age of an audit readiness proof, in seconds.
 ///
 /// A proof verified after the current clock is also refused as stale.
-pub const MAINNET_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
+pub(in crate::mainnet) const MAINNET_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
 
 /// The tools and the approval kind of one classic consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,7 +599,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         };
         let source = stellar_strkey::ed25519::PublicKey(signer)
             .to_string()
-            .to_string();
+            .as_str()
+            .to_owned();
         super::refusal::require(
             source_key == Some(signer) && effective_source == Some(source.as_str()),
             MainnetPrecondition::SourceAccount,
@@ -669,7 +670,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
     ) -> Result<String, MainnetAuthorizationError> {
         let payer = stellar_strkey::ed25519::PublicKey(signer)
             .to_string()
-            .to_string();
+            .as_str()
+            .to_owned();
         super::refusal::require(
             matches!(
                 from,
@@ -1207,7 +1209,7 @@ fn invalidate<C: CheckedChain>(
 /// keyring, lock, or integrity failure of the store, is logged once at warn
 /// as a cleanup failure and leaves the record open until its lifetime ends;
 /// the caller returns its own refusal either way.
-pub(crate) fn invalidate_after_refused_consume<C: CheckedChain>(
+fn invalidate_after_refused_consume<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
     id: AuthorizationId,
@@ -2024,7 +2026,7 @@ mod enabled {
         /// toolset and action. Both evaluations start from the payment value
         /// derived from the authoritative arguments and classify recipients
         /// independently. No identity or cache view is supplied: a signed
-        /// mainnet policy holds no home-domain criterion. The image reserves
+        /// protected policy holds no home-domain criterion. The image reserves
         /// nothing; the locked mint rechecks durable headroom.
         fn evaluate(
             &self,
@@ -2144,7 +2146,8 @@ mod enabled {
             execution_end_ms,
         }))
     }
-    /// Authorizes the signature of one classic mainnet transaction.
+    /// Validates classic signing inputs on a checked chain and returns a pending
+    /// authorization before minting.
     ///
     /// The envelope's shape, its signatures and its on-chain deadline are
     /// checked before the endpoint identity probe, so an envelope refused on
@@ -3066,8 +3069,7 @@ mod enabled {
             report(
                 "consume_message_sign",
                 (|| {
-                    auth.header.check_profile(context.profile_name())?;
-                    auth.header.check_chain(context.chain())?;
+                    receipt_context(context, &auth.header)?;
                     auth.header.check_store(store)
                 })(),
             )?;
@@ -6873,7 +6875,7 @@ mod tests {
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
-        for n in 0..=crate::policy_state::MAX_OPEN_AUTHORIZATIONS {
+        for n in 0..=crate::policy_state::ledger::MAX_OPEN_AUTHORIZATIONS {
             let envelope = changed_envelope(&f, |tx| {
                 tx.tx.memo =
                     stellar_xdr::Memo::Text(n.to_string().into_bytes().try_into().unwrap());
@@ -6886,7 +6888,7 @@ mod tests {
             let mut req = request(&f, &context, &client, &authority);
             req.unsigned_envelope_xdr = &envelope;
             let result = resolve_tx_sign(req).await;
-            if n < crate::policy_state::MAX_OPEN_AUTHORIZATIONS {
+            if n < crate::policy_state::ledger::MAX_OPEN_AUTHORIZATIONS {
                 result.unwrap();
             } else {
                 assert_refused(result, P::TooManyOpen, &f, &before);
@@ -7902,8 +7904,11 @@ mod tests {
             assert!(record.get("parent").is_none(), "{case}");
             assert!(wire["holds"].as_array().is_none_or(Vec::is_empty), "{case}");
             assert_eq!(auth.signer_public_key(), EPHEMERAL, "{case}");
-            assert_eq!(auth.signer_role(), super::super::SignerRole::Sep10Ephemeral);
-            assert_eq!(auth.endpoint(), None, "{case}");
+            assert_eq!(
+                auth.header.signer.role,
+                super::super::SignerRole::Sep10Ephemeral
+            );
+            assert_eq!(auth.check_endpoint(None), Ok(()), "{case}");
             let header = &auth.header;
             assert_eq!(header.consumer, MainnetConsumer::X402Authenticated);
             assert_eq!(header.issued_at_ms, minted_at, "{case}");
@@ -8411,9 +8416,9 @@ mod tests {
             assert!(auth.is_ok(), "message mint: {auth:?}");
             let auth = auth.unwrap();
             let id = auth.id();
-            assert_eq!(auth.endpoint(), None);
+            auth.check_endpoint(None).unwrap();
             assert_eq!(
-                auth.signer_role(),
+                auth.header.signer.role,
                 crate::mainnet::SignerRole::Sep10Ephemeral
             );
             assert_eq!(auth.signer_public_key(), message.ephemeral_public_key);
@@ -10030,7 +10035,10 @@ mod tests {
             let message = message_facts([1; 32], EPHEMERAL);
             let auth =
                 resolve_message_sign(f.message_request(&intent, &message, &authority)).unwrap();
-            assert_eq!(auth.signer_role(), super::super::SignerRole::Sep10Ephemeral);
+            assert_eq!(
+                auth.header.signer.role,
+                super::super::SignerRole::Sep10Ephemeral
+            );
             (auth.id(), auth.expires_at_ms())
         } else {
             let server = f.server().await;

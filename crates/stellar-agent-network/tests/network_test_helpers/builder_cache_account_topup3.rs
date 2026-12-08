@@ -1,37 +1,11 @@
-//! Coverage top-up for builder.rs, counterparty/cache.rs, and account.rs
-//! (third pass).
+//! Account-projection and counterparty cache integration tests.
 //!
-//! Targets branches still under the 90% line threshold after the second round:
-//!
-//! account.rs
-//! - `extract_liabilities` with `AccountEntryExt::V1` carrying non-zero
-//!   buying and selling liabilities — produced via a mock-RPC response whose
-//!   account XDR uses a V1 extension.
-//! - `project_signer` for `SignerKey::Ed25519SignedPayload` — the signer_type
-//!   field must be `"ed25519_signed_payload"`.
-//! - `project_trustline_entry` with `TrustLineAsset::Native` — produces an
-//!   `AssetView` with `asset_type` `AssetType::Native`, `code` `None`, and
-//!   `issuer` `None`.
-//!
-//! cache.rs
-//! - `base64_decode_key` with a string that is not valid base64 at all (not
-//!   merely wrong-length after decode) → `CounterpartyError::KeyringUnavailable`
-//!   with detail `"keyring entry contains invalid base64"`.
-//! - `fetched_at_i64_to_unix_s` with `i64::MAX` as the wire value — must
-//!   decode to `u64::try_from(i64::MAX) = 9223372036854775807` (no saturation).
-//! - `read_stale_binding` domain-mismatch guard: when the HMAC-protected body
-//!   encodes domain A but the caller queries domain B whose sanitised filename
-//!   collides with A, `Ok(None)` is returned.
-//! - `stale_if_error=true` returns `Ok(None)` when the stale cache's HMAC
-//!   verification fails (tampered file: the guard must not surface a stale
-//!   entry whose integrity is in doubt).
-//!
-//! builder.rs
-//! - `ClassicOpBuilder::memo()` with a `Memo::Text` that exceeds 28 bytes
-//!   returns `WalletError::Validation(MemoInvalidType)`.
-//!   NOTE: `stellar_xdr::StringM<28>` rejects construction of a >28-byte
-//!   value, so this test uses an internal bypass to construct the XDR memo
-//!   directly and then calls `builder.memo()` to confirm the guard fires.
+//! Covers:
+//! - `fetch_account` V1 liabilities, `SignerKey::Ed25519SignedPayload`
+//!   projection, and refusal of native trustline entries.
+//! - `StellarTomlResolver` invalid-base64 keyring errors, `read_cache_entry`
+//!   `fetched_at` round-trip, and `stale_if_error` domain-mismatch and
+//!   HMAC-mismatch guards.
 
 #![allow(
     clippy::unwrap_used,
@@ -206,7 +180,7 @@ fn unique_profile(label: &str) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountEntryExt::V1 liabilities
+// account.rs: AccountEntryExt::V1 liabilities
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns an `AccountEntry` with `AccountEntryExt::V1` carrying
@@ -271,7 +245,7 @@ async fn fetch_account_v1_extension_surfaces_liabilities() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — SignerKey::Ed25519SignedPayload projection
+// account.rs: SignerKey::Ed25519SignedPayload projection
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns an `AccountEntry` whose signer list contains a
@@ -332,7 +306,7 @@ async fn fetch_account_ed25519_signed_payload_signer_produces_correct_type() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — TrustLineAsset::Native in project_trustline_entry
+// account.rs: TrustLineAsset::Native refusal
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns a trustline entry with `TrustLineAsset::Native`,
@@ -415,7 +389,7 @@ async fn fetch_account_native_trustline_asset_returns_rpc_response_malformed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — base64_decode_key with truly invalid base64
+// cache.rs: base64_decode_key with invalid base64
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the keyring entry holds a string that is not valid base64 at all
@@ -496,7 +470,7 @@ async fn refresh_keyring_entry_with_invalid_base64_returns_keyring_unavailable()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — fetched_at round-trip through read_cache_entry
+// cache.rs: fetched_at round-trip through read_cache_entry
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A `fetched_at` timestamp written to the v2 cache format survives a
@@ -568,7 +542,7 @@ fn read_cache_entry_fetched_at_round_trips_exactly() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — read_stale_binding domain-mismatch guard
+// cache.rs: read_stale_binding domain-mismatch guard
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `read_stale_binding` returns `Ok(None)` when the HMAC-verified cache body
@@ -666,12 +640,12 @@ async fn stale_if_error_domain_mismatch_returns_none() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — stale_if_error with HMAC-mismatch stale cache
+// cache.rs: stale_if_error with HMAC-mismatch cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When `stale_if_error=true` and a fetch fails, `read_stale_binding` reads
 /// the cache file.  If the HMAC verification fails (tampered file or rotated
-/// key), `read_stale_binding` returns `Ok(None)` — it must not surface a
+/// key), `read_stale_binding` returns `Ok(None)` so it does not surface a
 /// stale entry whose integrity is in doubt.  The original fetch error is then
 /// propagated to the caller.
 ///

@@ -55,8 +55,7 @@ use crate::counterparty::validation::is_valid_ldh_home_domain;
 /// 64 KiB is far larger than any legitimate `stellar.toml` in practice.  The
 /// cap defends against memory-exhaustion attacks from a malicious endpoint.
 ///
-/// Exposed under `test-helpers` feature for integration test assertions.
-#[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
+/// Shared with the parser and public in every build.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Combined connect-plus-read timeout for the `stellar.toml` fetch.
@@ -228,8 +227,12 @@ async fn resolve_and_filter_egress(
 
 /// Returns true for a 5xx, 408 or 429 status, which permits the bounded
 /// stale-cache fallback.
-pub(super) fn transient_status(status: u16) -> bool {
-    (500..600).contains(&status) || matches!(status, 408 | 429)
+pub(super) fn transient_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
 /// Returns true for a timeout or a connect error, which permits the bounded
@@ -269,6 +272,8 @@ pub(super) async fn read_capped_response(
 /// bytes. `redirect::Policy::none()` prevents an off-domain HTTPS hop, and
 /// `https_only(true)` rejects any `http://` URL (scheme-downgrade defence).
 ///
+/// Available under `test` or the `test-helpers` feature only.
+///
 /// # Errors
 ///
 /// Returns [`CounterpartyError::FetchFailed`] when the platform cannot
@@ -277,6 +282,7 @@ pub(super) async fn read_capped_response(
 /// # Panics
 ///
 /// Never panics.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn build_bounded_https_client(
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, CounterpartyError> {
@@ -487,7 +493,7 @@ async fn fetch_validated_body(
     // Reject non-200 status.
     if status != reqwest::StatusCode::OK {
         return Err(CounterpartyError::FetchFailed {
-            transient: transient_status(status.as_u16()),
+            transient: transient_status(status),
             detail: format!("unexpected HTTP status {}", status.as_u16()),
         });
     }
@@ -533,6 +539,8 @@ async fn fetch_validated_body(
 /// - Redirect policy: none (rejects all redirects).
 /// - TLS: system default (rustls-tls per workspace feature).
 ///
+/// Available under `test` or the `test-helpers` feature only.
+///
 /// # Errors
 ///
 /// Returns [`CounterpartyError::FetchFailed`] if the client cannot be
@@ -541,9 +549,7 @@ async fn fetch_validated_body(
 /// # Panics
 ///
 /// Never panics.
-/// Exposed as `pub` so sibling crates (e.g. `stellar-agent-x402-identity`)
-/// can reuse the same no-redirect / HTTPS-only / no-decompression client
-/// for their own `stellar.toml` fetches.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn build_fetch_client() -> Result<reqwest::Client, CounterpartyError> {
     build_bounded_https_client(FETCH_TIMEOUT)
 }
@@ -873,7 +879,12 @@ mod tests {
 
     #[test]
     fn transient_status_accepts_retryable_failures() {
-        for status in [500, 503, 408, 429] {
+        for status in [
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
             assert!(
                 transient_status(status),
                 "status {status} must be transient"
@@ -883,7 +894,11 @@ mod tests {
 
     #[test]
     fn transient_status_rejects_permanent_failures() {
-        for status in [404, 403, 301] {
+        for status in [
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+        ] {
             assert!(
                 !transient_status(status),
                 "status {status} must not be transient"

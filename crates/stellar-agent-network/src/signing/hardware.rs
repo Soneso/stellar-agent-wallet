@@ -1,22 +1,21 @@
-//! `HardwareSigningKey` — Ledger hardware wallet signing via
+//! `HardwareSigningKey`: Ledger hardware wallet signing via
 //! `stellar_ledger::LedgerSigner<TransportNativeHID>`.
 //!
-//! # N1 / N3 alignment
+//! # Self-custodial signing
 //!
-//! Hardware signing is the gold-standard N1 (self-custodial) path: the
-//! ed25519 secret key never leaves the Ledger device. The signing payload
+//! The ed25519 secret key never leaves the Ledger device. The signing payload
 //! (the 32-byte transaction hash) is sent to the device; the device returns
 //! a 64-byte signature. At no point does the host process hold or observe the
 //! secret key material.
 //!
-//! N3 (no central server) is satisfied: the HID transport is a direct USB
-//! connection to the device; no network request is made.
+//! The HID transport is a direct USB connection to the device; no network
+//! request is made.
 //!
 //! # Generic parameter erasure
 //!
 //! `stellar_ledger::LedgerSigner<T: Exchange>` is generic over its transport.
 //! We erase the generic parameter by boxing the `LedgerSigner` behind a
-//! `Box<dyn SignerDevice>` — an internal trait defined in this module.  The
+//! `Box<dyn SignerDevice>`, an internal trait defined in this module.  The
 //! public `HardwareSigningKey` struct is not generic, so callers and the `Signer`
 //! trait surface do not see the `Exchange` type parameter.
 //!
@@ -33,10 +32,9 @@
 //!
 //! # Ledger Stellar app protocol version
 //!
-//! This module targets the Stellar Ledger app as shipped with the
-//! `stellar-cli` 26.0.0 release.  The APDU constants embedded in
-//! `stellar_ledger::LedgerSigner` (see `lib.rs` of that crate) correspond to
-//! the Stellar app command specification at:
+//! This module uses the pinned `stellar-ledger` 30.0.1 dependency.  The APDU
+//! constants embedded in `stellar_ledger::LedgerSigner` (see `lib.rs` of that
+//! crate) correspond to the Stellar app command specification at:
 //! <https://github.com/LedgerHQ/app-stellar/blob/develop/docs/COMMANDS.md>
 //!
 //! The hash-signing mode (SIGN_TX_HASH = 0x08) requires the Stellar app to
@@ -137,16 +135,7 @@ where
 /// Default timeout for hardware signing: 60 seconds.
 ///
 /// See module-level documentation for the rationale.
-pub const DEFAULT_HARDWARE_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// Targeted Stellar Ledger app version.
-///
-/// `stellar-ledger 26.0.0` embeds APDU constants matching the Stellar Ledger
-/// app as shipped at the `stellar-cli` 26.0.0 release tag; this constant
-/// asserts the target version and should be updated when the upstream crate
-/// is bumped. Version bytes come from the `get_app_configuration` APDU
-/// response: `[flags, major, minor, patch]` = `[0, 5, 0, 3]`.
-pub const TARGETED_LEDGER_STELLAR_APP_VERSION: (u8, u8, u8) = (5, 0, 3);
+const DEFAULT_HARDWARE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Wraps a connected Ledger device for hardware signing.
 ///
@@ -154,7 +143,7 @@ pub const TARGETED_LEDGER_STELLAR_APP_VERSION: (u8, u8, u8) = (5, 0, 3);
 /// a type-erased internal trait, so the `Exchange` generic parameter does not
 /// appear in the public API.
 ///
-/// # N1 alignment
+/// # Self-custodial signing
 ///
 /// The ed25519 private key never leaves the Ledger device.  Only the 32-byte
 /// transaction hash payload is sent to the device over HID; the 64-byte
@@ -185,7 +174,7 @@ pub const TARGETED_LEDGER_STELLAR_APP_VERSION: (u8, u8, u8) = (5, 0, 3);
 /// # Ok(()) }
 /// ```
 ///
-/// The raw hash-signing primitive is crate-private:
+/// The raw hash-signing primitive is private:
 ///
 /// ```compile_fail,E0624
 /// use stellar_agent_network::HardwareSigningKey;
@@ -300,7 +289,7 @@ impl HardwareSigningKey {
     /// The device cannot tell the domains apart; all of them arrive as 32 raw
     /// bytes through the same blind-signing command, so the payload type on
     /// the host side is what selects the domain. `domain` names it in the
-    /// timeout log and the length error. Crate-private: outside this crate a
+    /// timeout log and the length error. Private: outside this module a
     /// signature is made only over a typed payload.
     ///
     /// The call is wrapped in `tokio::time::timeout`; if the device does not
@@ -318,7 +307,7 @@ impl HardwareSigningKey {
     /// - `WalletError::Protocol(XdrCodecFailed)`: XDR encoding failure.
     /// - `WalletError::Internal(UnexpectedState)`: BIP-32 path error,
     ///   APDU decode failure, or a signature that is not 64 bytes.
-    pub(crate) async fn sign_hash(
+    async fn sign_hash(
         &self,
         hash: &[u8; 32],
         domain: &'static str,
@@ -412,7 +401,7 @@ impl Signer for HardwareSigningKey {
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKindMismatch`] —
+    /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKindMismatch`]:
     ///   always, on every call.
     async fn sign_webauthn_assertion(
         &self,
@@ -426,9 +415,10 @@ impl Signer for HardwareSigningKey {
     }
 
     /// Returns the ed25519 public key at the configured HD path by querying
-    /// the device. The Stellar Ledger app at the `stellar-cli` 26.0.0 release
-    /// target does not prompt the user for a plain `GET_PUBLIC_KEY` call
-    /// (P1=0x00). Other firmware versions may behave differently.
+    /// the device. The Stellar Ledger app targeted by the pinned
+    /// `stellar-ledger` 30.0.1 dependency does not prompt the user for a plain
+    /// `GET_PUBLIC_KEY` call (P1=0x00). Other firmware versions may behave
+    /// differently.
     ///
     /// # Errors
     ///
@@ -451,22 +441,27 @@ impl Signer for HardwareSigningKey {
 // Error mapping
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Maximum length of a sanitized device detail string in logs and error
+/// messages. Chosen to keep untrusted Ledger APDU and OS errno details bounded
+/// while preserving short status labels and hex return codes.
+const MAX_DEVICE_DETAIL_LEN: usize = 32;
+
 /// Sanitizes a device-supplied detail string for use in user-visible messages
 /// and `warn!` log fields.
 ///
 /// Strips any character that is not ASCII graphic or a plain space, then
-/// truncates to 32 characters. Prevents a hostile Ledger clone from injecting
-/// control characters, newlines, or ANSI escape sequences into log output or
-/// error messages.
+/// truncates to `MAX_DEVICE_DETAIL_LEN` characters. Prevents a hostile Ledger
+/// clone from injecting control characters, newlines, or ANSI escape sequences
+/// into log output or error messages.
 ///
 /// All detail strings passing through `map_ledger_error` are sanitized here.
-/// None of the `warn!`-logged detail strings carry secret material — they are
+/// None of the `warn!`-logged detail strings carry secret material; they are
 /// APDU retcode hex strings or OS errno strings produced by stellar-ledger.
 fn sanitize_device_detail(detail: &str) -> String {
     detail
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(32)
+        .take(MAX_DEVICE_DETAIL_LEN)
         .collect()
 }
 
@@ -476,23 +471,21 @@ fn sanitize_device_detail(detail: &str) -> String {
 ///
 /// | `stellar_ledger::Error` | `WalletError` | Rationale |
 /// |---|---|---|
-/// | `TxRejectedByUser` | `Auth(HardwareUserRefused)` | The user explicitly declined on-device — an authentication rejection, not a device state problem. |
+/// | `TxRejectedByUser` | `Auth(HardwareUserRefused)` | The user explicitly declined on-device: an authentication rejection, not a device state problem. |
 /// | `StellarAppNotOpen` | `WalletState(HardwareWrongApp)` | The device is reachable but has the wrong app; actionable: open the Stellar app. |
 /// | `DeviceLocked` | `WalletState(HardwareNotFound)` | A locked device behaves like an absent device from the wallet's perspective; the user must unlock before any signing. |
-/// | `LedgerHidError` | `WalletState(HardwareNotFound)` | HID API initialisation failed; no device is accessible. |
+/// | `LedgerHidError` | `WalletState(HardwareNotFound)` | HID API initialization failed; no device is accessible. |
 /// | `HidApiError` | `WalletState(HardwareNotFound)` | OS-level HID enumeration failed; no device is accessible. |
 /// | `LedgerConnectionError` | `WalletState(HardwareNotFound)` | APDU exchange failed at the transport layer; device is effectively unreachable. |
 /// | `APDUExchangeError` | `WalletState(HardwareNotFound)` | Generic APDU failure; no more specific taxonomy entry applies without a new subcategory. |
-/// | `BlindSigningModeNotEnabled` | `WalletState(HardwareBlindSigningDisabled)` | Distinct from WrongApp — app is correct but a setting inside the app needs to change. |
-/// | `XdrError` | `Protocol(XdrCodecFailed)` | XDR serialisation failure inside the signing payload builder. |
+/// | `BlindSigningModeNotEnabled` | `WalletState(HardwareBlindSigningDisabled)` | Distinct from WrongApp: app is correct but a setting inside the app needs to change. |
+/// | `XdrError` | `Protocol(XdrCodecFailed)` | XDR serialization failure inside the signing payload builder. |
 /// | `DecodeError` | `Internal(UnexpectedState)` | strkey decode failure on the returned public key; indicates a malformed device response. |
 /// | `Bip32PathError` | `Internal(UnexpectedState)` | BIP-32 path encoding failure; indicates a construction-time invariant violation. |
 ///
-/// `stellar_ledger::Error` is `#[non_exhaustive]` in all but name — it does not
-/// carry the attribute but the upstream crate controls it, so we treat every
-/// arm explicitly and use a catch-all for any future variant rather than
-/// `_ => unreachable!()`.
-pub(crate) fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
+/// `match err` covers every `stellar_ledger::Error` variant exhaustively so any
+/// new upstream variant fails compilation until explicitly mapped.
+fn map_ledger_error(err: stellar_ledger::Error) -> WalletError {
     // All `detail` / error strings logged via `warn!` in this function are
     // non-secret: they are APDU retcode hex strings or OS errno strings from
     // stellar-ledger. None carry key material, user data, or account IDs.
@@ -586,7 +579,7 @@ mod tests {
     use super::*;
 
     // ─────────────────────────────────────────────────────────────────────
-    // MockExchange — pure-Rust Exchange impl backed by a VecDeque of answers
+    // MockExchange: pure-Rust Exchange impl backed by a VecDeque of answers
     // ─────────────────────────────────────────────────────────────────────
 
     /// A scripted `Exchange` implementation for unit-testing hardware signing
@@ -855,7 +848,7 @@ mod tests {
         assert_eq!(sig, [0xABu8; 64]);
     }
 
-    /// APDU retcode 0x6985 — user rejected.
+    /// APDU retcode 0x6985: user rejected.
     #[tokio::test]
     async fn mock_user_refused() {
         let key = key_with_mock(MockExchange::with_retcode(0x6985));
@@ -867,7 +860,7 @@ mod tests {
         assert_eq!(err.code(), "auth.hardware_user_refused");
     }
 
-    /// APDU retcode 0x6511 — Stellar app not open.
+    /// APDU retcode 0x6511: Stellar app not open.
     #[tokio::test]
     async fn mock_stellar_app_not_open() {
         let key = key_with_mock(MockExchange::with_retcode(0x6511));
@@ -879,7 +872,7 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_wrong_app");
     }
 
-    /// APDU retcode 0x6C66 — blind signing disabled.
+    /// APDU retcode 0x6C66: blind signing disabled.
     #[tokio::test]
     async fn mock_blind_signing_disabled() {
         let key = key_with_mock(MockExchange::with_retcode(0x6C66));
@@ -891,7 +884,7 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_blind_signing_disabled");
     }
 
-    /// APDU retcode 0x5515 — device locked.
+    /// APDU retcode 0x5515: device locked.
     #[tokio::test]
     async fn mock_device_locked() {
         let key = key_with_mock(MockExchange::with_retcode(0x5515));
@@ -970,37 +963,6 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 
-    /// App configuration fetch wiring coverage — exercises the config-fetch
-    /// APDU round-trip against a mock and verifies the targeted Stellar Ledger
-    /// app version constant.
-    ///
-    /// `stellar_ledger::LedgerSigner::get_app_configuration` sends APDU
-    /// `e006000000` and expects four data bytes (flags, major, minor, patch).
-    /// The assertion uses the constant on both sides (mock input + expected
-    /// output), so the test verifies the APDU parser path, not on-device
-    /// drift. Drift detection relies on the exact-version pin for
-    /// `stellar-ledger` in the workspace manifest; any upstream bump should
-    /// trigger a re-review of this constant.
-    #[tokio::test]
-    async fn mock_app_configuration_roundtrip() {
-        let (target_major, target_minor, target_patch) = TARGETED_LEDGER_STELLAR_APP_VERSION;
-        let config_data = vec![0x00u8, target_major, target_minor, target_patch];
-        let mock = MockExchange::with_success(config_data);
-        let signer = LedgerSigner::new(mock);
-        let config = signer.get_app_configuration().await.unwrap();
-        let (major, minor, patch) = (config[1], config[2], config[3]);
-        assert_eq!(
-            (major, minor, patch),
-            TARGETED_LEDGER_STELLAR_APP_VERSION,
-            "stellar-ledger targets version {TARGETED_LEDGER_STELLAR_APP_VERSION:?}; \
-             update the constant if upstream shipped a new app version."
-        );
-    }
-
-    // ─────────────────────────────────────────────────────────────────────
-    // Real-device integration tests (ignored; require hardware)
-    // ─────────────────────────────────────────────────────────────────────
-
     /// Asserts that `HardwareSigningKey::sign_webauthn_assertion` returns
     /// `AuthError::SignerKindMismatch { signer_kind: "hardware", .. }`.
     ///
@@ -1011,7 +973,7 @@ mod tests {
     async fn hardware_signer_refuses_webauthn_assertion_with_kind_mismatch() {
         use stellar_agent_core::error::AuthError;
 
-        // MockExchange::empty() — no APDU responses queued; the refusal must
+        // MockExchange::empty() queues no APDU responses; the refusal must
         // return before any device interaction occurs.
         let key = key_with_mock(MockExchange::empty());
         let auth_digest = [0xAB_u8; 32];
@@ -1198,8 +1160,8 @@ mod tests {
         }
     }
 
-    /// The device signs a mainnet transaction payload only while its
-    /// authorization is valid on the mainnet clock after the device returned
+    /// The device signs an authorized transaction payload only while its
+    /// authorization is valid on the trusted clock after the device returned
     /// its key. A clock that leaves the interval during that exchange sends
     /// no signing command.
     #[tokio::test]
@@ -1387,7 +1349,7 @@ mod tests {
         assert_eq!(err.code(), "wallet_state.hardware_timeout");
     }
 
-    /// `public_key()` propagates device errors — here an empty queue simulates a
+    /// `public_key()` propagates device errors; here an empty queue simulates a
     /// transport failure, which routes to `HardwareNotFound`.
     #[tokio::test]
     async fn mock_public_key_device_error() {
@@ -1409,7 +1371,7 @@ mod tests {
     /// fails because the vector is 32 bytes, triggering the error arm.
     #[tokio::test]
     async fn sign_tx_payload_short_signature_returns_unexpected_state() {
-        // 32 bytes of payload data — NOT 64 — so the try_into conversion fails.
+        // 32 bytes of payload data (not 64), so the try_into conversion fails.
         let short_sig = vec![0xFFu8; 32];
         let key = key_with_mock(MockExchange::with_success(short_sig));
         let payload = [0u8; 32];
@@ -1467,13 +1429,11 @@ mod tests {
     // Builder method assertions
     // ─────────────────────────────────────────────────────────────────────
 
-    /// `with_account_index` changes the HD path used for subsequent signing.
+    /// `with_account_index` sets the HD path used for subsequent signing.
     ///
-    /// Two keys are constructed with different account indices.  Each signs the
-    /// same payload against a mock that returns a fixed 64-byte signature.
-    /// The test verifies that both succeed (the HD path does not affect the
-    /// mock signing result; what matters is that the builder accepts a non-zero
-    /// index without panicking or erroring).
+    /// Constructs a key with a non-zero account index and signs against a mock
+    /// that returns a fixed 64-byte signature, verifying that the builder
+    /// accepts the index without panicking or erroring.
     #[tokio::test]
     async fn with_account_index_is_accepted_by_builder() {
         let sig_bytes = vec![0x12u8; 64];
@@ -1492,37 +1452,16 @@ mod tests {
         assert_eq!(DEFAULT_HARDWARE_TIMEOUT.as_secs(), 60);
     }
 
-    /// `TARGETED_LEDGER_STELLAR_APP_VERSION` is a non-zero triple.
-    ///
-    /// The constant documents the Stellar Ledger app version targeted by the
-    /// workspace dep pin. A zero tuple would indicate an unintended
-    /// default-initialisation; this verifies the constant is non-zero.
-    #[test]
-    fn targeted_ledger_app_version_is_nonzero() {
-        let (major, minor, patch) = TARGETED_LEDGER_STELLAR_APP_VERSION;
-        // At least one component must be non-zero — a (0,0,0) version indicates
-        // unintended initialisation or a reset of the constant.
-        assert!(
-            major > 0 || minor > 0 || patch > 0,
-            "TARGETED_LEDGER_STELLAR_APP_VERSION must be non-zero; got ({major},{minor},{patch})"
-        );
-    }
-
     // ─────────────────────────────────────────────────────────────────────
-    // map_ledger_error: HidApiError and LedgerHidError variants
+    // map_ledger_error: APDUExchangeError
     // ─────────────────────────────────────────────────────────────────────
 
-    /// `APDUExchangeError` — the catch-all for unexpected APDU retcodes — maps to
+    /// `APDUExchangeError` (the catch-all for unexpected APDU retcodes) maps to
     /// `HardwareNotFound` with category `WalletState`.
     ///
-    /// `HidApiError` and `LedgerHidError` also map to `HardwareNotFound` via
-    /// the same branch, but those types (`hidapi::HidError`,
-    /// `ledger_transport_hid::LedgerHIDError`) are not exported by `stellar-ledger`
-    /// and cannot be constructed here without adding them as direct dev-dependencies.
-    /// `map_ledger_error` for the `HidApiError` and `LedgerHidError` arms is covered
-    /// in the integration-test path through `MockExchange::empty()` (which triggers
-    /// `LedgerConnectionError`, the closest host-reachable approximation) and is
-    /// documented under suspected_issues in the coverage report.
+    /// `HidApiError` and `LedgerHidError` also map to `HardwareNotFound` in their
+    /// own arms. No test constructs them: `hidapi::HidError` and
+    /// `ledger_transport_hid::LedgerHIDError` are not exported by `stellar-ledger`.
     #[test]
     fn map_apdu_exchange_error_category_is_wallet_state() {
         let err = stellar_ledger::Error::APDUExchangeError("0x6D00".to_owned());
@@ -1530,6 +1469,10 @@ mod tests {
         assert_eq!(mapped.code(), "wallet_state.hardware_not_found");
         assert_eq!(mapped.category(), ErrorCategory::WalletState);
     }
+
+    // ─────────────────────────────────────────────────────────────────────
+    // Real-device integration tests (ignored; require hardware)
+    // ─────────────────────────────────────────────────────────────────────
 
     #[tokio::test]
     #[ignore = "requires connected Ledger with Stellar app open"]

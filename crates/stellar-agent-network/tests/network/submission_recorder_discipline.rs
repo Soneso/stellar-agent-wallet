@@ -261,14 +261,7 @@ fn assert_boundary_helper_calls(syntax: &syn::File) {
         ),
         (
             "end_attempt",
-            vec![
-                "self.audit.as_ref",
-                "CommittedBatch::default",
-                "end_operation_attempt_committed",
-                "self.committed.lock",
-                ".unwrap_or_else",
-                ".append",
-            ],
+            vec!["self.audit.as_ref", "end_operation_attempt"],
         ),
         (
             "end_operation_attempt_committed",

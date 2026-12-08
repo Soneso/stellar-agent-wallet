@@ -235,6 +235,7 @@ impl Fixture {
 
     pub fn assert_floor_boundaries(&self, floor: &FloorSource) {
         use stellar_agent_core::policy::DenyReason;
+        use stellar_agent_core::policy::v1::criteria::balance_floor::MAX_OBSERVATION_AGE_MS;
         let mut tool =
             ToolDescriptor::from_registration(&stellar_agent_core::policy::McpToolRegistration {
                 name: "stellar_pay",
@@ -247,25 +248,27 @@ impl Fixture {
         let observed = floor.observation().unwrap().observed_at_ms;
         for (now, asset, amount, fee, expected) in [
             (
-                observed + 119_999,
+                observed + MAX_OBSERVATION_AGE_MS - 1,
                 "native".to_owned(),
                 36_999_990,
                 0,
                 Decision::Allow,
             ),
             (
-                observed + 120_000,
+                observed + MAX_OBSERVATION_AGE_MS,
                 "native".to_owned(),
                 36_999_989,
                 1,
                 Decision::Allow,
             ),
             (
-                observed + 120_001,
+                observed + MAX_OBSERVATION_AGE_MS + 1,
                 "native".to_owned(),
                 1,
                 0,
-                Decision::Deny(DenyReason::AccountStale { age_ms: 120_001 }),
+                Decision::Deny(DenyReason::AccountStale {
+                    age_ms: MAX_OBSERVATION_AGE_MS + 1,
+                }),
             ),
             (
                 observed - 1,

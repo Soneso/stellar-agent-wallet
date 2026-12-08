@@ -2,10 +2,12 @@
 //!
 //! # Scenarios covered
 //!
-//! 1. **Two tasks race first-fetch** — one wins; the other gets
-//!    [`CounterpartyError::WriterLocked`]; the cache file is structurally
-//!    coherent after both complete (HMAC verifies on a third read).
-//! 2. **Sequential writes maintain HMAC coherence** — two sequential `refresh`
+//! 1. **Two tasks race first-fetch**: at least one task succeeds; if lock
+//!    acquisitions overlap, the other receives [`CounterpartyError::WriterLocked`];
+//!    the cache file is coherent after both complete (HMAC verifies on a
+//!    subsequent read). Deterministic held-lock rejection is tested in
+//!    `counterparty_cache_integration.rs`.
+//! 2. **Sequential writes maintain HMAC coherence**: two sequential `refresh`
 //!    calls both write a coherent cache file.
 //!
 //! # Test isolation and serialisation
@@ -113,7 +115,7 @@ async fn two_tasks_race_first_fetch_one_wins_one_locked() {
     let profile = unique_profile("race");
 
     let mock_server = MockServer::start().await;
-    // The mock server may be called once or twice — both outcomes are valid.
+    // The mock server may be called once or twice; both outcomes are valid.
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(
@@ -160,7 +162,7 @@ async fn two_tasks_race_first_fetch_one_wins_one_locked() {
 
     // Log the outcome for diagnostics.
     if a_ok && b_ok {
-        // Both succeeded — no lock collision on this run.
+        // Both succeeded: no lock collision on this run.
     } else {
         assert!(
             (a_ok && b_locked) || (b_ok && a_locked),
@@ -176,15 +178,16 @@ async fn two_tasks_race_first_fetch_one_wins_one_locked() {
     );
 
     let file_bytes = std::fs::read(&cache_path).expect("cache file read");
-    // v1 format: tag(32) + u16_hd_len(2) + hd_bytes + body_bytes.
+    // The file is longer than the 32-byte tag, the two-byte length, and one
+    // further byte.
     assert!(
         file_bytes.len() > 32 + 2 + 1,
-        "cache file must be longer than the v1 header ({} bytes)",
+        "cache file must be longer than the 32-byte tag, 2-byte length, and 1 further byte ({} bytes)",
         file_bytes.len()
     );
 
-    // Verify HMAC coherence using read_cache_entry (which calls verify_hmac_v1
-    // with the v1 context-labelled HMAC input — avoids duplicating that logic here).
+    // Verify HMAC coherence using read_cache_entry (which verifies the v2
+    // timestamp-bearing HMAC layout).
     // The keyring account is always "default", not the profile name.
     let service = format!("stellar-agent-counterparty-{profile}");
     let entry = keyring_core::Entry::new(&service, "default").expect("entry open");
@@ -197,7 +200,8 @@ async fn two_tasks_race_first_fetch_one_wins_one_locked() {
         .decode(&raw_key)
         .expect("key must decode from base64");
 
-    // read_cache_entry verifies the v1 HMAC internally (context label + home_domain + body).
+    // read_cache_entry verifies the v2 HMAC internally (context label,
+    // home_domain, fetched_at timestamp, and body).
     use stellar_agent_network::counterparty::cache::read_cache_entry;
     let cache_result = read_cache_entry(
         &cache_path,
@@ -206,7 +210,7 @@ async fn two_tasks_race_first_fetch_one_wins_one_locked() {
     );
     assert!(
         cache_result.is_ok(),
-        "read_cache_entry must succeed (v1 HMAC coherent) after concurrent first-fetch race; got: {cache_result:?}"
+        "read_cache_entry must succeed (v2 HMAC coherent) after concurrent first-fetch race; got: {cache_result:?}"
     );
 }
 
@@ -264,8 +268,8 @@ async fn sequential_refreshes_maintain_hmac_coherence() {
         .decode(&raw_key)
         .expect("key decode");
 
-    // read_cache_entry verifies the v1 HMAC internally:
-    // context label + u16 hd_len + hd_bytes + u32 body_len + body.
+    // read_cache_entry verifies the v2 HMAC internally:
+    // context label, u16 hd_len, hd_bytes, i64 fetched_at, u32 body_len, and body.
     use stellar_agent_network::counterparty::cache::read_cache_entry;
     let cache_result = read_cache_entry(
         &cache_path,
@@ -274,7 +278,7 @@ async fn sequential_refreshes_maintain_hmac_coherence() {
     );
     assert!(
         cache_result.is_ok(),
-        "read_cache_entry must succeed (v1 HMAC coherent) after sequential refreshes; got: {cache_result:?}"
+        "read_cache_entry must succeed (v2 HMAC coherent) after sequential refreshes; got: {cache_result:?}"
     );
 
     mock_server.verify().await;

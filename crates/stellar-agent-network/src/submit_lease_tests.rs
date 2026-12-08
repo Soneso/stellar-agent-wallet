@@ -1237,7 +1237,10 @@ fn outcome_cases() -> [OutcomeCase; 11] {
             expect: Expect::Unknown(
                 "the send did not complete and the endpoint's answer is unknown",
             ),
-            expected_sends: Some(5),
+            expected_sends: Some(
+                usize::try_from(RetryPolicy::default().max_attempts)
+                    .expect("default retry attempts fit in usize"),
+            ),
             stages: &[
                 "send",
                 "retry",

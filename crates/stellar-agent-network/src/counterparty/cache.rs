@@ -321,6 +321,9 @@ impl StellarTomlResolver {
     /// fetch error, as does an unavailable cache key. Read errors, owner-key
     /// refusals, and verified bodies that fail to parse propagate in its place.
     /// The default is `false`; callers that opt in inspect [`StellarTomlBinding::stale`].
+    ///
+    /// Available under `test` or the `test-helpers` feature only.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn with_stale_if_error(mut self, enabled: bool) -> Self {
         self.stale_if_error = enabled;
@@ -703,7 +706,7 @@ async fn fetch_with_base_url(
     let status = response.status();
     if status != reqwest::StatusCode::OK {
         return Err(CounterpartyError::FetchFailed {
-            transient: transient_status(status.as_u16()),
+            transient: transient_status(status),
             detail: format!("unexpected HTTP status {}", status.as_u16()),
         });
     }
@@ -736,13 +739,9 @@ fn load_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
 ) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
-    // Keyring failures are carried inside the crate-local
-    // `CounterpartyError::KeyringUnavailable`; `NoEntry` is distinguished and
-    // every other cause is routed to debug tracing (never embedded in the
-    // operator-visible detail, which could leak profile/account names). This
-    // path is not routed through `classify_keyring_error`, so it is on the T6
-    // keyring-classification allow-set; full surface-layer classification is a
-    // candidate follow-up.
+    // Keyring failures map to `CounterpartyError::KeyringUnavailable`. On
+    // `get_password`, `NoEntry` reports a missing entry and other backend
+    // errors are logged at debug rather than embedded in `detail`.
     let service = &key_ref.service;
     refuse_owner_coordinate(key_ref)?;
     let entry = KeyringEntry::new(service, &key_ref.account).map_err(|e| {
@@ -837,10 +836,9 @@ fn load_or_mint_hmac_key(
     profile_name: &str,
     key_ref: &KeyringEntryRef,
 ) -> Result<zeroize::Zeroizing<[u8; HMAC_KEY_LEN]>, CounterpartyError> {
-    // Same keyring-error discipline as `load_hmac_key` (T6 allow-set;
-    // classification follow-up candidate): `NoEntry` triggers the lazy-mint,
-    // every other cause is routed to debug tracing inside
-    // `CounterpartyError::KeyringUnavailable`.
+    // Keyring failures map to `CounterpartyError::KeyringUnavailable`. On
+    // `get_password`, `NoEntry` triggers lazy-minting and other backend
+    // errors are logged at debug rather than embedded in `detail`.
     stellar_agent_core::profile::owner_key::refuse_policy_pin_coordinate(
         key_ref,
         "counterparty_cache_key_id",

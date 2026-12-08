@@ -38,7 +38,10 @@ async fn standard_probe_on_testnet_warns_outside_supported_protocol_range() {
     use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
     let requirements =
         ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard)).unwrap();
-    for (version, warns) in [(28, true), (29, false), (30, false), (31, true)] {
+    let min = *SUPPORTED_PROTOCOL_VERSIONS.start();
+    let max = *SUPPORTED_PROTOCOL_VERSIONS.end();
+    for version in [min - 1, min, max, max + 1] {
+        let warns = !SUPPORTED_PROTOCOL_VERSIONS.contains(&version);
         let server = serve_get_network(network(TESTNET_PASSPHRASE, version)).await;
         let client = StellarRpcClient::new(&server.uri()).unwrap();
         let (warnings, guard) = WarningCapture::capture(Some("stellar_agent_network"));
@@ -67,8 +70,10 @@ async fn standard_probe_on_testnet_warns_outside_supported_protocol_range() {
 #[tokio::test]
 async fn protected_probe_uses_actual_chain_and_strict_protocol() {
     use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+    let min = *SUPPORTED_PROTOCOL_VERSIONS.start();
+    let max = *SUPPORTED_PROTOCOL_VERSIONS.end();
     for chain in [Caip2::Testnet, Caip2::Mainnet] {
-        for version in [28, 29, 30, 31] {
+        for version in [min - 1, min, max, max + 1] {
             let server = serve_get_network(network(chain.network_passphrase(), version)).await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let requirements = stellar_agent_core::profile::ProtectionRequirements::derive(
@@ -90,7 +95,7 @@ async fn protected_probe_uses_actual_chain_and_strict_protocol() {
                 assert_eq!(server.received_requests().await.unwrap().len(), 0);
                 continue;
             }
-            if [29, 30].contains(&version) {
+            if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
                 let identity = result.unwrap();
                 assert_eq!(identity.chain_id(), Some(chain));
                 assert_eq!(identity.protocol_version(), version);
@@ -119,9 +124,16 @@ async fn protected_probe_uses_actual_chain_and_strict_protocol() {
                 assert_ne!(second_identity.fact_digest(), identity.fact_digest());
                 assert_eq!(server.received_requests().await.unwrap().len(), 2);
             } else {
-                assert!(
-                    matches!(result, Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion { protocol_version, supported_min: 29, supported_max: 30 })) if protocol_version == version)
-                );
+                assert!(matches!(
+                    result,
+                    Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion {
+                        protocol_version,
+                        supported_min,
+                        supported_max,
+                    })) if protocol_version == version
+                        && supported_min == min
+                        && supported_max == max
+                ));
                 assert_eq!(server.received_requests().await.unwrap().len(), 1);
             }
         }
@@ -249,10 +261,17 @@ async fn requirements_probe_preserves_passphrase_and_transport_refusals() {
 
 #[tokio::test]
 async fn oracle_read_identity_remains_available_without_write_capability() {
-    let server = serve_get_network(network(MAINNET_PASSPHRASE, 30)).await;
+    let server = serve_get_network(network(
+        MAINNET_PASSPHRASE,
+        *SUPPORTED_PROTOCOL_VERSIONS.end(),
+    ))
+    .await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
-    stellar_agent_network::MainnetOracle::verify(
+    let mainnet =
+        stellar_agent_core::profile::ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+    stellar_agent_network::ReadOracle::verify(
         &client,
+        mainnet,
         tokio::time::Instant::now() + GENEROUS_DEADLINE,
     )
     .await
@@ -319,14 +338,16 @@ fn assert_one_protocol_warning(warnings: &[BTreeMap<String, String>], version: u
         Some(version.to_string().as_str()),
         "{warning:?}"
     );
+    let min = SUPPORTED_PROTOCOL_VERSIONS.start().to_string();
+    let max = SUPPORTED_PROTOCOL_VERSIONS.end().to_string();
     assert_eq!(
         warning.get("supported_min").map(String::as_str),
-        Some("29"),
+        Some(min.as_str()),
         "{warning:?}"
     );
     assert_eq!(
         warning.get("supported_max").map(String::as_str),
-        Some("30"),
+        Some(max.as_str()),
         "{warning:?}"
     );
 }
@@ -556,7 +577,10 @@ async fn identity_429_and_500_are_still_retried() {
 /// warning; outside the range it passes with one warning.
 #[tokio::test]
 async fn a_matching_custom_network_yields_no_chain_and_warns_only_outside_the_range() {
-    for (version, warns) in [(29, false), (30, false), (31, true)] {
+    let min = *SUPPORTED_PROTOCOL_VERSIONS.start();
+    let max = *SUPPORTED_PROTOCOL_VERSIONS.end();
+    for version in [min, max, max + 1] {
+        let warns = !SUPPORTED_PROTOCOL_VERSIONS.contains(&version);
         let server = serve_get_network(network(FUTURENET_PASSPHRASE, version)).await;
         let (warnings, guard) = WarningCapture::capture(Some("stellar_agent_network"));
         let found = identity(&server, FUTURENET_PASSPHRASE).await.unwrap();
@@ -577,7 +601,10 @@ async fn a_matching_custom_network_yields_no_chain_and_warns_only_outside_the_ra
 /// none.
 #[tokio::test]
 async fn testnet_outside_the_range_passes_with_one_warning() {
-    for (version, warns) in [(31, true), (30, false), (29, false)] {
+    let min = *SUPPORTED_PROTOCOL_VERSIONS.start();
+    let max = *SUPPORTED_PROTOCOL_VERSIONS.end();
+    for version in [max + 1, max, min] {
+        let warns = !SUPPORTED_PROTOCOL_VERSIONS.contains(&version);
         let server = serve_get_network(network(TESTNET_PASSPHRASE, version)).await;
         let (warnings, guard) = WarningCapture::capture(Some("stellar_agent_network"));
         let found = identity(&server, TESTNET_PASSPHRASE).await.unwrap();

@@ -78,7 +78,7 @@ pub enum BalanceReadError {
 /// # Errors
 /// Returns [`BalanceReadError::InvalidAccount`] before any asset-count refusal.
 /// Returns [`BalanceReadError::AssetLimit`] above 100 entries, including duplicates.
-pub fn validate_balance_read(
+fn validate_balance_read(
     account: &str,
     asset_count: usize,
 ) -> Result<stellar_agent_core::payment_accounts::PaymentAccount, BalanceReadError> {
@@ -94,7 +94,7 @@ pub fn validate_balance_read(
 /// Native aliases request the balance already supplied by the account entry.
 /// Call [`validate_balance_read`] with the raw count before converting this list.
 #[must_use]
-pub fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
+fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
     assets.retain(|asset| !matches!(asset, Asset::Native));
     assets
 }
@@ -106,13 +106,13 @@ pub fn prepare_balance_assets(mut assets: Vec<Asset>) -> Vec<Asset> {
 /// and exit codes.
 #[derive(Debug, thiserror::Error)]
 pub enum BalanceReadCompositionError {
-    /// The account address or raw asset count failed [`validate_balance_read`].
+    /// The account address or raw asset count failed validation.
     #[error("{0}")]
     Validation(BalanceReadError),
     /// A raw asset entry failed the surface-supplied conversion grammar.
     #[error("{0}")]
     Asset(WalletError),
-    /// Client construction failed in [`build_read_client`].
+    /// Client construction failed in `build_read_client`.
     #[error("{0}")]
     Client(ReadClientError),
     /// The batched ledger-entry fetch failed in [`fetch_account`].
@@ -129,13 +129,11 @@ pub enum BalanceReadCompositionError {
 /// # Order and side effects
 ///
 /// 1. Validates `account` (canonical G or M strkey) and `raw_assets.len()` against
-///    [`MAX_TRUSTLINE_ASSETS_PER_CALL`] through [`validate_balance_read`] before
-///    allocating or invoking `convert_asset`.
+///    [`MAX_TRUSTLINE_ASSETS_PER_CALL`] before allocating or invoking `convert_asset`.
 /// 2. Allocates the converted list and converts each raw entry in order, stopping
 ///    at the first conversion failure before client construction.
-/// 3. Removes native aliases while preserving credit order and duplicates through
-///    [`prepare_balance_assets`].
-/// 4. Constructs one RPC client through [`build_read_client`]; no profile
+/// 3. Removes native aliases while preserving credit order and duplicates.
+/// 4. Constructs one RPC client through `build_read_client`; no profile
 ///    resolution, policy evaluation, signing-key access, or network request runs
 ///    before this step.
 /// 5. Fetches the parsed G base account and prepared credit trustlines in one
@@ -148,7 +146,7 @@ pub enum BalanceReadCompositionError {
 ///   `raw_assets.len()` exceeds [`MAX_TRUSTLINE_ASSETS_PER_CALL`].
 /// - [`BalanceReadCompositionError::Asset`] on the first entry rejected by
 ///   `convert_asset`, before client construction or any RPC call.
-/// - [`BalanceReadCompositionError::Client`] when [`build_read_client`] rejects
+/// - [`BalanceReadCompositionError::Client`] when `build_read_client` rejects
 ///   the endpoint input, credential, or transport.
 /// - [`BalanceReadCompositionError::Fetch`] when [`fetch_account`] fails,
 ///   including transport errors, HTTP 401/403 credential rejections, missing
@@ -239,7 +237,7 @@ pub struct AccountView {
     pub balances: Vec<BalanceView>,
 
     /// The low, medium, high, and master-weight thresholds.
-    pub thresholds: ThresholdsView,
+    thresholds: ThresholdsView,
 
     /// All signers on this account (including the master key).
     pub signers: Vec<SignerView>,
@@ -779,7 +777,8 @@ pub async fn fetch_account(
         .map(|(view, _latest_ledger)| view)
 }
 
-/// Reads `account_id` with one `getLedgerEntries` request and keeps the
+/// Reads `account_id` and the trustlines of `trustline_assets` with one
+/// `getLedgerEntries` request (as [`fetch_account`] reads them) and keeps the
 /// answer's coverage beside the view.
 ///
 /// The observation carries the answer's latest ledger and the host time read
@@ -794,16 +793,6 @@ pub async fn fetch_account(
 ///   is not a positive 32-bit ledger number.
 /// - `wallet.clock_error` when the host clock cannot time the answer.
 /// - Every error of [`fetch_account`].
-pub async fn fetch_account_observed(
-    client: &StellarRpcClient,
-    account_id: &str,
-    report: &crate::operational::OperationalReport,
-) -> Result<ObservedAccount<AccountView>, WalletError> {
-    fetch_account_observed_requesting(client, account_id, &[], report).await
-}
-
-/// [`fetch_account_observed`] with the trustlines of `trustline_assets` in
-/// the same request, as [`fetch_account`] reads them.
 pub(crate) async fn fetch_account_observed_requesting(
     client: &StellarRpcClient,
     account_id: &str,
@@ -1344,24 +1333,19 @@ fn trim_asset_code(bytes: &[u8]) -> Result<String, WalletError> {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!(
                 "asset code has non-null bytes after trailing nulls; hex prefix: {}",
-                bytes
-                    .iter()
-                    .take(24)
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
+                bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
             ),
         }));
     }
 
     if !trimmed.iter().all(|b| b.is_ascii_alphanumeric()) {
         // Hex-only output avoids control-character injection at downstream
-        // rendering paths.  Length-bounded at 24 bytes.
+        // rendering paths.
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!(
                 "asset code contains non-ASCII or non-alphanumeric byte(s); hex prefix: {}",
                 trimmed
                     .iter()
-                    .take(24)
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
             ),
@@ -1425,11 +1409,7 @@ pub(crate) fn project_account_entry(
         high: th[3],
     };
 
-    let signers = entry
-        .signers
-        .iter()
-        .map(project_signer)
-        .collect::<Result<Vec<_>, _>>()?;
+    let signers = entry.signers.iter().map(project_signer).collect();
 
     // XDR field: AccountEntry.num_sub_entries is Uint32 (a newtype over u32).
     // `entry.num_sub_entries` is a plain `u32` in the stellar-xdr Rust binding
@@ -1473,7 +1453,7 @@ fn extract_liabilities(entry: &AccountEntry) -> (i64, i64) {
 }
 
 /// Projects an XDR `Signer` into a [`SignerView`].
-fn project_signer(signer: &XdrSigner) -> Result<SignerView, WalletError> {
+fn project_signer(signer: &XdrSigner) -> SignerView {
     use stellar_xdr::SignerKey;
 
     // NOTE: `stellar_strkey::<variant>::to_string()` returns a typed
@@ -1506,11 +1486,11 @@ fn project_signer(signer: &XdrSigner) -> Result<SignerView, WalletError> {
         }
     };
 
-    Ok(SignerView {
+    SignerView {
         key,
         weight: signer.weight,
         signer_type,
-    })
+    }
 }
 
 /// Projects an XDR `home_domain` byte slice from `AccountEntry.home_domain`
@@ -2355,7 +2335,7 @@ mod tests {
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
             let before = crate::clock::now_ms().unwrap();
-            let read = fetch_account_observed(&client, OWNER, &report).await;
+            let read = fetch_account_observed_requesting(&client, OWNER, &[], &report).await;
             match (read, expected) {
                 (Ok(observed), Ok(ledger)) => {
                     let observation = observed.observation().unwrap();
@@ -3165,6 +3145,11 @@ mod tests {
         assert!(
             result.is_err(),
             "mid-string null must be rejected; got: {result:?}"
+        );
+        let msg = result.unwrap_err().to_string();
+        assert!(
+            msg.contains("5553005800"),
+            "mid-string null error must include full hex bytes: {msg}"
         );
     }
 

@@ -29,10 +29,10 @@ use crate::operational::read_within_readiness_deadline;
 
 /// Bound on catch-up polls once a build-time fetch observes a sequence below
 /// the tracked floor.
-pub const CATCHUP_MAX_POLLS: u32 = 5;
+const CATCHUP_MAX_POLLS: u32 = 5;
 
 /// Delay between catch-up polls (5 polls x 2s = 10s total re-poll window).
-pub const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Read+record hook into a confirmed-sequence floor tracker.
 ///
@@ -55,9 +55,8 @@ pub trait SequenceFloorHook: Send + Sync {
 
 /// Fetches `account_id`'s current account state, then — if `hook` is
 /// present, has a recorded floor for the account, AND the returned sequence
-/// number is BELOW that floor — re-polls up to [`CATCHUP_MAX_POLLS`] times at
-/// [`CATCHUP_POLL_INTERVAL`] before giving up and returning the last-fetched
-/// value as-is.
+/// number is BELOW that floor — re-polls a bounded number of times at a
+/// fixed interval before giving up and returning the last-fetched value as-is.
 ///
 /// `hook = None` skips catch-up entirely and behaves exactly like a plain
 /// [`fetch_account`] call — the back-compat default for callers that carry
@@ -117,7 +116,7 @@ pub async fn fetch_account_with_sequence_catchup_using(
 /// the check ran under.
 ///
 /// Every account read runs under `deadline`. The catch-up window ends at
-/// `deadline` as it ends after [`CATCHUP_MAX_POLLS`]: a poll that would
+/// `deadline` as it ends after the last catch-up poll: a poll that would
 /// start at or after `deadline` is not made, and the last-fetched value is
 /// returned as-is.
 ///

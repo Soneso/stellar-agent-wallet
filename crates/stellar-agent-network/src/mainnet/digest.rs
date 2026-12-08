@@ -6,13 +6,15 @@
 //!   [`approval_subject_x402_authenticated`]: the approval subjects.
 //! - [`envelope_hash_hex`]: the submission envelope identity, SHA-256 of the
 //!   envelope's base64 text bytes, never of the decoded XDR.
-//! - [`content_digest`]: the domain-tagged content digest of an authorization
-//!   record, which keys the duplicate-open rule.
-//! - [`entries_digest`]: the digest of the window entries an authorization
-//!   holds, in order.
-//! - [`bindings_digest`]: the aggregate digest over the proofs' fact digests.
-//! - [`policy_authority_digest`]: the digest of a policy authority, which
-//!   stands for the authority in the bindings when no approval does.
+//! - `content_digest`: the crate-internal domain-tagged content digest of an
+//!   authorization record, which keys the duplicate-open rule.
+//! - `entries_digest`: the crate-internal digest of the window entries an
+//!   authorization holds, in order.
+//! - `bindings_digest`: the crate-internal aggregate digest over the proofs'
+//!   fact digests.
+//! - `policy_authority_digest`: the crate-internal digest of a policy
+//!   authority, which stands for the authority in the bindings when no approval
+//!   does.
 //! - The fact-digest labels of the eight proofs, from
 //!   [`stellar_agent_core::mainnet::fact`].
 //!
@@ -23,7 +25,7 @@
 //! ```
 //!
 //! with the domain tags of [`AuthorizationDomain`]; the subject each domain
-//! names is [`AuthorizationDomain::subject`].
+//! names is documented on its variant.
 //!
 //! # Entries digest
 //!
@@ -79,22 +81,22 @@ pub use stellar_agent_core::mainnet::fact::{
 use super::types::AuthorizationDomain;
 
 /// Label of the content digest.
-pub const CONTENT_LABEL: &[u8] = b"stellar-agent-authz-content:v1";
+const CONTENT_LABEL: &[u8] = b"stellar-agent-authz-content:v1";
 
 /// Label of the entries digest.
-pub const ENTRIES_LABEL: &[u8] = b"stellar-agent-authz-holds:v1";
+const ENTRIES_LABEL: &[u8] = b"stellar-agent-authz-holds:v1";
 
 /// Label of the bindings digest.
-pub const BINDINGS_LABEL: &[u8] = b"stellar-agent-authz-bindings:v1";
+const BINDINGS_LABEL: &[u8] = b"stellar-agent-authz-bindings:v1";
 
 /// Label of the policy authority digest.
-pub const POLICY_AUTHORITY_LABEL: &[u8] = b"stellar-agent-wallet/policy-authority/v1";
+const POLICY_AUTHORITY_LABEL: &[u8] = b"stellar-agent-wallet/policy-authority/v1";
 
 use stellar_agent_core::approval::subject::length_prefixed;
 
 /// The content digest of an authorization of `domain` over `subject`.
 #[must_use]
-pub fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(CONTENT_LABEL);
     hasher.update([domain.tag()]);
@@ -104,7 +106,7 @@ pub fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 3
 
 /// The digest of the window entries an authorization holds, in order.
 #[must_use]
-pub fn entries_digest(entries: &[WindowEntry]) -> [u8; 32] {
+pub(crate) fn entries_digest(entries: &[WindowEntry]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(ENTRIES_LABEL);
     for (ordinal, entry) in entries.iter().enumerate() {
@@ -118,7 +120,7 @@ pub fn entries_digest(entries: &[WindowEntry]) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The fact digests [`bindings_digest`] aggregates, one per proof.
+/// The fact digests `bindings_digest` aggregates, one per proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BindingFacts {
     /// The endpoint identity's fact digest; absent for a message.
@@ -149,7 +151,7 @@ pub struct BindingFacts {
 /// A present restriction appends `0x01` and its digest; an absent one
 /// appends nothing, so every unrestricted digest keeps its earlier bytes.
 #[must_use]
-pub fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
+pub(crate) fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(BINDINGS_LABEL);
     let optional = |hasher: &mut Sha256, value: Option<&[u8; 32]>| match value {
@@ -177,7 +179,9 @@ pub fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
 /// The digest of a policy authority, over its fields in declaration order
 /// with the layout in the module documentation.
 #[must_use]
-pub fn policy_authority_digest(binding: &crate::policy_state::PolicyAuthorityBinding) -> [u8; 32] {
+pub(crate) fn policy_authority_digest(
+    binding: &crate::policy_state::PolicyAuthorityBinding,
+) -> [u8; 32] {
     use stellar_agent_core::mainnet::decision::AuthorityScope;
     let mut hasher = Sha256::new();
     hasher.update(POLICY_AUTHORITY_LABEL);
@@ -220,7 +224,16 @@ mod tests {
             "900fdedc99bcd4071ea01a4b96085c029e211e07d5f3cd586b0589d2cfad5041",
             "35dd8e5dbd48d1bc6a95969462eabccdcc70114bde881facc332cec4d8eff120",
         ];
-        for (domain, vector) in AuthorizationDomain::ALL.iter().zip(expected) {
+        let domains = [
+            AuthorizationDomain::Transaction,
+            AuthorizationDomain::FeeBumpInner,
+            AuthorizationDomain::FeeBumpOuter,
+            AuthorizationDomain::FeeBumpSubmit,
+            AuthorizationDomain::X402Submit,
+            AuthorizationDomain::Soroban,
+            AuthorizationDomain::Message,
+        ];
+        for (domain, vector) in domains.iter().zip(expected) {
             assert_eq!(
                 hex(&content_digest(*domain, &subject)),
                 vector,

@@ -34,8 +34,9 @@
 //!
 //! # The sealing boundary
 //!
-//! The transitions are public and yield ledger results: a [`MintedRecord`]
-//! with an optional [`WindowReservation`] proof, and [`ConsumeReceipt`]s.
+//! The ledger's mint transition is public and yields a [`MintedRecord`]
+//! with an optional [`WindowReservation`] proof; claim, consumption
+//! (yielding [`ConsumeReceipt`]s), and invalidation are crate-internal.
 //! None of them yields signing authority. Only this crate's authorization
 //! header can assemble a mainnet authorization, and only from the proofs its
 //! producers return.
@@ -105,7 +106,7 @@ pub mod mint_test_seam {
 }
 
 /// The most authorizations one profile holds open at once.
-pub const MAX_OPEN_AUTHORIZATIONS: usize = 16;
+pub(crate) const MAX_OPEN_AUTHORIZATIONS: usize = 16;
 
 /// The longest invalidation reason a record keeps, in characters.
 const INVALIDATION_REASON_MAX: usize = 128;
@@ -262,7 +263,7 @@ pub enum DomainBinding {
 impl DomainBinding {
     /// The domain these facts belong to.
     #[must_use]
-    pub fn domain(&self) -> AuthorizationDomain {
+    pub(crate) fn domain(&self) -> AuthorizationDomain {
         match self {
             Self::Transaction { .. } => AuthorizationDomain::Transaction,
             Self::FeeBumpInner { .. } => AuthorizationDomain::FeeBumpInner,
@@ -276,7 +277,7 @@ impl DomainBinding {
 
     /// The subject the domain's content digest names.
     #[must_use]
-    pub fn subject(&self) -> [u8; 32] {
+    fn subject(&self) -> [u8; 32] {
         match self {
             Self::Transaction { tx_hash, .. } => *tx_hash,
             Self::FeeBumpInner { inner_tx_hash, .. } => *inner_tx_hash,
@@ -304,11 +305,11 @@ impl DomainBinding {
 pub struct FeeBumpFacts {
     /// The network hash of the inner transaction.
     #[serde(with = "hex32")]
-    pub inner_tx_hash: [u8; 32],
+    pub(crate) inner_tx_hash: [u8; 32],
     /// The outer fee source.
-    pub fee_source: String,
+    pub(crate) fee_source: String,
     /// The exact outer fee, in stroops.
-    pub max_fee: i64,
+    pub(crate) max_fee: i64,
 }
 
 /// The submission a consumed transaction authorization's holds become, as
@@ -477,7 +478,7 @@ pub enum ConsumptionBinding {
 /// Where an authorization is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AuthorizationState {
+pub(crate) enum AuthorizationState {
     /// Minted and neither used, invalidated, nor expired.
     Open,
     /// Its signature is being or was produced; its holds stay until settlement.
@@ -602,7 +603,7 @@ pub struct NativeReservation {
 impl NativeReservation {
     /// The reserved total in stroops: the debit plus the fee.
     #[must_use]
-    pub fn total_stroops(self) -> i128 {
+    pub(super) fn total_stroops(self) -> i128 {
         i128::from(self.debit_stroops) + i128::from(self.fee_stroops)
     }
 
@@ -616,7 +617,7 @@ impl WireAuthorization {
     ///
     /// # Errors
     ///
-    /// [`WindowStoreError::Invalid`] with the [`WireAuthorizationShape`]
+    /// [`WindowStoreError::Invalid`] with the `WireAuthorizationShape`
     /// detail unless the record carries exactly an approval nonce with its
     /// expiry, or exactly a policy authority.
     pub(super) fn authority(&self) -> Result<MintAuthority, WindowStoreError> {
@@ -666,7 +667,7 @@ fn wire_authority(
 /// The detail of a record whose authority fields do not hold exactly one
 /// authority: an approval nonce with its expiry, or a policy authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WireAuthorizationShape;
+struct WireAuthorizationShape;
 
 impl std::fmt::Display for WireAuthorizationShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -687,10 +688,10 @@ pub(super) struct WirePolicyAuthorityBinding {
     #[serde(with = "hex32")]
     pub(super) policy_digest: [u8; 32],
     pub(super) policy_sequence: i64,
-    pub(super) rule_index: u32,
-    pub(super) evaluated_at_ms: u64,
-    pub(super) governing_until_ms: u64,
-    pub(super) scope: WireAuthorityScope,
+    rule_index: u32,
+    evaluated_at_ms: u64,
+    governing_until_ms: u64,
+    scope: WireAuthorityScope,
 }
 
 /// The persisted scope of a policy authority:
@@ -698,7 +699,7 @@ pub(super) struct WirePolicyAuthorityBinding {
 /// `{"kind":"x402_authenticated","home_domain":"...","tool":"..."}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum WireAuthorityScope {
+enum WireAuthorityScope {
     /// A write whose authority binds to its own transaction. A struct
     /// variant, so an unknown field beside the tag refuses.
     Classic {},
@@ -1324,7 +1325,7 @@ pub(super) struct MintOptions {
 /// The policy authority a record is minted under: the decision that allowed
 /// the action without an approval, and the end of the authority it grants.
 ///
-/// Its digest, [`crate::mainnet::digest::policy_authority_digest`], binds the
+/// Its digest, the policy authority digest that [`crate::mainnet::digest`] lays out, binds the
 /// record's authority into the header's bindings and its expectations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAuthorityBinding {
@@ -1369,7 +1370,7 @@ impl MintAuthority {
     /// The end of the authority in Unix milliseconds: the approval's expiry
     /// or the policy authority's governing end.
     #[must_use]
-    pub fn expires_at_ms(&self) -> u64 {
+    fn expires_at_ms(&self) -> u64 {
         match self {
             Self::Approval { expires_at_ms, .. } => *expires_at_ms,
             Self::Policy(binding) => binding.governing_until_ms,
@@ -1519,21 +1520,15 @@ impl WindowReservation {
 
     /// The reservation's identity: its authorization's.
     #[must_use]
-    pub fn id(&self) -> AuthorizationId {
+    pub(crate) fn id(&self) -> AuthorizationId {
         self.id
-    }
-
-    /// The profile whose window holds the reservation.
-    #[must_use]
-    pub fn profile(&self) -> &str {
-        &self.profile
     }
 
     /// The fact digest under `stellar-agent-authz-fact:reservation:v1`.
     ///
     /// Fields, in order: `lp(profile)` and the 32-byte identity.
     #[must_use]
-    pub fn fact_digest(&self) -> [u8; 32] {
+    pub(crate) fn fact_digest(&self) -> [u8; 32] {
         use stellar_agent_core::mainnet::fact::{FACT_LABEL_RESERVATION, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_RESERVATION);
         digest
@@ -1547,23 +1542,23 @@ impl WindowReservation {
 #[derive(Debug)]
 pub struct MintedRecord {
     /// The aggregate over the supplied proofs and the minted reservation.
-    pub bindings_digest: [u8; 32],
+    pub(crate) bindings_digest: [u8; 32],
     /// The authorization's identity.
     pub id: AuthorizationId,
     /// When the store issued it, in Unix milliseconds on its clock.
-    pub issued_at_ms: u64,
+    pub(crate) issued_at_ms: u64,
     /// When it expires: the earliest of the issue time plus the lifetime, the
     /// end of its authority, any retained approval cap, the envelope's on-chain
     /// deadline, and the original restriction end.
     pub expires_at_ms: u64,
     /// The window reservation of its holds; absent when it holds nothing.
-    pub reservation: Option<WindowReservation>,
+    pub(crate) reservation: Option<WindowReservation>,
 }
 
 /// The sealed header facts a signing claim must match.
 /// Only the authorization header assembles this expectation.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ClaimExpect {
+pub(crate) struct ClaimExpect {
     pub(crate) domain: AuthorizationDomain,
     pub(crate) consumer: MainnetConsumer,
     pub(crate) bindings_digest: [u8; 32],
@@ -1651,6 +1646,7 @@ pub struct ConsumeReceipt {
 }
 
 /// One effective open authorization, for inspection.
+#[cfg(any(test, feature = "test-helpers"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenAuthorization {
     /// Its identity.
@@ -2628,7 +2624,7 @@ impl PersistedWindowStore {
     /// the same profile, chain, consumer, policy, and authority that has no
     /// child yet; and every other request under an approval must carry a
     /// nonce that appears on no record within retention;
-    /// at most [`MAX_OPEN_AUTHORIZATIONS`] may be open; and the holds must be
+    /// at most `MAX_OPEN_AUTHORIZATIONS` may be open; and the holds must be
     /// admitted against the window's spend, its pending records, and every
     /// other hold.
     ///
@@ -2647,7 +2643,7 @@ impl PersistedWindowStore {
     /// After the identity is allocated, a record that holds entries sets its
     /// reservation's fact digest in the bindings, and the aggregate bindings
     /// digest is computed over them, stored on the record, and returned in
-    /// [`MintedRecord::bindings_digest`].
+    /// `MintedRecord::bindings_digest`.
     ///
     /// # Errors
     ///
@@ -2850,7 +2846,7 @@ impl PersistedWindowStore {
     ///
     /// # Errors
     ///
-    /// Every refusal of [`Self::claim_authorization`].
+    /// Every refusal of `PersistedWindowStore::claim_authorization`.
     #[cfg(any(test, feature = "test-helpers"))]
     #[doc(hidden)]
     pub fn claim_minted_for_test(
@@ -2885,7 +2881,7 @@ impl PersistedWindowStore {
     /// or a changed policy pin. Store integrity, keyring, lock, and I/O errors
     /// also refuse the claim. An invalid profile passphrase keeps the store's
     /// `ChainMismatch` or `ChainUnverifiable` error.
-    pub fn claim_authorization(
+    pub(crate) fn claim_authorization(
         &self,
         profile: &Profile,
         id: AuthorizationId,
@@ -2960,7 +2956,7 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// The errors of [`Self::consume_authorizations`].
-    pub fn consume_authorization(
+    pub(crate) fn consume_authorization(
         &self,
         profile: &Profile,
         id: AuthorizationId,
@@ -2975,8 +2971,15 @@ impl PersistedWindowStore {
     }
 
     /// Consumes one authorization for the recorder about to send a
-    /// transaction's bytes, as [`Self::consume_authorization`] does, or with
-    /// `exposure` as [`Self::consume_authorization_exposing`] does.
+    /// transaction's bytes, as [`Self::consume_authorization`] does, and when
+    /// `exposure` is given commits the exposure of the operation attempt it
+    /// serves in the same generation commit.
+    ///
+    /// When `exposure` is given, the exposure follows the consumption under
+    /// the same lock, with the checks of
+    /// [`super::operations::OperationRecorder::expose`], and its audit row is
+    /// appended through `exposure.audit` before the window write. A refused
+    /// exposure or append commits neither.
     ///
     /// A transaction binding also returns the capability of the reservation
     /// its holds became, named by the binding's envelope hash. Only the
@@ -2985,7 +2988,10 @@ impl PersistedWindowStore {
     ///
     /// # Errors
     ///
-    /// The errors of the two consumptions.
+    /// The errors of [`Self::consume_authorizations`];
+    /// `internal.unexpected_state` for an exposure the attempt does not
+    /// admit; [`WindowStoreError::AuditAppendFailed`] when the row cannot be
+    /// appended.
     pub(crate) fn consume_authorization_unsent(
         &self,
         profile: &Profile,
@@ -3008,39 +3014,6 @@ impl PersistedWindowStore {
             _ => None,
         };
         Ok((receipt, unsent))
-    }
-
-    /// Consumes one authorization and commits the exposure of the operation
-    /// attempt it serves in the same generation commit.
-    ///
-    /// The consumption runs as in [`Self::consume_authorizations`]. The
-    /// exposure follows it under the same lock, with the checks of
-    /// [`super::operations::OperationRecorder::expose`], and its audit row is
-    /// appended through `exposure.audit` before the window write. A refused
-    /// exposure or append commits neither.
-    ///
-    /// # Errors
-    ///
-    /// The errors of [`Self::consume_authorizations`];
-    /// `internal.unexpected_state` for an exposure the attempt does not
-    /// admit; [`WindowStoreError::AuditAppendFailed`] when the row cannot be
-    /// appended.
-    pub fn consume_authorization_exposing(
-        &self,
-        profile: &Profile,
-        id: AuthorizationId,
-        expect: &ConsumeExpect,
-        binding: &ConsumptionBinding,
-        exposure: super::operations::ConsumptionExposure<'_>,
-    ) -> Result<ConsumeReceipt, WindowStoreError> {
-        let mut receipts = self.consume_batch(
-            profile,
-            &[(id, expect.clone(), binding.clone())],
-            Some(exposure),
-        )?;
-        receipts.pop().ok_or_else(|| WindowStoreError::Invalid {
-            detail: "a consumption returned no receipt".to_owned(),
-        })
     }
 
     /// Consumes every listed authorization in one transaction, all or
@@ -3078,7 +3051,7 @@ impl PersistedWindowStore {
     ///   no consumption, successor, or exposure audit row is published.
     ///   Transaction time conversion is checked even without holds.
     /// - Every integrity, keyring, lock, and I/O error of the store.
-    pub fn consume_authorizations(
+    fn consume_authorizations(
         &self,
         profile: &Profile,
         batch: &[(AuthorizationId, ConsumeExpect, ConsumptionBinding)],
@@ -3086,9 +3059,9 @@ impl PersistedWindowStore {
         self.consume_batch(profile, batch, None)
     }
 
-    /// The consumption of [`Self::consume_authorizations`], with the
-    /// exposure of [`Self::consume_authorization_exposing`] when one is
-    /// given.
+    /// Consumes every authorization in `batch` and, when `exposure` is given,
+    /// commits the operation attempt's exposure under the same lock and
+    /// generation commit.
     fn consume_batch(
         &self,
         profile: &Profile,
@@ -3202,7 +3175,7 @@ impl PersistedWindowStore {
     /// - [`WindowStoreError::ChainUnverifiable`] for an unsupported passphrase.
     ///   On refusal the store file is not written.
     /// - Every integrity, keyring, lock, and I/O error of the store.
-    pub fn invalidate_authorization(
+    pub(crate) fn invalidate_authorization(
         &self,
         profile: &Profile,
         id: AuthorizationId,
@@ -3245,6 +3218,7 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// Every integrity, keyring, and I/O error of the store's reads.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn open_authorizations(
         &self,
         profile: &Profile,
@@ -5616,12 +5590,12 @@ pub(crate) mod tests {
         };
         for fail in [true, false] {
             sink.fail = fail;
-            let result = l.store.consume_authorization_exposing(
+            let result = l.store.consume_authorization_unsent(
                 &l.profile,
                 minted.id,
                 &expect,
                 &binding,
-                ConsumptionExposure {
+                Some(ConsumptionExposure {
                     operation_id: handle.id(),
                     attempt_index: started.attempt_index,
                     identity: ExposureIdentity::Classic {
@@ -5636,7 +5610,7 @@ pub(crate) mod tests {
                     submission_ledger: Some(submission.submission_ledger),
                     audit: &mut sink,
                     request_id: "generic-exposure",
-                },
+                }),
             );
             if fail {
                 assert!(matches!(
@@ -5650,7 +5624,7 @@ pub(crate) mod tests {
                 );
                 assert_eq!(sink.appended, 0);
             } else {
-                assert_eq!(result.unwrap().authorization_id, minted.id);
+                assert_eq!(result.unwrap().0.authorization_id, minted.id);
                 assert_eq!(sink.appended, 1);
             }
         }
@@ -6223,7 +6197,6 @@ pub(crate) mod tests {
     }
 
     fn native_views_on_chain(chain: Caip2) {
-        use super::super::budget::BudgetProjection;
         use super::super::operations::{CommitId, OperationStatus, ReleaseClass, ReleaseRow};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -6259,7 +6232,6 @@ pub(crate) mod tests {
                 request.native_reservation = amounts;
                 let minted = l.mint(&request).unwrap();
                 let expected = if continuation { 332 } else { 325 };
-                let policy = super::super::operations::tests::budget::policy(Vec::new());
                 for released in [false, true] {
                     let mut wire = l.wire();
                     wire.last_observation = Some(floor_seen());
@@ -6282,17 +6254,6 @@ pub(crate) mod tests {
                     let floor = floor_sum(&l, Some(floor_seen()));
                     assert!(floor.is_ok(), "NoHolds must not require amounts: {floor:?}");
                     assert_eq!(floor.unwrap(), expected as u64);
-                    let projection =
-                        BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0)
-                            .unwrap();
-                    assert_eq!(projection.native.counted, Ok(expected));
-                    assert!(projection.native.unreserved_legacy.is_empty());
-                    let view = projection
-                        .authorizations
-                        .iter()
-                        .find(|auth| auth.id == minted.id)
-                        .unwrap();
-                    assert!(view.native_obligation.is_none());
                 }
             }
         }
@@ -6321,10 +6282,6 @@ pub(crate) mod tests {
             floor_sum(&l, Some(floor_seen())),
             Err(WindowStoreError::AccountingOverflow)
         ));
-        let policy = super::super::operations::tests::budget::policy(Vec::new());
-        let projection =
-            BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0).unwrap();
-        assert_eq!(projection.native.counted, Ok(exact));
 
         let l = Ledger::on_chain(chain, false);
         cover(&l);
@@ -6358,28 +6315,13 @@ pub(crate) mod tests {
                 status.native_reserved_stroops(Some(floor_seen())).unwrap(),
                 325
             );
-            let projection =
-                BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0)
-                    .unwrap();
-            assert_eq!(projection.native.counted, Ok(325));
-            assert_eq!(
-                projection
-                    .authorizations
-                    .iter()
-                    .find(|auth| auth.id == used.id)
-                    .unwrap()
-                    .disposition,
-                Some(Disposition::Used)
-            );
             if released {
                 assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 325);
-                assert!(projection.native.unreserved_legacy.is_empty());
             } else {
                 assert!(
                     floor_unread(floor_sum(&l, Some(floor_seen()))),
                     "missing native amounts must not become zero"
                 );
-                assert_eq!(projection.native.unreserved_legacy, vec![missing.id]);
             }
         }
     }
@@ -6398,7 +6340,10 @@ pub(crate) mod tests {
         assert_eq!(minted.expires_at_ms, T0 + TTL_MS);
         let reservation = minted.reservation.as_ref().unwrap();
         assert_eq!(reservation.id(), minted.id);
-        assert_eq!(reservation.profile(), l.name());
+        assert_eq!(
+            reservation.fact_digest(),
+            WindowReservation::for_crate_tests(minted.id, &l.name()).fact_digest()
+        );
 
         let wire = l.wire();
         assert_eq!(
@@ -7625,44 +7570,62 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use MainnetPrecondition as P;
-        let l = Ledger::new();
-        let (_intent, parent, child) = used_intent(&l);
-        let minted = l.mint(&child).unwrap();
-        let release = |intent_record, final_envelope_sha256, root_invocation_digest| {
-            ConsumptionBinding::PayloadRelease {
-                intent_record,
-                final_envelope_sha256,
-                root_invocation_digest,
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let l = Ledger::on_chain(chain, true);
+            let (_intent, parent, child) = used_intent(&l);
+            let other_intent = l.request(soroban(2), vec![hold(40)]);
+            let other_parent = l.mint(&other_intent).unwrap();
+            l.consume(
+                &other_intent,
+                &other_parent,
+                &consumption_of(&other_intent.binding),
+            )
+            .unwrap();
+            let minted = l.mint(&child).unwrap();
+            let release = |intent_record, final_envelope_sha256, root_invocation_digest| {
+                ConsumptionBinding::PayloadRelease {
+                    intent_record,
+                    final_envelope_sha256,
+                    root_invocation_digest,
+                }
+            };
+            let cases = [
+                (
+                    release(None, [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(minted.id), [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(other_parent.id), [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(parent.id), [2; 32], Some([0x41; 32])),
+                    P::FinalEnvelope,
+                ),
+                (release(Some(parent.id), [1; 32], None), P::RootInvocation),
+                (
+                    release(Some(parent.id), [1; 32], Some([0; 32])),
+                    P::RootInvocation,
+                ),
+            ];
+            for (binding, precondition) in cases {
+                assert_eq!(
+                    refusal(l.consume(&child, &minted, &binding)),
+                    precondition,
+                    "{chain:?}"
+                );
             }
-        };
-        let cases = [
-            (
-                release(None, [1; 32], Some([0x41; 32])),
-                P::IntentRecordMismatch,
-            ),
-            (
-                release(Some(minted.id), [1; 32], Some([0x41; 32])),
-                P::IntentRecordMismatch,
-            ),
-            (
-                release(Some(parent.id), [2; 32], Some([0x41; 32])),
-                P::FinalEnvelope,
-            ),
-            (release(Some(parent.id), [1; 32], None), P::RootInvocation),
-            (
-                release(Some(parent.id), [1; 32], Some([0; 32])),
-                P::RootInvocation,
-            ),
-        ];
-        for (binding, precondition) in cases {
-            assert_eq!(refusal(l.consume(&child, &minted, &binding)), precondition);
+            l.consume(
+                &child,
+                &minted,
+                &release(Some(parent.id), [1; 32], Some([0x41; 32])),
+            )
+            .unwrap();
         }
-        l.consume(
-            &child,
-            &minted,
-            &release(Some(parent.id), [1; 32], Some([0x41; 32])),
-        )
-        .unwrap();
     }
 
     /// A payload release refuses while the record of its own approval is
@@ -9958,15 +9921,6 @@ pub(crate) mod tests {
     /// every consumption of another kind refuses as a binding mismatch.
     #[test]
     fn each_domain_is_consumed_by_the_kind_its_table_names() {
-        use crate::mainnet::types::ConsumeBindingKind;
-        fn kind_of(binding: &ConsumptionBinding) -> ConsumeBindingKind {
-            match binding {
-                ConsumptionBinding::Transaction(_) => ConsumeBindingKind::Transaction,
-                ConsumptionBinding::RetainedIntent { .. } => ConsumeBindingKind::RetainedIntent,
-                ConsumptionBinding::PayloadRelease { .. } => ConsumeBindingKind::PayloadRelease,
-                ConsumptionBinding::Message { .. } => ConsumeBindingKind::Message,
-            }
-        }
         let mut parent = sample(AuthorizationState::Used, 1, Some(1));
         parent.domain = AuthorizationDomain::Soroban;
         parent.binding = soroban(1);
@@ -9977,7 +9931,16 @@ pub(crate) mod tests {
             authorizations: vec![parent.clone()],
             ..WireFile::default()
         };
-        let cases: Vec<(WireAuthorization, ConsumptionBinding)> = AuthorizationDomain::ALL
+        let domains = [
+            AuthorizationDomain::Transaction,
+            AuthorizationDomain::FeeBumpInner,
+            AuthorizationDomain::FeeBumpOuter,
+            AuthorizationDomain::FeeBumpSubmit,
+            AuthorizationDomain::X402Submit,
+            AuthorizationDomain::Soroban,
+            AuthorizationDomain::Message,
+        ];
+        let cases: Vec<(WireAuthorization, ConsumptionBinding)> = domains
             .into_iter()
             .map(|domain| {
                 let (binding, consumption) = match domain {
@@ -10012,11 +9975,10 @@ pub(crate) mod tests {
             })
             .collect();
         for (auth, consumption) in &cases {
-            let expected = auth.domain.consume_binding();
-            assert_eq!(kind_of(consumption), expected, "{:?}", auth.domain);
+            let expected = std::mem::discriminant(consumption);
             check_consumption(&wire, auth, consumption).unwrap();
             for (_, other) in &cases {
-                if kind_of(other) != expected {
+                if std::mem::discriminant(other) != expected {
                     assert!(
                         matches!(
                             check_consumption(&wire, auth, other),
@@ -10026,7 +9988,7 @@ pub(crate) mod tests {
                         ),
                         "{:?} consumed by {:?}",
                         auth.domain,
-                        kind_of(other)
+                        other
                     );
                 }
             }
@@ -11799,25 +11761,10 @@ pub(crate) mod tests {
             for protected in [false, true] {
                 for retained in [false, true] {
                     let l = Ledger::on_chain(Caip2::Testnet, protected);
-                    let budget = |epoch| {
-                        let policy = crate::policy_state::operations::tests::budget::policy_as(
-                            epoch,
-                            vec![Box::new(stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion::new("native".into(), 10))],
-                        );
-                        crate::policy_state::budget::BudgetProjection::for_profile(
-                            "ledger", &l.profile, &l.store, &policy, T0,
-                        )
-                        .unwrap()
-                        .rules[0]
-                            .buckets[0]
-                            .usage
-                            .unwrap()
-                    };
                     let binding = if retained { soroban(1) } else { tx(1) };
                     let request = l.request(binding, vec![total(6, [7; 32])]);
                     let minted = l.mint(&request).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
-                    assert_eq!((budget([7; 32]).used, budget([7; 32]).reserved), (0, 6));
                     l.claim(&request, &minted).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
                     l.consume(&request, &minted, &l.consumption(&request.binding))
@@ -11825,16 +11772,11 @@ pub(crate) mod tests {
                     assert!(l.wire().holds.is_empty());
                     assert_eq!(l.wire().entries[0].records[0].epoch, Some([7; 32]));
                     assert_eq!(sum(&l, [7; 32], T0), 6);
-                    assert_eq!(
-                        (budget([7; 32]).used, budget([7; 32]).reserved),
-                        if retained { (6, 0) } else { (0, 6) }
-                    );
                     l.pin(8, [8; 32]);
                     let next = on_policy(l.request(tx(2), vec![total(3, [8; 32])]), 8, [8; 32]);
                     let next_minted = l.mint(&next).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
                     assert_eq!(sum(&l, [8; 32], T0), 3);
-                    assert_eq!((budget([8; 32]).used, budget([8; 32]).reserved), (0, 3));
                     let usage = l.store.total_usage(&l.profile, [8; 32]).unwrap();
                     assert_eq!(usage.len(), 1);
                     assert_eq!(usage[0].used_stroops, 3);

@@ -379,7 +379,6 @@ Setup and policy cannot admit excluded signing surfaces.
 | `sep43.mainnet_signing_forbidden` | An ordinary SEP-43 library signing path refuses mainnet. |
 | `sep43.mainnet_authorization_refused` | The authorized SEP-43 primitive refuses its bound authority. Public SEP-43 tools are excluded on mainnet. |
 | `sep45.mainnet_signing_forbidden` | SEP-45 refuses mainnet signing in either build. |
-| `feebump.mainnet_signing_forbidden` | The fee-bump signing path refuses mainnet. |
 | `sa.quorum.mainnet_write_forbidden` | Smart-account quorum writes refuse mainnet. |
 | `sa.credentials.mainnet_write_forbidden` | CLI smart-account credentials refuse mainnet writes. |
 

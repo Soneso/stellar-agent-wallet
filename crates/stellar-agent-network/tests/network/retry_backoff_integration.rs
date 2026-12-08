@@ -248,8 +248,6 @@ async fn send_submission_failed_is_not_retried() {
 
     // sendTransaction: always returns a JSON-RPC error body.
     // stellar-rpc-client wraps this as TransactionSubmissionFailed.
-    // We serve 10 copies; if the retry loop were to retry, it would consume
-    // more than 1.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({

@@ -447,7 +447,7 @@ async fn inner_result_code_name_all_18_variants_produce_correct_strings() {
     use stellar_xdr::InnerTransactionResultResult as R;
 
     // Mapping: (constructor fn, expected name string)
-    // Variants with VecM payloads: TxSuccess, TxFailed — use empty vec.
+    // Variants with VecM payloads (TxSuccess, TxFailed) use an empty vec.
     // All unit variants use the bare discriminant.
 
     let cases: &[(&str, fn() -> R)] = &[
@@ -487,7 +487,7 @@ async fn inner_result_code_name_all_18_variants_produce_correct_strings() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (E) map_rpc_error_generic — TransactionSubmissionTimeout via getTransaction
+// (E) map_rpc_error_generic: TransactionSubmissionTimeout via getTransaction
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When getTransaction returns a non-retryable error that is
@@ -555,7 +555,7 @@ fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
     let display = rpc_timeout.to_string();
     assert!(!display.is_empty(), "RpcTimeout display must not be empty");
 
-    // NetworkError::RpcUnreachable has a different code — distinguish the two.
+    // NetworkError::RpcUnreachable has a different code; distinguish the two.
     let rpc_unreachable = WalletError::Network(NetworkError::RpcUnreachable {
         url: "soroban-testnet.stellar.org".to_owned(),
         reason: "some reason".to_owned(),
@@ -638,7 +638,7 @@ async fn success_with_missing_ledger_field_falls_back_to_zero() {
         "tx_hash must be a 64-char hex; got len={}",
         sub.tx_hash.len()
     );
-    // All hex chars must be valid lowercase hex.
+    // Every character must be an ASCII hex digit.
     assert!(
         sub.tx_hash.chars().all(|c| c.is_ascii_hexdigit()),
         "tx_hash must contain only hex digits; got: {}",
@@ -753,7 +753,7 @@ async fn success_with_none_signer_kind_forwarded() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (G) map_failed_result — Payment catch-all (other) arm
+// (G) map_failed_result: Payment catch-all (other) arm
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Payment(SrcNotAuthorized) and Payment(NotAuthorized) and Payment(LineFull)

@@ -116,7 +116,7 @@ pub struct CrossCheckWitness {
 
 /// Immutable balance evidence owned by a successful envelope-bound comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WitnessedClaim {
+pub(crate) struct WitnessedClaim {
     balance_id: stellar_xdr::ClaimableBalanceId,
     source: String,
     entry: stellar_xdr::ClaimableBalanceEntry,
@@ -148,17 +148,17 @@ pub fn claim_trustline_observation(
 impl WitnessedClaim {
     /// The balance ID bound to the compared envelope.
     #[must_use]
-    pub fn balance_id(&self) -> &stellar_xdr::ClaimableBalanceId {
+    pub(crate) fn balance_id(&self) -> &stellar_xdr::ClaimableBalanceId {
         &self.balance_id
     }
     /// The source bound to the compared envelope and account observation.
     #[must_use]
-    pub fn source(&self) -> &str {
+    pub(crate) fn source(&self) -> &str {
         &self.source
     }
     /// The complete record compared with the second endpoint.
     #[must_use]
-    pub fn entry(&self) -> &stellar_xdr::ClaimableBalanceEntry {
+    pub(crate) fn entry(&self) -> &stellar_xdr::ClaimableBalanceEntry {
         &self.entry
     }
 }
@@ -220,7 +220,7 @@ impl CrossCheckWitness {
 
     /// The present balance record compared by this envelope-bound witness.
     #[must_use]
-    pub fn claim(&self) -> Option<&WitnessedClaim> {
+    pub(crate) fn claim(&self) -> Option<&WitnessedClaim> {
         self.claim.as_deref()
     }
 
@@ -230,7 +230,7 @@ impl CrossCheckWitness {
     /// inputs digest, `u32be(count)` and the one-byte tag of each entry kind
     /// in ascending order, and the optional 32-byte subject.
     #[must_use]
-    pub fn fact_digest(&self) -> [u8; 32] {
+    pub(crate) fn fact_digest(&self) -> [u8; 32] {
         use stellar_agent_core::mainnet::fact::{FACT_LABEL_WITNESS, FactDigest};
         let mut digest = FactDigest::new(FACT_LABEL_WITNESS);
         digest
@@ -257,10 +257,13 @@ impl CrossCheckWitness {
     }
     /// Lowercase hexadecimal SHA-256 inputs digest.
     #[must_use]
-    pub fn inputs_digest_hex(&self) -> String {
+    fn inputs_digest_hex(&self) -> String {
         crate::submit::bytes_to_hex(&self.inputs_digest)
     }
     /// Distinct entry kinds covered by the comparison.
+    ///
+    /// Available under `test` or the `test-helpers` feature only.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn kinds(&self) -> &[WitnessEntry] {
         &self.kinds
@@ -477,16 +480,14 @@ impl OracleEndpoint {
     }
 }
 
-pub(super) fn guard_mainnet_write_evidence(
-    requirements: ProtectionRequirements,
-) -> Result<(), WalletError> {
+fn guard_mainnet_write_evidence(requirements: ProtectionRequirements) -> Result<(), WalletError> {
     if requirements.chain().is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
         return Err(NetworkError::MainnetWriteForbidden.into());
     }
     Ok(())
 }
 
-pub(super) fn invalid_context(reason: &'static str) -> WalletError {
+fn invalid_context(reason: &'static str) -> WalletError {
     ValidationError::ConfigInvalid {
         component: "network_context",
         reason: reason.to_owned(),
@@ -514,10 +515,7 @@ fn check_context_binding(
     Ok(())
 }
 
-pub(super) fn check_profile_context(
-    profile: &Profile,
-    context: &NetworkContext,
-) -> Result<(), WalletError> {
+fn check_profile_context(profile: &Profile, context: &NetworkContext) -> Result<(), WalletError> {
     if profile.network_passphrase != profile.chain_id.network_passphrase() {
         return Err(invalid_context(
             "profile network passphrase does not match profile chain_id",
@@ -545,9 +543,9 @@ fn check_oracle_provider(profile: &Profile, oracle_url: &str) -> Result<(), Wall
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct WitnessTiming {
-    pub attempt_budget: Duration,
-    pub retry_backoff: Duration,
+struct WitnessTiming {
+    attempt_budget: Duration,
+    retry_backoff: Duration,
 }
 
 fn unavailable(reason: Reason) -> WalletError {
@@ -652,7 +650,7 @@ pub async fn obtain_classic_witness(
     .await
 }
 
-pub(crate) async fn obtain_classic_witness_with_timing(
+async fn obtain_classic_witness_with_timing(
     profile: &Profile,
     context: &NetworkContext,
     value: CrossCheckValue<'_>,
@@ -993,7 +991,7 @@ impl SorobanCrossCheck {
         .await
     }
 
-    pub(crate) async fn witness_with_timing(
+    async fn witness_with_timing(
         &self,
         inputs: SorobanWitnessInputs<'_>,
         timing: WitnessTiming,
@@ -1179,7 +1177,7 @@ mod tests {
             let body: serde_json::Value = request.body_json().unwrap();
             wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "jsonrpc": "2.0", "id": body["id"],
-                "error": {"code": -32004, "message": "preflight queue full"}
+                "error": {"code": crate::retry::PREFLIGHT_BUSY_CODE, "message": "preflight queue full"}
             }))
         })
         .with_priority(1)
@@ -1221,7 +1219,7 @@ mod tests {
                     resource_fee_ceiling: 1000,
                 },
                 WitnessTiming {
-                    attempt_budget: Duration::from_secs(15),
+                    attempt_budget: WITNESS_ATTEMPT_BUDGET,
                     retry_backoff: Duration::ZERO,
                 },
             )
@@ -1244,10 +1242,13 @@ mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+        assert_eq!(WITNESS_ATTEMPT_BUDGET, Duration::from_secs(15));
+        assert_eq!(WITNESS_READ_ATTEMPTS, 3);
         let error = stellar_rpc_client::Error::JsonRpc(jsonrpsee_core::ClientError::Call(
-            serde_json::from_value(
-                serde_json::json!({"code": -32004, "message": "preflight queue full"}),
-            )
+            serde_json::from_value(serde_json::json!({
+                "code": crate::retry::PREFLIGHT_BUSY_CODE,
+                "message": "preflight queue full"
+            }))
             .unwrap(),
         ));
         assert_eq!(classify_read(&error), ReadFailure::Transport);
@@ -1257,17 +1258,20 @@ mod tests {
             "{result:?}"
         );
         assert_eq!(requests, 2);
-        let (result, requests) = busy_witness(3, false, false).await;
+        let (result, requests) = busy_witness(u64::from(WITNESS_READ_ATTEMPTS), false, false).await;
         assert!(
             matches!(
                 result,
                 Err(WalletError::Network(NetworkError::WitnessUnavailable {
-                    reason: Reason::Transport { attempts: 3, .. }
+                    reason: Reason::Transport {
+                        attempts: WITNESS_READ_ATTEMPTS,
+                        ..
+                    }
                 }))
             ),
             "{result:?}"
         );
-        assert_eq!(requests, 3);
+        assert_eq!(requests, usize::try_from(WITNESS_READ_ATTEMPTS).unwrap());
     }
 
     #[tokio::test]

@@ -1598,10 +1598,9 @@ async fn canonical_header_binds_attempt_and_intent() {
         );
         assert_eq!(fx.f.wire(), before);
     }
-    use crate::policy_state::{
-        DecidedTransition, EvidenceInput, ExposureIdentity, OperationState, SequenceReleaseInput,
-        TransitionEvidence,
-    };
+    use crate::policy_state::operations::{EvidenceInput, SequenceReleaseInput};
+    use crate::policy_state::recovery::DecidedTransition;
+    use crate::policy_state::{ExposureIdentity, OperationState, TransitionEvidence};
     let mut fx = CanonicalFx::new(false, 900_000, str::to_owned);
     let server = fx.f.server().await;
     let context = fx.context(&server);

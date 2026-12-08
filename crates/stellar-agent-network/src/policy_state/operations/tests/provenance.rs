@@ -191,12 +191,12 @@ fn testnet_accounting_refusals_preserve_committed_state() {
             };
             for fail in [true, false] {
                 sink.fail = fail;
-                let result = fx.store.consume_authorization_exposing(
+                let result = fx.store.consume_authorization_unsent(
                     &fx.profile,
                     minted.id,
                     &expect,
                     &binding,
-                    ConsumptionExposure {
+                    Some(ConsumptionExposure {
                         operation_id: handle.id(),
                         attempt_index: started.attempt_index,
                         identity: identity.clone(),
@@ -205,7 +205,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                         submission_ledger: Some(512),
                         audit: &mut sink,
                         request_id: "chain-exposure",
-                    },
+                    }),
                 );
                 if fail {
                     assert!(matches!(
@@ -221,7 +221,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                     assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
                     assert_eq!(fx.wire().holds.len(), 1);
                 } else {
-                    result.unwrap();
+                    let (_receipt, _) = result.unwrap();
                 }
             }
             assert_eq!(fx.generation(), generation + 1);
@@ -423,7 +423,10 @@ fn retained_testnet_identity_reopens() {
             Some("testnet-order-1")
         );
         assert_eq!(handle.provenance(), expected_prov);
-        assert_eq!(handle.provenance().version(), 1);
+        assert_eq!(
+            serde_json::to_value(handle.provenance()).unwrap()["version"],
+            1
+        );
         assert_eq!(handle.provenance().chain(), Caip2::Testnet);
         assert_eq!(handle.provenance().setting(), setting);
         assert_eq!(handle.provenance().requirements().unwrap(), expected_req);
@@ -500,7 +503,10 @@ fn retained_testnet_identity_reopens() {
         assert_eq!(tomb_expired.operation_id, handle.id());
         assert_eq!(tomb_expired.state, OperationState::Expired);
         assert_eq!(tomb_expired.provenance, expected_prov);
-        assert_eq!(tomb_expired.provenance.version(), 1);
+        assert_eq!(
+            serde_json::to_value(tomb_expired.provenance).unwrap()["version"],
+            1
+        );
         assert_eq!(tomb_expired.provenance.chain(), Caip2::Testnet);
         assert_eq!(tomb_expired.provenance.setting(), setting);
 
@@ -943,7 +949,10 @@ fn version_twenty_preserves_legacy_protection() {
         .view(&BusinessId::parse("legacy-rec").unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(rec_view.provenance.version(), 0);
+    assert_eq!(
+        serde_json::to_value(rec_view.provenance).unwrap()["version"],
+        0
+    );
     assert_eq!(rec_view.provenance.chain(), Caip2::Mainnet);
     assert_eq!(
         rec_view.provenance.setting(),
@@ -956,7 +965,10 @@ fn version_twenty_preserves_legacy_protection() {
         .unwrap()
         .unwrap();
     assert!(tomb_view.compacted);
-    assert_eq!(tomb_view.provenance.version(), 0);
+    assert_eq!(
+        serde_json::to_value(tomb_view.provenance).unwrap()["version"],
+        0
+    );
     assert_eq!(tomb_view.provenance.chain(), Caip2::Mainnet);
     assert_eq!(
         tomb_view.provenance.setting(),
@@ -965,7 +977,7 @@ fn version_twenty_preserves_legacy_protection() {
     assert_eq!(tomb_view.result, Some(expected_result.clone()));
 
     let proj = status.projection(&legacy_rec_handle.id()).unwrap().unwrap();
-    assert_eq!(proj.provenance.version(), 0);
+    assert_eq!(serde_json::to_value(proj.provenance).unwrap()["version"], 0);
     assert_eq!(
         fs::read(fx.store.path()).unwrap(),
         legacy_bytes,
@@ -980,13 +992,19 @@ fn version_twenty_preserves_legacy_protection() {
         .view(&BusinessId::parse("legacy-rec").unwrap())
         .unwrap()
         .unwrap();
-    assert_eq!(v19_view.provenance.version(), 0);
+    assert_eq!(
+        serde_json::to_value(v19_view.provenance).unwrap()["version"],
+        0
+    );
     fx.store.seal_unchecked_for_test(&fx.profile, &legacy_wire);
 
     // Adding a new record raises the file to version 20 and leaves legacy entries absent.
     let new_req = request("new-v20-order", canonical(3));
     let new_handle = fx.open_new(&new_req);
-    assert_eq!(new_handle.provenance().version(), 1);
+    assert_eq!(
+        serde_json::to_value(new_handle.provenance()).unwrap()["version"],
+        1
+    );
     assert_eq!(new_handle.provenance().chain(), Caip2::Mainnet);
     assert_eq!(
         new_handle.provenance().setting(),

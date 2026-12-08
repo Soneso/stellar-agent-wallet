@@ -299,8 +299,6 @@ suite_storage() {
     stellar-agent-sep7/sep7_testnet_acceptance) echo no-keyring ;;
     stellar-agent-anchor/anchor_testnet_acceptance) echo no-keyring ;;
     stellar-agent-x402-identity/sep10_gate_testnet_acceptance) echo no-keyring ;;
-    stellar-agent-network/fee_bump_testnet) echo no-keyring ;;
-    stellar-agent-network/fee_bump_idempotent_testnet) echo no-keyring ;;
     stellar-agent-network/oracle_outcome_testnet_acceptance) echo no-keyring ;;
     stellar-agent-pool/pool_testnet_init) echo fixture ;;
     stellar-agent-pool/pool_concurrent_testnet) echo fixture ;;
@@ -393,8 +391,6 @@ SUITES=(
   "stellar-agent-sep7 testnet-acceptance sep7_testnet_acceptance"
   "stellar-agent-anchor testnet-acceptance anchor_testnet_acceptance"
   "stellar-agent-x402-identity testnet-acceptance sep10_gate_testnet_acceptance"
-  "stellar-agent-network testnet-acceptance fee_bump_testnet"
-  "stellar-agent-network testnet-acceptance fee_bump_idempotent_testnet"
   "stellar-agent-pool testnet-acceptance pool_testnet_init"
   "stellar-agent-pool testnet-acceptance pool_concurrent_testnet"
   "stellar-agent-pool testnet-acceptance load_testnet"

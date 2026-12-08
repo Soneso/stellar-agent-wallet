@@ -40,8 +40,9 @@ use crate::counterparty::CounterpartyError;
 ///
 /// Acquired via [`CacheLock::acquire`]; explicitly unlocked when the guard drops.
 ///
-/// Visibility: `pub(crate)` in production; `pub` under `test-helpers` feature
-/// so integration tests can hold the lock manually to simulate race conditions.
+/// Visibility: private to `counterparty` in production; `pub` under `test`
+/// or the `test-helpers` feature so integration tests can hold the lock
+/// manually to simulate race conditions.
 pub struct CacheLock {
     /// The guard explicitly releases the lock on drop.
     _file: HeldFileLock,
@@ -81,10 +82,8 @@ impl CacheLock {
             OpenOptions::new()
                 .create(true)
                 .write(true)
-                // Do NOT truncate: the lock file is only used as an flock
-                // carrier; its content is irrelevant.  Truncating would be
-                // a no-op but clippy::suspicious_open_options demands we be
-                // explicit about intent.
+                // Do not truncate so the post-lock check still observes any
+                // pre-planted content.
                 .truncate(false)
                 .mode(0o600)
                 .open(path)
@@ -94,7 +93,8 @@ impl CacheLock {
         let file = OpenOptions::new()
             .create(true)
             .write(true)
-            // Do NOT truncate: the lock file is only used as an flock carrier.
+            // Do not truncate so the post-lock check still observes any
+            // pre-planted content.
             .truncate(false)
             .open(path)
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;

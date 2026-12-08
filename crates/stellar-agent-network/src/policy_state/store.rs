@@ -36,7 +36,6 @@ use subtle::ConstantTimeEq as _;
 
 use crate::endpoint_identity::ReadOracle;
 use crate::mainnet::AuthorizationId;
-use crate::policy_state::budget::{BudgetError, Share, SnapshotUnavailable};
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -63,7 +62,7 @@ pub enum StoredDestinations {
 
 impl StoredDestinations {
     /// Whether serialization omits this member.
-    pub fn is_missing(&self) -> bool {
+    pub(super) fn is_missing(&self) -> bool {
         matches!(self, Self::Missing)
     }
 
@@ -114,16 +113,19 @@ const HMAC_TAG_LEN: usize = 32;
 const HMAC_CONTEXT_LABEL: &[u8] = b"stellar-agent-policy-window/v1/body\x00";
 
 /// Retention ceiling: the largest window a criterion supports (`"1w"`), in
-/// milliseconds. Windowed entries older than `now_ms - RETENTION_MS` are
-/// pruned on every write, even if a criterion's window shrinks or a rule is
-/// removed. A counted total-budget row is never pruned: it counts for the
-/// life of its signed policy. A final released one ages out like a windowed
-/// row ([`prune_stale`]).
-pub(super) const RETENTION_MS: u64 =
+/// milliseconds. Confirmed windowed entries older than `now_ms - RETENTION_MS`
+/// are pruned by writes that call [`prune_stale`] (recording, admission, and
+/// rewrite paths), not every commit. Final released total-budget rows age
+/// out the same way; how counted total-budget rows age is stated at
+/// [`prune_stale`].
+pub(crate) const RETENTION_MS: u64 =
     stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS * 1_000;
 
 /// Bounds the chain-time observation independently of the transport timeout.
 const LEDGER_OBSERVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Bounds pre-policy signed-intent witness acquisition independently of transport timeouts.
+const POLICY_OBSERVATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Chain observations and RPC allowance shared by one reconciliation pass.
 ///
@@ -258,7 +260,7 @@ fn network_failure_reason(error: stellar_agent_core::error::NetworkError) -> Str
 }
 
 /// Legacy wire version without authorization history.
-pub(super) const WIRE_VERSION_COMPACT: u32 = 3;
+const WIRE_VERSION_COMPACT: u32 = 3;
 
 /// Legacy wire version with authorization history.
 pub(super) const WIRE_VERSION_LEDGER: u32 = 4;
@@ -274,33 +276,21 @@ pub(super) const WIRE_VERSION_MAX: u32 = WIRE_VERSION_PAIR_OWNERSHIP;
 pub(crate) const WIRE_VERSION_PAIR_OWNERSHIP: u32 = 22;
 
 /// Wire version binding the accounting network on every snapshot.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "names a version earlier builds wrote; tests seal it"
-    )
-)]
+#[cfg(test)]
 pub(super) const WIRE_VERSION_CHAIN: u32 = 5;
 
 /// Wire version carrying durable signing claims.
 pub(super) const WIRE_VERSION_CLAIM: u32 = 6;
 
 /// Wire version carrying conservative exposure accounting.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "names a version earlier builds wrote; tests seal it"
-    )
-)]
-pub(super) const WIRE_VERSION_EXPOSURE: u32 = 7;
+#[cfg(test)]
+const WIRE_VERSION_EXPOSURE: u32 = 7;
 
 /// Wire version carrying durable accounting-expiry audit obligations.
-pub(super) const WIRE_VERSION_EXPIRY: u32 = 8;
+const WIRE_VERSION_EXPIRY: u32 = 8;
 
 /// Wire version carrying signed intents and their reservation links.
-pub(super) const WIRE_VERSION_INTENT: u32 = 9;
+const WIRE_VERSION_INTENT: u32 = 9;
 
 /// Wire version carrying authorizations minted under policy authority.
 pub(super) const WIRE_VERSION_POLICY_AUTHORITY: u32 = 10;
@@ -317,29 +307,29 @@ pub(super) const WIRE_VERSION_TOTAL_EPOCH: u32 = 12;
 pub(super) const WIRE_VERSION_RECOVERY_RUN: u32 = 13;
 
 /// Wire version carrying payment destination provenance on reservations, consumptions, and accounting expiries.
-pub(crate) const WIRE_VERSION_DESTINATION: u32 = WIRE_VERSION_RECOVERY_RUN + 1;
+const WIRE_VERSION_DESTINATION: u32 = WIRE_VERSION_RECOVERY_RUN + 1;
 
 /// Wire version carrying final total-budget charges and their settled sums.
-pub(crate) const WIRE_VERSION_TOTAL_SUMS: u32 = WIRE_VERSION_DESTINATION + 1;
+const WIRE_VERSION_TOTAL_SUMS: u32 = WIRE_VERSION_DESTINATION + 1;
 
 /// Wire version carrying epoch-bearing total-budget intent legs.
-pub(crate) const WIRE_VERSION_TOTAL_INTENTS: u32 = 16;
+pub(super) const WIRE_VERSION_TOTAL_INTENTS: u32 = 16;
 
 /// Wire version carrying canonical intent digests and attempt predecessors.
-pub(crate) const WIRE_VERSION_CANONICAL_LINEAGE: u32 = 17;
+pub(super) const WIRE_VERSION_CANONICAL_LINEAGE: u32 = 17;
 
 /// Wire version carrying the native coverage marker. Builds capped at 17
 /// refuse it, so no build without the retention rule rewrites a covered file.
-pub(crate) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
+pub(super) const WIRE_VERSION_NATIVE_COVERAGE: u32 = 18;
 
 /// Wire version retaining canonical C payment destination provenance.
-pub(crate) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
+pub(super) const WIRE_VERSION_CONTRACT_DESTINATION: u32 = 19;
 
 /// Wire version carrying explicit operation protection provenance.
-pub(crate) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
+pub(super) const WIRE_VERSION_OPERATION_PROVENANCE: u32 = 20;
 
 /// Explicit retained approval origin.
-pub(crate) const WIRE_VERSION_APPROVAL_PROVENANCE: u32 = 21;
+pub(super) const WIRE_VERSION_APPROVAL_PROVENANCE: u32 = 21;
 
 fn has_contract_destination(wire: &WireFile) -> bool {
     wire.entries
@@ -525,7 +515,7 @@ impl ChainScope {
     ///
     /// # Errors
     /// Refuses a passphrase without a supported canonical chain.
-    pub fn from_passphrase(
+    pub(crate) fn from_passphrase(
         passphrase: &str,
     ) -> Result<Self, stellar_agent_core::error::ValidationError> {
         Caip2::from_passphrase(passphrase)
@@ -775,7 +765,7 @@ pub(super) enum ChainTransition {
 
 /// What a chain decision does to a record of its reservation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ChainDisposition {
+enum ChainDisposition {
     /// The record becomes confirmed spend with its amount.
     Debit,
     /// Non-total exposure records become confirmed. Only the `native` bucket keeps
@@ -1200,10 +1190,10 @@ pub struct SettledSubmission {
 }
 
 /// Wire code of [`ReportedAnswer::Success`].
-pub const REPORTED_SUCCESS_CODE: &str = "submission.reported_success";
+const REPORTED_SUCCESS_CODE: &str = "submission.reported_success";
 
 /// Wire code of [`ReportedAnswer::RetentionExpired`].
-pub const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
+const RETENTION_EXPIRED_CODE: &str = "submission.retention_expired";
 
 /// An endpoint answer a reconciliation pass reports without recording it on
 /// the receipt.
@@ -1219,7 +1209,7 @@ pub enum ReportedAnswer {
 
 impl ReportedAnswer {
     /// Returns the stable wire code for this answer:
-    /// [`REPORTED_SUCCESS_CODE`] or [`RETENTION_EXPIRED_CODE`].
+    /// `REPORTED_SUCCESS_CODE` or `RETENTION_EXPIRED_CODE`.
     #[must_use]
     pub fn code(self) -> &'static str {
         match self {
@@ -1442,7 +1432,7 @@ pub(crate) enum EnvelopeExposure {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(super) enum SignedIntentStatus {
+enum SignedIntentStatus {
     Exposed,
     Bound,
 }
@@ -1462,7 +1452,7 @@ pub struct SignedIntentLegView {
     /// The bounded accounting bucket label.
     pub bucket: String,
     /// The admitted window duration in seconds.
-    pub window_secs: u64,
+    window_secs: u64,
     /// The amount as a decimal string.
     pub amount: String,
 }
@@ -1475,13 +1465,13 @@ pub struct SignedIntentView {
     /// The authorization exposure and submission status.
     pub status: String,
     /// The redacted authorization address.
-    pub auth_address: String,
+    auth_address: String,
     /// The accounting legs charged by this intent.
     pub legs: Vec<SignedIntentLegView>,
     /// The largest authorization expiration, when an entry expires.
     pub greatest_expiration_ledger: Option<u32>,
     /// The admission timestamp in milliseconds.
-    pub admitted_at_ms: u64,
+    admitted_at_ms: u64,
     /// The bound transaction hash, when present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_tx_hash: Option<String>,
@@ -1490,13 +1480,13 @@ pub struct SignedIntentView {
     /// The first authenticated closure observation.
     pub expiry_observed_at_ms: Option<u64>,
     /// The inclusive retention boundary in milliseconds.
-    pub retained_until_ms: Option<u64>,
+    retained_until_ms: Option<u64>,
     /// The authenticated operation purpose, when known.
     pub purpose: Option<IntentPurpose>,
     /// The agreed terminal state for a closed schedule.
-    pub schedule_terminal: Option<ScheduleTerminal>,
+    schedule_terminal: Option<ScheduleTerminal>,
     /// Applicable reasons that retained authority blocks reset.
-    pub reset_explanations: Vec<String>,
+    reset_explanations: Vec<String>,
 }
 
 /// Explains purpose and stored endpoint requirements without acquiring evidence.
@@ -1523,17 +1513,9 @@ fn intent_reset_explanations(
     messages
 }
 
-impl SignedIntentView {
-    /// Returns the exposure and submission status label.
-    #[must_use]
-    pub fn status_label(&self) -> &str {
-        &self.status
-    }
-}
-
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct IntentLeg {
+struct IntentLeg {
     scope_specificity: u8,
     bucket: String,
     window_secs: u64,
@@ -1677,19 +1659,22 @@ impl SignedIntentRecord {
     }
 }
 
-/// Decimal-string `i128` serde adapter, mirroring
-/// `stellar_agent_core::wire_stroops::i128` / `audit_log::schema::i128_decimal_str` —
-/// this crate cannot import those (private to their defining modules), and an
-/// `i128` on the wire as a bare JSON number risks float round-tripping through
-/// a permissive deserializer, so amounts are always decimal strings here too.
+/// String-only decimal `i128` serde adapter for authenticated window state.
+/// Unlike `stellar_agent_core::wire_stroops::i128`, this rejects bare JSON
+/// numbers so only decimal strings enter authenticated state.
 pub(super) mod i128_decimal_str {
     use serde::{Deserialize as _, Deserializer, Serializer};
 
-    pub(crate) fn serialize<S: Serializer>(v: &i128, s: S) -> Result<S::Ok, S::Error> {
+    pub(in crate::policy_state) fn serialize<S: Serializer>(
+        v: &i128,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         s.serialize_str(&v.to_string())
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<i128, D::Error> {
+    pub(in crate::policy_state) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<i128, D::Error> {
         let s = String::deserialize(d)?;
         s.parse::<i128>()
             .map_err(|e| serde::de::Error::custom(format!("invalid i128 decimal string: {e}")))
@@ -2004,7 +1989,7 @@ fn key_load_error(
 fn translate_inspection_miss(profile: &Profile, miss: InspectionMiss) -> WindowStoreError {
     #[cfg(test)]
     tests::before_inspection_translation();
-    let file_missing = matches!(miss, InspectionMiss::Missing { .. });
+    let file_missing = matches!(miss, InspectionMiss::Missing);
     let error = miss.into_store_error();
     let defect = defect_of(&error, file_missing);
     protected_loading_error(profile, error, defect)
@@ -2917,7 +2902,7 @@ impl PersistedWindowStore {
     ///
     /// # Errors
     /// Refuses unverifiable state, inconsistent scope, overflow, or a failed generation commit.
-    pub fn observe_signed_intents(
+    pub(crate) fn observe_signed_intents(
         &self,
         profile: &Profile,
         capability: &LedgerWitnessCapability,
@@ -3057,7 +3042,7 @@ impl PersistedWindowStore {
         else {
             return;
         };
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = tokio::time::Instant::now() + POLICY_OBSERVATION_TIMEOUT;
         let Ok(capability) = LedgerWitnessCapability::acquire(
             &primary,
             &secondary,
@@ -4291,17 +4276,7 @@ impl PersistedWindowStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(WindowStoreError::Io { kind: e.kind() }),
         };
-        if bytes.len() < HMAC_TAG_LEN {
-            return Err(WindowStoreError::Invalid {
-                detail: "store file is shorter than the HMAC tag prefix".to_owned(),
-            });
-        }
-        let (stored_tag, body) = bytes.split_at(HMAC_TAG_LEN);
-        let recomputed = compute_tag(key, body)?;
-        if !bool::from(stored_tag.ct_eq(&recomputed)) {
-            return Err(WindowStoreError::HmacMismatch);
-        }
-        Ok(())
+        verify_tag_bytes(key, &bytes).map(|_| ())
     }
 
     /// Re-signs the store file under `new_key`, WITHOUT requiring the old
@@ -4417,9 +4392,10 @@ impl PersistedWindowStore {
         Ok(successor)
     }
 
-    /// Persists both sides before advancing the keyring commit point. A crash
-    /// at any write leaves a snapshot matching the counter, while replay of an
-    /// older file cannot supply a matching committed generation.
+    /// For an existing verified generation, persists both sides before
+    /// advancing the keyring commit point so a crash leaves a snapshot matching
+    /// the counter while older replay cannot match. On first use (`generation == 0`),
+    /// writes the counter before the file and fails closed if the file write fails.
     pub(super) fn commit_generation(
         &self,
         key: &[u8; 32],
@@ -5139,48 +5115,6 @@ impl PersistedWindowStore {
             .map_err(|miss| translate_inspection_miss(profile, miss))
     }
 
-    /// The verified snapshot a budget projection reads: one inspection read,
-    /// taking no lock, whose generation-race retries each read the whole
-    /// file again. `Ok(None)` means neither a file nor a committed generation
-    /// exists.
-    ///
-    /// # Errors
-    ///
-    /// [`BudgetError::Unavailable`] for a missing or unreadable file under a
-    /// committed generation, naming that generation, and for an unreadable
-    /// generation counter. [`BudgetError::State`] for every other refusal,
-    /// as [`Self::read_for_inspection`] reports it.
-    pub(super) fn snapshot_for_projection(
-        &self,
-        profile: &Profile,
-    ) -> Result<Option<WireFile>, BudgetError> {
-        let unavailable = |generation, reason| Err(BudgetError::Unavailable { generation, reason });
-        match self.inspect(profile) {
-            Ok(wire) => Ok(wire),
-            Err(InspectionMiss::Missing { generation }) => {
-                unavailable(Some(generation), SnapshotUnavailable::FileMissing)
-            }
-            Err(InspectionMiss::Unreadable { kind }) => {
-                match load_generation(&generation_entry_ref(profile)) {
-                    Ok(Some(generation)) => {
-                        unavailable(Some(generation), SnapshotUnavailable::Unreadable)
-                    }
-                    Ok(None) => Err(BudgetError::State(WindowStoreError::Io { kind })),
-                    Err(_) => unavailable(None, SnapshotUnavailable::GenerationUnreadable),
-                }
-            }
-            Err(InspectionMiss::Counter(_)) => {
-                unavailable(None, SnapshotUnavailable::GenerationUnreadable)
-            }
-            Err(InspectionMiss::Refused(error)) => {
-                let defect = defect_of(&error, false);
-                Err(BudgetError::State(protected_loading_error(
-                    profile, error, defect,
-                )))
-            }
-        }
-    }
-
     /// Reads and verifies the file, retrying only the race in which a writer
     /// advances the commitment between the file and keyring reads, with the
     /// same bound as the writer lock.
@@ -5191,7 +5125,7 @@ impl PersistedWindowStore {
             attempt += 1;
             match self.inspect_once(profile) {
                 Err(
-                    InspectionMiss::Missing { .. }
+                    InspectionMiss::Missing
                     | InspectionMiss::Refused(WindowStoreError::GenerationMismatch),
                 ) if attempt < LOCK_ATTEMPTS => std::thread::sleep(LOCK_RETRY_DELAY),
                 result => return result,
@@ -5210,7 +5144,7 @@ impl PersistedWindowStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match load_generation(&gen_entry).map_err(InspectionMiss::Counter)? {
                     None => Ok(None),
-                    Some(generation) => Err(InspectionMiss::Missing { generation }),
+                    Some(_) => Err(InspectionMiss::Missing),
                 };
             }
             Err(e) => return Err(InspectionMiss::Unreadable { kind: e.kind() }),
@@ -5292,14 +5226,11 @@ impl PersistedWindowStore {
 
     /// Reads and fully verifies (HMAC, then anti-rollback generation) the
     /// current file, or establishes the genuine-first-run empty state.
-    /// Requires an already-available `key`, used by
-    /// [`Self::record_and_persist`], which holds one
-    /// via [`Self::load_or_mint_key`] (which mints on first use) before
-    /// calling this. NOT used by [`Self::load_into`]: that method must not
-    /// force a key load (and thus a `Keyring` error) for a profile that has
-    /// never recorded anything. File existence is checked first there,
-    /// inline, so the key is only touched when a file is actually present to
-    /// verify.
+    /// Requires an already-available `key` held under lock via
+    /// [`Self::load_or_mint_key`]. Initial unlocked hydration in
+    /// [`Self::load_into`] / [`Self::load_into_at`] checks file existence first
+    /// via `read_verified_unlocked` without forcing a key load; only locked
+    /// earlier-build retirement (`retire_on_load`) calls this during hydration.
     ///
     /// Reads the file before the keyring generation under the caller's lock.
     /// Integrity defects use [`WindowStoreError::MainnetStateUnverifiable`]
@@ -5342,16 +5273,7 @@ impl PersistedWindowStore {
     fn verify_with_key(&self, key: &[u8; 32], bytes: &[u8]) -> Result<WireFile, WindowStoreError> {
         #[cfg(test)]
         tests::VERIFY_CALLS.set(tests::VERIFY_CALLS.get() + 1);
-        if bytes.len() < HMAC_TAG_LEN {
-            return Err(WindowStoreError::Invalid {
-                detail: "store file is shorter than the HMAC tag prefix".to_owned(),
-            });
-        }
-        let (stored_tag, body) = bytes.split_at(HMAC_TAG_LEN);
-        let recomputed = compute_tag(key, body)?;
-        if !bool::from(stored_tag.ct_eq(&recomputed)) {
-            return Err(WindowStoreError::HmacMismatch);
-        }
+        let body = verify_tag_bytes(key, bytes)?;
         #[derive(serde::Deserialize)]
         struct Version {
             version: u32,
@@ -5399,10 +5321,10 @@ impl PersistedWindowStore {
         self.write_atomic_raw(&tag, &body)
     }
 
-    /// Writes `tag || body` to the store path via temp-file +
-    /// `sync_data` + rename + parent-directory fsync — the
-    /// `write_sidecar_atomic` precedent
-    /// ([`stellar_agent_core::audit_log`] rotation.rs).
+    /// Writes `tag || body` to the store path via temp-file (`0o600` on Unix) +
+    /// `sync_data` + rename, followed by a parent-directory fsync on Unix
+    /// (`#[cfg(unix)]`), matching the `write_sidecar_atomic` pattern in
+    /// [`stellar_agent_core::audit_log`].
     fn write_atomic_raw(
         &self,
         tag: &[u8; HMAC_TAG_LEN],
@@ -5515,8 +5437,8 @@ struct GenerationState {
 
 /// Why an inspection read verified no snapshot.
 enum InspectionMiss {
-    /// The file is absent while the keyring commits `generation`.
-    Missing { generation: u64 },
+    /// The file is absent while the keyring commits a generation.
+    Missing,
     /// The file exists and cannot be read.
     Unreadable { kind: std::io::ErrorKind },
     /// The keyring's generation counter cannot be read.
@@ -5530,7 +5452,7 @@ impl InspectionMiss {
     /// committed generation is a generation mismatch.
     fn into_store_error(self) -> WindowStoreError {
         match self {
-            Self::Missing { .. } => WindowStoreError::GenerationMismatch,
+            Self::Missing => WindowStoreError::GenerationMismatch,
             Self::Unreadable { kind } => WindowStoreError::Io { kind },
             Self::Counter(error) | Self::Refused(error) => error,
         }
@@ -5556,12 +5478,7 @@ fn load_counter(entry_ref: &KeyringEntryRef) -> Result<Option<GenerationState>, 
                 serde_json::from_str(&value).map_err(|_| WindowStoreError::Keyring {
                     detail: "the generation value must be a valid generation commitment".to_owned(),
                 })?;
-            if committed.body_sha256.len() != 64
-                || !committed
-                    .body_sha256
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            {
+            if !operations::is_lower_hex(&committed.body_sha256, super::SHA256_HEX_LEN) {
                 return Err(WindowStoreError::Keyring {
                     detail: "generation commitment digest is invalid".to_owned(),
                 });
@@ -5649,6 +5566,20 @@ fn compute_tag(key: &[u8], body: &[u8]) -> Result<[u8; HMAC_TAG_LEN], WindowStor
     let mut out = [0u8; HMAC_TAG_LEN];
     out.copy_from_slice(&tag);
     Ok(out)
+}
+
+fn verify_tag_bytes<'a>(key: &[u8; 32], bytes: &'a [u8]) -> Result<&'a [u8], WindowStoreError> {
+    if bytes.len() < HMAC_TAG_LEN {
+        return Err(WindowStoreError::Invalid {
+            detail: "store file is shorter than the HMAC tag prefix".to_owned(),
+        });
+    }
+    let (stored_tag, body) = bytes.split_at(HMAC_TAG_LEN);
+    let recomputed = compute_tag(key, body)?;
+    if !bool::from(stored_tag.ct_eq(&recomputed)) {
+        return Err(WindowStoreError::HmacMismatch);
+    }
+    Ok(body)
 }
 
 /// The store's clock: the shared clock every authorization transition reads,
@@ -6463,7 +6394,8 @@ fn check_intent_json(value: &serde_json::Value) -> Result<(), WindowStoreError> 
 /// A counted total-budget row counts for the life of its policy. A final
 /// charge older than retention folds into its settled sum, see
 /// [`fold_final_totals`]; every other counted row stays whatever its age.
-/// Every writer prunes its successor here before it commits.
+/// Recording, admission, and rewrite paths prune here before committing; other
+/// transitions (intent bind/cancel, accounting decisions, direct commits) do not.
 ///
 /// # Errors
 ///
@@ -6676,7 +6608,7 @@ pub(super) fn prune_lifecycle(wire: &mut WireFile, now_ms: u64) {
     ledger::prune_history(wire, cutoff, now_ms);
     super::approvals::Approvals::prune(wire, now_ms);
     operations::Operations::prune(wire, now_ms);
-    super::reset_consent::ResetConsents::prune(wire, now_ms);
+    // reset_consent is never pruned.
 }
 
 /// Whether the receipt for `envelope_hash` already records an outcome the
@@ -6752,13 +6684,13 @@ pub struct DeliveryReport {
     /// Obligations acknowledged in the window state, including those whose
     /// event the verified retained history already held.
     pub acknowledged: usize,
-    /// Receipt projections completed and recorded.
+    /// Expiry projection obligations completed and recorded, including recovery-owned routing.
     pub projected: usize,
     /// Receipt projections that did not complete: a receipt-store error, or
     /// no receipt store. Each stays owed for a later drain.
-    pub projection_pending: usize,
+    projection_pending: usize,
     /// The first receipt-store error of a projection.
-    pub projection_error: Option<String>,
+    projection_error: Option<String>,
 }
 
 impl DeliveryReport {
@@ -6781,10 +6713,10 @@ impl DeliveryReport {
     }
 }
 
-/// A completed receipt projection, or the absence of a receipt store.
+/// A completed expiry projection obligation, or the absence of a receipt store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Projection {
-    /// The receipt carries the projection and the flag is committed.
+    /// The projection obligation completed (written to the receipt store or routed to a committed recovery decision) and the flag is committed.
     Projected,
     /// No receipt store was supplied; nothing was written.
     StoreMissing,
@@ -7335,7 +7267,9 @@ pub(super) fn collect_pending(wire: &WireFile) -> Result<Vec<SubmissionHold>, Wi
 /// # Errors
 ///
 /// [`WindowStoreError::PolicyDenied`] with the evaluation error of
-/// [`window_shares`], and the refusals of [`accounting::Tally::add_all`].
+/// [`window_shares`], [`WindowStoreError::AccountingOverflow`] from
+/// [`window_shares`] for unrepresentable record horizons, and the refusals of
+/// [`accounting::Tally::add_all`].
 fn window_in_file_with(
     wire: &WireFile,
     key: &StateKey,
@@ -7344,7 +7278,7 @@ fn window_in_file_with(
 ) -> Result<(i128, u32), WindowStoreError> {
     let mut total = accounting::Tally::for_bucket(key.bucket());
     let mut refused = None;
-    window_shares(wire, key, now_ms, &sum_error, |_, amount, entries| {
+    window_shares(wire, key, now_ms, &sum_error, |amount, entries| {
         if refused.is_none()
             && let Err(error) = total.add_all(amount, entries)
         {
@@ -7364,9 +7298,7 @@ fn window_in_file(
 }
 
 /// Visits every live representation `wire` charges to the windowed `key` at
-/// `now_ms`, once each, with its share, amount, and entry count. A confirmed
-/// row of the key's window is used; a pending or exposure row, a signed
-/// intent leg, and an authorization hold are reserved. A row or leg that a
+/// `now_ms`, once each, with its amount and entry count. A row or leg that a
 /// signed intent or another window of the same id already charges adds
 /// nothing, and one id charged only under other windows counts at its
 /// largest window total. Buckets compare as [`accounting::counted_bucket`]
@@ -7386,7 +7318,7 @@ pub(super) fn window_shares(
     key: &StateKey,
     now_ms: u64,
     sum_error: impl Fn(WindowStoreError) -> WindowStoreError,
-    mut visit: impl FnMut(Share, i128, u32),
+    mut visit: impl FnMut(i128, u32),
 ) -> Result<(), WindowStoreError> {
     let denied = |detail: String| WindowStoreError::PolicyDenied {
         reason: Box::new(DenyReason::EvaluationError { detail }),
@@ -7440,12 +7372,7 @@ pub(super) fn window_shares(
                         .map_err(&sum_error)?;
                 }
             } else {
-                let share = if is_exposure(record) {
-                    Share::Reserved
-                } else {
-                    Share::Used
-                };
-                visit(share, record.amount, 1);
+                visit(record.amount, 1);
             }
         }
     }
@@ -7480,7 +7407,7 @@ pub(super) fn window_shares(
                 ));
             }
             if leg.window_secs == key.window_secs() {
-                visit(Share::Reserved, leg.amount, 1);
+                visit(leg.amount, 1);
             } else if !exact {
                 fallback
                     .entry((&intent.intent_id, leg.window_secs))
@@ -7497,14 +7424,14 @@ pub(super) fn window_shares(
         maximum.1 = maximum.1.max(tally.count);
     }
     for total in retained.values() {
-        visit(Share::Reserved, total.0, total.1);
+        visit(total.0, total.1);
     }
     for hold in &wire.holds {
         if hold.scope_specificity == key.scope_specificity()
             && hold.window_secs == key.window_secs()
             && in_key(&hold.bucket)
         {
-            visit(Share::Reserved, hold.amount, 1);
+            visit(hold.amount, 1);
         }
     }
     Ok(())
@@ -7782,7 +7709,7 @@ fn apply_chain(bucket: &mut WireBucket, id: &str, transition: ChainTransition, f
 /// # Errors
 ///
 /// Refuses unverifiable chain provenance, or records of the reservation that
-/// are neither exposure records nor expired accounting rows.
+/// are not exposure records, expired accounting rows, or operator-cleared rows.
 /// A failed close-time conversion returns [`WindowStoreError::AccountingOverflow`]
 /// before applying any row, including when no rows match.
 pub(super) fn apply_chain_accounting(
@@ -7812,11 +7739,10 @@ fn check_accounting_evidence(
     evidence: AccountingEvidence,
 ) -> Result<(), WindowStoreError> {
     let accepted = match evidence {
-        // A decision names its evidence digest. A reservation without
-        // records, an attempt without window entries, accepts. Every record
-        // is still exposed or already expired by its accounting horizon. The
-        // disposition then touches only exposed records, so an expired charge
-        // stays expired and is never released twice.
+        // A decision names its evidence digest. A reservation without records
+        // accepts. Every record is still exposed, accounting-expired, or
+        // operator-cleared; the disposition touches only exposed rows, leaving
+        // expired and operator-cleared rows untouched.
         AccountingEvidence::Chain { decision_id, .. } => {
             decision_id != [0; 32]
                 && wire
@@ -7893,11 +7819,16 @@ fn record_is_live(
     })
 }
 
+/// Max chars and serialized JSON bytes for `WipedBucket::bucket` (core audit schema).
+const WIPED_BUCKET_NAME_MAX: usize = 64;
+/// Max live buckets retained in `WipedAccrualRecord::buckets` (core audit schema).
+const WIPED_ACCRUAL_MAX_BUCKETS: usize = 8;
+
 // Bound serialized bytes as well as characters: JSON escapes expand control text.
 fn bounded_reset_bucket(bucket: &str) -> String {
     bucket
         .chars()
-        .take(64)
+        .take(WIPED_BUCKET_NAME_MAX)
         .scan(0, |bytes, ch| {
             let encoded_len = match ch {
                 '"' | '\\' => 2,
@@ -7905,7 +7836,7 @@ fn bounded_reset_bucket(bucket: &str) -> String {
                 ch => ch.len_utf8(),
             };
             *bytes += encoded_len;
-            (*bytes <= 64).then_some(ch)
+            (*bytes <= WIPED_BUCKET_NAME_MAX).then_some(ch)
         })
         .collect()
 }
@@ -7955,7 +7886,7 @@ fn snapshot_accrual(
         if snapshot.confirmed_count == 0 && snapshot.pending_count == 0 {
             continue;
         }
-        if accrual.buckets.len() < 8 {
+        if accrual.buckets.len() < WIPED_ACCRUAL_MAX_BUCKETS {
             accrual.buckets.push(snapshot);
         } else {
             accrual.truncated = true;
@@ -7972,7 +7903,7 @@ fn is_total_key(key: &StateKey) -> bool {
 /// The bucket a total-budget row or hold stored under `bucket` counts in on
 /// `wire`'s network. Every spelling of one asset, as any build wrote it,
 /// names the same bucket; any other bucket is returned unchanged.
-pub(super) fn canonical_total_bucket(bucket: &str, wire: &WireFile) -> String {
+fn canonical_total_bucket(bucket: &str, wire: &WireFile) -> String {
     canonical_bucket_in(bucket, wire.chain_scope)
 }
 
@@ -8042,7 +7973,7 @@ pub(super) fn check_total_shape(entries: &[WindowEntry]) -> Result<(), WindowSto
 /// that link no retained operation which has not ended. Every other hold
 /// counts. Durable admission never applies this clock rule: it counts every
 /// hold its successor still holds, so only a committed expiry frees capacity.
-pub(super) fn total_hold_counts(
+fn total_hold_counts(
     wire: &WireFile,
     hold: &WireAuthorizationHold,
     exposed: &[AuthorizationId],
@@ -8085,7 +8016,7 @@ pub(super) fn total_in_file(
 ) -> Result<(i128, u32), WindowStoreError> {
     let mut sum: i128 = 0;
     let mut count: u32 = 0;
-    total_shares(wire, key, epoch, |_, amount| {
+    total_shares(wire, key, epoch, |amount| {
         add_total_share(&mut sum, &mut count, amount)
     })?;
     Ok((sum, count))
@@ -8127,9 +8058,7 @@ fn admission_sum_error(entry: &WindowEntry, error: WindowStoreError) -> WindowSt
 }
 
 /// Visits every representation [`total_in_file`] counts, once each, with its
-/// share and amount. A row that is not pending or exposed and a settled sum
-/// are used; a pending or exposure row, a hold, and a signed intent leg are
-/// reserved.
+/// amount.
 ///
 /// # Errors
 ///
@@ -8139,7 +8068,7 @@ pub(super) fn total_shares(
     wire: &WireFile,
     key: &StateKey,
     epoch: [u8; 32],
-    mut visit: impl FnMut(Share, i128) -> Result<(), WindowStoreError>,
+    mut visit: impl FnMut(i128) -> Result<(), WindowStoreError>,
 ) -> Result<(), WindowStoreError> {
     let target = canonical_total_bucket(key.bucket(), wire);
     let same_bucket = |scope: u8, bucket: &str, window_secs: u64| {
@@ -8163,12 +8092,7 @@ pub(super) fn total_shares(
             if record.status == RecordStatus::ProvedUnspent || record.epoch != Some(epoch) {
                 continue;
             }
-            let share = if is_exposure(record) {
-                Share::Reserved
-            } else {
-                Share::Used
-            };
-            visit(share, record.amount)?;
+            visit(record.amount)?;
         }
     }
     for hold in &wire.holds {
@@ -8177,20 +8101,20 @@ pub(super) fn total_shares(
         {
             continue;
         }
-        visit(Share::Reserved, hold.amount)?;
+        visit(hold.amount)?;
     }
     // A settled sum adds its full amount as one representation entry.
     for settled in &wire.total_sums {
         if !same_bucket(settled.scope_specificity, &settled.bucket, 0) || settled.epoch != epoch {
             continue;
         }
-        visit(Share::Used, settled.amount)?;
+        visit(settled.amount)?;
     }
     for leg in wire.signed_intents.iter().flat_map(|intent| &intent.legs) {
         if same_bucket(leg.scope_specificity, &leg.bucket, leg.window_secs)
             && leg.epoch == Some(epoch)
         {
-            visit(Share::Reserved, leg.amount)?;
+            visit(leg.amount)?;
         }
     }
     Ok(())
@@ -8349,7 +8273,7 @@ impl PersistedWindowStore {
 /// # Errors
 ///
 /// [`WindowStoreError::TotalEpochUnavailable`] when the pin cannot be read.
-pub(super) fn total_pin(
+fn total_pin(
     lock: &WindowStoreLock,
     path: &Path,
     profile: &Profile,
@@ -8369,7 +8293,7 @@ pub(super) fn total_pin(
 /// # Errors
 ///
 /// [`WindowStoreError::TotalEpochStale`].
-pub(super) fn bind_total_entries(
+fn bind_total_entries(
     entries: &[WindowEntry],
     pinned: Option<[u8; 32]>,
 ) -> Result<(), WindowStoreError> {
@@ -11948,10 +11872,7 @@ mod tests {
         let views = store.signed_intents("intent", &profile).unwrap();
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].intent_id, exposure.intent_id().unwrap());
-        assert_eq!(
-            views[0].status_label(),
-            "authorization exposed, submission unknown"
-        );
+        assert_eq!(views[0].status, "authorization exposed, submission unknown");
         assert_eq!(views[0].accounting_horizon, "open");
         assert_eq!(views[0].auth_address, "GAAAA...AAWHF");
         assert_eq!(fs::read(&store.path).unwrap(), before);
@@ -11973,7 +11894,7 @@ mod tests {
         let before = fs::read(&store.path).unwrap();
         let generation = get_raw(&generation_entry_ref(&profile));
         assert_eq!(
-            store.signed_intents("intent", &profile).unwrap()[0].status_label(),
+            store.signed_intents("intent", &profile).unwrap()[0].status,
             "authorization exposed, submission bound"
         );
         assert_eq!(fs::read(&store.path).unwrap(), before);
@@ -12026,7 +11947,7 @@ mod tests {
         assert_intent_totals(&store, &profile, 60, 1);
         assert!(store.pending_reservations(&profile).unwrap().is_empty());
         assert_eq!(
-            store.signed_intents("intent", &profile).unwrap()[0].status_label(),
+            store.signed_intents("intent", &profile).unwrap()[0].status,
             "authorization exposed, submission unknown"
         );
     }
@@ -12078,7 +11999,7 @@ mod tests {
             } else {
                 let before = fs::read(reopened.path()).unwrap();
                 assert_eq!(
-                    reopened.signed_intents("intent", &fx.profile).unwrap()[0].status_label(),
+                    reopened.signed_intents("intent", &fx.profile).unwrap()[0].status,
                     "authorization exposed, submission unknown"
                 );
                 assert!(matches!(
@@ -12807,15 +12728,35 @@ mod tests {
             .record_and_persist(&profile, &[entry(k, now_ms().unwrap(), 500)])
             .unwrap();
 
+        let key = crate::keyring::load_hmac_key_32(&profile.policy_window_state_key_id).unwrap();
+        store.verify_tag(&key).unwrap();
+
         // Flip a byte in the body (past the 32-byte tag prefix).
         let mut bytes = fs::read(&path).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xFF;
         fs::write(&path, bytes).unwrap();
 
+        assert!(matches!(
+            store.verify_tag(&key),
+            Err(WindowStoreError::HmacMismatch)
+        ));
         let dest = PolicyStateStore::new();
         let result = store.load_into("tamper", &profile, &dest);
         assert!(matches!(result, Err(WindowStoreError::HmacMismatch)));
+
+        // Truncate below the 32-byte tag prefix: both tag-only and full reads refuse.
+        fs::write(&path, [0u8; HMAC_TAG_LEN - 1]).unwrap();
+        assert!(matches!(
+            store.verify_tag(&key),
+            Err(WindowStoreError::Invalid { ref detail })
+                if detail == "store file is shorter than the HMAC tag prefix"
+        ));
+        assert!(matches!(
+            store.load_into("tamper", &profile, &dest),
+            Err(WindowStoreError::Invalid { ref detail })
+                if detail == "store file is shorter than the HMAC tag prefix"
+        ));
     }
 
     #[test]
@@ -13821,7 +13762,6 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn legacy_exposure_horizon_overflow_retains_charge() {
-        use super::super::budget::{BudgetError, BudgetProjection};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         keyring_mock::install().unwrap();
@@ -13910,45 +13850,6 @@ mod tests {
                     Err(WindowStoreError::AccountingOverflow)
                 ));
             }
-            let policy = super::super::operations::tests::budget::policy(vec![
-                super::super::operations::tests::budget::period("native", "1d", 100),
-            ]);
-            let lock =
-                WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
-                    .unwrap();
-            pin::write_for_test(
-                &lock,
-                &PinScope::for_profile(store.path(), &profile),
-                &pin::Pin::new(7, [7; 32], owner_of(11)).unwrap(),
-            )
-            .unwrap();
-            drop(lock);
-            let error =
-                BudgetProjection::for_profile("legacy-overflow", &profile, &store, &policy, now)
-                    .unwrap_err();
-            assert!(matches!(
-                error,
-                BudgetError::State(WindowStoreError::AccountingOverflow)
-            ));
-            assert_eq!(error.code(), "policy.window_state_unverifiable");
-            let unrelated = super::super::operations::tests::budget::policy(vec![
-                super::super::operations::tests::budget::period("other", "1d", 100),
-            ]);
-            let projection =
-                BudgetProjection::for_profile("legacy-overflow", &profile, &store, &unrelated, now);
-            assert!(
-                projection.is_ok(),
-                "unrelated bucket remains readable: {projection:?}"
-            );
-            let projection = projection.unwrap();
-            assert_eq!(
-                projection.rules[0].buckets[0].usage,
-                Ok(super::super::budget::BucketUsage {
-                    used: 0,
-                    reserved: 0,
-                    remaining: 100,
-                })
-            );
             assert_eq!(fs::read(store.path()).unwrap(), before);
         }
     }
@@ -15581,6 +15482,21 @@ mod tests {
                 assert_eq!(wire.reset_consent, Some(record));
                 assert!(serde_json::to_value(&wire).unwrap()["reset_consent"].is_object());
             }
+            let before = fs::read(&f.store.path).unwrap();
+            let mut recorded = 0;
+            let result = authorized_reset(&f, &"a".repeat(129), |_, _| {
+                recorded += 1;
+                Ok(())
+            });
+            assert!(matches!(
+                result,
+                Err(ResetError::Store {
+                    error: WindowStoreError::Invalid { ref detail },
+                    minted: false,
+                }) if detail == "invalid reset consent record"
+            ));
+            assert_eq!(recorded, 0);
+            assert_eq!(fs::read(&f.store.path).unwrap(), before);
         }
     }
 
@@ -16293,7 +16209,42 @@ mod tests {
                     );
                 }
             }
+            for (field, bad) in [
+                ("request_id", serde_json::json!("a".repeat(129))),
+                ("statement_digest", serde_json::json!("A".repeat(64))),
+                ("statement_digest", serde_json::json!("a".repeat(63))),
+                (
+                    "owner_key_fingerprint",
+                    serde_json::json!(format!("sha256:{}", "a".repeat(31))),
+                ),
+                (
+                    "owner_key_fingerprint",
+                    serde_json::json!(format!("sha256:{}", "A".repeat(32))),
+                ),
+            ] {
+                let mut value = serde_json::to_value(&good).unwrap();
+                if prepared {
+                    value["prepared"] = serde_json::to_value(&good).unwrap();
+                }
+                let section = if prepared {
+                    &mut value["prepared"]["reset_consent"]
+                } else {
+                    &mut value["reset_consent"]
+                };
+                section[field] = bad;
+                let body = serde_json::to_vec(&value).unwrap();
+                let tag = compute_tag(key.as_ref(), &body).unwrap();
+                let encoded = [tag.as_slice(), body.as_slice()].concat();
+                assert!(
+                    matches!(
+                        f.store.verify_with_key(&key, &encoded),
+                        Err(WindowStoreError::Invalid { ref detail }) if detail == "invalid reset consent record"
+                    ),
+                    "{prepared} {field} boundary"
+                );
+            }
             let mut invalid = good.clone();
+            strip_native_coverage_for_test(&mut invalid);
             invalid.version = 10;
             if prepared {
                 let mut parent = good.clone();
@@ -16302,11 +16253,11 @@ mod tests {
             }
             let body = serde_json::to_vec(&invalid).unwrap();
             let tag = compute_tag(key.as_ref(), &body).unwrap();
-            assert!(
+            assert!(matches!(
                 f.store
-                    .verify_with_key(&key, &[tag.as_slice(), body.as_slice()].concat())
-                    .is_err()
-            );
+                    .verify_with_key(&key, &[tag.as_slice(), body.as_slice()].concat()),
+                Err(WindowStoreError::Invalid { ref detail }) if detail == "invalid reset consent record"
+            ));
         }
         assert_eq!(fs::read(&f.store.path).unwrap(), bytes);
     }
@@ -16604,7 +16555,7 @@ mod tests {
         let f = ResetFixture::new();
         let mut wire = reset_wire();
         wire.entries[0].bucket = "b".repeat(300);
-        wire.entries = vec![wire.entries[0].clone(); 8];
+        wire.entries = vec![wire.entries[0].clone(); WIPED_ACCRUAL_MAX_BUCKETS];
         f.seal(&wire);
         let mut row = f.reset().accrual;
         for bucket in &mut row.buckets {
@@ -16661,7 +16612,7 @@ mod tests {
             let f = ResetFixture::new();
             let mut wire = reset_wire();
             wire.entries[0].bucket = id.repeat(300);
-            wire.entries = vec![wire.entries[0].clone(); 8];
+            wire.entries = vec![wire.entries[0].clone(); WIPED_ACCRUAL_MAX_BUCKETS];
             f.seal(&wire);
             let mut row = f.reset().accrual;
             for bucket in &mut row.buckets {
@@ -17018,6 +16969,22 @@ mod tests {
         ));
         assert_eq!((authorized, recorded), (0, 0));
         assert!(get_raw(&f.profile.policy_window_state_key_id).is_none());
+        for bad_digest in ["A".repeat(64), "a".repeat(63)] {
+            put_raw(
+                &generation_entry_ref(&f.profile),
+                &format!(r#"{{"generation":1,"body_sha256":"{bad_digest}"}}"#),
+            );
+            let (result, authorized, recorded) =
+                counted_reset(&f.store, &f.profile, owner_name(&f.profile), unsigned);
+            assert!(matches!(
+                result,
+                Err(ResetError::Store {
+                    error: WindowStoreError::Keyring { ref detail },
+                    minted: false,
+                }) if detail == "generation commitment digest is invalid"
+            ));
+            assert_eq!((authorized, recorded), (0, 0));
+        }
     }
 
     #[test]
@@ -17848,7 +17815,9 @@ mod tests {
                     super::super::OperationRecorder::new(&store, &profile, &mut sink, "late")
                         .commit_decision(&decide(
                             &attempt,
-                            super::super::DecidedTransition::NotIncluded(not_included_proof()),
+                            super::super::recovery::DecidedTransition::NotIncluded(
+                                not_included_proof(),
+                            ),
                         ))
                         .unwrap();
                     crate::submission_flow::recovery::repair_committed_receipts(
@@ -23950,129 +23919,6 @@ mod tests {
             admit(&version_twelve(), &[f.total(6, D1), f.total(4, D1)]).unwrap();
         }
 
-        // ── the post-confirmation facade ─────────────────────────────────
-
-        /// An engine whose confirmed recording returns fixed entries.
-        struct Recording(Vec<WindowEntry>);
-
-        impl stellar_agent_core::policy::PolicyEngine for Recording {
-            fn evaluate(
-                &self,
-                _tool: &stellar_agent_core::policy::ToolDescriptor,
-                _args: &serde_json::Value,
-                _profile: &Profile,
-                _account_view: Option<&dyn stellar_agent_core::policy::v1::AccountReservesView>,
-                _identity_view: Option<&dyn stellar_agent_core::policy::v1::AccountIdentityView>,
-                _counterparty_cache: Option<
-                    &dyn stellar_agent_core::policy::v1::CounterpartyCacheView,
-                >,
-                _sep10_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep10SessionView>,
-                _sep45_sessions: Option<&dyn stellar_agent_core::policy::v1::Sep45SessionView>,
-                _now_ms: u64,
-            ) -> Result<stellar_agent_core::policy::Decision, stellar_agent_core::policy::PolicyError>
-            {
-                Ok(stellar_agent_core::policy::Decision::Allow)
-            }
-
-            fn record_confirmed(
-                &self,
-                _tool: &stellar_agent_core::policy::ToolDescriptor,
-                _profile: &Profile,
-                _value: &stellar_agent_core::policy::v1::ValueClass,
-            ) -> Result<Vec<WindowEntry>, stellar_agent_core::policy::PolicyError> {
-                Ok(self.0.clone())
-            }
-        }
-
-        /// The child runs with `STELLAR_AGENT_HOME` set to a temporary
-        /// directory before it starts, so the facade's conventional store
-        /// path lies under that directory.
-        #[test]
-        #[serial(mainnet_clock)]
-        #[serial]
-        fn post_confirm_recording_skips_total_entries() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-            const CHILD: &str = "STELLAR_AGENT_TOTAL_BUDGET_CHILD";
-            if std::env::var_os(CHILD).is_none() {
-                let home = TempDir::new().unwrap();
-                let output = std::process::Command::new(std::env::current_exe().unwrap())
-                    .args([
-                        "--exact",
-                        "policy_state::store::tests::total_budget::post_confirm_recording_skips_total_entries",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env(CHILD, "1")
-                    .env("STELLAR_AGENT_HOME", home.path())
-                    .output()
-                    .unwrap();
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                assert!(
-                    output.status.success() && text.contains("1 passed"),
-                    "{text}"
-                );
-                return;
-            }
-            keyring_mock::install().unwrap();
-            let home = PathBuf::from(std::env::var_os("STELLAR_AGENT_HOME").unwrap());
-            let name = "post-confirm";
-            let profile = test_profile(&home, name);
-            let store = PersistedWindowStore::for_profile(name);
-            assert!(
-                store.path().starts_with(&home),
-                "{}",
-                store.path().display()
-            );
-            let _clock = crate::clock::set_now_ms_for_test(T);
-            let windowed = entry(key(name, "native", 86_400), T, 4);
-            let total = WindowEntry::new(
-                StateKey::new(name, 1, "total:native", 0),
-                T,
-                6,
-                WindowLimit::Total {
-                    asset: "native".to_owned(),
-                    max_stroops: 10,
-                },
-            )
-            .with_epoch(Some(D1));
-            let tool = stellar_agent_core::policy::ToolDescriptor::from_registration(
-                &stellar_agent_core::policy::McpToolRegistration {
-                    name: "stellar_pay",
-                    destructive_hint: true,
-                    read_only_hint: false,
-                    chain_id_required: true,
-                    value_kind: stellar_agent_core::policy::ToolValueKind::MovesValue,
-                },
-            );
-            crate::policy_state::record_confirmed_window_state(
-                &Recording(vec![windowed, total]),
-                &tool,
-                &profile,
-                name,
-                &stellar_agent_core::policy::v1::ValueClass::ReadOnly,
-            );
-            let wire = store.read_for_inspection(&profile).unwrap().unwrap();
-            let buckets: Vec<_> = wire
-                .entries
-                .iter()
-                .map(|bucket| (bucket.bucket.as_str(), bucket.records.len()))
-                .collect();
-            assert_eq!(buckets, vec![("native", 1)]);
-        }
-
         // ── stored shape ─────────────────────────────────────────────────
 
         /// A stored -1 beside a valid 6 in one epoch never lowers the use the
@@ -27006,20 +26852,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn protected_budget_boundary() {
-        assert_protected_boundary(&DEFECTS[1..], |store, profile, _key| {
-            store
-                .snapshot_for_projection(profile)
-                .map(drop)
-                .map_err(|error| match error {
-                    BudgetError::State(error) => error,
-                    other => panic!("unexpected projection error: {other:?}"),
-                })
-        });
-    }
-
-    #[test]
-    #[serial]
     fn protected_held_write_boundary() {
         assert_protected_boundary(
             &[
@@ -27146,9 +26978,8 @@ mod tests {
     /// build on both actual mainnet and protected testnet, across hydration,
     /// inspection, status reads, writes, one-shot signed-intent callers, and
     /// reset's single held-lock verification. Missing-file vs generation
-    /// mismatch stays pinned to the observed miss without re-statting; budget
-    /// projection keeps its unavailable shape and generation-race retries stay
-    /// live.
+    /// mismatch stays pinned to the observed miss without re-statting, and
+    /// generation-race retries stay live.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -27189,7 +27020,6 @@ mod tests {
                         .is_none()
                 );
                 store.observe_signed_intents(&profile, &witness).unwrap();
-                assert!(store.snapshot_for_projection(&profile).unwrap().is_none());
                 assert!(get_raw(&profile.policy_window_state_key_id).is_none());
                 assert!(get_raw(&generation_entry_ref(&profile)).is_none());
                 assert!(!store.path.exists());
@@ -27279,29 +27109,6 @@ mod tests {
                     other => panic!("{mode}/{defect}/reset: got {other:?}"),
                 }
                 assert_eq!((authorized, recorded), (0, 0), "{mode}/{defect}/reset");
-
-                // Budget projection preserves BudgetError::Unavailable for
-                // missing file with generation, and typed defect for the other 5.
-                let proj = store.snapshot_for_projection(&profile);
-                if defect == StateDefect::MissingFileWithGeneration {
-                    assert!(
-                        matches!(
-                            proj,
-                            Err(BudgetError::Unavailable {
-                                generation: Some(1),
-                                reason: SnapshotUnavailable::FileMissing,
-                            })
-                        ),
-                        "{mode}/projection missing file: {proj:?}"
-                    );
-                } else {
-                    match proj {
-                        Err(BudgetError::State(err)) => {
-                            assert_typed(err, "snapshot_for_projection")
-                        }
-                        other => panic!("{mode}/{defect}/snapshot_for_projection: {other:?}"),
-                    }
-                }
 
                 // No failed entry mints a key, advances the counter, or alters the file.
                 assert_eq!(
@@ -27566,22 +27373,21 @@ mod tests {
                 );
             }
 
-            // 6. Budget projection unreadable counter + generation-race retry control.
+            // 6. Generation-race retry control.
             {
                 keyring_mock::install().unwrap();
                 let dir = TempDir::new().unwrap();
-                let profile = make_profile(dir.path(), "proj-race");
-                let store = PersistedWindowStore::at_path(dir.path().join("proj-race.window"));
+                let profile = make_profile(dir.path(), "inspect-race");
+                let store = PersistedWindowStore::at_path(dir.path().join("inspect-race.window"));
                 store
                     .record_and_persist(
                         &profile,
-                        &[entry(key("proj-race", "native", 86_400), t0, 2)],
+                        &[entry(key("inspect-race", "native", 86_400), t0, 2)],
                     )
                     .unwrap();
 
-                // Generation-race retry succeeds for both inspection and projection.
-                let committed_once = std::rc::Rc::new(std::cell::Cell::new(false));
-                let committed_flag = committed_once.clone();
+                // Generation-race retry succeeds for inspection.
+                let committed_flag = std::cell::Cell::new(false);
                 let race_store = PersistedWindowStore::at_path(store.path.clone());
                 let race_profile = profile.clone();
                 let _hook = {
@@ -27591,7 +27397,7 @@ mod tests {
                                 race_store
                                     .record_and_persist(
                                         &race_profile,
-                                        &[entry(key("proj-race", "native", 86_400), t0, 3)],
+                                        &[entry(key("inspect-race", "native", 86_400), t0, 3)],
                                     )
                                     .unwrap();
                             }
@@ -27601,26 +27407,6 @@ mod tests {
                 };
                 let wire = store.read_for_inspection(&profile).unwrap().unwrap();
                 assert_eq!(wire.generation, 2, "{mode}: inspection retries past race");
-                committed_once.set(false);
-                let projected = store.snapshot_for_projection(&profile).unwrap().unwrap();
-                assert_eq!(
-                    projected.generation, 3,
-                    "{mode}: projection retries past race"
-                );
-                drop(_hook);
-
-                // Unreadable generation counter keeps BudgetError::Unavailable.
-                put_raw(&generation_entry_ref(&profile), "not-a-generation");
-                assert!(
-                    matches!(
-                        store.snapshot_for_projection(&profile),
-                        Err(BudgetError::Unavailable {
-                            generation: None,
-                            reason: SnapshotUnavailable::GenerationUnreadable,
-                        })
-                    ),
-                    "{mode}: unreadable counter must stay BudgetError::Unavailable"
-                );
             }
 
             // 7. Missing file + missing key + present generation counter hits

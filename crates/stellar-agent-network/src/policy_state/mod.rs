@@ -69,7 +69,7 @@
 //! its spend across legs.
 //!
 //! Evaluations of the same payment can compose their holds through
-//! [`crate::mainnet::holds::size_evaluated_holds`]. Each descriptor uses its own
+//! `crate::mainnet::holds::size_evaluated_holds`. Each descriptor uses its own
 //! evaluated recipient class. Explicit composition retains one debit per
 //! complete key and epoch, with the tighter compatible limit. Singleton calls
 //! retain repeated criteria. Mint admits the entire vector under its existing
@@ -168,24 +168,24 @@
 //!
 //! # Concurrency
 //!
-//! [`lock::WindowStoreLock`] is an OFD-advisory exclusive lock on a file in the
+//! `lock::WindowStoreLock` is an OFD-advisory exclusive lock on a file in the
 //! policy-state directory named by the window-state keyring entry, because the
 //! HMAC key, the generation commitment, and the policy pin are named by that
 //! entry. It serialises every read-modify-write (record, reset, resign, and
 //! every authorization transition) across every store handle over the entry,
 //! whatever store path a handle names. It lives in
-//! [`stellar_agent_core::policy::state_lock`] and is re-exported here, so the
+//! [`stellar_agent_core::policy::state_lock`] and is re-exported internally, so the
 //! policy pin of [`stellar_agent_core::policy::pin`] is read, written, and
 //! compared under the same guard. [`load_into`](PersistedWindowStore::load_into) does not take the
 //! lock: the file is only ever replaced via atomic rename (temp file +
-//! `sync_data` + rename + parent-directory fsync, mirroring
+//! `sync_data` + rename, plus parent-directory fsync on Unix, mirroring
 //! [`stellar_agent_core::audit_log`]'s rotation `write_sidecar_atomic`
 //! precedent), so a concurrent reader never observes a torn write.
 //!
 //! # Retention
 //!
-//! Entries older than the largest supported criterion window (`1w` =
-//! 604,800 s) are pruned on every write once confirmed. Pending records are retained.
+//! Confirmed entries older than the largest supported window (`1w` = 604,800 s)
+//! are pruned by recording, admission, and rewrite writes; other transitions do not prune. Pending records are retained.
 //! Accounting-expiry records are retained until audit acknowledgement and
 //! receipt projection both complete. Settled authorization records stay while
 //! their approval can still be presented, and a window state reset keeps them.
@@ -213,11 +213,10 @@ pub use accounting::{
     reserve_rule_matches,
 };
 pub mod approvals;
-pub mod budget;
 mod exposure_origin;
 pub mod ledger;
-pub mod lock;
-pub mod notices;
+pub(crate) mod lock;
+mod notices;
 pub mod operations;
 pub mod recovery;
 mod recovery_run;
@@ -228,121 +227,56 @@ pub mod store;
 use lock::StateLockError;
 
 pub use approvals::{
-    APPROVAL_CLOSED_MAX, APPROVAL_EXECUTION_MAX_MS, APPROVAL_RECORD_MAX, APPROVAL_RULE_TTL_MAX_MS,
     ApprovalRecorder, ApprovalState, ApprovalStatus, ApprovalView, Consent, ConsentPayload,
     ConsentRow, PendingApprovalFacts, RowProvenance, WireApproval,
 };
-pub use budget::{
-    AuthorizationView, BucketProjection, BucketUsage, BudgetError, BudgetProjection,
-    InformationalBound, NativeClass, NativeObligation, NativeTotal, RuleBudget,
-    SnapshotUnavailable, Undecided, UsageUnavailable,
-};
 pub use exposure_origin::ExposureOrigin;
+pub(crate) use ledger::ClaimExpect;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use ledger::OpenAuthorization;
 pub use ledger::{
-    AuthorizationState, ClaimExpect, ConsumeExpect, ConsumeReceipt, ConsumptionBinding,
-    DomainBinding, FeeBumpFacts, MAX_OPEN_AUTHORIZATIONS, MintAuthority, MintRequest, MintedRecord,
-    NativeReservation, OpenAuthorization, PolicyAuthorityBinding, SubmissionBinding,
+    ConsumeExpect, ConsumeReceipt, ConsumptionBinding, DomainBinding, FeeBumpFacts, MintAuthority,
+    MintRequest, MintedRecord, NativeReservation, PolicyAuthorityBinding, SubmissionBinding,
     WindowReservation,
 };
-pub use notices::{CommittedBatch, CommittedTransition, WatchClass, WatchedOperation};
+pub use notices::{CommittedBatch, CommittedTransition};
+pub(crate) use operations::ConsumptionExposure;
 pub use operations::{
-    AdmissibleFloors, AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope,
-    AttemptRequest, AttemptStarted, BoundedText, BusinessId, CapacityDetail, ClearForm,
-    CommitBinding, CommitId, CommitTarget, CommittedDecision, ConsumptionExposure, Disposition,
-    EndpointCoverage, EvidenceAnswer, EvidenceAuditFacts, EvidenceClassification, EvidenceEndpoint,
-    EvidenceInput, EvidenceRowInput, EvidenceSequenceClass, EvidenceVerdict, ExposureIdentity,
-    IntentSlot, LookupOutcome, NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest,
-    OperationAudit, OperationAuthority, OperationHandle, OperationId, OperationKind, OperationLink,
-    OperationProjection, OperationRecorder, OperationResult, OperationState, OperationStatus,
-    OperationTool, OperationView, RecoveryUpdate, ReleaseObligation, SequenceReleaseInput,
-    SlotKind, StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
+    AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope, AttemptRequest,
+    AttemptStarted, BusinessId, CapacityDetail, ClearForm, CommitBinding, CommitId, CommitTarget,
+    CommittedDecision, EndpointCoverage, ExposureIdentity, IntentSlot, LookupOutcome,
+    NotIncludedProof, OpenOutcome, OpenRequest, OperationAudit, OperationHandle, OperationId,
+    OperationKind, OperationLink, OperationProjection, OperationRecorder, OperationResult,
+    OperationState, OperationStatus, OperationTool, OperationView, RecoveryUpdate, SlotKind,
+    StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
 };
 pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
-    AccountAnswer, CheckedRecoveryDecision, DecidedTransition, EndpointPair, LedgerAnswer,
-    OutcomeAnswer, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
+    EndpointPair, RecoveryAction, RecoveryAttemptResult, RecoveryError, RecoveryInclusion,
     RecoveryRefusal, RecoveryReport, RecoveryRequests, RecoveryResult, RecoverySubjectResult,
-    SubmissionObservation, recover_outcomes, recover_sequences, submission_observation,
+    SubmissionObservation, submission_observation,
 };
+#[cfg(any(test, feature = "test-helpers"))]
+pub use recovery::{recover_outcomes, recover_sequences};
+pub(crate) use recovery_run::recovery_expiry;
 pub use recovery_run::{
-    RECOVERY_RUN_MAX, RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunPhase,
-    RecoveryRunSnapshot, RecoveryRunState, RecoveryRunView, RecoveryStage, RecoveryStop,
-    RecoveryStopReason, WireRecoveryRun, classify_recovery_stop, normalize_recovery_run,
-    recovery_backoff, recovery_deadline, recovery_expiry, recovery_exposure_digest,
-    recovery_retry_time,
+    RecoveryClass, RecoveryRole, RecoveryRunMethod, RecoveryRunState, RecoveryRunView,
+    RecoveryStage, RecoveryStop, RecoveryStopReason,
 };
+use recovery_run::{RecoveryRunSnapshot, WireRecoveryRun, normalize_recovery_run};
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,
-    RECONCILE_MIN_AGE_MS, REPORTED_SUCCESS_CODE, RETENTION_EXPIRED_CODE, ReconcileFailure,
-    ReconcileFailureKind, ReconcileReport, ReportedAnswer, ResetConsent, ResetError, ResetOutcome,
-    ResetRecord, ScheduleTerminal, SettledSubmission, SignedIntentLegView, SignedIntentView,
-    StateDefect, SubmissionAnchor, SubmissionHold, TotalUsage, TotalUsageError, UnrecordedAnswer,
-    deliver_accounting_expiries, deliver_accounting_expiry, drain_accounting_obligations,
-    project_accounting_expiries,
+    RECONCILE_MIN_AGE_MS, ReconcileFailure, ReconcileFailureKind, ReconcileReport, ReportedAnswer,
+    ResetConsent, ResetError, ResetOutcome, ResetRecord, ScheduleTerminal, SettledSubmission,
+    SignedIntentLegView, SignedIntentView, StateDefect, SubmissionAnchor, SubmissionHold,
+    TotalUsage, TotalUsageError, UnrecordedAnswer, deliver_accounting_expiries,
+    deliver_accounting_expiry, drain_accounting_obligations, project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 
-/// Records a confirmed call's contribution into `engine`'s window state and
-/// persists the new entries to the on-disk store for `profile_name`.
-///
-/// Records unconditionally, without admission, for spend that has already
-/// applied on-chain. Authorized external settlement records through
-/// [`record_authorized_window_state`] instead. `value`
-/// MUST be the SAME [`stellar_agent_core::policy::v1::ValueClass`] the
-/// original gate evaluated (the single-derivation invariant).
-///
-/// Non-fatal by design: the on-chain action already committed and is
-/// irreversible, so a recording failure here is surfaced via `tracing::warn!`
-/// rather than propagated. A
-/// failed record means the NEXT call under-counts against the accumulated
-/// window — that is loud in the log, not silent.
-pub fn record_confirmed_window_state(
-    engine: &dyn stellar_agent_core::policy::PolicyEngine,
-    tool: &stellar_agent_core::policy::ToolDescriptor,
-    profile: &stellar_agent_core::profile::schema::Profile,
-    profile_name: &str,
-    value: &stellar_agent_core::policy::v1::ValueClass,
-) {
-    let recorded = match engine.record_confirmed(tool, profile, value) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                profile = %profile_name,
-                tool = %tool.name,
-                error = %e,
-                "policy window-state record_confirmed failed post-confirm; the next call's \
-                 accumulated window total under-counts this one"
-            );
-            return;
-        }
-    };
-    // A total-budget debit is admitted before its exposure and never
-    // recorded after a confirmation, so every entry that touches a total
-    // limit or a total key stays out of this write.
-    let recorded: Vec<_> = recorded
-        .into_iter()
-        .filter(|entry| {
-            !matches!(
-                entry.limit(),
-                stellar_agent_core::policy::v1::criteria::state_store::WindowLimit::Total { .. }
-            ) && !(entry.key().window_secs() == 0 && entry.key().bucket().starts_with("total:"))
-        })
-        .collect();
-    if recorded.is_empty() {
-        return;
-    }
-    let window_store = PersistedWindowStore::for_profile(profile_name);
-    if let Err(e) = window_store.record_and_persist(profile, &recorded) {
-        tracing::warn!(
-            profile = %profile_name,
-            tool = %tool.name,
-            error = ?e,
-            "policy window-state persist failed post-confirm; the next call's accumulated \
-             window total under-counts this one"
-        );
-    }
-}
+/// Hex-encoded length of a 32-byte SHA-256 digest (FIPS 180-4).
+const SHA256_HEX_LEN: usize = 64;
 
 /// Records authorized external-settlement value before payment signing and
 /// propagates every failure to the caller.
@@ -605,7 +539,7 @@ pub enum WindowStoreError {
     /// The file already holds a record under the reservation's id.
     ///
     /// Produced by [`PersistedWindowStore::record_pending`], and by
-    /// [`PersistedWindowStore::consume_authorizations`] for an envelope the
+    /// `PersistedWindowStore::consume_authorizations` for an envelope the
     /// window holds, under the store's lock. The id is the envelope hash of the
     /// signed bytes, so the window has already counted these bytes: the
     /// submission that wrote the record settles them. The duplicate is refused
@@ -615,7 +549,7 @@ pub enum WindowStoreError {
 
     /// An earlier authorization consumed this transaction's envelope hash.
     ///
-    /// Produced by [`PersistedWindowStore::consume_authorizations`] under the
+    /// Produced by `PersistedWindowStore::consume_authorizations` under the
     /// store's lock, even when the earlier authorization had no holds.
     /// Nothing is written.
     #[error("the authorization ledger already consumed these signed bytes")]

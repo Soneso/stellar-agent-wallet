@@ -79,7 +79,6 @@ async fn live_payment_round_trip() {
         .await
         .expect("source account must exist on testnet");
 
-    // Build a 0.001 XLM payment.
     let amount = StellarAmount::from_stroops(1_000); // 0.0001 XLM
     let mut builder = ClassicOpBuilder::new(
         &source_gstrkey,

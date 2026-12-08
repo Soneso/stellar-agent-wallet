@@ -1,19 +1,12 @@
-//! Additional coverage tests for `counterparty/cache.rs`.
+//! Integration and unit tests for `counterparty/cache.rs`.
 //!
-//! Targets branches not reached by `counterparty_cache_integration.rs`:
-//!
-//! - `fetched_at_unix_s_to_i64` saturation path (u64 > i64::MAX).
-//! - `fetched_at_i64_to_unix_s` with zero and negative input.
-//! - `base64_decode_key` with wrong-length decoded bytes (not 32 bytes).
-//! - `read_cache_entry` (test-helpers) with an expired TTL → returns None.
-//! - `read_cache_entry` with a valid fresh entry → returns Some.
-//! - `cache_file_path` collision: two domains that map to the same sanitised
-//!   filename (`my-bank.com` and `my.bank.com` → both `my_bank_com.toml.cache`).
-//! - `StellarTomlResolver::with_stale_if_error(false)` fails closed when
-//!   fetch fails and no cache exists.
-//! - Write + read round-trip confirms the domain is recovered from the body
-//!   header, not from the filename (hyphen vs dot collision scenario).
-//! - `StellarTomlResolver::new` succeeds (basic construction path).
+//! Covers:
+//! - `cache_file_path` sanitization and dot/hyphen filename collisions.
+//! - `read_cache_entry` expired TTL, fresh entry recovery, and HMAC mismatch.
+//! - `StellarTomlResolver` constructors and fail-closed `stale_if_error = false`
+//!   behavior.
+//! - `StellarTomlBinding::new` accessors and `CounterpartyError` `Display`
+//!   formatting.
 
 #![allow(
     clippy::unwrap_used,
@@ -109,7 +102,7 @@ async fn mount_stellar_toml_mock(mock_server: &MockServer) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Both `my-bank.com` and `my.bank.com` sanitise to `my_bank_com.toml.cache`.
-/// The collision is intentional and documented — the canonical domain is
+/// The collision is intentional and documented: the canonical domain is
 /// recovered from the HMAC-protected body, not from the filename.
 #[test]
 fn cache_file_path_dot_and_hyphen_domains_collide() {
@@ -126,7 +119,7 @@ fn cache_file_path_dot_and_hyphen_domains_collide() {
         "my_bank_com.toml.cache",
         "dot domain must sanitise to underscore"
     );
-    // The two paths are identical — this is the documented collision.
+    // The two paths are identical: this is the documented collision.
     assert_eq!(
         p1, p2,
         "dot and hyphen domains must collide to the same path"
@@ -303,7 +296,7 @@ async fn read_cache_entry_wrong_key_returns_hmac_mismatch() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::new — basic construction succeeds
+// StellarTomlResolver::new: basic construction succeeds
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `StellarTomlResolver::new` must succeed with a valid directory path and TTL.
@@ -324,7 +317,7 @@ fn stellar_toml_resolver_new_succeeds() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::with_stale_if_error(false) — fail-closed behaviour
+// StellarTomlResolver::with_stale_if_error(false): fail-closed behavior
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When `stale_if_error` is `false` (the default) and no cache exists, a
@@ -342,7 +335,7 @@ async fn stale_if_error_false_fail_closed_no_stale_return() {
     // Point the resolver at an unreachable port.
     let failing_resolver =
         build_test_resolver(&profile, dir.path(), Duration::from_secs(3600), "http://127.0.0.1:9")
-            // Default (stale_if_error = false) — do NOT call with_stale_if_error(true).
+            // Default (stale_if_error = false): do not call with_stale_if_error(true).
             ;
 
     let result = failing_resolver.refresh(TEST_DOMAIN).await;
@@ -428,7 +421,7 @@ fn cache_file_path_single_label_no_dots_unchanged() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlBinding::new — constructor and field accessors
+// StellarTomlBinding::new: constructor and field accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `StellarTomlBinding::new` must populate all fields correctly.
@@ -459,7 +452,7 @@ fn stellar_toml_binding_new_stale_flag() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyError Display — wire-code and display must not leak internals
+// CounterpartyError Display: display must include detail without leaking internals
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The `CounterpartyError::HmacMismatch` display must not reveal key material.
@@ -545,7 +538,7 @@ fn counterparty_error_io_display_includes_kind() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::with_client — constructor field check
+// StellarTomlResolver::with_client: constructor checks
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `StellarTomlResolver::with_client` must construct without panicking.
@@ -561,8 +554,7 @@ fn stellar_toml_resolver_with_client_succeeds() {
         Duration::from_secs(3600),
         client,
     );
-    // No assertion needed beyond "does not panic" — the Debug impl is the
-    // only observable state for this path.
+    // This test checks construction without a panic.
 }
 
 /// `StellarTomlResolver::with_stale_if_error` returns a new resolver and does

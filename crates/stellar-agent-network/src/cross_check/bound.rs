@@ -219,7 +219,7 @@ fn classic_transaction(envelope: &TransactionEnvelope) -> Result<&Transaction, W
 
 /// Checks the envelope against the inputs, including a payment's memo
 /// observation, and returns its network transaction hash.
-pub(super) fn classic_subject(
+fn classic_subject(
     inputs: &ClassicInputs,
     envelope: &TransactionEnvelope,
     network_passphrase: &str,
@@ -334,7 +334,7 @@ pub async fn obtain_classic_witness_bound(
     clippy::too_many_arguments,
     reason = "the bound producer's inputs and the attempt timing"
 )]
-pub(crate) async fn obtain_classic_witness_bound_with_timing(
+async fn obtain_classic_witness_bound_with_timing(
     profile: &Profile,
     context: &NetworkContext,
     value: CrossCheckValue<'_>,
@@ -388,7 +388,7 @@ pub struct BoundSorobanInputs<'a> {
 
 /// Checks the simulation against the payer and the root and returns the
 /// payment's Soroban intent digest.
-pub(super) fn soroban_subject(
+fn soroban_subject(
     bound: &BoundSorobanInputs<'_>,
     network_passphrase: &str,
 ) -> Result<[u8; 32], WalletError> {
@@ -478,7 +478,7 @@ pub async fn obtain_soroban_witness_bound(
 }
 
 /// [`obtain_soroban_witness_bound`] under the given timing.
-pub(crate) async fn obtain_soroban_witness_bound_with_timing(
+async fn obtain_soroban_witness_bound_with_timing(
     profile: &Profile,
     context: &NetworkContext,
     value: CrossCheckValue<'_>,

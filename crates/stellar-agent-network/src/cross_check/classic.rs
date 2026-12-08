@@ -15,9 +15,9 @@ use stellar_xdr::{
 
 #[derive(Clone)]
 pub(super) struct Observation {
-    pub kind: WitnessEntry,
-    pub key: LedgerKey,
-    pub value: Observed,
+    pub(super) kind: WitnessEntry,
+    pub(super) key: LedgerKey,
+    pub(super) value: Observed,
 }
 
 #[derive(Clone)]
@@ -1228,20 +1228,25 @@ mod tests {
             matches!(
                 error,
                 WalletError::Network(NetworkError::WitnessUnavailable {
-                    reason: Reason::Transport { attempts: 3, .. }
+                    reason: Reason::Transport {
+                        attempts: super::super::WITNESS_READ_ATTEMPTS,
+                        ..
+                    },
                 })
             ),
             "{error}"
         );
+        let attempts = usize::try_from(WITNESS_READ_ATTEMPTS).unwrap();
+        let methods = methods(&server).await;
+        assert_eq!(methods[0], "getNetwork");
         assert_eq!(
-            methods(&server).await,
-            [
-                "getNetwork",
-                "getLedgerEntries",
-                "getLedgerEntries",
-                "getLedgerEntries"
-            ]
+            methods
+                .iter()
+                .filter(|method| *method == "getLedgerEntries")
+                .count(),
+            attempts
         );
+        assert_eq!(methods.len(), 1 + attempts);
     }
     #[tokio::test]
     #[serial_test::serial]

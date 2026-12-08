@@ -911,7 +911,6 @@ Unlisted admission keeps `AccountingOverflow` for count overflow.
 Core in-memory query counts and reset-report counters still clamp.
 Accounting horizons use checked seconds-to-milliseconds conversion and addition.
 An unrepresentable legacy horizon returns `AccountingOverflow` and keeps the authenticated exposure.
-Budget reads retain `BudgetError::State(AccountingOverflow)`.
 The wire mapping depends on the entry point:
 
 | Surface | Code for durable accounting overflow |
@@ -922,7 +921,7 @@ The wire mapping depends on the entry point:
 | Signed-intent recording | `submission.intent_record_unavailable` |
 | MCP SEP-43 effects admission | `policy.engine_required` |
 | MPP accounting, CLI and MCP | `mpp.state_unavailable` |
-| Budget reads and state inspection | `policy.window_state_unverifiable` |
+| State inspection | `policy.window_state_unverifiable` |
 
 New transaction time conversions are checked even without holds or pending entries, before any write.
 Diagnostic reads that do not evaluate that horizon remain available.
@@ -1443,7 +1442,7 @@ Checked classic submission accepts protected Testnet through the library in both
 Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
 Construction stays private, with no public raw authorization factory.
 Current public authorized message execution remains Mainnet-only; public protected-Testnet writes remain latched.
-Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
+Shared observations expose identity, expiry, and signer public key without claiming authority.
 Signed Soroban exposes only identity and redacted Debug output.
 Its consuming transition relinquishes signing authority and need not produce a signature.
 Its private continuation checks the same retained header and intent facts.
@@ -2234,7 +2233,7 @@ On the authorized mainnet path, classic send-by is the envelope's `maxTime` less
 
 For x402 payments, protected/mainnet paths run a single bounded `StellarRpcClient::latest_ledger_within` check pre-mint and again post-sign (immediately before `before_transmit`) requiring at least 6 ledgers of headroom (`expiration_ledger - latest_ledger >= 6`, checked subtraction): 5 ledgers refuses with `X402Error::Margin` (`network.mainnet_authorization_refused`); 6 ledgers yields `send_by_ms == observed_at_ms` and refuses before mint with `X402Error::Deadline` (`network.mainnet_authorization_refused`) and zero minted authorization or hold; 7 ledgers proceeds when wall-clock permits. Preparation checks the cumulative 30-second budget before and after `resolve_soroban_intent` without cancelling or time-limiting the resolver's interior; on post-return expiry, the minted authorization is immediately guarded and invalidated unconsumed before signing. After the persistence and pre-sign callbacks return, the original preparation deadline and wall-clock `send_by_ms` are rechecked immediately before signing. Signed re-simulation is the first transmission of signed bytes and is bounded by `min(signed_phase_start + submit_timeout, send_by_ms)`, rechecking the unchanged wall-clock `send_by_ms` before the first transmission and before every busy retry (`simulate_transaction_envelope_within`). No ledger read runs after exposure; MCP release checks only the wall clock against the `AuthorizedPayment.send_by_ms` field through one shared helper before child consumption (cleaning up the unconsumed child while retaining exposed obligations) and again at final handoff after child and pending-approval consumption (retaining consumed records).
 
-Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent`, `reconcile_receipt` and `submit_fee_bump_idempotent` have no caller in the shipped verbs and are not part of the recovery protocol.
+Across submissions there is no retry: no recovery path sends. `tx status`, `stellar_transaction_status`, the reconciliation pass before each value verb's gate, and `tx receipt clear` read the chain and write the wallet's records, and their tests count zero sends. The idempotent helpers `submit_transaction_idempotent` and `reconcile_receipt` have no caller in the shipped verbs and are not part of the recovery protocol.
 
 The confirmation poll asks `getTransaction` every 2 s under the send deadline. No poll request and no sleep between polls runs past it. An answer that arrives after it is not accepted. The caller gets the timeout outcome and reconciles the hash with `tx status`. The retention-aware poll of the idempotent path makes one exception. At the deadline it runs one final `getHealth` retention check, bounded to 2 s, so it returns within the deadline plus 2 s.
 
@@ -2564,7 +2563,6 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
   window-state integrity defects with `policy.window_state_unverifiable` in
   either build. These defects are a missing committed file, missing key,
   unusable key, malformed file, HMAC mismatch, and generation mismatch.
-  Budget projection keeps the distinct unavailable results described below.
   No failed verification replaces a key, file, or committed generation.
   An absent file with no committed generation is a genuine first run.
   No verb recovers an unverifiable store; create a profile under a new name.
@@ -2582,19 +2580,12 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
 
 `PersistedWindowStore::total_usage` reports the committed use of one digest per scope and canonical bucket. It holds the existing shared window lock across the pin read and the authenticated state read. It requires the pin to name the requested digest. It reads every persisted hold, row, settled sum, and retained intent leg as admission counts them, and it sweeps, prunes, retires, and writes nothing. An absent store under that pin has no use. A missing pin or lock file, another pinned digest, history below version 12, a retired digest, a negative row, or an overflow reports no use with a typed reason. `profile enable-mainnet --check` reads the state without hydration and reports use only when the verified body's digest equals the inspected and the locked pin.
 
-`BudgetProjection::for_profile` projects one profile's budget from one verified generation. It holds the shared window lock across the pin comparison and a single snapshot read, and reads no network. It writes no policy, budget, approval or audit state. It uses the ordinary credential reads used by admission and compare-only policy inspection. The headless keyring backend rebinds an entry sealed before coordinate binding on its first read, as on every wallet read. A pin naming another digest refuses with `policy.total_epoch_stale`. Without a pin under the shared lock, only verified fresh absence projects generation zero; other state refuses with `policy.pin_absent`. A missing or unreadable committed file under the verified pin names its generation, and an unreadable generation counter names none. Each refuses with `policy.window_state_unverifiable` and never reads as zero.
-
-- Descriptors: each rule lists its `per_tx_cap`, `per_period_cap`, `total_budget`, and unlisted `budget` bounds from the signed fields, through `Criterion::descriptors`. A total has no window.
-- Buckets: per rule, `used` sums settled rows and settled total sums, and `reserved` sums holds, pending and exposed rows, and signed intent legs, each representation once, as admission counts them. `remaining` is `max(0, cap - used - reserved)`. A total counts its policy epoch only. The unlisted bucket and a retired epoch report why they have no figures.
-- Native obligations: every authorization of every epoch and state lists its stored state and disposition. Its reservation is counted from the stored observation, never a live read. An `Always` row is not counted under any observation. Every other count needs a stored observation at or above both admissible floors; a bounded row releases at equality, and without a row the reservation counts, including after `Used`. The total adds debit plus fee once per counted authorization. Message and X402Submit have no native obligation, even with stored amounts, and never enter the unreserved legacy list. Other authorizations without amounts contribute no invented amount and are listed as unreserved legacy obligations while outstanding.
-
-  Diagnostic, floor, and budget native projections share checked accumulation and release evidence.
-  Native aggregate overflow returns `AccountingOverflow`; the budget facade retains `BudgetError::State(AccountingOverflow)` with inspection code `policy.window_state_unverifiable`.
-  Diagnostic and floor errors surface `policy.accounting_overflow`.
-  The diagnostic and budget sums retain exact i128 values above u64::MAX; the floor refuses values outside u64.
-  Failed chain accounting checks close-time conversion before dispatch, even when no exposure rows match.
-  An arithmetic refusal publishes no accounting successor or exposure audit row.
-- Limitations: the projection carries recorded amounts only. A Soroban authorization for a native-SAC x402 payment records its amount as the native debit; one for a non-native asset records zero. Recorded zeros of earlier builds are not reinterpreted. The projection reports no earlier-epoch total figures, no unlisted allowance, no live account figures, and no reconciliation timestamp. A period bucket whose used and reserved figures overflow together refuses with its own detail, distinct from the total-budget sum. Expiry is a view at the supplied clock; no read records a watermark. A stored observation dated after the clock refuses with `wallet.clock_error`.
+Diagnostic and floor native reads share checked accumulation and release evidence.
+Native aggregate overflow returns `AccountingOverflow`.
+Diagnostic and floor errors surface `policy.accounting_overflow`.
+The diagnostic sum retains exact i128 values above u64::MAX; the floor refuses values outside u64.
+Failed chain accounting checks close-time conversion before dispatch, even when no exposure rows match.
+An arithmetic refusal publishes no accounting successor or exposure audit row.
 
 A total debit leaves its sum in four ways. An unclaimed hold is invalidated, or a committed sweep expires it. A checked failure or non-inclusion of its own attempt releases it once. The writer that reserved it cancels it before the signed bytes leave the process. Every other transition keeps it counted, including operator clears, accounting expiry, and other cancellations. A fee that a failed transaction paid stays charged.
 
@@ -2686,7 +2677,7 @@ Delivery holds the writer guard, verifies retained history, and appends only whe
 
 Restart before append replays the obligation. Restart after append finds a retained identifier and acknowledges it without duplication. Restart after acknowledgement retries incomplete receipt projection. Operator clears write their acknowledgement row before changing capacity.
 
-MPP and testnet x402 authorizers use `record_authorized_window_state`, which applies the reservation comparison under the file lock before signing or signed RPC re-simulation. Refusal records no entries, withholds the credential, and carries the governing policy denial to the caller. Admitted authorization spend consumes window headroom even if subsequent signing or delivery fails. Its total-budget rows are final charges, which fold after retention without lowering the charge. A later remote failure is not proof that an issued authorization went unused. The x402 tools validate the payment requirements in full before the dispatch gate, so invalid requirements consume no headroom. On testnet, admission precedes the endpoint identity check inside `create_payment`, so an identity refusal keeps the admitted spend. Mainnet x402 payments use authorization records instead. Mainnet payment minting follows endpoint, simulation, witness, and health checks. The payment intent is consumed immediately before signed re-simulation. `record_confirmed_window_state` remains an unconditional post-confirmation recorder: spend already applied on-chain must be counted, and a persistence failure is logged.
+MPP and testnet x402 authorizers use `record_authorized_window_state`, which applies the reservation comparison under the file lock before signing or signed RPC re-simulation. Refusal records no entries, withholds the credential, and carries the governing policy denial to the caller. Admitted authorization spend consumes window headroom even if subsequent signing or delivery fails. Its total-budget rows are final charges, which fold after retention without lowering the charge. A later remote failure is not proof that an issued authorization went unused. The x402 tools validate the payment requirements in full before the dispatch gate, so invalid requirements consume no headroom. On testnet, admission precedes the endpoint identity check inside `create_payment`, so an identity refusal keeps the admitted spend. Mainnet x402 payments use authorization records instead. Mainnet payment minting follows endpoint, simulation, witness, and health checks. The payment intent is consumed immediately before signed re-simulation.
 
 ### Authorization records and recovery
 
@@ -2696,8 +2687,7 @@ epochs share the same reducers on Testnet and Mainnet. The profile's canonical
 passphrase, request, authenticated current and prepared images, authorization
 and submission scope must agree. Invalid profile passphrases refuse before
 ledger, settled-write, pending-write and signed-intent filesystem and key effects.
-Inspection, hydration and budget projection also validate the profile, including
-an empty store or an absent policy pin.
+Inspection and hydration also validate the profile, including on an empty store.
 
 These storage records and accounting receipts grant no signing authority.
 Approval storage supports protected profiles on both chains. Protected-testnet CLI and MCP writes
@@ -3219,7 +3209,10 @@ successor permission, receipt claim or stored schema. A later successful
 unreadable authenticated state returns the existing typed status error.
 Missing history, expired authority and the eight-attempt limit cannot be
 repaired by editing receipts. The CLI and MCP payloads do not carry this
-progress. It is returned to library callers only.
+progress. Library callers receive `SubmissionProgress` with its `operation`,
+`attempt`, `max_time` and `names_envelope` members. Its transaction-hash,
+exposure, recovery, projection, retry and disagreement fields are
+crate-internal.
 
 `OperationStatus::select` resolves the status selectors before recovery from
 one authenticated image, and `OperationStatus::projection` reads one more
@@ -3292,11 +3285,12 @@ expiry the reset counted is committed by the next operation step with its
 audit row. It also keeps every linked authorization without a release row.
 
 Each step appends an `operation_transition` audit row, and each commit that
-adds evidence or a first sequence release appends one `operation_evidence`
-row, before the window write. A failed append refuses with
-`audit.append_failed` and commits nothing. Each try draws a fresh 16-byte
-random commit identifier. Evidence rows take contiguous sequence numbers from
-the record's watermark. A chain observation writes no audit row.
+adds evidence or stores a sequence release (a first release, or a matched
+release that upgrades an unmatched one) appends one `operation_evidence` row,
+before the window write. A failed append refuses with `audit.append_failed`
+and commits nothing. Each try draws a fresh 16-byte random commit identifier.
+Evidence rows take contiguous sequence numbers from the record's watermark. A
+chain observation writes no audit row.
 
 Recovery releases a classic source sequence only when both independent endpoints observe a ledger closing strictly after its positive time bound in one pass.
 The operation keeps its unknown outcome and budget hold.
@@ -3438,7 +3432,7 @@ The MCP toolset entry checks its clipped candidate before leasing or consuming t
 Clock failures keep `wallet.clock_error`; refused preconditions are logged under `canonical_commit` before their public error is rendered.
 A begin mint whose intent digest differs from the stored slot refuses with `intent_divergence` too.
 That precondition renders `simulation.divergence` from the resolver error and from `operation_refusal`; every other precondition keeps `network.mainnet_authorization_refused`.
-Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity as `lookup_classic` does, with its stored envelope or its replay.
+Under a canonical preparation, `lookup_canonical` answers an envelope record of the same identity with its stored envelope or its replay.
 The record stays an envelope record, so a rebuilt envelope with a fresh sequence refuses at its attempt with `operation.business_id_conflict`.
 The x402 parent retains its separate meaning. Malformed canonical content refuses resolution while lifecycle operations remain available.
 The CLI verbs `pay`, `claim`, `trustline` and sponsored `accounts create` create canonical slots.

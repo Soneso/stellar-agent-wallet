@@ -6,10 +6,11 @@
 //! [`ProtectionRequirements`], refuses a profile with standard protections,
 //! refuses a protected profile on a headless keyring backend through
 //! [`require_platform_keyring`], then loads the profile's audit key and
-//! anchor store through [`crate::keyring::keyed_audit_access`],
-//! acquires the writer from the process registry under the profile's own
-//! name, and checks its keyring-backed anchor store and path under the same
-//! lock as its verified facts. Provenance belongs to the writer itself.
+//! anchor store through [`crate::keyring::keyed_audit_access`]. It then
+//! acquires the writer and its verified facts from the process registry under
+//! the profile's own name, and locks the writer to check its keyring-backed
+//! anchor store, path, and coverage.
+//! Provenance belongs to the writer itself.
 //! Replacing the writer in the shared handle cannot preserve that provenance.
 //!
 //! The proof owns a strong handle to the writer, so the writer's sidecar lock
@@ -167,7 +168,7 @@ impl AuditReadiness {
     /// The profile whose writer was verified: the registry key the writer is
     /// cached under.
     #[must_use]
-    pub fn profile(&self) -> &str {
+    pub(in crate::mainnet) fn profile(&self) -> &str {
         &self.profile
     }
 
@@ -179,19 +180,19 @@ impl AuditReadiness {
 
     /// The digest of the active log path.
     #[must_use]
-    pub fn log_path_digest(&self) -> [u8; 32] {
+    pub(in crate::mainnet) fn log_path_digest(&self) -> [u8; 32] {
         self.facts.log_path_sha256
     }
 
     /// The anchored entry count of the active file at verification.
     #[must_use]
-    pub fn anchored_count(&self) -> u64 {
+    pub(in crate::mainnet) fn anchored_count(&self) -> u64 {
         self.facts.entry_count
     }
 
     /// The hash the active segment's first entry links to.
     #[must_use]
-    pub fn segment(&self) -> [u8; 32] {
+    pub(in crate::mainnet) fn segment(&self) -> [u8; 32] {
         self.facts.segment_start_hash
     }
 
@@ -231,12 +232,6 @@ impl AuditReadiness {
         })
     }
 
-    /// The active file's tip at verification.
-    #[must_use]
-    pub fn tip_hash(&self) -> [u8; 32] {
-        self.facts.tip_hash
-    }
-
     /// The writer this proof keeps alive. A consumer calls [`Self::fresh_facts`]
     /// at use time and compares its facts with the recorded ones.
     #[must_use]
@@ -250,7 +245,7 @@ impl AuditReadiness {
     /// the 32-byte segment hash, `u64be(anchored_count)`, the 32-byte tip hash, and
     /// `u64be(verified_at_ms)`. The writer handle is not a fact.
     #[must_use]
-    pub fn fact_digest(&self) -> [u8; 32] {
+    pub(in crate::mainnet) fn fact_digest(&self) -> [u8; 32] {
         let mut digest = FactDigest::new(FACT_LABEL_AUDIT);
         digest
             .bytes(self.profile.as_bytes())
@@ -562,7 +557,7 @@ mod tests {
         expected.extend(second.log_path_digest());
         expected.extend(second.segment());
         expected.extend(3_u64.to_be_bytes());
-        expected.extend(second.tip_hash());
+        expected.extend(second.facts.tip_hash);
         expected.extend(second.verified_at_ms().to_be_bytes());
         let independent: [u8; 32] = <sha2::Sha256 as sha2::Digest>::digest(&expected).into();
         assert_eq!(second.fact_digest(), independent);

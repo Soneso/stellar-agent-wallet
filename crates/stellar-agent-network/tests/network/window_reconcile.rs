@@ -974,8 +974,9 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         "one round trip per settled reservation, and no more"
     );
 
-    // The oldest five were settled; the two younger due ones and the
-    // not-yet-due one still stand.
+    // The pass examines the oldest due reservations up to RECONCILE_BUDGET
+    // while keeping every exposure held, leaving the two youngest due ones
+    // and the not-yet-due one for later passes.
     let open = fx.window.pending_reservations(&fx.profile).unwrap();
     let open_ids: Vec<&str> = open.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(open_ids.len(), 8, "every exposure remains held");
@@ -1634,8 +1635,8 @@ async fn a_local_receipt_read_failure_refuses_clear_and_keeps_the_reservation_co
     )
     .await;
     mount(&server, "getHealth", health(1), &counts).await;
-    // The account has reached the sequence the transaction needs, which is the
-    // orphan branch's release condition.
+    // The account has reached the sequence the transaction needs, supplying
+    // the consumed-sequence fixture without releasing the hold.
     mount(
         &server,
         "getLedgerEntries",
@@ -3137,7 +3138,7 @@ impl Respond for IdentityResponder {
 /// debit stays and the receipt stays pending until recovery decides.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_failed_answer_the_oracle_reports_applied_confirms() {
+async fn a_mainnet_success_answer_is_not_read_by_legacy_reconciliation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3278,7 +3279,7 @@ async fn a_mainnet_failed_answer_without_an_oracle_answer_stands() {
 /// nor retention is read, and the reservation stands.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_sequence_observation_reads_the_oracle() {
+async fn a_mainnet_sequence_fixture_causes_no_legacy_reads() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3391,7 +3392,7 @@ async fn a_mainnet_oracle_time_bound_retains_the_reservation() {
 /// reservation and its pending receipt stand.
 #[tokio::test]
 #[serial]
-async fn a_named_mainnet_reservation_stands_on_the_oracle_sequence() {
+async fn a_named_mainnet_reservation_stands_without_legacy_reads() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3603,7 +3604,7 @@ async fn a_mainnet_oracle_on_an_unsupported_protocol_settles_nothing() {
 /// send no request and count none, and the reservation stands after each.
 #[tokio::test]
 #[serial]
-async fn an_oracle_identity_request_that_fails_is_counted_and_not_retried() {
+async fn repeated_mainnet_passes_send_no_oracle_identity_requests() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());

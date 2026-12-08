@@ -1,43 +1,32 @@
 //! Signing abstractions for the Stellar agent wallet.
 //!
-//! Exposes the `Signer` trait and two concrete implementations:
-//! `SoftwareSigningKey` (ed25519 secret key held in a `secrecy::SecretBox`)
-//! and `HardwareSigningKey` (delegates to a connected Ledger device via
-//! `stellar_ledger::LedgerSigner<TransportNativeHID>`).
+//! Exposes the [`Signer`] trait and its implementations in this crate:
+//! [`SoftwareSigningKey`] (ed25519 secret key held in a `secrecy::SecretBox` or
+//! a `LockedSeed` page transferred from a wallet), [`HardwareSigningKey`]
+//! (delegates to a connected Ledger device via
+//! `stellar_ledger::LedgerSigner<TransportNativeHID>`), and
+//! [`crate::keyring::KeyringSignHandle`]. Smart-account passkey signing lives
+//! in `stellar_agent_smart_account::webauthn::passkey_signer::PasskeySignHandle`.
 //!
 //! The public alias `SigningKey` re-exports `SoftwareSigningKey` for
 //! crate-internal compatibility.
 //!
-//! # Design choice: trait (A) over enum (B)
+//! # Trait boundary
 //!
-//! `Signer` is a `#[async_trait]` trait rather than a `SigningKey` enum
-//! wrapping the two concrete types. Rationale:
-//!
-//! - **Testability without feature-flag contamination.** Tests can supply any
-//!   `impl Signer` — including a `MockSigner` — without pulling in HID
-//!   transport or conditional compilation flags.
-//! - **Extensibility.** A future smart-account signing path (multi-sig,
-//!   passkey) implements `Signer` without touching the enum arms and without
-//!   breaking callers that hold `&dyn Signer`.
-//! - **API boundary.** `ClassicOpBuilder::build_and_sign`,
-//!   `envelope_signing::attach_signature` and the other signing points take
-//!   `&dyn Signer`, so the concrete type is invisible to the calling crate.
-//!   Submission takes an already signed envelope and no signer. An enum would
-//!   need to be `pub` in full and would expose the `HardwareSigningKey`
-//!   concrete type at the module boundary even when callers do not need it.
-//! - **Parity with `stellar-ledger`.** `stellar_ledger::signer::Blob` is
-//!   already a trait; mirroring that style keeps the two surfaces parallel.
-//!
-//! The downside of (A) — `async-trait` overhead and the `dyn` allocation — is
-//! acceptable: signing is not on a hot loop path. `async-trait` is already a
-//! direct dep of `stellar-ledger` and is declared workspace-wide.
+//! [`Signer`] is an `#[async_trait]` trait so signing call sites
+//! (`ClassicOpBuilder::build_and_sign`, `envelope_signing::attach_signature`,
+//! `envelope_signing::attach_signature_authorized`, and the other signing
+//! helpers) take `&dyn Signer` without exposing concrete key or transport
+//! types, and tests supply mock signers without HID dependencies. Submission
+//! takes an already signed envelope and no signer.
 //!
 //! # Secret-material discipline
 //!
 //! Raw secret bytes are accessible only via
-//! `SoftwareSigningKey::expose_secret_for_signing`. That method is `pub(crate)`
-//! and is called by the crate-private raw primitive `SoftwareSigningKey::sign_raw`
-//! and by `SoftwareSigningKey::public_key` only.
+//! `SoftwareSigningKey::expose_secret_for_signing`. That method is
+//! `pub(in crate::signing)` and in production is called by
+//! `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key_sync`
+//! for `SeedHome::Boxed` only; locked homes use their in-page key directly.
 //!
 //! `HardwareSigningKey` never holds secret bytes; the device retains the key.
 //!
@@ -131,10 +120,6 @@ pub trait Signer: Send + Sync {
     ///   Its mainnet sibling `envelope_signing::attach_signature_authorized`
     ///   signs under a mainnet transaction authorization after the
     ///   authorization's checks.
-    /// - `fee_bump::build_and_sign_fee_bump`: the outer payload of a fee bump
-    ///   (`TransactionSignaturePayloadTaggedTransaction::TxFeeBump`, CAP-0015),
-    ///   built around the signed inner transaction after its fee source is
-    ///   checked against the signer's key.
     ///
     /// A hardware signer in blind-signing mode signs the 32 bytes it receives;
     /// the payload type is what ties them to a transaction. The keyring,
@@ -143,13 +128,13 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] — the user refused on a hardware device
+    /// - [`WalletError::Auth`][]: the user refused on a hardware device
     ///   (`HardwareUserRefused`).
-    /// - [`WalletError::WalletState`] — device not found, wrong app, timeout,
+    /// - [`WalletError::WalletState`][]: device not found, wrong app, timeout,
     ///   or blind signing disabled.
-    /// - [`WalletError::Protocol`] — XDR or decoding failure in the signing
+    /// - [`WalletError::Protocol`][]: XDR or decoding failure in the signing
     ///   payload construction path.
-    /// - [`WalletError::Internal`] — BIP-32 path encoding failure or other
+    /// - [`WalletError::Internal`][]: BIP-32 path encoding failure or other
     ///   unexpected state.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError>;
 
@@ -266,7 +251,7 @@ pub trait Signer: Send + Sync {
     ///    assertion (`authenticator_data`, `client_data_json`,
     ///    `signature_compact`, `credential_id`) in the `PendingApproval`
     ///    record, and the signer reads it from there.
-    /// 3. Consumes the compact low-S signature normalised by the bridge via
+    /// 3. Consumes the compact low-S signature normalized by the bridge via
     ///    `stellar_agent_smart_account::webauthn::sig_normalize::normalize_der_to_compact_low_s`.
     /// 4. Off-chain pre-verifies via
     ///    `stellar_agent_smart_account::webauthn::pre_verifier::pre_verify_assertion`
@@ -286,7 +271,7 @@ pub trait Signer: Send + Sync {
     ///
     /// The canonical signing flow calls
     /// `webauthnProvider.authenticate(authDigest, allowCredentials)` followed
-    /// by a signature-normalisation step.
+    /// by a signature-normalization step.
     /// This implementation mirrors that flow via a browser-handoff approval
     /// spine instead of a platform-native authenticator, because RP-ID domain
     /// binding is incompatible with `cargo install`-distributed CLI binaries
@@ -294,16 +279,16 @@ pub trait Signer: Send + Sync {
     ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] — variants:
-    ///   - `AuthError::SignerKindMismatch` — signer kind cannot produce
+    /// - [`WalletError::Auth`], variants:
+    ///   - `AuthError::SignerKindMismatch`: signer kind cannot produce
     ///     WebAuthn assertions (returned by `SoftwareSigningKey`,
     ///     `HardwareSigningKey`, `KeyringSignHandle`; only `PasskeySignHandle`
     ///     produces them).
-    ///   - `AuthError::HardwareUserRefused` — the operator refused or timed
+    ///   - `AuthError::HardwareUserRefused`: the operator refused or timed
     ///     out the browser-handoff WebAuthn ceremony (passkey signers).
-    /// - [`WalletError::WalletState`] — credential not found in the keyring
+    /// - [`WalletError::WalletState`][]: credential not found in the keyring
     ///   credential store, platform authenticator unavailable, etc.
-    /// - [`WalletError::Internal`] — unexpected XDR / WebAuthn-pre-verifier
+    /// - [`WalletError::Internal`][]: unexpected XDR / WebAuthn-pre-verifier
     ///   failure.
     async fn sign_webauthn_assertion(
         &self,
@@ -315,9 +300,10 @@ pub trait Signer: Send + Sync {
     ///
     /// For software keys this is derived deterministically from the secret
     /// seed.  For hardware keys this is fetched from the device at the
-    /// configured HD path. The Stellar Ledger app at the `stellar-cli` 26.0.0
-    /// release target does not prompt the user for a plain `GET_PUBLIC_KEY`
-    /// call (P1=0x00). Other firmware versions may behave differently.
+    /// configured HD path. The Stellar Ledger app targeted by the pinned
+    /// `stellar-ledger` 30.0.1 dependency does not prompt the user for a plain
+    /// `GET_PUBLIC_KEY` call (P1=0x00). Other firmware versions may behave
+    /// differently.
     ///
     /// # Errors
     ///
@@ -354,7 +340,7 @@ pub struct WebAuthnAssertion {
     /// Low-S is enforced wallet-side as a malleability-hardening measure.
     /// The on-chain OZ verifier calls `secp256r1_verify` via
     /// `p256::ecdsa::VerifyingKey::verify_prehash`, which accepts both low-S
-    /// and high-S signatures, so the wallet-side normalisation is hardening,
+    /// and high-S signatures, so the wallet-side normalization is hardening,
     /// not an on-chain requirement.
     pub signature_compact: [u8; 64],
     /// Raw authenticator data bytes per W3C WebAuthn-2 §6.1.

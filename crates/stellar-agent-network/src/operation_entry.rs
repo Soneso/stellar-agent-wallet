@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 use stellar_agent_core::approval::{
     AttestationBinding, ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
     PendingApproval, PendingApprovalStore, VerifiedConsentPublication, load_attestation_key,
+    subject::length_prefixed,
     verify_consent_publication,
     witness::{
         ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval,
@@ -56,8 +57,9 @@ pub use approval_reuse::{
     ApprovalAttempt, ApprovalProducer, ApprovalWinnerError, ProducerWait, validate_approval_winner,
 };
 mod preparation;
+pub(crate) use preparation::intent_for_consent;
 pub use preparation::{
-    Preparation, approval_producer_lock, intent_for_consent, lookup_canonical, preparation_intent,
+    Preparation, approval_producer_lock, lookup_canonical, preparation_intent,
     require_retained_witnessed_claim, stage_pending,
 };
 
@@ -260,7 +262,7 @@ pub fn canonical_slot_intent(
 }
 
 /// The domain label of a claim's identity digest.
-pub const CLAIM_IDENTITY_DIGEST_LABEL: &[u8] = b"stellar-agent-wallet/claim-identity/v1";
+const CLAIM_IDENTITY_DIGEST_LABEL: &[u8] = b"stellar-agent-wallet/claim-identity/v1";
 
 /// The request facts a business id binds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -348,19 +350,15 @@ fn claim_identity(
     .map_err(|error| unexpected(&error.to_string()))?;
     let mut hash = Sha256::new();
     hash.update(CLAIM_IDENTITY_DIGEST_LABEL);
-    let put = |hash: &mut Sha256, bytes: &[u8]| {
-        hash.update(u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_be_bytes());
-        hash.update(bytes);
-    };
-    put(&mut hash, base.chain_id().as_bytes());
-    put(&mut hash, base.source().as_bytes());
-    put(&mut hash, base.policy_digest());
+    length_prefixed(&mut hash, base.chain_id().as_bytes());
+    length_prefixed(&mut hash, base.source().as_bytes());
+    length_prefixed(&mut hash, base.policy_digest());
     hash.update(u64::from(base.fee_bound_stroops()).to_be_bytes());
     match base.memo() {
         MemoFact::None => hash.update([0]),
         MemoFact::Text(text) => {
             hash.update([1]);
-            put(&mut hash, text.as_bytes());
+            length_prefixed(&mut hash, text.as_bytes());
         }
         MemoFact::Id(id) => {
             hash.update([2]);
@@ -368,24 +366,21 @@ fn claim_identity(
         }
         MemoFact::Hash(bytes) => {
             hash.update([3]);
-            put(&mut hash, bytes);
+            length_prefixed(&mut hash, bytes);
         }
         MemoFact::Return(bytes) => {
             hash.update([4]);
-            put(&mut hash, bytes);
+            length_prefixed(&mut hash, bytes);
         }
     }
-    put(&mut hash, balance_id.as_bytes());
-    put(&mut hash, claimant.as_bytes());
+    length_prefixed(&mut hash, balance_id.as_bytes());
+    length_prefixed(&mut hash, claimant.as_bytes());
     Ok(hash.finalize().into())
 }
 
 /// The SHA-256 digest of an unsigned envelope's base64 text, the digest an
 /// envelope record and its attempts bind.
-#[must_use]
-pub fn unsigned_envelope_sha256(unsigned_envelope_b64: &str) -> [u8; 32] {
-    Sha256::digest(unsigned_envelope_b64.as_bytes()).into()
-}
+pub use stellar_agent_core::approval::subject::approval_subject_classic as unsigned_envelope_sha256;
 
 /// Reconstructs the exact unsigned classic envelope identity from an included envelope.
 /// Signatures are removed using the same XDR representation the builders encode.
@@ -967,7 +962,7 @@ pub async fn finalize_canonical<C: crate::CheckedChain>(
 /// every payment operation gives `Single`, differing destinations give the
 /// whole list, and an envelope without a payment operation gives `None`.
 #[must_use]
-pub fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
+fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     let entries = crate::submit::payment_operation_destinations(envelope);
     match entries.first() {
         None => PaymentDestinations::None,
@@ -982,8 +977,8 @@ pub fn result_destinations(envelope: &TransactionEnvelope) -> PaymentDestination
     }
 }
 
-/// The [`result_destinations`] of base64 envelope XDR; `None` for bytes that
-/// do not decode.
+/// The payment destinations of base64 envelope XDR (`Single`, `PerOperation`,
+/// or `None`); returns `None` for bytes that do not decode.
 #[must_use]
 pub fn envelope_result_destinations(envelope_b64: &str) -> PaymentDestinations {
     decode_envelope(envelope_b64).map_or(PaymentDestinations::None, |envelope| {
@@ -1170,7 +1165,7 @@ pub(crate) fn account_strkey(account: &stellar_xdr::AccountId) -> String {
 }
 
 /// An asset code without the zero bytes that pad it.
-pub(crate) fn asset_code(bytes: &[u8]) -> String {
+fn asset_code(bytes: &[u8]) -> String {
     let end = bytes
         .iter()
         .rposition(|byte| *byte != 0)
@@ -1198,7 +1193,7 @@ fn xdr_intent_asset(asset: &stellar_xdr::Asset) -> IntentAsset {
 /// margin. An envelope without a deadline leaves the bound to the
 /// authorization's expiry.
 #[must_use]
-pub fn attempt_send_by_ms(max_time_s: u64) -> u64 {
+fn attempt_send_by_ms(max_time_s: u64) -> u64 {
     if max_time_s == 0 {
         return u64::MAX;
     }
@@ -1258,7 +1253,7 @@ pub fn begin_classic_attempt(
 /// # Errors
 ///
 /// The errors of [`begin_classic_attempt`].
-pub fn begin_classic_attempt_committed(
+fn begin_classic_attempt_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
     writer: &AuditWriterHandle,
@@ -1489,6 +1484,7 @@ pub enum ClassicEntry {
 ///
 /// `operation.business_id_conflict` when the id names an operation bound to
 /// another intent or slot kind, and the store's refusals.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn lookup_classic(
     recorder: &mut OperationRecorder<'_>,
     business_id: &BusinessId,
@@ -1523,8 +1519,8 @@ pub enum OpenedEntry {
 
 /// Opens the record of a classic request whose envelope was just built.
 ///
-/// A record another call opened between the lookup and this open answers as
-/// [`lookup_classic`] would: its stored envelope or its replay.
+/// A record another call opened between the lookup and this open returns its
+/// stored envelope or its replay.
 ///
 /// # Errors
 ///
@@ -1600,6 +1596,7 @@ pub struct ConsentCompletion {
 
 impl ConsentCompletion {
     /// The witness of the verified consent.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn into_witness(self) -> ApprovalWitness {
         self.witness
@@ -1672,7 +1669,7 @@ pub fn consent_completion(
 }
 
 /// Resolves consent intent under the current policy and the original envelope's source.
-/// The durable nonce and operation links are authenticated by [`intent_for_consent`].
+/// The durable nonce and operation links of `entry` are authenticated before its intent is returned.
 ///
 /// # Errors
 /// Returns inconsistent-entry and authenticated intent lookup refusals.
@@ -2114,7 +2111,7 @@ impl OperationAudit for ConsentOnlyAudit {
 /// `approval.revoked` when the store refuses because the record is revoked,
 /// at any time after the revocation; otherwise the refusals of
 /// [`ApprovalRecorder::record_consent`] and
-/// [`ApprovalRecorder::record_consent_with_delivery`], rendered through
+/// `ApprovalRecorder::record_consent_with_delivery`, rendered through
 /// [`operation_refusal`].
 pub fn commit_consent(
     store: &PersistedWindowStore,
@@ -2181,7 +2178,7 @@ impl ConsentAdmission<'_> {
     ///
     /// # Errors
     ///
-    /// The refusals of [`require_consent_evidence_inventory`], of `open`
+    /// The refusals of `require_consent_evidence_inventory`, of `open`
     /// when no record names the operation, of evidence initialization, of
     /// [`sweep_ended_consent_evidence`], of [`Self::reacquire`], and those of
     /// `present`.
@@ -4199,6 +4196,14 @@ pub(crate) mod tests {
         let identity = *first.digest().as_bytes();
         let first_slot = envelope_slot(&identity, &first_envelope, 1_900_000_000);
         let second_slot = envelope_slot(&identity, &second_envelope, 1_900_000_090);
+        assert_eq!(
+            unsigned_envelope_sha256(&first_envelope),
+            <[u8; 32]>::from(Sha256::digest(first_envelope.as_bytes()))
+        );
+        assert_ne!(
+            unsigned_envelope_sha256(&first_envelope),
+            unsigned_envelope_sha256(&second_envelope)
+        );
         assert_eq!(first_slot.intent_digest(), digest);
         assert_eq!(second_slot.intent_digest(), digest);
         assert_ne!(
@@ -4288,6 +4293,30 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_ne!(other_fee, identity);
+        for (a, b) in [
+            (MemoFact::Text("a".into()), MemoFact::Text("ab".into())),
+            (MemoFact::Hash([1; 32]), MemoFact::Hash([2; 32])),
+            (MemoFact::Return([1; 32]), MemoFact::Return([2; 32])),
+        ] {
+            let da = operation_identity(
+                base(signed, a),
+                IdentityFacts::Claim {
+                    balance_id: BALANCE.to_owned(),
+                    claimant: SOURCE.to_owned(),
+                },
+            )
+            .unwrap();
+            let db = operation_identity(
+                base(signed, b),
+                IdentityFacts::Claim {
+                    balance_id: BALANCE.to_owned(),
+                    claimant: SOURCE.to_owned(),
+                },
+            )
+            .unwrap();
+            assert_ne!(da, identity);
+            assert_ne!(da, db);
+        }
         for (balance_id, claimant) in [(BALANCE, OTHER), ("00000000ab", SOURCE)] {
             let refused = operation_identity(
                 base(signed, MemoFact::None),
@@ -5151,16 +5180,23 @@ pub(crate) mod tests {
         let matched = match_envelope(&first.unsigned_envelope_b64, &check).unwrap();
         assert_eq!(
             (matched.sequence, matched.fee_stroops, matched.max_time_s),
-            (2, 100, now_ms / 1000 + 120)
+            (
+                2,
+                100,
+                now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS
+            )
         );
         assert_eq!(subject(&first), tx_hash(&first.unsigned_envelope_b64));
 
-        // The deadline is the earlier of 120 seconds after the rebuild and
-        // the last whole second before the authority's end: one second before
-        // an end of whole seconds, the floor of a fractional end.
+        // The deadline is the earlier of the classic deadline ceiling after the
+        // rebuild and the last whole second before the authority's end: one
+        // second before an end of whole seconds, the floor of a fractional end.
         let whole_s = now_ms / 1000 + 60;
         for (end_ms, expected_s) in [
-            (now_ms + 600_000, now_ms / 1000 + 120),
+            (
+                now_ms + 600_000,
+                now_ms / 1000 + crate::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS,
+            ),
             (whole_s * 1000, whole_s - 1),
             (whole_s * 1000 + 500, whole_s),
         ] {

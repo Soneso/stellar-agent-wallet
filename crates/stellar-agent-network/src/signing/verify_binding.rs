@@ -48,14 +48,14 @@ use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_xdr::{
-    DecoratedSignature, FeeBumpTransactionInnerTx, Hash, Limits, MuxedAccount, Transaction,
-    TransactionEnvelope, TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    WriteXdr,
+    DecoratedSignature, FeeBumpTransactionInnerTx, Hash, MuxedAccount, Transaction,
+    TransactionEnvelope, TransactionSignaturePayloadTaggedTransaction,
 };
 use tokio::time::Instant;
 
 use crate::account::fetch_account_signers;
 use crate::client::StellarRpcClient;
+use crate::signing::payload::tagged_hash_for_network_id;
 use crate::submit::MAINNET_PASSPHRASE;
 
 /// The `Display` detail used when a legacy V0 envelope reaches a path that
@@ -168,8 +168,8 @@ pub(crate) async fn verify_signature_network_binding(
             }
         }
 
-        let endpoint_hash = payload_hash(&endpoint_network_id, &group.tagged)?;
-        let mainnet_hash = payload_hash(&mainnet_network_id, &group.tagged)?;
+        let endpoint_hash = tagged_hash_for_network_id(&endpoint_network_id, &group.tagged)?;
+        let mainnet_hash = tagged_hash_for_network_id(&mainnet_network_id, &group.tagged)?;
 
         for signature in group.signatures {
             verify_one_signature(signature, &candidate_keys, &endpoint_hash, &mainnet_hash)?;
@@ -272,24 +272,6 @@ fn network_id(passphrase: &str) -> Hash {
     Hash(Sha256::digest(passphrase.as_bytes()).into())
 }
 
-/// Rebuilds the SEP-23 signing payload under `network_id` and returns its
-/// SHA-256 hash — the exact bytes an ed25519 signature covers.
-fn payload_hash(
-    network_id: &Hash,
-    tagged: &TransactionSignaturePayloadTaggedTransaction,
-) -> Result<[u8; 32], WalletError> {
-    let payload = TransactionSignaturePayload {
-        network_id: network_id.clone(),
-        tagged_transaction: tagged.clone(),
-    };
-    let bytes = payload.to_xdr(Limits::none()).map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("TransactionSignaturePayload XDR encode failed: {e}"),
-        })
-    })?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
 /// Classifies one decorated signature against the candidate signer keys.
 ///
 /// The hint narrows the candidates to keys whose last four bytes match; a hint
@@ -308,7 +290,7 @@ fn verify_one_signature(
 
     let candidates: Vec<&[u8; 32]> = candidate_keys
         .iter()
-        .filter(|key| key[28..32] == hint)
+        .filter(|key| key[key.len() - hint.len()..] == hint)
         .collect();
     if candidates.is_empty() {
         return Err(unverifiable());
@@ -348,7 +330,11 @@ fn verify_one_signature(
 ///
 /// Uses the strict verification of [`verify_signature_network_binding`], so a
 /// small-order or non-canonical key never verifies.
-pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) -> bool {
+pub(in crate::signing) fn signature_verifies(
+    key: &[u8; 32],
+    payload: &[u8; 32],
+    signature: &[u8; 64],
+) -> bool {
     VerifyingKey::from_bytes(key).is_ok_and(|verifying_key| {
         verifying_key
             .verify_strict(payload, &DalekSignature::from_bytes(signature))
@@ -376,12 +362,12 @@ pub(crate) fn grant_signer_signed(
     let TransactionEnvelope::Tx(v1) = envelope else {
         return Ok(false);
     };
-    let payload = payload_hash(
+    let payload = tagged_hash_for_network_id(
         &network_id(network_passphrase),
         &TransactionSignaturePayloadTaggedTransaction::Tx(v1.tx.clone()),
     )?;
     Ok(v1.signatures.iter().any(|signature| {
-        signature.hint.0 == signer_key[28..32]
+        signature.hint.0 == signer_key[signer_key.len() - signature.hint.0.len()..]
             && <[u8; 64]>::try_from(signature.signature.0.as_slice())
                 .is_ok_and(|bytes| signature_verifies(signer_key, &payload, &bytes))
     }))

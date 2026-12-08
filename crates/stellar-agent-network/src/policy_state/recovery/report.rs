@@ -54,26 +54,94 @@ pub enum RecoveryResult {
     },
 }
 
+impl RecoveryResult {
+    fn chain_status(&self) -> (&'static str, Option<u32>) {
+        match self {
+            Self::Included { status, ledger } => (
+                match status {
+                    RecoveryInclusion::Success => "SUCCESS",
+                    RecoveryInclusion::Failed => "FAILED",
+                },
+                Some(*ledger),
+            ),
+            Self::NeverApplicable { .. } => ("NOT_FOUND", None),
+            Self::NeedsEvidence { .. } => ("UNKNOWN", None),
+        }
+    }
+}
+
+fn failure_from_stop(stop: &RecoveryStop) -> Option<RecoveryFailure> {
+    Some(RecoveryFailure {
+        reason: stop.reason.into(),
+        endpoint: match stop.roles.first()? {
+            RecoveryRole::Primary => RecoveryEndpoint::Primary,
+            RecoveryRole::Oracle => RecoveryEndpoint::Oracle,
+        },
+        method: match stop.stage {
+            RecoveryStage::Identity => RecoveryMethod::GetNetwork,
+            RecoveryStage::Health => RecoveryMethod::GetHealth,
+            _ => match stop.method? {
+                RecoveryRunMethod::GetTransaction => RecoveryMethod::GetTransaction,
+                RecoveryRunMethod::GetLedgers => RecoveryMethod::GetLedgers,
+                RecoveryRunMethod::GetLedgerEntries => RecoveryMethod::GetLedgerEntries,
+            },
+        },
+        ledger: stop.ledger,
+    })
+}
+
+fn reason_from_state(state: &RecoveryRunState) -> RecoveryReason {
+    match state {
+        RecoveryRunState::RecoveryRequired => RecoveryReason::RecoveryRequired,
+        RecoveryRunState::Running => RecoveryReason::Running,
+        RecoveryRunState::Stopped(reason) => (*reason).into(),
+        RecoveryRunState::RetriesExhausted { .. } => RecoveryReason::RetriesExhausted,
+        RecoveryRunState::Resolved => RecoveryReason::MissingField,
+    }
+}
+
+fn next_action_from_view(
+    view: &RecoveryRunView,
+    stop: Option<&RecoveryStop>,
+    selectable: bool,
+) -> RecoveryAction {
+    match view.class {
+        _ if !selectable => RecoveryAction::EvidenceRequired,
+        _ if view.state == RecoveryRunState::RecoveryRequired => RecoveryAction::TargetedStatus,
+        _ if matches!(
+            view.state,
+            RecoveryRunState::RetriesExhausted { last_reason }
+                if last_reason != RecoveryStopReason::RecordUnusable
+        ) && stop.is_none_or(|s| s.class == RecoveryClass::Automatic) =>
+        {
+            RecoveryAction::RetryRecovery
+        }
+        Some(RecoveryClass::Explicit) => RecoveryAction::EvidenceRequired,
+        Some(RecoveryClass::Automatic) if view.earliest_retry_ms.is_some() => RecoveryAction::Wait,
+        _ => RecoveryAction::TargetedStatus,
+    }
+}
+
 /// A wallet-owned mainnet recovery subject without a retained operation attempt.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecoverySubjectResult {
     /// The transaction hash in 64 lowercase hex characters.
-    pub tx_hash: String,
+    tx_hash: String,
     /// The checked chain result or missing-evidence advice.
     #[serde(flatten)]
-    pub result: RecoveryResult,
+    pub(super) result: RecoveryResult,
     /// The commit identifier of the authenticated decision that settles it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub settlement_commit_id: Option<String>,
+    settlement_commit_id: Option<String>,
     /// The normalized retry class, when a run or advice applies.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub class: Option<RecoveryClass>,
+    class: Option<RecoveryClass>,
     /// Earliest automatic retry time in Unix milliseconds, when bounded.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub earliest_retry_ms: Option<u64>,
+    earliest_retry_ms: Option<u64>,
     /// Whether checked evidence already released the subject's sequence pair.
-    pub sequence_released: bool,
+    pub(super) sequence_released: bool,
 }
 
 impl RecoverySubjectResult {
@@ -92,7 +160,7 @@ impl RecoverySubjectResult {
         }
     }
 
-    pub(super) fn project(subject: &operations::DetachedRecovery, now: u64) -> Self {
+    fn project(subject: &operations::DetachedRecovery, now: u64) -> Self {
         let tx_hash = stellar_agent_core::hex::encode(&subject.tx_hash);
         if let Some(decision) = &subject.decision {
             let status = if decision.state == OperationState::Failed {
@@ -127,50 +195,9 @@ impl RecoverySubjectResult {
             .as_ref()
             .and_then(|saved| saved.record())
             .and_then(|saved| saved.stop.clone());
-        let missing = stop.as_ref().and_then(|s| {
-            Some(RecoveryFailure {
-                reason: s.reason.into(),
-                endpoint: match s.roles.first()? {
-                    RecoveryRole::Primary => RecoveryEndpoint::Primary,
-                    RecoveryRole::Oracle => RecoveryEndpoint::Oracle,
-                },
-                method: match s.stage {
-                    RecoveryStage::Identity => RecoveryMethod::GetNetwork,
-                    RecoveryStage::Health => RecoveryMethod::GetHealth,
-                    _ => match s.method? {
-                        RecoveryRunMethod::GetTransaction => RecoveryMethod::GetTransaction,
-                        RecoveryRunMethod::GetLedgers => RecoveryMethod::GetLedgers,
-                        RecoveryRunMethod::GetLedgerEntries => RecoveryMethod::GetLedgerEntries,
-                    },
-                },
-                ledger: s.ledger,
-            })
-        });
-        let next_action = match view.class {
-            _ if view.state == RecoveryRunState::RecoveryRequired => RecoveryAction::TargetedStatus,
-            _ if matches!(
-                view.state,
-                RecoveryRunState::RetriesExhausted { last_reason }
-                    if last_reason != RecoveryStopReason::RecordUnusable
-            ) && stop
-                .as_ref()
-                .is_none_or(|s| s.class == RecoveryClass::Automatic) =>
-            {
-                RecoveryAction::RetryRecovery
-            }
-            Some(RecoveryClass::Explicit) => RecoveryAction::EvidenceRequired,
-            Some(RecoveryClass::Automatic) if view.earliest_retry_ms.is_some() => {
-                RecoveryAction::Wait
-            }
-            _ => RecoveryAction::TargetedStatus,
-        };
-        let reason = match view.state {
-            RecoveryRunState::RecoveryRequired => RecoveryReason::RecoveryRequired,
-            RecoveryRunState::Running => RecoveryReason::Running,
-            RecoveryRunState::Stopped(reason) => reason.into(),
-            RecoveryRunState::RetriesExhausted { .. } => RecoveryReason::RetriesExhausted,
-            RecoveryRunState::Resolved => RecoveryReason::MissingField,
-        };
+        let missing = stop.as_ref().and_then(failure_from_stop);
+        let next_action = next_action_from_view(&view, stop.as_ref(), true);
+        let reason = reason_from_state(&view.state);
         Self {
             tx_hash,
             result: RecoveryResult::NeedsEvidence {
@@ -187,18 +214,8 @@ impl RecoverySubjectResult {
 
     /// A cached chain answer; scheduling and receipts never imply inclusion.
     #[must_use]
-    pub fn chain_status(&self) -> (&'static str, Option<u32>) {
-        match self.result {
-            RecoveryResult::Included { status, ledger } => (
-                match status {
-                    RecoveryInclusion::Success => "SUCCESS",
-                    RecoveryInclusion::Failed => "FAILED",
-                },
-                Some(ledger),
-            ),
-            RecoveryResult::NeverApplicable { .. } => ("NOT_FOUND", None),
-            RecoveryResult::NeedsEvidence { .. } => ("UNKNOWN", None),
-        }
+    pub(crate) fn chain_status(&self) -> (&'static str, Option<u32>) {
+        self.result.chain_status()
     }
 }
 
@@ -238,7 +255,7 @@ impl From<RecoveryStopReason> for RecoveryReason {
 }
 
 impl RecoveryAttemptResult {
-    pub(super) fn project(
+    fn project(
         attempt: &RecoveryAttempt,
         selectable: bool,
         decision: Option<CommittedDecision>,
@@ -259,7 +276,7 @@ impl RecoveryAttemptResult {
             now,
         );
         let reservations = if matches!(view.state, RecoveryRunState::RetriesExhausted { .. }) {
-            Some(16)
+            Some(MAX_AUTOMATIC_RECOVERY_RUNS)
         } else {
             run.map(|r| r.automatic_runs)
         };
@@ -306,75 +323,20 @@ impl RecoveryAttemptResult {
                 RecoveryResult::NeverApplicable { proof }
             }
             _ => RecoveryResult::NeedsEvidence {
-                reason: match self.view.state {
-                    RecoveryRunState::RecoveryRequired => RecoveryReason::RecoveryRequired,
-                    RecoveryRunState::Running => RecoveryReason::Running,
-                    RecoveryRunState::Stopped(reason) => reason.into(),
-                    RecoveryRunState::RetriesExhausted { .. } => RecoveryReason::RetriesExhausted,
-                    RecoveryRunState::Resolved => RecoveryReason::MissingField,
-                },
-                missing: self.stop.as_ref().and_then(|s| {
-                    Some(RecoveryFailure {
-                        reason: s.reason.into(),
-                        endpoint: match s.roles.first()? {
-                            RecoveryRole::Primary => RecoveryEndpoint::Primary,
-                            RecoveryRole::Oracle => RecoveryEndpoint::Oracle,
-                        },
-                        method: match s.stage {
-                            RecoveryStage::Identity => RecoveryMethod::GetNetwork,
-                            RecoveryStage::Health => RecoveryMethod::GetHealth,
-                            _ => match s.method? {
-                                RecoveryRunMethod::GetTransaction => RecoveryMethod::GetTransaction,
-                                RecoveryRunMethod::GetLedgers => RecoveryMethod::GetLedgers,
-                                RecoveryRunMethod::GetLedgerEntries => {
-                                    RecoveryMethod::GetLedgerEntries
-                                }
-                            },
-                        },
-                        ledger: s.ledger,
-                    })
-                }),
+                reason: reason_from_state(&self.view.state),
+                missing: self.stop.as_ref().and_then(failure_from_stop),
                 // Only a selectable attempt gets a status action: exposed
                 // sending, sent-outcome-unknown and cancelled attempts stay
                 // selectable until decided; other terminal attempts do not.
-                next_action: match self.view.class {
-                    _ if !self.selectable => RecoveryAction::EvidenceRequired,
-                    _ if self.view.state == RecoveryRunState::RecoveryRequired => {
-                        RecoveryAction::TargetedStatus
-                    }
-                    _ if matches!(self.view.state, RecoveryRunState::RetriesExhausted { last_reason }
-                        if last_reason != RecoveryStopReason::RecordUnusable)
-                        && self
-                            .stop
-                            .as_ref()
-                            .is_none_or(|s| s.class == RecoveryClass::Automatic) =>
-                    {
-                        RecoveryAction::RetryRecovery
-                    }
-                    Some(RecoveryClass::Explicit) => RecoveryAction::EvidenceRequired,
-                    Some(RecoveryClass::Automatic) if self.view.earliest_retry_ms.is_some() => {
-                        RecoveryAction::Wait
-                    }
-                    _ => RecoveryAction::TargetedStatus,
-                },
+                next_action: next_action_from_view(&self.view, self.stop.as_ref(), self.selectable),
             },
         };
     }
 
     /// A cached chain answer; scheduling and receipts never imply inclusion.
     #[must_use]
-    pub fn chain_status(&self) -> (&'static str, Option<u32>) {
-        match self.result {
-            RecoveryResult::Included { status, ledger } => (
-                match status {
-                    RecoveryInclusion::Success => "SUCCESS",
-                    RecoveryInclusion::Failed => "FAILED",
-                },
-                Some(ledger),
-            ),
-            RecoveryResult::NeverApplicable { .. } => ("NOT_FOUND", None),
-            RecoveryResult::NeedsEvidence { .. } => ("UNKNOWN", None),
-        }
+    pub(crate) fn chain_status(&self) -> (&'static str, Option<u32>) {
+        self.result.chain_status()
     }
 }
 

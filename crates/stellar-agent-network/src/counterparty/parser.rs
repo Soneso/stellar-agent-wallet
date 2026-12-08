@@ -97,13 +97,13 @@ const KNOWN_TOP_LEVEL_FIELDS: [&str; 16] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimalCurrency {
     /// Optional SEP-1 `kind` discriminator.
-    pub kind: Option<String>,
+    kind: Option<String>,
     /// Optional asset code declared by the entry.
-    pub code: Option<String>,
+    code: Option<String>,
     /// Optional issuer account declared by `KNOWN_ISSUER` entries.
-    pub issuer: Option<String>,
+    issuer: Option<String>,
     /// String rendering of the original TOML table entry.
-    pub raw: String,
+    raw: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

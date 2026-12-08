@@ -96,7 +96,7 @@ use crate::{AccountView, AssetView};
 /// assert!(stroops.is_ok());
 /// assert_eq!(stroops.unwrap(), 1_000_000_000); // 100 XLM in stroops
 /// ```
-pub struct AccountViewAdapter<'a>(pub &'a AccountView);
+pub struct AccountViewAdapter<'a>(&'a AccountView);
 
 impl<'a> AccountViewAdapter<'a> {
     /// Constructs a new adapter wrapping the given account view reference.
@@ -278,9 +278,10 @@ mod tests {
             close_time_unix: 1_700_000_100,
             close_lag_seconds: 1,
         };
-        let observed = crate::fetch_account_observed(&client, OWNER, &report)
-            .await
-            .unwrap();
+        let observed =
+            crate::account::fetch_account_observed_requesting(&client, OWNER, &[], &report)
+                .await
+                .unwrap();
         let adapter = AccountViewAdapter::new(observed.view());
         assert_eq!(observed.balance_stroops().unwrap(), 70_000_000);
         assert_eq!(

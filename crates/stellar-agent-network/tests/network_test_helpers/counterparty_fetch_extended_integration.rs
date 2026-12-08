@@ -1,25 +1,15 @@
-//! Extended integration tests for `src/counterparty/fetch.rs` (SEP-1 fetch primitive).
+//! Extended integration tests for counterparty fetching, resolver test-mode
+//! overrides, and domain validation.
 //!
-//! Covers paths not exercised by the existing `counterparty_fetch_integration.rs`:
-//!
-//! - `fetch_stellar_toml` via `StellarTomlResolver::with_test_base_url`:
-//!   non-text content-type path, body-too-large path, 302/307/308 redirect
-//!   status codes, 500 internal server error, 401/403 authentication errors.
-//! - `validate_home_domain` error message content.
-//! - `is_private_or_reserved` edge cases: broadcast, documentation, multicast,
-//!   IPv4-mapped-IPv6 public address, unspecified addresses.
-//! - `build_fetch_client` / `build_bounded_https_client` public APIs, and the
-//!   production response validation through `fetch_url_with_client`: a
-//!   response slower than a short client timeout yields a transient
-//!   `FetchFailed`.
-//! - `fetch_stellar_toml` content-type edge cases: `text/plain` accepts,
-//!   `application/json` rejects, missing content-type rejects.
-//! - Body at exactly the cap boundary (MAX_BODY_BYTES accepted, MAX+1 rejected).
-//! - Streamed bodies via the `fetch_with_base_url` test-mode path: a body
-//!   without a length that passes MAX_BODY_BYTES and never ends is refused
-//!   within the bound, and a body that breaks off mid-stream is a transient
-//!   read failure.
-//! - UTF-8 body enforcement via the `fetch_with_base_url` test-mode path.
+//! Covers:
+//! - `StellarTomlResolver::with_test_base_url` (`fetch_with_base_url` test
+//!   override): HTTP 500/401/403 status handling, exact and over-limit
+//!   `MAX_BODY_BYTES` enforcement, streamed unended and mid-stream broken
+//!   bodies, UTF-8 validation, TOML parsing, and early domain rejection.
+//! - Production helpers: `build_fetch_client`, `build_bounded_https_client`,
+//!   and `fetch_url_with_client` timeout mapping to transient `FetchFailed`.
+//! - `validate_home_domain` error detail and RFC 1035 LDH acceptance/rejection
+//!   cases.
 
 #![allow(
     clippy::unwrap_used,
@@ -318,7 +308,10 @@ async fn fetch_body_one_over_cap_is_rejected() {
     } = err
     {
         assert!(!transient, "an oversized body must not be transient");
-        assert_eq!(detail, "body too large (limit is 65536 bytes)");
+        assert_eq!(
+            detail,
+            &format!("body too large (limit is {MAX_BODY_BYTES} bytes)")
+        );
     }
     mock_server.verify().await;
 }
@@ -351,7 +344,10 @@ async fn resolver_test_fetch_refuses_an_unended_body_over_the_limit() {
             ref detail,
         } => {
             assert!(!transient, "a body over the limit must not be transient");
-            assert_eq!(detail, "body too large (limit is 65536 bytes)");
+            assert_eq!(
+                detail,
+                &format!("body too large (limit is {MAX_BODY_BYTES} bytes)")
+            );
         }
         other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
     }
@@ -423,19 +419,10 @@ async fn resolver_test_fetch_invalid_utf8_returns_non_transient_fetch_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Content-type checks (via StellarTomlResolver; also validates fetch_with_base_url
-// does NOT enforce content-type — that guard lives in fetch_stellar_toml only)
+// Valid TOML through the resolver test override.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The `fetch_with_base_url` helper (used by `StellarTomlResolver` in
-/// test/test-helpers builds) does not enforce content-type — it only checks
-/// HTTP status and body size.  A 200 with `application/json` content-type is
-/// accepted by the HTTP layer; the TOML parse then decides whether the body
-/// is valid.
-///
-/// This documents and pins the boundary: content-type filtering is a property
-/// of `fetch_stellar_toml` (the production path), not of `fetch_with_base_url`
-/// (the test override).
+/// The resolver test override accepts a valid TOML response.
 #[tokio::test]
 #[serial]
 async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
@@ -444,8 +431,6 @@ async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
     let profile = unique_profile("ct-json");
 
     let mock_server = MockServer::start().await;
-    // Serve valid TOML under application/json — the test-mode HTTP path should
-    // pass the body to the TOML parser, which accepts it as valid TOML.
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(
@@ -469,7 +454,7 @@ async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// validate_home_domain — error message content
+// validate_home_domain: error message content
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `validate_home_domain` error detail describes the RFC 1035 LDH requirement
@@ -537,11 +522,8 @@ fn validate_home_domain_at_sign_rejected() {
 // build_bounded_https_client and build_fetch_client
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `build_fetch_client` builds successfully and returns a client that can be
-/// used for a simple request to a plain HTTP wiremock endpoint.
-///
-/// The client is HTTPS-only so we verify it rejects a plain HTTP URL; we do
-/// NOT attempt a real HTTPS fetch here.
+/// `build_fetch_client` builds an HTTPS-only client that rejects plain HTTP
+/// URLs.
 #[tokio::test]
 async fn build_fetch_client_succeeds_and_is_https_only() {
     let client = build_fetch_client().expect("build_fetch_client must succeed");
@@ -629,7 +611,7 @@ async fn fetch_timeout_returns_transient_fetch_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Domain validation — verify HomeDomainInvalid matches for all reject paths
+// Domain validation: verify HomeDomainInvalid matches for all reject paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Port number suffix (colon + digits) is not RFC 1035 LDH and must be
@@ -860,7 +842,7 @@ async fn resolver_refresh_with_invalid_domain_returns_home_domain_invalid() {
     let profile = unique_profile("invalid-domain");
 
     let mock_server = MockServer::start().await;
-    // No mock registered — the server must receive zero requests.
+    // The server must receive zero requests.
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(ResponseTemplate::new(200).set_body_string(VALID_TOML))
@@ -882,7 +864,7 @@ async fn resolver_refresh_with_invalid_domain_returns_home_domain_invalid() {
     mock_server.verify().await;
 }
 
-/// An empty body (valid TOML — the empty document) is accepted by the resolver.
+/// An empty body (a valid empty TOML document) is accepted by the resolver.
 /// All SEP-1 fields will be absent (None/empty), which is the additive-optional
 /// parser contract.
 #[tokio::test]

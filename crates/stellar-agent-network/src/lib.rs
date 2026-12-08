@@ -50,8 +50,6 @@ pub mod context;
 pub mod counterparty;
 pub mod cross_check;
 pub mod endpoint_identity;
-pub mod fee_bump;
-pub mod fee_bump_retry;
 pub mod fees;
 pub mod friendbot;
 pub mod idempotent_submit;
@@ -85,6 +83,7 @@ pub mod submit;
 mod transaction_record;
 pub mod wasm_hash;
 
+#[cfg(any(test, feature = "test-helpers"))]
 pub use counterparty::fetch::build_bounded_https_client;
 pub use counterparty::{
     CounterpartyCacheSnapshot, CounterpartyError, CounterpartyKindParseError, CounterpartyResolver,
@@ -94,30 +93,27 @@ pub use counterparty::{
 pub use memo::parse_memo_fields;
 pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
-    redact_rpc_error_display, redact_url_authority,
+    redact_url_authority,
 };
 
 pub use account::{
     AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,
     BalanceReadError, BalanceView, LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView,
-    ThresholdsView, fetch_account, fetch_account_observed, fetch_claimable_balance_entry,
-    fetch_data_entry, fetch_trustline_entry, prepare_balance_assets, read_balances,
-    validate_balance_read,
+    ThresholdsView, fetch_account, fetch_claimable_balance_entry, fetch_data_entry,
+    fetch_trustline_entry, read_balances,
 };
 pub use builder::{Asset, ClassicOpBuilder};
-pub use client::{
-    ObservedTransaction, PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView,
-};
+pub(crate) use client::ObservedTransaction;
+pub use client::{PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView};
 pub use context::{
     CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
     NetworkContext, Testnet,
 };
+pub(crate) use endpoint_identity::MainnetOracle;
 pub use endpoint_identity::{
-    EndpointIdentity, MUXED_CONTRACT_MIN_PROTOCOL, MainnetOracle, MuxedContractAdmission,
-    ReadOracle, SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
+    EndpointIdentity, MuxedContractAdmission, ReadOracle, SUPPORTED_PROTOCOL_VERSIONS,
+    SigningLedgerObservation,
 };
-pub use fee_bump::{FeeBumpError, build_and_sign_fee_bump};
-pub use fee_bump_retry::submit_fee_bump_idempotent;
 #[cfg(any(test, feature = "test-loopback"))]
 pub use fees::validate_rpc_url_allowing_loopback;
 pub use fees::{
@@ -130,9 +126,8 @@ pub use fees::{
     validate_profile_rpc_url, validate_rpc_url,
 };
 pub use friendbot::{
-    ALLOWED_FRIENDBOT_HOSTS, FriendbotResult, FriendbotUrlError, default_friendbot_url,
-    fund_with_friendbot, fund_with_friendbot_unchecked_development, redact_url_userinfo,
-    validate_friendbot_url,
+    FriendbotResult, FriendbotUrlError, default_friendbot_url, fund_with_friendbot,
+    fund_with_friendbot_unchecked_development, redact_url_userinfo, validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{
@@ -140,14 +135,8 @@ pub use keyring::{
     init_platform_keyring_store, read_rpc_credential, rpc_credential_present, signer_from_keyring,
     write_rpc_credential,
 };
-pub use retry::RetryPolicy;
-pub use rpc_endpoint::{
-    ReadClientError, ReadEndpoint, build_read_client, is_credential_error, profile_rpc_client,
-};
-pub use sequence_floor::{
-    CATCHUP_MAX_POLLS, CATCHUP_POLL_INTERVAL, SequenceFloorHook,
-    fetch_account_with_sequence_catchup,
-};
+pub use rpc_endpoint::{ReadClientError, ReadEndpoint, is_credential_error, profile_rpc_client};
+pub use sequence_floor::{SequenceFloorHook, fetch_account_with_sequence_catchup};
 pub use signing::source::{signer_from_env, signer_from_ledger};
 pub use signing::wallet::signer_from_wallet;
 pub use signing::{
@@ -160,10 +149,12 @@ pub use simulation_audit::{
 };
 pub use stellar_rpc_client::{GetLedgerEntriesResponse, LedgerEntryResult};
 pub mod signed_intent;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use signed_intent::intent_xdr_hash;
 pub use signed_intent::{
     AuthSubject, BindFacts, ExposedIntent, IntentBinding, IntentProof, IntentPurpose,
     IntentSubject, NoValueAdmission, PermittedSigning, PlannedPayload, SignedIntentPlan,
-    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind, intent_xdr_hash,
+    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind,
 };
 pub use submission_record::{
     ApprovalTombstone, AttemptEnd, AuditWriterHandle, OperationAttempt, SubmissionIntent,

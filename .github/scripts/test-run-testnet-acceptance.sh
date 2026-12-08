@@ -2060,7 +2060,7 @@ for target in "${CHILD_DRIVER_SUITES[@]}"; do
 done
 # Suites outside the list keep their single cargo call.
 for entry in "stellar-agent-mcp claim_commit_testnet_acceptance" "stellar-agent-cli claim_testnet_acceptance" \
-  "stellar-agent-network fee_bump_testnet"; do
+  "stellar-agent-stablecoin trustline_testnet_acceptance"; do
   read -r crate target <<< "$entry"
   : > "$STUB/args"
   (MAINNET_WRITE=off PATH="$STUB:$PATH" run_suite "$crate" testnet-acceptance "$target" > /dev/null 2>&1)
@@ -2323,7 +2323,7 @@ done
 # Unset SHARE selects the full registry, including browser entries.
 # shellcheck source-path=SCRIPTDIR source=run-testnet-acceptance.sh
 # shellcheck disable=SC1091 # The gate omits -x; the driver is sourced dynamically.
-if (unset SHARE; source "$DRIVER"; check_share && in_share 63); then
+if (unset SHARE; source "$DRIVER"; check_share && in_share 61); then
   pass '(g) unset SHARE selects every entry'
 else
   fail '(g) unset SHARE rejects a registered entry'
@@ -2403,8 +2403,6 @@ stellar-agent-sep48 sep48_preview_testnet_acceptance no-keyring
 stellar-agent-sep7 sep7_testnet_acceptance no-keyring
 stellar-agent-anchor anchor_testnet_acceptance no-keyring
 stellar-agent-x402-identity sep10_gate_testnet_acceptance no-keyring
-stellar-agent-network fee_bump_testnet no-keyring
-stellar-agent-network fee_bump_idempotent_testnet no-keyring
 stellar-agent-pool pool_testnet_init fixture
 stellar-agent-pool pool_concurrent_testnet fixture
 stellar-agent-pool load_testnet fixture

@@ -56,7 +56,7 @@ pub mod validation;
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod lock;
 #[cfg(not(any(test, feature = "test-helpers")))]
-pub(crate) mod lock;
+mod lock;
 
 pub use cache::StellarTomlResolver;
 pub use parser::{MinimalCurrency, MinimalSep1, parse_minimal_sep1};
@@ -486,20 +486,6 @@ impl CounterpartyCacheSnapshot {
     pub fn has_resolved(&self, home_domain: &str) -> bool {
         self.resolved.contains_key(home_domain)
     }
-
-    /// Returns `true` if `account_id` appears in `home_domain`'s cached
-    /// `ACCOUNTS` list.
-    ///
-    /// Equivalent to `CounterpartyCacheView::is_account_listed` — exposed here
-    /// for callers holding a concrete snapshot reference. Case-sensitive byte
-    /// equality (G-strkeys have exactly one canonical encoding, so this is not
-    /// a homoglyph surface).
-    #[must_use]
-    pub fn is_account_listed(&self, home_domain: &str, account_id: &str) -> bool {
-        self.resolved
-            .get(home_domain)
-            .is_some_and(|accounts| accounts.iter().any(|a| a == account_id))
-    }
 }
 
 impl stellar_agent_core::policy::v1::CounterpartyCacheView for CounterpartyCacheSnapshot {
@@ -702,20 +688,16 @@ mod tests {
             "circle.com must be reported as resolved"
         );
         assert!(
-            snapshot.is_account_listed("circle.com", LISTED_G),
+            CounterpartyCacheView::is_account_listed(&snapshot, "circle.com", LISTED_G),
             "an account present in the cached ACCOUNTS list must be reported as listed"
         );
         assert!(
-            !snapshot.is_account_listed("circle.com", UNLISTED_G),
+            !CounterpartyCacheView::is_account_listed(&snapshot, "circle.com", UNLISTED_G),
             "an account absent from the cached ACCOUNTS list must NOT be reported as \
              listed, even though the domain itself is resolved"
         );
         assert!(
-            !CounterpartyCacheView::is_account_listed(&snapshot, "circle.com", UNLISTED_G),
-            "trait object delegation must match the inherent method"
-        );
-        assert!(
-            !snapshot.is_account_listed("unresolved.example", LISTED_G),
+            !CounterpartyCacheView::is_account_listed(&snapshot, "unresolved.example", LISTED_G),
             "an unresolved domain must report every account as unlisted"
         );
     }
@@ -723,6 +705,8 @@ mod tests {
     #[tokio::test]
     async fn snapshot_keeps_only_live_bindings() {
         use std::time::Duration;
+
+        use stellar_agent_core::policy::v1::CounterpartyCacheView;
 
         struct StubResolver;
 
@@ -760,8 +744,16 @@ mod tests {
             .await
             .unwrap();
         assert!(snapshot.has_resolved("live.example"));
-        assert!(snapshot.is_account_listed("live.example", "listed-account"));
+        assert!(CounterpartyCacheView::is_account_listed(
+            &snapshot,
+            "live.example",
+            "listed-account"
+        ));
         assert!(!snapshot.has_resolved("expired.example"));
-        assert!(!snapshot.is_account_listed("expired.example", "listed-account"));
+        assert!(!CounterpartyCacheView::is_account_listed(
+            &snapshot,
+            "expired.example",
+            "listed-account"
+        ));
     }
 }

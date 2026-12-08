@@ -172,12 +172,6 @@ impl<'a> StageMarkedRecorder<'a> {
         }
     }
 
-    /// Moves out the transitions the wrapped recorder committed; see
-    /// [`WalletSubmissionRecorder::take_committed`].
-    pub fn take_committed(&self) -> CommittedBatch {
-        self.inner.take_committed()
-    }
-
     /// See [`WalletSubmissionRecorder::complete_owed_approval`].
     pub fn complete_owed_approval(&self) {
         self.inner.complete_owed_approval();
@@ -561,7 +555,7 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 /// Earlier committed work remains committed.
 ///
 /// After a completed legacy stage on mainnet, the recovery stage runs the
-/// bounded recovery driver of [`crate::policy_state::recover_outcomes`] once,
+/// bounded recovery driver `recover_outcomes_committed` once,
 /// then repairs the receipt of every retained committed recovery decision
 /// when `receipts` and the writer are available. Idle passes repair too. On
 /// testnet the paired recovery engine does not run, so the pass returns the
@@ -616,7 +610,8 @@ pub async fn reconcile_pass_committed(
         receipts,
         now_ms,
         operations_writer,
-        (true, None),
+        true,
+        None,
         committed,
     )
     .await
@@ -674,7 +669,8 @@ pub async fn reconcile_legacy_pass_committed(
         receipts,
         now_ms,
         operations_writer,
-        (false, None),
+        false,
+        None,
         committed,
     )
     .await
@@ -713,15 +709,16 @@ pub async fn reconcile_dispatch(
         receipts,
         now_ms,
         operations_writer,
-        (true, business_id),
+        true,
+        business_id,
         &mut CommittedBatch::default(),
     )
     .await
 }
 
 /// The pass stages: the expiry edges and the legacy stage, then the recovery
-/// stage when the caller requests it (`stages.0`) and the shared security
-/// selection admits it for the invocation's business id (`stages.1`).
+/// stage when the caller requests it (`requested`) and the shared security
+/// selection admits it for the invocation's business id (`business_id`).
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the stage selection and the caller's batch"
@@ -734,10 +731,10 @@ async fn reconcile_stages(
     receipts: Option<&ReceiptStore>,
     now_ms: u64,
     operations_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
-    stages: (bool, Option<&str>),
+    requested: bool,
+    business_id: Option<&str>,
     committed: &mut CommittedBatch,
 ) -> ReconcilePass {
-    let (requested, business_id) = stages;
     let recovery = requested
         && match settlement_selection(profile, window, Subject::Dispatch(business_id)) {
             Ok(selection) => selection.recovery,
@@ -1182,7 +1179,7 @@ pub async fn transaction_status(
 ///
 /// # Errors
 /// The errors of [`transaction_status`].
-pub async fn transaction_status_committed(
+pub(crate) async fn transaction_status_committed(
     request: StatusRequest<'_>,
     approval_dir: impl FnOnce() -> Result<PathBuf, StateDirError>,
     writer: impl Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,

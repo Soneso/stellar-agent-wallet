@@ -208,7 +208,7 @@ async fn fetch_404_returns_fetch_failed() {
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(ResponseTemplate::new(404).set_body_string("Not Found"))
-        .expect(1)
+        .expect(2)
         .mount(&mock_server)
         .await;
 
@@ -234,6 +234,55 @@ async fn fetch_404_returns_fetch_failed() {
             "FetchFailed detail must mention HTTP 404 status; got: {detail:?}"
         );
     }
+
+    let direct_err = fetch_url_with_client(
+        &test_client(),
+        &format!("{}/.well-known/stellar.toml", mock_server.uri()),
+    )
+    .await
+    .expect_err("404 must produce an error on fetch_url_with_client");
+    assert!(
+        matches!(
+            direct_err,
+            CounterpartyError::FetchFailed {
+                transient: false,
+                ..
+            }
+        ),
+        "404 on fetch_url_with_client must map to non-transient FetchFailed, got: {direct_err:?}"
+    );
+
+    mock_server.verify().await;
+}
+
+/// A 503 response from the `stellar.toml` endpoint must produce a transient
+/// `FetchFailed` when fetched directly through `fetch_url_with_client`.
+#[tokio::test]
+async fn fetch_503_returns_transient_fetch_failed() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(ResponseTemplate::new(503).set_body_string("Service Unavailable"))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let err = fetch_url_with_client(
+        &test_client(),
+        &format!("{}/.well-known/stellar.toml", mock_server.uri()),
+    )
+    .await
+    .expect_err("503 must produce an error on fetch_url_with_client");
+    assert!(
+        matches!(
+            err,
+            CounterpartyError::FetchFailed {
+                transient: true,
+                ..
+            }
+        ),
+        "503 on fetch_url_with_client must map to transient FetchFailed, got: {err:?}"
+    );
 
     mock_server.verify().await;
 }
@@ -347,7 +396,10 @@ async fn fetch_refuses_an_unended_body_over_the_limit() {
             ref detail,
         } => {
             assert!(!transient, "a body over the limit must not be transient");
-            assert_eq!(detail, "response body exceeds the limit of 65536 bytes");
+            assert_eq!(
+                detail,
+                &format!("response body exceeds the limit of {MAX_BODY_BYTES} bytes")
+            );
         }
         other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
     }

@@ -92,7 +92,7 @@ use crate::CheckedChain;
 ///    signer (`PreimageAddress`).
 /// 5. `consumer` is the bound consuming verb (`ConsumerMismatch`).
 /// 6. The authorization is unexpired at `now_ms`, as
-///    [`Authorization::check_not_expired`] states.
+///    `Authorization::check_not_expired` states.
 /// 7. The preimage's invocation encodes (`IntentDigest`) and its intent
 ///    digest under `network_id` is the bound one (`IntentDigest`).
 /// 8. The preimage's nonce (`EntryNonce`) and signature expiration ledger

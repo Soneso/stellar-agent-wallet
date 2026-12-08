@@ -426,7 +426,7 @@ impl MainnetWriteContext {
         }
     }
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn build(
+    fn build(
         merged: &Profile,
         resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
         profiles_dir: &std::path::Path,
@@ -571,10 +571,6 @@ impl<C: CheckedChain> CheckedWriteContext<C> {
         &self.snapshot
     }
 
-    #[allow(
-        dead_code,
-        reason = "retained for typed signer consumers as they migrate"
-    )]
     pub(crate) fn signer_coordinate(
         &self,
     ) -> &stellar_agent_core::profile::schema::KeyringEntryRef {
@@ -1838,28 +1834,30 @@ mod tests {
                     ("primary.example", &server.uri()),
                     ("oracle.example", &server.uri()),
                 ]);
+                let min = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+                let max = *crate::SUPPORTED_PROTOCOL_VERSIONS.end();
                 for (passphrase, version, expected) in [
-                    (TESTNET_PASSPHRASE, 29, None),
-                    (TESTNET_PASSPHRASE, 30, None),
+                    (TESTNET_PASSPHRASE, min, None),
+                    (TESTNET_PASSPHRASE, max, None),
                     (
                         TESTNET_PASSPHRASE,
-                        28,
+                        min - 1,
                         Some("network.unsupported_protocol_version"),
                     ),
                     (
                         TESTNET_PASSPHRASE,
-                        31,
+                        max + 1,
                         Some("network.unsupported_protocol_version"),
                     ),
                     (
                         MAINNET_PASSPHRASE,
-                        30,
+                        max,
                         Some("network.mainnet_write_forbidden"),
                     ),
-                    ("unknown", 30, Some("network.endpoint_network_mismatch")),
+                    ("unknown", max, Some("network.endpoint_network_mismatch")),
                     (
                         "wrong testnet passphrase",
-                        30,
+                        max,
                         Some("network.endpoint_network_mismatch"),
                     ),
                 ] {

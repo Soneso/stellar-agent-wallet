@@ -114,6 +114,7 @@ fn scan_record_v2_validation_and_size() {
         ("/scan/end", json!([15])),
         ("/scan/end", json!([15, 0])),
         ("/scan/configuration", json!("bad")),
+        ("/scan/configuration", json!("A".repeat(64))),
         ("/scan/digest", json!("A".repeat(64))),
         ("/version", json!(1)),
     ] {
@@ -737,6 +738,21 @@ fn lease_and_clock_view() {
     let view = normalize_recovery_run(Some(&snapshot), 10, 0, false, 999);
     assert_eq!(view.earliest_retry_ms, Some(31000));
     assert_eq!(view.effective_stops, 1);
+    let mut later_stop = stopped(id, &attempt);
+    later_stop["stop"]["stopped_at_ms"] = json!(1500);
+    later_stop["stop"]["earliest_retry_ms"] = json!(31500);
+    let later_snapshot = read(id, &attempt, &later_stop.to_string());
+    let later_view = normalize_recovery_run(Some(&later_snapshot), 10, 0, false, 1499);
+    assert_eq!(
+        later_view.state,
+        RecoveryRunState::Stopped(RecoveryStopReason::ClockRegression)
+    );
+    assert!(explicit_retry_refused(Some(&later_snapshot), 1499));
+    assert!(!explicit_retry_eligible(
+        &later_view,
+        Some(&later_snapshot),
+        1499
+    ));
 }
 
 #[test]
@@ -865,7 +881,7 @@ fn run_decisions_preserve_bytes_and_win_over_spent_runs() {
                 .remove(0);
             let decision = decide(
                 &snapshot,
-                crate::policy_state::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+                crate::policy_state::recovery::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
             );
             let first = fx.recorder().commit_decision(&decision).unwrap();
             assert_eq!(fx.recorder().commit_decision(&decision).unwrap(), first);
@@ -1478,7 +1494,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
             id,
             1,
             &EvidenceInput {
-                sequence_released: Some(crate::policy_state::SequenceReleaseInput {
+                sequence_released: Some(crate::policy_state::operations::SequenceReleaseInput {
                     primary_ledger: 300,
                     witness_ledger: 300,
                     min_close_time_ms: later,
@@ -1497,7 +1513,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
         .recorder()
         .commit_decision(&crate::policy_state::operations::tests::decide(
             &attempt,
-            crate::policy_state::DecidedTransition::NotIncluded(
+            crate::policy_state::recovery::DecidedTransition::NotIncluded(
                 crate::policy_state::operations::tests::not_included_proof(),
             ),
         ))

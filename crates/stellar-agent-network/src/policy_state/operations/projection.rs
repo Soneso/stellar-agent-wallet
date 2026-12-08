@@ -22,7 +22,7 @@ use crate::policy_state::store::WireFile;
 pub struct StatusSelectors {
     /// The transaction hash; the caller has checked it is 64 lowercase hex
     /// characters.
-    pub tx_hash: Option<String>,
+    pub(crate) tx_hash: Option<String>,
     /// The business id.
     pub business_id: Option<BusinessId>,
 }
@@ -52,13 +52,13 @@ impl StatusSelectors {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusTarget {
     /// The named operation; `None` for a hash that no retained operation exposed.
-    pub operation_id: Option<OperationId>,
+    pub(crate) operation_id: Option<OperationId>,
     /// The classic transaction hash that recovery and the chain read target;
     /// `None` when the operation retains no exposed classic attempt.
     pub tx_hash: Option<String>,
     /// Normalized stored provenance of the selected operation; `None` only when
     /// no retained operation was selected.
-    pub provenance: Option<OperationProvenance>,
+    pub(crate) provenance: Option<OperationProvenance>,
 }
 
 /// One attempt's stored state and exposed identity. Identity fields are
@@ -66,73 +66,73 @@ pub struct StatusTarget {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AttemptProjection {
     /// The attempt index, starting at 1.
-    pub index: u32,
+    pub(super) index: u32,
     /// The attempt's recorded outcome; an attempt without one is `sending`.
-    pub state: OperationState,
+    pub(super) state: OperationState,
     /// A classic exposure's network transaction hash.
     #[serde(serialize_with = "opt_hex32::serialize")]
-    pub tx_hash: Option<[u8; 32]>,
+    pub(super) tx_hash: Option<[u8; 32]>,
     /// A classic exposure's sequence.
-    pub sequence: Option<i64>,
+    pub(super) sequence: Option<i64>,
     /// A classic exposure's `max_time` in Unix seconds; zero for none.
-    pub max_time: Option<u64>,
+    pub(super) max_time: Option<u64>,
     /// An x402 exposure's signed authorization entry digest.
     #[serde(serialize_with = "opt_hex32::serialize")]
-    pub auth_entry_sha256: Option<[u8; 32]>,
+    pub(super) auth_entry_sha256: Option<[u8; 32]>,
 }
 
 /// The record's latest state change.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TransitionProjection {
     /// The state the change entered.
-    pub kind: OperationState,
+    pub(super) kind: OperationState,
     /// When the change was recorded, in Unix milliseconds.
-    pub at_ms: u64,
+    pub(super) at_ms: u64,
     /// The primary ledger of the recovery decision that made the change.
-    pub ledger_primary: Option<u32>,
+    pub(super) ledger_primary: Option<u32>,
     /// The witness ledger of the recovery decision that made the change.
-    pub ledger_witness: Option<u32>,
+    pub(super) ledger_witness: Option<u32>,
 }
 
 /// Whether a spending-window hold the record references is still held.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct HoldProjection {
     /// Whether at least one referenced bucket hold remains in the window.
-    pub held: bool,
+    pub(super) held: bool,
 }
 
 /// The durable approval an operation waits for, by its public nonce.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ApprovalLink {
     /// The public approval id, which is the approval nonce.
-    pub id: String,
+    pub(super) id: String,
     /// `pending`, `expired`, `consumed` or `revoked`.
-    pub state: &'static str,
+    pub(super) state: &'static str,
 }
 
 /// The stored status of one operation, from one authenticated image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct OperationProjection {
     /// The business id, or `None` for an ephemeral operation.
-    pub business_id: Option<BusinessId>,
+    pub(super) business_id: Option<BusinessId>,
     /// Normalized stored provenance under which the operation opened. It is
     /// for in-process callers and is not part of the serialized status.
     #[serde(skip)]
-    pub provenance: OperationProvenance,
+    pub(super) provenance: OperationProvenance,
     /// The operation's state.
     pub state: OperationState,
     /// Whether the record was compacted to a tombstone.
-    pub compacted: bool,
+    pub(crate) compacted: bool,
     /// Every retained attempt in index order; empty for a tombstone.
-    pub attempts: Vec<AttemptProjection>,
+    pub(super) attempts: Vec<AttemptProjection>,
     /// The latest state change; `None` for a tombstone, which keeps no history.
-    pub last_transition: Option<TransitionProjection>,
+    pub(super) last_transition: Option<TransitionProjection>,
     /// The bucket hold; `None` for a tombstone.
-    pub hold: Option<HoldProjection>,
+    pub(super) hold: Option<HoldProjection>,
     /// The linked durable approval, present only while awaiting approval.
-    pub approval: Option<ApprovalLink>,
+    pub(super) approval: Option<ApprovalLink>,
     /// The stored result summary.
-    pub result: Option<OperationResult>,
+    pub(super) result: Option<OperationResult>,
 }
 
 fn classic_hash(attempt: &WireAttempt) -> Option<[u8; 32]> {
@@ -241,7 +241,7 @@ impl OperationStatus<'_> {
     /// `validation.usage_error` for selectors naming different operations.
     /// The outer error is the verified window's integrity, keyring, clock
     /// and I/O error.
-    pub fn select(
+    pub(crate) fn select(
         &self,
         selectors: &StatusSelectors,
     ) -> Result<Result<StatusTarget, WalletError>, WindowStoreError> {

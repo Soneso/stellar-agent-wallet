@@ -19,7 +19,6 @@ fn observed_floor_sum(fx: &Fx) -> Result<u64, WindowStoreError> {
 #[test]
 #[serial]
 fn floor_non_native_zero_requires_bound_provenance() {
-    use super::super::budget::BudgetProjection;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let mut fx = Fx::new();
@@ -48,7 +47,6 @@ fn floor_non_native_zero_requires_bound_provenance() {
     fx.rewrite(|wire| wire.last_observation = Some(WindowObservation {
         ledger: 100, close_time_floor_ms: T0 - 5_000, observed_at_ms: T0,
     }));
-    let policy = budget::policy(Vec::new());
     let before = fs::read(fx.store.path()).unwrap();
     let floor = observed_floor_sum(&fx);
     assert!(floor.is_ok(), "bound non-native zero is quantifiable: {floor:?}");
@@ -58,9 +56,6 @@ fn floor_non_native_zero_requires_bound_provenance() {
         "bound non-native zero is quantifiable"
     );
     assert_eq!(OperationStatus::new(&fx.store, &fx.profile).native_reserved_stroops(None).unwrap(), 13);
-    let projection = BudgetProjection::for_profile("ops", &fx.profile, &fx.store, &policy, T0).unwrap();
-    assert_eq!(projection.native.counted, Ok(13));
-    assert!(projection.native.unreserved_legacy.is_empty());
     assert_eq!(fs::read(fx.store.path()).unwrap(), before);
     fx.rewrite(|wire| {
         let IntentSlot::X402 { intent, .. } =
@@ -78,7 +73,6 @@ fn floor_non_native_zero_requires_bound_provenance() {
         "native SAC zero remains ambiguous"
     );
     assert_eq!(OperationStatus::new(&fx.store, &fx.profile).native_reserved_stroops(None).unwrap(), 13);
-    assert_eq!(BudgetProjection::for_profile("ops", &fx.profile, &fx.store, &policy, T0).unwrap().native.counted, Ok(13));
 }
 
 #[test]

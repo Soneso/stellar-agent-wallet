@@ -37,21 +37,15 @@ impl OperationProvenance {
         }
     }
 
-    /// Provenance version (`1` explicit, `0` legacy mainnet).
-    #[must_use]
-    pub const fn version(self) -> u32 {
-        self.version
-    }
-
     /// Actual Stellar chain under which the operation opened.
     #[must_use]
-    pub const fn chain(self) -> Caip2 {
+    pub(crate) const fn chain(self) -> Caip2 {
         self.chain
     }
 
     /// Effective protection setting under which the operation opened.
     #[must_use]
-    pub const fn setting(self) -> ProtectionSetting {
+    pub(crate) const fn setting(self) -> ProtectionSetting {
         self.protections
     }
 
@@ -59,7 +53,7 @@ impl OperationProvenance {
     ///
     /// # Errors
     /// Returns [`WindowStoreError::Invalid`] when chain and setting are invalid.
-    pub fn requirements(self) -> Result<ProtectionRequirements, WindowStoreError> {
+    pub(crate) fn requirements(self) -> Result<ProtectionRequirements, WindowStoreError> {
         ProtectionRequirements::derive(self.chain, Some(self.protections))
             .map_err(|_| invalid("invalid operation provenance"))
     }

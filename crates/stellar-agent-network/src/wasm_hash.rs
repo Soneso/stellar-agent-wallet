@@ -72,7 +72,7 @@ use stellar_agent_core::observability::untrusted_display_bounded;
 use stellar_agent_core::sc_address::scaddress_redacted;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// WasmHashFetch — four explicit outcomes, no zero value
+// WasmHashFetch: four explicit outcomes, no zero value
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The result of fetching a contract's on-chain executable.
@@ -111,7 +111,7 @@ pub enum WasmHashFetch {
 /// A contract executable that is a CAP-85 external reference.
 ///
 /// The fields keep their XDR types so a caller can rebuild the owner's tag
-/// key losslessly ([`Self::tag_ledger_key`]). `owner` and `tag` are
+/// key losslessly ([`executable_tag_ledger_key`]). `owner` and `tag` are
 /// ledger-supplied and owner-chosen: render them only through
 /// [`Self::owner_redacted`] and [`Self::tag_display`]. The `Debug` form uses
 /// the same bounded renderings.
@@ -138,7 +138,7 @@ impl ExternalRefExecutable {
     ///
     /// `resolved` is `None` because no tag entry was read, so only
     /// [`Self::owner_redacted`], [`Self::tag_display`] and
-    /// [`Self::tag_ledger_key`] carry information. Consumers that refuse an
+    /// [`executable_tag_ledger_key`] carry information. Consumers that refuse an
     /// external reference from a ledger entry they decoded themselves use
     /// this for the refusal message.
     #[must_use]
@@ -169,19 +169,13 @@ impl ExternalRefExecutable {
     /// Returns first-8 hex of the resolved hash, or `<unset>` when no live
     /// tag entry was returned.
     #[must_use]
-    pub fn resolved_first8(&self) -> String {
+    fn resolved_first8(&self) -> String {
         self.resolved
             .as_ref()
             .map_or_else(|| "<unset>".to_owned(), wasm_hash_first8_hex)
     }
 
-    /// Returns the ledger key of the owner's executable-tag entry.
-    #[must_use]
-    pub fn tag_ledger_key(&self) -> LedgerKey {
-        executable_tag_ledger_key(&self.owner, &self.tag)
-    }
-
-    /// Returns the SHA-256 digest of the XDR of [`Self::tag_ledger_key`],
+    /// Returns the SHA-256 digest of the XDR of [`executable_tag_ledger_key`],
     /// which identifies this owner and tag pair exactly.
     ///
     /// # Errors
@@ -221,7 +215,7 @@ impl fmt::Debug for ExternalRefExecutable {
 )]
 pub struct WasmHashDivergenceError {
     /// First-5-last-5 redacted contract address.
-    pub contract_redacted: String,
+    contract_redacted: String,
     /// Summary of the primary RPC's outcome: `<Wasm>`, `<SAC>`, `<Absent>`,
     /// or `external-ref(owner=<redacted> tag="<bounded>")`.
     pub primary_summary: String,
@@ -281,7 +275,6 @@ pub async fn fetch_contract_wasm_hash(
 
     match secondary_rpc {
         Some(secondary) => {
-            // Two-RPC parallel fetch via `tokio::join!`.
             let (primary_result, secondary_result) = tokio::join!(
                 fetch_single_wasm_hash(primary_rpc, &key),
                 fetch_single_wasm_hash(secondary, &key),
@@ -290,8 +283,6 @@ pub async fn fetch_contract_wasm_hash(
             let primary_fetch = primary_result.map_err(|e| e.into_error(&contract_redacted))?;
             let secondary_fetch = secondary_result.map_err(|e| e.into_error(&contract_redacted))?;
 
-            // Compare the two whole outcomes, including an external
-            // reference's owner, tag and resolved hash.
             if primary_fetch != secondary_fetch {
                 let primary_summary = wasm_hash_fetch_summary(&primary_fetch);
                 let secondary_summary = wasm_hash_fetch_summary(&secondary_fetch);
@@ -306,7 +297,7 @@ pub async fn fetch_contract_wasm_hash(
 
             Ok(primary_fetch)
         }
-        // No secondary configured — single-RPC trust (explicit operator config only).
+        // No secondary configured: single-RPC trust (explicit operator config only).
         None => fetch_single_wasm_hash(primary_rpc, &key)
             .await
             .map_err(|e| e.into_error(&contract_redacted)),
@@ -382,7 +373,7 @@ pub enum MalformedEntryReason {
 impl MalformedEntryReason {
     /// Returns the fixed description.
     #[must_use]
-    pub const fn as_str(self) -> &'static str {
+    const fn as_str(self) -> &'static str {
         match self {
             Self::EntryKeyUndecodable => "ledger entry key does not decode",
             Self::InstanceEntryUndecodable => "contract instance entry does not decode",
@@ -622,7 +613,7 @@ mod tests {
 
     // ── Helpers ──────────────────────────────────────────────────────────────
 
-    /// A testnet-format contract address (56 chars, starts with C).
+    /// Contract address used by the fetch fixtures.
     const TEST_CONTRACT: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
 
     fn wasm_result_json(wasm_hash: [u8; 32]) -> serde_json::Value {
@@ -701,7 +692,7 @@ mod tests {
         }
     }
 
-    // ── Two-RPC agreement — Wasm ──────────────────────────────────────────
+    // Two-RPC agreement: Wasm
 
     #[tokio::test]
     async fn two_rpc_agreement_wasm_returns_hash() {
@@ -874,7 +865,7 @@ mod tests {
             durability: ContractDataDurability::Persistent,
         });
 
-        // ENCODE on a thread with 32 MiB stack — write-side recursion for a
+        // Encode on a thread with a 32 MiB stack: write-side recursion for a
         // 600-deep ScVal::Vec overflows the default 8 MiB thread stack. The
         // extended stack is test-only; it is not available to the production
         // decode path, which remains bounded at XDR_DECODE_MAX_DEPTH.
@@ -1257,15 +1248,11 @@ mod tests {
             .as_str()
             .expect("key")
             .to_owned();
-        let key = external.tag_ledger_key();
+        let key = executable_tag_ledger_key(&external.owner, &external.tag);
         assert_eq!(
             stellar_xdr::WriteXdr::to_xdr_base64(&key, stellar_xdr::Limits::none())
                 .expect("encode"),
             fixture_key
-        );
-        assert_eq!(
-            key,
-            executable_tag_ledger_key(&external.owner, &external.tag)
         );
     }
 

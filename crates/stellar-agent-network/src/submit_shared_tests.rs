@@ -3623,9 +3623,13 @@ async fn oracle_submission_checks_do_not_change_read_capabilities() {
         .await;
     let oracle = client_at("https://oracle.example.invalid", &server);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    crate::MainnetOracle::verify(&oracle, deadline)
-        .await
-        .expect("the legacy read verifies mainnet in both builds");
+    crate::ReadOracle::verify(
+        &oracle,
+        crate::endpoint_identity::MAINNET_REQUIREMENTS,
+        deadline,
+    )
+    .await
+    .expect("the read oracle verifies mainnet in both builds");
     assert_eq!(bodies(&server).await.len(), 1);
     let profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
         "oracle-read",

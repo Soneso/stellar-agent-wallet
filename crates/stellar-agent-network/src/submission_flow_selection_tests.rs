@@ -119,9 +119,13 @@ fn seed_exposed(fx: &mut Fx, business_id: &str, n: u8) -> Exposed {
             &AttemptRequest {
                 envelope: Some(AttemptEnvelope {
                     xdr: "AAAAENVELOPE".to_owned(),
-                    unsigned_envelope_sha256: handle
-                        .unsigned_envelope_sha256()
-                        .unwrap_or([0xee; 32]),
+                    unsigned_envelope_sha256: match handle.intent() {
+                        IntentSlot::Envelope {
+                            unsigned_envelope_sha256,
+                            ..
+                        } => *unsigned_envelope_sha256,
+                        IntentSlot::Canonical { .. } | IntentSlot::X402 { .. } => [0xee; 32],
+                    },
                 }),
                 authorization: AttemptAuthorization::Mint(Box::new(request.clone())),
                 send_by_ms: u64::MAX,

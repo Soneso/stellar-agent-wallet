@@ -849,7 +849,7 @@ fn window_sums_beyond_the_range_refuse_without_writing() {
                 if mode == 1 { 0 } else { i128::MAX }
             );
             if mode == 2 {
-                // Older writers could store individually valid rows with an overflowing sum.
+                // Seed individually valid records whose combined amount overflows.
                 fx.first
                     .record_and_persist(&fx.profile, &[entry(now, 1)])
                     .unwrap();

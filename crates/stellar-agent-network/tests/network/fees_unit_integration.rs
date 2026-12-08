@@ -78,7 +78,6 @@ fn fee_stat_json(
 /// The inclusion fee and soroban inclusion fee use distinct value sets so tests
 /// can verify that `FeeStatsView` maps each field to the correct sub-struct.
 fn fee_stats_result_full() -> serde_json::Value {
-    // Inclusion-fee fields: every value = 100*field-position for easy lookup.
     let inclusion = fee_stat_json(
         1000, // max
         100,  // min
@@ -97,7 +96,6 @@ fn fee_stats_result_full() -> serde_json::Value {
         42,   // transactionCount
         7,    // ledgerCount
     );
-    // Soroban-inclusion-fee: offset by 500 to be distinct from the classic set.
     let soroban = fee_stat_json(
         5000, // max
         500,  // min
@@ -823,10 +821,9 @@ fn validate_rpc_url_loopback_http_is_rejected_by_production_validator() {
 // validate_rpc_url_allowing_loopback — loopback bypass (test-loopback feature)
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Integration test binaries are separate compilation units; cfg(test) is not
-// set for them. The `validate_rpc_url_allowing_loopback` symbol is only present
-// when the `test-loopback` feature is enabled. Both coverage runs enable
-// test-loopback, so coverage includes these tests.
+// Integration tests link the library crate without `cfg(test)` set on it, so
+// `validate_rpc_url_allowing_loopback` is only exported when the
+// `test-loopback` feature is enabled.
 #[cfg(feature = "test-loopback")]
 mod loopback_tests {
     use stellar_agent_network::validate_rpc_url_allowing_loopback;
