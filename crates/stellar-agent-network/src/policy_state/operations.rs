@@ -1559,7 +1559,7 @@ pub struct WindowObservation {
 /// How a linked authorization ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Disposition {
+pub(super) enum Disposition {
     /// Consumed once.
     Used,
     /// Ended without a signature leaving.
@@ -10597,25 +10597,6 @@ pub(crate) mod tests {
         assert_eq!(claimed.state, AuthorizationState::Expired);
         assert_eq!(claimed.disposition, None);
         assert_eq!(claimed.native_release, None);
-        {
-            use crate::policy_state::budget::{NativeClass, Undecided};
-            assert_eq!(
-                budget::projected(&fx, unused.id),
-                (
-                    Some(Disposition::Unused),
-                    Some((Ok(false), NativeClass::ProvedUnspent, None))
-                ),
-                "an Open sweep releases without an observation"
-            );
-            assert_eq!(
-                budget::projected(&fx, claimed.id),
-                (
-                    None,
-                    Some((Err(Undecided::NoObservation), NativeClass::Live, None))
-                ),
-                "a claimed expiry keeps a live reservation"
-            );
-        }
         assert!(
             wire.entries
                 .iter()
@@ -10723,23 +10704,6 @@ pub(crate) mod tests {
             }]
         );
         assert_eq!(row.commit_id, started.commit_id);
-        use crate::policy_state::budget::{NativeClass, Undecided};
-        assert_eq!(
-            budget::projected(&fx, first.id),
-            (
-                Some(Disposition::Unused),
-                Some((Ok(false), NativeClass::RetiredUnused, None))
-            ),
-            "the retired reservation stops counting in the remint commit"
-        );
-        assert_eq!(
-            budget::projected(&fx, started.authorization_id),
-            (
-                None,
-                Some((Err(Undecided::NoObservation), NativeClass::Live, None))
-            ),
-            "the replacement reserves again"
-        );
     }
 
     /// A remint never retires an exposed authorization: a claimed one keeps

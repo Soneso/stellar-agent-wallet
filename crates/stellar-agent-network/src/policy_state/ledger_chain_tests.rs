@@ -37,7 +37,6 @@ impl Ledger {
 mod chain_tests {
     use super::*;
     use crate::policy_state::ChainScope;
-    use crate::policy_state::budget::{BudgetError, BudgetProjection};
     use crate::policy_state::store::TotalUsageError;
 
     pub(super) const CHAINS: [(Caip2, bool); 3] = [
@@ -291,43 +290,6 @@ mod chain_tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn budget_without_pin_keeps_typed_profile_errors() {
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        for existing in [false, true] {
-            for passphrase in [Caip2::Mainnet.network_passphrase(), "unsupported"] {
-                let l = Ledger::on_chain(Caip2::Testnet, false);
-                let store =
-                    PersistedWindowStore::at_path(l._dir.path().join("budget").join("window"));
-                if existing {
-                    store.record_and_persist(&l.profile, &[hold(1)]).unwrap();
-                }
-                let mut profile = l.profile.clone();
-                profile.network_passphrase = passphrase.into();
-                let policy = crate::policy_state::operations::tests::budget::policy(Vec::new());
-                let mutations = keyring_mock::record_mutations().unwrap();
-                let error = BudgetProjection::for_profile("ledger", &profile, &store, &policy, T0)
-                    .unwrap_err();
-                let BudgetError::State(error) = error else {
-                    panic!("typed chain error: {error:?}")
-                };
-                assert_eq!(
-                    format!("{error:?}"),
-                    if passphrase == "unsupported" {
-                        "ChainUnverifiable"
-                    } else {
-                        "ChainMismatch"
-                    }
-                );
-                assert!(mutations.mutations().is_empty());
-                assert_eq!(store.path().parent().unwrap().exists(), existing);
-            }
-        }
-    }
-
-    #[test]
-    #[serial(mainnet_clock)]
-    #[serial]
     fn mismatched_request_refuses_before_ledger_effects() {
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -355,7 +317,6 @@ mod chain_tests {
             let l = Ledger::on_chain(Caip2::Testnet, protected);
             let request = l.request(tx(1), vec![hold(7)]);
             let minted = l.mint(&request).unwrap();
-            let policy = crate::policy_state::operations::tests::budget::policy(Vec::new());
             let before = l.bytes();
             for passphrase in [Caip2::Mainnet.network_passphrase(), "unsupported"] {
                 let mut profile = l.profile.clone();
@@ -400,12 +361,6 @@ mod chain_tests {
                 let Err(TotalUsageError::State(error)) = l.store.total_usage(&profile, [7; 32])
                 else {
                     panic!("total usage must report the state error")
-                };
-                assert_eq!(format!("{error:?}"), expected);
-                let Err(BudgetError::State(error)) =
-                    BudgetProjection::for_profile("ledger", &profile, &l.store, &policy, T0)
-                else {
-                    panic!("budget must report the state error")
                 };
                 assert_eq!(format!("{error:?}"), expected);
             }

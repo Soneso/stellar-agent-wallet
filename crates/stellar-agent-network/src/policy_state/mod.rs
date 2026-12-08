@@ -213,7 +213,6 @@ pub use accounting::{
     reserve_rule_matches,
 };
 pub mod approvals;
-pub mod budget;
 mod exposure_origin;
 pub mod ledger;
 pub(crate) mod lock;
@@ -231,23 +230,17 @@ pub use approvals::{
     ApprovalRecorder, ApprovalState, ApprovalStatus, ApprovalView, Consent, ConsentPayload,
     ConsentRow, PendingApprovalFacts, RowProvenance, WireApproval,
 };
-pub use budget::{
-    AuthorizationView, BucketProjection, BucketUsage, BudgetError, BudgetProjection,
-    InformationalBound, NativeClass, NativeObligation, NativeTotal, RuleBudget,
-    SnapshotUnavailable, Undecided, UsageUnavailable,
-};
 pub use exposure_origin::ExposureOrigin;
 pub use ledger::{
-    AuthorizationState, ClaimExpect, ConsumeExpect, ConsumeReceipt, ConsumptionBinding,
-    DomainBinding, FeeBumpFacts, MAX_OPEN_AUTHORIZATIONS, MintAuthority, MintRequest, MintedRecord,
-    NativeReservation, OpenAuthorization, PolicyAuthorityBinding, SubmissionBinding,
-    WindowReservation,
+    ClaimExpect, ConsumeExpect, ConsumeReceipt, ConsumptionBinding, DomainBinding, FeeBumpFacts,
+    MAX_OPEN_AUTHORIZATIONS, MintAuthority, MintRequest, MintedRecord, NativeReservation,
+    OpenAuthorization, PolicyAuthorityBinding, SubmissionBinding, WindowReservation,
 };
 pub use notices::{CommittedBatch, CommittedTransition};
 pub use operations::{
     AdmissibleFloors, AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope,
     AttemptRequest, AttemptStarted, BoundedText, BusinessId, CapacityDetail, ClearForm,
-    CommitBinding, CommitId, CommitTarget, CommittedDecision, ConsumptionExposure, Disposition,
+    CommitBinding, CommitId, CommitTarget, CommittedDecision, ConsumptionExposure,
     EndpointCoverage, EvidenceAnswer, EvidenceAuditFacts, EvidenceClassification, EvidenceEndpoint,
     EvidenceInput, EvidenceRowInput, EvidenceSequenceClass, EvidenceVerdict, ExposureIdentity,
     IntentSlot, LookupOutcome, NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest,

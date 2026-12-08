@@ -294,7 +294,7 @@ Durable accounting overflow uses these wire codes:
 | Signed-intent recording | `submission.intent_record_unavailable` |
 | MCP SEP-43 effects admission | `policy.engine_required` |
 | MPP accounting, CLI and MCP | `mpp.state_unavailable` |
-| Budget reads and state inspection | `policy.window_state_unverifiable` |
+| State inspection | `policy.window_state_unverifiable` |
 
 Diagnostics omit totals that cannot be represented exactly.
 `profile enable-mainnet --check` reports each signed bound's committed use

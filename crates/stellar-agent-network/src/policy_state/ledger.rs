@@ -477,7 +477,7 @@ pub enum ConsumptionBinding {
 /// Where an authorization is in its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum AuthorizationState {
+pub(crate) enum AuthorizationState {
     /// Minted and neither used, invalidated, nor expired.
     Open,
     /// Its signature is being or was produced; its holds stay until settlement.
@@ -6223,7 +6223,6 @@ pub(crate) mod tests {
     }
 
     fn native_views_on_chain(chain: Caip2) {
-        use super::super::budget::BudgetProjection;
         use super::super::operations::{CommitId, OperationStatus, ReleaseClass, ReleaseRow};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
@@ -6259,7 +6258,6 @@ pub(crate) mod tests {
                 request.native_reservation = amounts;
                 let minted = l.mint(&request).unwrap();
                 let expected = if continuation { 332 } else { 325 };
-                let policy = super::super::operations::tests::budget::policy(Vec::new());
                 for released in [false, true] {
                     let mut wire = l.wire();
                     wire.last_observation = Some(floor_seen());
@@ -6282,17 +6280,6 @@ pub(crate) mod tests {
                     let floor = floor_sum(&l, Some(floor_seen()));
                     assert!(floor.is_ok(), "NoHolds must not require amounts: {floor:?}");
                     assert_eq!(floor.unwrap(), expected as u64);
-                    let projection =
-                        BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0)
-                            .unwrap();
-                    assert_eq!(projection.native.counted, Ok(expected));
-                    assert!(projection.native.unreserved_legacy.is_empty());
-                    let view = projection
-                        .authorizations
-                        .iter()
-                        .find(|auth| auth.id == minted.id)
-                        .unwrap();
-                    assert!(view.native_obligation.is_none());
                 }
             }
         }
@@ -6321,10 +6308,6 @@ pub(crate) mod tests {
             floor_sum(&l, Some(floor_seen())),
             Err(WindowStoreError::AccountingOverflow)
         ));
-        let policy = super::super::operations::tests::budget::policy(Vec::new());
-        let projection =
-            BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0).unwrap();
-        assert_eq!(projection.native.counted, Ok(exact));
 
         let l = Ledger::on_chain(chain, false);
         cover(&l);
@@ -6358,28 +6341,13 @@ pub(crate) mod tests {
                 status.native_reserved_stroops(Some(floor_seen())).unwrap(),
                 325
             );
-            let projection =
-                BudgetProjection::for_profile(&l.name(), &l.profile, &l.store, &policy, T0)
-                    .unwrap();
-            assert_eq!(projection.native.counted, Ok(325));
-            assert_eq!(
-                projection
-                    .authorizations
-                    .iter()
-                    .find(|auth| auth.id == used.id)
-                    .unwrap()
-                    .disposition,
-                Some(Disposition::Used)
-            );
             if released {
                 assert_eq!(floor_sum(&l, Some(floor_seen())).unwrap(), 325);
-                assert!(projection.native.unreserved_legacy.is_empty());
             } else {
                 assert!(
                     floor_unread(floor_sum(&l, Some(floor_seen()))),
                     "missing native amounts must not become zero"
                 );
-                assert_eq!(projection.native.unreserved_legacy, vec![missing.id]);
             }
         }
     }
@@ -11817,25 +11785,10 @@ pub(crate) mod tests {
             for protected in [false, true] {
                 for retained in [false, true] {
                     let l = Ledger::on_chain(Caip2::Testnet, protected);
-                    let budget = |epoch| {
-                        let policy = crate::policy_state::operations::tests::budget::policy_as(
-                            epoch,
-                            vec![Box::new(stellar_agent_core::policy::v1::criteria::total_budget::TotalBudgetCriterion::new("native".into(), 10))],
-                        );
-                        crate::policy_state::budget::BudgetProjection::for_profile(
-                            "ledger", &l.profile, &l.store, &policy, T0,
-                        )
-                        .unwrap()
-                        .rules[0]
-                            .buckets[0]
-                            .usage
-                            .unwrap()
-                    };
                     let binding = if retained { soroban(1) } else { tx(1) };
                     let request = l.request(binding, vec![total(6, [7; 32])]);
                     let minted = l.mint(&request).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
-                    assert_eq!((budget([7; 32]).used, budget([7; 32]).reserved), (0, 6));
                     l.claim(&request, &minted).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
                     l.consume(&request, &minted, &l.consumption(&request.binding))
@@ -11843,16 +11796,11 @@ pub(crate) mod tests {
                     assert!(l.wire().holds.is_empty());
                     assert_eq!(l.wire().entries[0].records[0].epoch, Some([7; 32]));
                     assert_eq!(sum(&l, [7; 32], T0), 6);
-                    assert_eq!(
-                        (budget([7; 32]).used, budget([7; 32]).reserved),
-                        if retained { (6, 0) } else { (0, 6) }
-                    );
                     l.pin(8, [8; 32]);
                     let next = on_policy(l.request(tx(2), vec![total(3, [8; 32])]), 8, [8; 32]);
                     let next_minted = l.mint(&next).unwrap();
                     assert_eq!(sum(&l, [7; 32], T0), 6);
                     assert_eq!(sum(&l, [8; 32], T0), 3);
-                    assert_eq!((budget([8; 32]).used, budget([8; 32]).reserved), (0, 3));
                     let usage = l.store.total_usage(&l.profile, [8; 32]).unwrap();
                     assert_eq!(usage.len(), 1);
                     assert_eq!(usage[0].used_stroops, 3);

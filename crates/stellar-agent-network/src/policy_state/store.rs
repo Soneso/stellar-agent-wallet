@@ -36,7 +36,6 @@ use subtle::ConstantTimeEq as _;
 
 use crate::endpoint_identity::ReadOracle;
 use crate::mainnet::AuthorizationId;
-use crate::policy_state::budget::{BudgetError, Share, SnapshotUnavailable};
 use crate::policy_state::ledger::{self, WireAuthorization, WireAuthorizationHold};
 use crate::policy_state::lock::WindowStoreLock;
 use crate::policy_state::operations::{
@@ -2004,7 +2003,7 @@ fn key_load_error(
 fn translate_inspection_miss(profile: &Profile, miss: InspectionMiss) -> WindowStoreError {
     #[cfg(test)]
     tests::before_inspection_translation();
-    let file_missing = matches!(miss, InspectionMiss::Missing { .. });
+    let file_missing = matches!(miss, InspectionMiss::Missing);
     let error = miss.into_store_error();
     let defect = defect_of(&error, file_missing);
     protected_loading_error(profile, error, defect)
@@ -5139,48 +5138,6 @@ impl PersistedWindowStore {
             .map_err(|miss| translate_inspection_miss(profile, miss))
     }
 
-    /// The verified snapshot a budget projection reads: one inspection read,
-    /// taking no lock, whose generation-race retries each read the whole
-    /// file again. `Ok(None)` means neither a file nor a committed generation
-    /// exists.
-    ///
-    /// # Errors
-    ///
-    /// [`BudgetError::Unavailable`] for a missing or unreadable file under a
-    /// committed generation, naming that generation, and for an unreadable
-    /// generation counter. [`BudgetError::State`] for every other refusal,
-    /// as [`Self::read_for_inspection`] reports it.
-    pub(super) fn snapshot_for_projection(
-        &self,
-        profile: &Profile,
-    ) -> Result<Option<WireFile>, BudgetError> {
-        let unavailable = |generation, reason| Err(BudgetError::Unavailable { generation, reason });
-        match self.inspect(profile) {
-            Ok(wire) => Ok(wire),
-            Err(InspectionMiss::Missing { generation }) => {
-                unavailable(Some(generation), SnapshotUnavailable::FileMissing)
-            }
-            Err(InspectionMiss::Unreadable { kind }) => {
-                match load_generation(&generation_entry_ref(profile)) {
-                    Ok(Some(generation)) => {
-                        unavailable(Some(generation), SnapshotUnavailable::Unreadable)
-                    }
-                    Ok(None) => Err(BudgetError::State(WindowStoreError::Io { kind })),
-                    Err(_) => unavailable(None, SnapshotUnavailable::GenerationUnreadable),
-                }
-            }
-            Err(InspectionMiss::Counter(_)) => {
-                unavailable(None, SnapshotUnavailable::GenerationUnreadable)
-            }
-            Err(InspectionMiss::Refused(error)) => {
-                let defect = defect_of(&error, false);
-                Err(BudgetError::State(protected_loading_error(
-                    profile, error, defect,
-                )))
-            }
-        }
-    }
-
     /// Reads and verifies the file, retrying only the race in which a writer
     /// advances the commitment between the file and keyring reads, with the
     /// same bound as the writer lock.
@@ -5191,7 +5148,7 @@ impl PersistedWindowStore {
             attempt += 1;
             match self.inspect_once(profile) {
                 Err(
-                    InspectionMiss::Missing { .. }
+                    InspectionMiss::Missing
                     | InspectionMiss::Refused(WindowStoreError::GenerationMismatch),
                 ) if attempt < LOCK_ATTEMPTS => std::thread::sleep(LOCK_RETRY_DELAY),
                 result => return result,
@@ -5210,7 +5167,7 @@ impl PersistedWindowStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return match load_generation(&gen_entry).map_err(InspectionMiss::Counter)? {
                     None => Ok(None),
-                    Some(generation) => Err(InspectionMiss::Missing { generation }),
+                    Some(_) => Err(InspectionMiss::Missing),
                 };
             }
             Err(e) => return Err(InspectionMiss::Unreadable { kind: e.kind() }),
@@ -5515,8 +5472,8 @@ struct GenerationState {
 
 /// Why an inspection read verified no snapshot.
 enum InspectionMiss {
-    /// The file is absent while the keyring commits `generation`.
-    Missing { generation: u64 },
+    /// The file is absent while the keyring commits a generation.
+    Missing,
     /// The file exists and cannot be read.
     Unreadable { kind: std::io::ErrorKind },
     /// The keyring's generation counter cannot be read.
@@ -5530,7 +5487,7 @@ impl InspectionMiss {
     /// committed generation is a generation mismatch.
     fn into_store_error(self) -> WindowStoreError {
         match self {
-            Self::Missing { .. } => WindowStoreError::GenerationMismatch,
+            Self::Missing => WindowStoreError::GenerationMismatch,
             Self::Unreadable { kind } => WindowStoreError::Io { kind },
             Self::Counter(error) | Self::Refused(error) => error,
         }
@@ -7344,7 +7301,7 @@ fn window_in_file_with(
 ) -> Result<(i128, u32), WindowStoreError> {
     let mut total = accounting::Tally::for_bucket(key.bucket());
     let mut refused = None;
-    window_shares(wire, key, now_ms, &sum_error, |_, amount, entries| {
+    window_shares(wire, key, now_ms, &sum_error, |amount, entries| {
         if refused.is_none()
             && let Err(error) = total.add_all(amount, entries)
         {
@@ -7364,9 +7321,7 @@ fn window_in_file(
 }
 
 /// Visits every live representation `wire` charges to the windowed `key` at
-/// `now_ms`, once each, with its share, amount, and entry count. A confirmed
-/// row of the key's window is used; a pending or exposure row, a signed
-/// intent leg, and an authorization hold are reserved. A row or leg that a
+/// `now_ms`, once each, with its amount and entry count. A row or leg that a
 /// signed intent or another window of the same id already charges adds
 /// nothing, and one id charged only under other windows counts at its
 /// largest window total. Buckets compare as [`accounting::counted_bucket`]
@@ -7386,7 +7341,7 @@ pub(super) fn window_shares(
     key: &StateKey,
     now_ms: u64,
     sum_error: impl Fn(WindowStoreError) -> WindowStoreError,
-    mut visit: impl FnMut(Share, i128, u32),
+    mut visit: impl FnMut(i128, u32),
 ) -> Result<(), WindowStoreError> {
     let denied = |detail: String| WindowStoreError::PolicyDenied {
         reason: Box::new(DenyReason::EvaluationError { detail }),
@@ -7440,12 +7395,7 @@ pub(super) fn window_shares(
                         .map_err(&sum_error)?;
                 }
             } else {
-                let share = if is_exposure(record) {
-                    Share::Reserved
-                } else {
-                    Share::Used
-                };
-                visit(share, record.amount, 1);
+                visit(record.amount, 1);
             }
         }
     }
@@ -7480,7 +7430,7 @@ pub(super) fn window_shares(
                 ));
             }
             if leg.window_secs == key.window_secs() {
-                visit(Share::Reserved, leg.amount, 1);
+                visit(leg.amount, 1);
             } else if !exact {
                 fallback
                     .entry((&intent.intent_id, leg.window_secs))
@@ -7497,14 +7447,14 @@ pub(super) fn window_shares(
         maximum.1 = maximum.1.max(tally.count);
     }
     for total in retained.values() {
-        visit(Share::Reserved, total.0, total.1);
+        visit(total.0, total.1);
     }
     for hold in &wire.holds {
         if hold.scope_specificity == key.scope_specificity()
             && hold.window_secs == key.window_secs()
             && in_key(&hold.bucket)
         {
-            visit(Share::Reserved, hold.amount, 1);
+            visit(hold.amount, 1);
         }
     }
     Ok(())
@@ -8085,7 +8035,7 @@ pub(super) fn total_in_file(
 ) -> Result<(i128, u32), WindowStoreError> {
     let mut sum: i128 = 0;
     let mut count: u32 = 0;
-    total_shares(wire, key, epoch, |_, amount| {
+    total_shares(wire, key, epoch, |amount| {
         add_total_share(&mut sum, &mut count, amount)
     })?;
     Ok((sum, count))
@@ -8127,9 +8077,7 @@ fn admission_sum_error(entry: &WindowEntry, error: WindowStoreError) -> WindowSt
 }
 
 /// Visits every representation [`total_in_file`] counts, once each, with its
-/// share and amount. A row that is not pending or exposed and a settled sum
-/// are used; a pending or exposure row, a hold, and a signed intent leg are
-/// reserved.
+/// amount.
 ///
 /// # Errors
 ///
@@ -8139,7 +8087,7 @@ pub(super) fn total_shares(
     wire: &WireFile,
     key: &StateKey,
     epoch: [u8; 32],
-    mut visit: impl FnMut(Share, i128) -> Result<(), WindowStoreError>,
+    mut visit: impl FnMut(i128) -> Result<(), WindowStoreError>,
 ) -> Result<(), WindowStoreError> {
     let target = canonical_total_bucket(key.bucket(), wire);
     let same_bucket = |scope: u8, bucket: &str, window_secs: u64| {
@@ -8163,12 +8111,7 @@ pub(super) fn total_shares(
             if record.status == RecordStatus::ProvedUnspent || record.epoch != Some(epoch) {
                 continue;
             }
-            let share = if is_exposure(record) {
-                Share::Reserved
-            } else {
-                Share::Used
-            };
-            visit(share, record.amount)?;
+            visit(record.amount)?;
         }
     }
     for hold in &wire.holds {
@@ -8177,20 +8120,20 @@ pub(super) fn total_shares(
         {
             continue;
         }
-        visit(Share::Reserved, hold.amount)?;
+        visit(hold.amount)?;
     }
     // A settled sum adds its full amount as one representation entry.
     for settled in &wire.total_sums {
         if !same_bucket(settled.scope_specificity, &settled.bucket, 0) || settled.epoch != epoch {
             continue;
         }
-        visit(Share::Used, settled.amount)?;
+        visit(settled.amount)?;
     }
     for leg in wire.signed_intents.iter().flat_map(|intent| &intent.legs) {
         if same_bucket(leg.scope_specificity, &leg.bucket, leg.window_secs)
             && leg.epoch == Some(epoch)
         {
-            visit(Share::Reserved, leg.amount)?;
+            visit(leg.amount)?;
         }
     }
     Ok(())
@@ -13821,7 +13764,6 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn legacy_exposure_horizon_overflow_retains_charge() {
-        use super::super::budget::{BudgetError, BudgetProjection};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         keyring_mock::install().unwrap();
@@ -13910,45 +13852,6 @@ mod tests {
                     Err(WindowStoreError::AccountingOverflow)
                 ));
             }
-            let policy = super::super::operations::tests::budget::policy(vec![
-                super::super::operations::tests::budget::period("native", "1d", 100),
-            ]);
-            let lock =
-                WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
-                    .unwrap();
-            pin::write_for_test(
-                &lock,
-                &PinScope::for_profile(store.path(), &profile),
-                &pin::Pin::new(7, [7; 32], owner_of(11)).unwrap(),
-            )
-            .unwrap();
-            drop(lock);
-            let error =
-                BudgetProjection::for_profile("legacy-overflow", &profile, &store, &policy, now)
-                    .unwrap_err();
-            assert!(matches!(
-                error,
-                BudgetError::State(WindowStoreError::AccountingOverflow)
-            ));
-            assert_eq!(error.code(), "policy.window_state_unverifiable");
-            let unrelated = super::super::operations::tests::budget::policy(vec![
-                super::super::operations::tests::budget::period("other", "1d", 100),
-            ]);
-            let projection =
-                BudgetProjection::for_profile("legacy-overflow", &profile, &store, &unrelated, now);
-            assert!(
-                projection.is_ok(),
-                "unrelated bucket remains readable: {projection:?}"
-            );
-            let projection = projection.unwrap();
-            assert_eq!(
-                projection.rules[0].buckets[0].usage,
-                Ok(super::super::budget::BucketUsage {
-                    used: 0,
-                    reserved: 0,
-                    remaining: 100,
-                })
-            );
             assert_eq!(fs::read(store.path()).unwrap(), before);
         }
     }
@@ -26883,20 +26786,6 @@ mod tests {
 
     #[test]
     #[serial]
-    fn protected_budget_boundary() {
-        assert_protected_boundary(&DEFECTS[1..], |store, profile, _key| {
-            store
-                .snapshot_for_projection(profile)
-                .map(drop)
-                .map_err(|error| match error {
-                    BudgetError::State(error) => error,
-                    other => panic!("unexpected projection error: {other:?}"),
-                })
-        });
-    }
-
-    #[test]
-    #[serial]
     fn protected_held_write_boundary() {
         assert_protected_boundary(
             &[
@@ -27023,9 +26912,8 @@ mod tests {
     /// build on both actual mainnet and protected testnet, across hydration,
     /// inspection, status reads, writes, one-shot signed-intent callers, and
     /// reset's single held-lock verification. Missing-file vs generation
-    /// mismatch stays pinned to the observed miss without re-statting; budget
-    /// projection keeps its unavailable shape and generation-race retries stay
-    /// live.
+    /// mismatch stays pinned to the observed miss without re-statting, and
+    /// generation-race retries stay live.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
@@ -27066,7 +26954,6 @@ mod tests {
                         .is_none()
                 );
                 store.observe_signed_intents(&profile, &witness).unwrap();
-                assert!(store.snapshot_for_projection(&profile).unwrap().is_none());
                 assert!(get_raw(&profile.policy_window_state_key_id).is_none());
                 assert!(get_raw(&generation_entry_ref(&profile)).is_none());
                 assert!(!store.path.exists());
@@ -27156,29 +27043,6 @@ mod tests {
                     other => panic!("{mode}/{defect}/reset: got {other:?}"),
                 }
                 assert_eq!((authorized, recorded), (0, 0), "{mode}/{defect}/reset");
-
-                // Budget projection preserves BudgetError::Unavailable for
-                // missing file with generation, and typed defect for the other 5.
-                let proj = store.snapshot_for_projection(&profile);
-                if defect == StateDefect::MissingFileWithGeneration {
-                    assert!(
-                        matches!(
-                            proj,
-                            Err(BudgetError::Unavailable {
-                                generation: Some(1),
-                                reason: SnapshotUnavailable::FileMissing,
-                            })
-                        ),
-                        "{mode}/projection missing file: {proj:?}"
-                    );
-                } else {
-                    match proj {
-                        Err(BudgetError::State(err)) => {
-                            assert_typed(err, "snapshot_for_projection")
-                        }
-                        other => panic!("{mode}/{defect}/snapshot_for_projection: {other:?}"),
-                    }
-                }
 
                 // No failed entry mints a key, advances the counter, or alters the file.
                 assert_eq!(
@@ -27443,22 +27307,21 @@ mod tests {
                 );
             }
 
-            // 6. Budget projection unreadable counter + generation-race retry control.
+            // 6. Generation-race retry control.
             {
                 keyring_mock::install().unwrap();
                 let dir = TempDir::new().unwrap();
-                let profile = make_profile(dir.path(), "proj-race");
-                let store = PersistedWindowStore::at_path(dir.path().join("proj-race.window"));
+                let profile = make_profile(dir.path(), "inspect-race");
+                let store = PersistedWindowStore::at_path(dir.path().join("inspect-race.window"));
                 store
                     .record_and_persist(
                         &profile,
-                        &[entry(key("proj-race", "native", 86_400), t0, 2)],
+                        &[entry(key("inspect-race", "native", 86_400), t0, 2)],
                     )
                     .unwrap();
 
-                // Generation-race retry succeeds for both inspection and projection.
-                let committed_once = std::rc::Rc::new(std::cell::Cell::new(false));
-                let committed_flag = committed_once.clone();
+                // Generation-race retry succeeds for inspection.
+                let committed_flag = std::cell::Cell::new(false);
                 let race_store = PersistedWindowStore::at_path(store.path.clone());
                 let race_profile = profile.clone();
                 let _hook = {
@@ -27468,7 +27331,7 @@ mod tests {
                                 race_store
                                     .record_and_persist(
                                         &race_profile,
-                                        &[entry(key("proj-race", "native", 86_400), t0, 3)],
+                                        &[entry(key("inspect-race", "native", 86_400), t0, 3)],
                                     )
                                     .unwrap();
                             }
@@ -27478,26 +27341,6 @@ mod tests {
                 };
                 let wire = store.read_for_inspection(&profile).unwrap().unwrap();
                 assert_eq!(wire.generation, 2, "{mode}: inspection retries past race");
-                committed_once.set(false);
-                let projected = store.snapshot_for_projection(&profile).unwrap().unwrap();
-                assert_eq!(
-                    projected.generation, 3,
-                    "{mode}: projection retries past race"
-                );
-                drop(_hook);
-
-                // Unreadable generation counter keeps BudgetError::Unavailable.
-                put_raw(&generation_entry_ref(&profile), "not-a-generation");
-                assert!(
-                    matches!(
-                        store.snapshot_for_projection(&profile),
-                        Err(BudgetError::Unavailable {
-                            generation: None,
-                            reason: SnapshotUnavailable::GenerationUnreadable,
-                        })
-                    ),
-                    "{mode}: unreadable counter must stay BudgetError::Unavailable"
-                );
             }
 
             // 7. Missing file + missing key + present generation counter hits

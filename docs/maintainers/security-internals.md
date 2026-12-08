@@ -911,7 +911,6 @@ Unlisted admission keeps `AccountingOverflow` for count overflow.
 Core in-memory query counts and reset-report counters still clamp.
 Accounting horizons use checked seconds-to-milliseconds conversion and addition.
 An unrepresentable legacy horizon returns `AccountingOverflow` and keeps the authenticated exposure.
-Budget reads retain `BudgetError::State(AccountingOverflow)`.
 The wire mapping depends on the entry point:
 
 | Surface | Code for durable accounting overflow |
@@ -922,7 +921,7 @@ The wire mapping depends on the entry point:
 | Signed-intent recording | `submission.intent_record_unavailable` |
 | MCP SEP-43 effects admission | `policy.engine_required` |
 | MPP accounting, CLI and MCP | `mpp.state_unavailable` |
-| Budget reads and state inspection | `policy.window_state_unverifiable` |
+| State inspection | `policy.window_state_unverifiable` |
 
 New transaction time conversions are checked even without holds or pending entries, before any write.
 Diagnostic reads that do not evaluate that horizon remain available.
@@ -2564,7 +2563,6 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
   window-state integrity defects with `policy.window_state_unverifiable` in
   either build. These defects are a missing committed file, missing key,
   unusable key, malformed file, HMAC mismatch, and generation mismatch.
-  Budget projection keeps the distinct unavailable results described below.
   No failed verification replaces a key, file, or committed generation.
   An absent file with no committed generation is a genuine first run.
   No verb recovers an unverifiable store; create a profile under a new name.
@@ -2582,19 +2580,12 @@ Stateful spending criteria read amounts and counts from `PolicyStateStore`. Conf
 
 `PersistedWindowStore::total_usage` reports the committed use of one digest per scope and canonical bucket. It holds the existing shared window lock across the pin read and the authenticated state read. It requires the pin to name the requested digest. It reads every persisted hold, row, settled sum, and retained intent leg as admission counts them, and it sweeps, prunes, retires, and writes nothing. An absent store under that pin has no use. A missing pin or lock file, another pinned digest, history below version 12, a retired digest, a negative row, or an overflow reports no use with a typed reason. `profile enable-mainnet --check` reads the state without hydration and reports use only when the verified body's digest equals the inspected and the locked pin.
 
-`BudgetProjection::for_profile` projects one profile's budget from one verified generation. It holds the shared window lock across the pin comparison and a single snapshot read, and reads no network. It writes no policy, budget, approval or audit state. It uses the ordinary credential reads used by admission and compare-only policy inspection. The headless keyring backend rebinds an entry sealed before coordinate binding on its first read, as on every wallet read. A pin naming another digest refuses with `policy.total_epoch_stale`. Without a pin under the shared lock, only verified fresh absence projects generation zero; other state refuses with `policy.pin_absent`. A missing or unreadable committed file under the verified pin names its generation, and an unreadable generation counter names none. Each refuses with `policy.window_state_unverifiable` and never reads as zero.
-
-- Descriptors: each rule lists its `per_tx_cap`, `per_period_cap`, `total_budget`, and unlisted `budget` bounds from the signed fields, through `Criterion::descriptors`. A total has no window.
-- Buckets: per rule, `used` sums settled rows and settled total sums, and `reserved` sums holds, pending and exposed rows, and signed intent legs, each representation once, as admission counts them. `remaining` is `max(0, cap - used - reserved)`. A total counts its policy epoch only. The unlisted bucket and a retired epoch report why they have no figures.
-- Native obligations: every authorization of every epoch and state lists its stored state and disposition. Its reservation is counted from the stored observation, never a live read. An `Always` row is not counted under any observation. Every other count needs a stored observation at or above both admissible floors; a bounded row releases at equality, and without a row the reservation counts, including after `Used`. The total adds debit plus fee once per counted authorization. Message and X402Submit have no native obligation, even with stored amounts, and never enter the unreserved legacy list. Other authorizations without amounts contribute no invented amount and are listed as unreserved legacy obligations while outstanding.
-
-  Diagnostic, floor, and budget native projections share checked accumulation and release evidence.
-  Native aggregate overflow returns `AccountingOverflow`; the budget facade retains `BudgetError::State(AccountingOverflow)` with inspection code `policy.window_state_unverifiable`.
-  Diagnostic and floor errors surface `policy.accounting_overflow`.
-  The diagnostic and budget sums retain exact i128 values above u64::MAX; the floor refuses values outside u64.
-  Failed chain accounting checks close-time conversion before dispatch, even when no exposure rows match.
-  An arithmetic refusal publishes no accounting successor or exposure audit row.
-- Limitations: the projection carries recorded amounts only. A Soroban authorization for a native-SAC x402 payment records its amount as the native debit; one for a non-native asset records zero. Recorded zeros of earlier builds are not reinterpreted. The projection reports no earlier-epoch total figures, no unlisted allowance, no live account figures, and no reconciliation timestamp. A period bucket whose used and reserved figures overflow together refuses with its own detail, distinct from the total-budget sum. Expiry is a view at the supplied clock; no read records a watermark. A stored observation dated after the clock refuses with `wallet.clock_error`.
+Diagnostic and floor native reads share checked accumulation and release evidence.
+Native aggregate overflow returns `AccountingOverflow`.
+Diagnostic and floor errors surface `policy.accounting_overflow`.
+The diagnostic sum retains exact i128 values above u64::MAX; the floor refuses values outside u64.
+Failed chain accounting checks close-time conversion before dispatch, even when no exposure rows match.
+An arithmetic refusal publishes no accounting successor or exposure audit row.
 
 A total debit leaves its sum in four ways. An unclaimed hold is invalidated, or a committed sweep expires it. A checked failure or non-inclusion of its own attempt releases it once. The writer that reserved it cancels it before the signed bytes leave the process. Every other transition keeps it counted, including operator clears, accounting expiry, and other cancellations. A fee that a failed transaction paid stays charged.
 
@@ -2696,8 +2687,7 @@ epochs share the same reducers on Testnet and Mainnet. The profile's canonical
 passphrase, request, authenticated current and prepared images, authorization
 and submission scope must agree. Invalid profile passphrases refuse before
 ledger, settled-write, pending-write and signed-intent filesystem and key effects.
-Inspection, hydration and budget projection also validate the profile, including
-an empty store or an absent policy pin.
+Inspection and hydration also validate the profile, including on an empty store.
 
 These storage records and accounting receipts grant no signing authority.
 Approval storage supports protected profiles on both chains. Protected-testnet CLI and MCP writes
