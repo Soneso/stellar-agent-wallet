@@ -208,9 +208,8 @@ pub(crate) fn load_policy_engine(
 ///
 /// The rolling-window store is READ from the file for
 /// `requested_profile_name`, because that is the name every CLI writer of this
-/// store already uses: `record_confirmed_window_state` and
-/// `record_authorized_window_state` take the caller's resolved name,
-/// `profile reset-window-state` resets that file, and
+/// store already uses: `record_authorized_window_state` takes the caller's
+/// resolved name, `profile reset-window-state` resets that file, and
 /// `profile rotate-policy-state-key` re-signs it. Reading under the derived
 /// name would hydrate caps from a file no CLI writer ever appends to.
 ///

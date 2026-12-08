@@ -168,13 +168,13 @@
 //!
 //! # Concurrency
 //!
-//! [`lock::WindowStoreLock`] is an OFD-advisory exclusive lock on a file in the
+//! `lock::WindowStoreLock` is an OFD-advisory exclusive lock on a file in the
 //! policy-state directory named by the window-state keyring entry, because the
 //! HMAC key, the generation commitment, and the policy pin are named by that
 //! entry. It serialises every read-modify-write (record, reset, resign, and
 //! every authorization transition) across every store handle over the entry,
 //! whatever store path a handle names. It lives in
-//! [`stellar_agent_core::policy::state_lock`] and is re-exported here, so the
+//! [`stellar_agent_core::policy::state_lock`] and is re-exported internally, so the
 //! policy pin of [`stellar_agent_core::policy::pin`] is read, written, and
 //! compared under the same guard. [`load_into`](PersistedWindowStore::load_into) does not take the
 //! lock: the file is only ever replaced via atomic rename (temp file +
@@ -216,8 +216,8 @@ pub mod approvals;
 pub mod budget;
 mod exposure_origin;
 pub mod ledger;
-pub mod lock;
-pub mod notices;
+pub(crate) mod lock;
+mod notices;
 pub mod operations;
 pub mod recovery;
 mod recovery_run;
@@ -228,7 +228,6 @@ pub mod store;
 use lock::StateLockError;
 
 pub use approvals::{
-    APPROVAL_CLOSED_MAX, APPROVAL_EXECUTION_MAX_MS, APPROVAL_RECORD_MAX, APPROVAL_RULE_TTL_MAX_MS,
     ApprovalRecorder, ApprovalState, ApprovalStatus, ApprovalView, Consent, ConsentPayload,
     ConsentRow, PendingApprovalFacts, RowProvenance, WireApproval,
 };
@@ -244,7 +243,7 @@ pub use ledger::{
     NativeReservation, OpenAuthorization, PolicyAuthorityBinding, SubmissionBinding,
     WindowReservation,
 };
-pub use notices::{CommittedBatch, CommittedTransition, WatchClass, WatchedOperation};
+pub use notices::{CommittedBatch, CommittedTransition};
 pub use operations::{
     AdmissibleFloors, AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope,
     AttemptRequest, AttemptStarted, BoundedText, BusinessId, CapacityDetail, ClearForm,
@@ -282,67 +281,6 @@ pub use store::{
     project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
-
-/// Records a confirmed call's contribution into `engine`'s window state and
-/// persists the new entries to the on-disk store for `profile_name`.
-///
-/// Records unconditionally, without admission, for spend that has already
-/// applied on-chain. Authorized external settlement records through
-/// [`record_authorized_window_state`] instead. `value`
-/// MUST be the SAME [`stellar_agent_core::policy::v1::ValueClass`] the
-/// original gate evaluated (the single-derivation invariant).
-///
-/// Non-fatal by design: the on-chain action already committed and is
-/// irreversible, so a recording failure here is surfaced via `tracing::warn!`
-/// rather than propagated. A
-/// failed record means the NEXT call under-counts against the accumulated
-/// window — that is loud in the log, not silent.
-pub fn record_confirmed_window_state(
-    engine: &dyn stellar_agent_core::policy::PolicyEngine,
-    tool: &stellar_agent_core::policy::ToolDescriptor,
-    profile: &stellar_agent_core::profile::schema::Profile,
-    profile_name: &str,
-    value: &stellar_agent_core::policy::v1::ValueClass,
-) {
-    let recorded = match engine.record_confirmed(tool, profile, value) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::warn!(
-                profile = %profile_name,
-                tool = %tool.name,
-                error = %e,
-                "policy window-state record_confirmed failed post-confirm; the next call's \
-                 accumulated window total under-counts this one"
-            );
-            return;
-        }
-    };
-    // A total-budget debit is admitted before its exposure and never
-    // recorded after a confirmation, so every entry that touches a total
-    // limit or a total key stays out of this write.
-    let recorded: Vec<_> = recorded
-        .into_iter()
-        .filter(|entry| {
-            !matches!(
-                entry.limit(),
-                stellar_agent_core::policy::v1::criteria::state_store::WindowLimit::Total { .. }
-            ) && !(entry.key().window_secs() == 0 && entry.key().bucket().starts_with("total:"))
-        })
-        .collect();
-    if recorded.is_empty() {
-        return;
-    }
-    let window_store = PersistedWindowStore::for_profile(profile_name);
-    if let Err(e) = window_store.record_and_persist(profile, &recorded) {
-        tracing::warn!(
-            profile = %profile_name,
-            tool = %tool.name,
-            error = ?e,
-            "policy window-state persist failed post-confirm; the next call's accumulated \
-             window total under-counts this one"
-        );
-    }
-}
 
 /// Records authorized external-settlement value before payment signing and
 /// propagates every failure to the caller.

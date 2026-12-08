@@ -96,7 +96,7 @@ use crate::{AccountView, AssetView};
 /// assert!(stroops.is_ok());
 /// assert_eq!(stroops.unwrap(), 1_000_000_000); // 100 XLM in stroops
 /// ```
-pub struct AccountViewAdapter<'a>(pub &'a AccountView);
+pub struct AccountViewAdapter<'a>(&'a AccountView);
 
 impl<'a> AccountViewAdapter<'a> {
     /// Constructs a new adapter wrapping the given account view reference.

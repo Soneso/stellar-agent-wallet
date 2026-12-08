@@ -35,7 +35,6 @@ use stellar_agent_core::profile::{
 };
 
 use super::WindowStoreError;
-use super::notices::CommittedBatch;
 use super::operations::{
     APPROVAL_NONCE_MAX, CapacityDetail, FILE_THRESHOLD, OperationAudit, OperationId,
     OperationProvenance, OperationRecorder, Session, WindowSection, provenance,
@@ -47,14 +46,14 @@ use crate::mainnet::{MainnetPrecondition, types::hex32};
 
 /// The longest execution window after consent, in milliseconds: the
 /// witness's own bound, so the record and the witness agree on it.
-pub const APPROVAL_EXECUTION_MAX_MS: u64 =
+const APPROVAL_EXECUTION_MAX_MS: u64 =
     stellar_agent_core::approval::witness::APPROVAL_EXECUTION_MAX_MS;
 /// The longest approval rule lifetime, in milliseconds.
-pub const APPROVAL_RULE_TTL_MAX_MS: u64 = 86_400_000;
+const APPROVAL_RULE_TTL_MAX_MS: u64 = 86_400_000;
 /// The closed-record cap; records inside either window remain protected.
-pub const APPROVAL_CLOSED_MAX: usize = 256;
+const APPROVAL_CLOSED_MAX: usize = 256;
 /// The serialized record allowance, including a receipt at its decoded bounds.
-pub const APPROVAL_RECORD_MAX: usize = 16_384;
+const APPROVAL_RECORD_MAX: usize = 16_384;
 const PROCESS_UID_MAX: usize = 256;
 const ID_DOMAIN: &[u8] = b"stellar-agent-wallet/approval-record/v1";
 
@@ -114,8 +113,8 @@ pub struct ConsentPayload {
         with = "super::ledger::opt_hex32"
     )]
     pub challenge_subject: Option<[u8; 32]>,
-    /// Why no queued reference is retained; present exactly when
-    /// `outbox_row` is absent.
+    /// Why no queued reference is retained. New payloads set this field
+    /// exactly when `outbox_row` is absent; stored payloads may omit both.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_provenance: Option<RowProvenance>,
 }
@@ -172,9 +171,8 @@ impl ConsentPayload {
         self.outbox_row.is_some() != self.row_provenance.is_some()
     }
 
-    /// A stored payload names at most one of a reference and a provenance.
-    /// A payload with neither is the earlier direct form, which reads as
-    /// stored.
+    /// A stored payload names at most one of a reference and a provenance;
+    /// a payload with neither reads as stored.
     fn row_readable(&self) -> bool {
         self.outbox_row.is_none() || self.row_provenance.is_none()
     }
@@ -189,7 +187,7 @@ impl std::fmt::Debug for ConsentPayload {
 /// The successful sink that produced a consent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ConsentProvenance {
+enum ConsentProvenance {
     /// The direct writer anchored the row before returning success.
     DirectAnchored,
     /// The outbox returned a reference whose delivery must be checked.
@@ -253,7 +251,7 @@ pub struct Consent {
     pub execution_expires_at_ms: u64,
     /// The receipt digest, retained after payload release.
     #[serde(with = "hex32")]
-    pub receipt_sha256: [u8; 32],
+    receipt_sha256: [u8; 32],
     /// Reconstruction inputs, released when execution ends or the operation ends.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<ConsentPayload>,
@@ -357,7 +355,7 @@ pub(super) struct ApprovalsSection {
     pub(super) records: Vec<WireApproval>,
 }
 
-pub(super) fn has_content(wire: &WireFile) -> bool {
+fn has_content(wire: &WireFile) -> bool {
     !section_absent(&wire.approvals)
 }
 
@@ -428,7 +426,10 @@ fn inbox_kind(kind: ApprovedKind) -> Result<&'static str, WindowStoreError> {
 
 mod approved_kind {
     use super::*;
-    pub fn serialize<S: serde::Serializer>(kind: &ApprovedKind, s: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: serde::Serializer>(
+        kind: &ApprovedKind,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
         s.serialize_str(match kind {
             ApprovedKind::Payment => "payment",
             ApprovedKind::Claim => "claim",
@@ -437,7 +438,9 @@ mod approved_kind {
             _ => return Err(serde::ser::Error::custom("unsupported approval kind")),
         })
     }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ApprovedKind, D::Error> {
+    pub(super) fn deserialize<'de, D: serde::Deserializer<'de>>(
+        d: D,
+    ) -> Result<ApprovedKind, D::Error> {
         match String::deserialize(d)?.as_str() {
             "payment" => Ok(ApprovedKind::Payment),
             "claim" => Ok(ApprovedKind::Claim),
@@ -803,12 +806,6 @@ impl<'a> ApprovalRecorder<'a> {
         }
     }
 
-    /// Moves out the transitions this recorder's steps committed since the
-    /// last call; see [`OperationRecorder::take_committed`].
-    pub fn take_committed(&mut self) -> CommittedBatch {
-        self.recorder.take_committed()
-    }
-
     /// Approval changes require an existing authenticated operation store.
     fn run<T>(
         &mut self,
@@ -848,7 +845,8 @@ impl<'a> ApprovalRecorder<'a> {
     /// Opens a pending record, links its operation and records the waiting edge.
     ///
     /// The same commit stores `decision` as the operation's prepare decision
-    /// and ends its waiting window with the signed waiting expiry.
+    /// and ends its waiting window at the earlier of the signed waiting expiry
+    /// and the envelope end.
     ///
     /// # Errors
     ///
@@ -986,7 +984,7 @@ impl<'a> ApprovalRecorder<'a> {
     /// The refusals of [`Self::record_consent`], a delivery that does not
     /// match the record identity or the payload's sink, and stored consent
     /// with other delivery facts.
-    pub fn record_consent_with_delivery(
+    pub(crate) fn record_consent_with_delivery(
         &mut self,
         id: [u8; 32],
         witness: &ApprovalWitness,
@@ -1416,7 +1414,7 @@ pub fn consent_evidence_enforced(kind: ApprovedKind) -> bool {
 /// undelivered grant, the window refusals of
 /// [`crate::operation_entry::operation_refusal`], and the refusals of
 /// [`AuditOutbox::evidence_time_floor`].
-pub fn require_consent_evidence_inventory(
+pub(crate) fn require_consent_evidence_inventory(
     store: &PersistedWindowStore,
     profile: &Profile,
     outbox: &AuditOutbox,
@@ -1562,7 +1560,7 @@ pub fn delivery_enforced(profile: &str, kind: ApprovedKind) -> bool {
 ///
 /// # Errors
 /// Returns clock errors or the exclusive `ApprovalExpired` refusal.
-pub fn require_consent_evidence_time(
+pub(crate) fn require_consent_evidence_time(
     witness: &ApprovalWitness,
     floor_ms: u64,
 ) -> Result<(), WalletError> {
@@ -1790,7 +1788,7 @@ pub fn consent_evidence_maintenance(
 }
 
 impl<'a> ApprovalStatus<'a> {
-    /// Reads the profile's authenticated approval section.
+    /// Creates an approval reader for this store and profile.
     #[must_use]
     pub fn new(store: &'a PersistedWindowStore, profile: &'a Profile) -> Self {
         Self { store, profile }
@@ -1803,7 +1801,7 @@ impl<'a> ApprovalStatus<'a> {
     /// # Errors
     /// Returns typed revoked, consumed and expired refusals, or authenticated
     /// storage, origin and live-link refusals through the operation error channel.
-    pub fn check_reuse(&self, selected: &WireApproval, now: u64) -> Result<(), WalletError> {
+    pub(crate) fn check_reuse(&self, selected: &WireApproval, now: u64) -> Result<(), WalletError> {
         let refusal = crate::operation_entry::operation_refusal;
         let wire = self
             .store
@@ -1863,7 +1861,7 @@ impl<'a> ApprovalStatus<'a> {
     /// # Errors
     ///
     /// Returns integrity, clock, keyring and I/O errors from inspection.
-    pub fn view(&self, id: [u8; 32]) -> Result<Option<ApprovalView>, WindowStoreError> {
+    pub(crate) fn view(&self, id: [u8; 32]) -> Result<Option<ApprovalView>, WindowStoreError> {
         self.find(|r| r.id == id)
     }
 
@@ -3408,7 +3406,7 @@ pub(in crate::policy_state) mod tests {
         assert_eq!(fx.rows.entries.len(), rows + 1);
     }
 
-    /// The approval recorder's drain moves out the waiting edge once, with
+    /// The operation recorder's drain moves out the waiting edge once, with
     /// the operation's identity, business id, history time and the durable
     /// record id `find_by_nonce` reports.
     #[test]
@@ -3422,8 +3420,8 @@ pub(in crate::policy_state) mod tests {
         recorder
             .open_pending(operation, &facts, PolicyDecision::RequireApproval)
             .unwrap();
-        let batch = recorder.take_committed();
-        assert!(recorder.take_committed().is_empty());
+        let batch = recorder.recorder.take_committed();
+        assert!(recorder.recorder.take_committed().is_empty());
         let found = ApprovalStatus::new(&fx.store, fx.fixture.profile())
             .find_by_nonce(&facts.nonce)
             .unwrap()
@@ -3658,7 +3656,7 @@ pub(in crate::policy_state) mod tests {
                 .record_consent(id, &fx.witness, &fx.payload)
                 .unwrap();
             // A consent write names no state edge, so it adds no entry.
-            assert!(recorder.take_committed().is_empty());
+            assert!(recorder.recorder.take_committed().is_empty());
             let consent = view.record.consent.unwrap();
             assert_eq!(
                 consent.consent_at_ms,
@@ -4229,7 +4227,7 @@ pub(in crate::policy_state) mod tests {
             let mut recorder = fx.recorder();
             let view = recorder.revoke(id).unwrap();
             // A revocation names no state edge, so it adds no entry.
-            assert!(recorder.take_committed().is_empty());
+            assert!(recorder.recorder.take_committed().is_empty());
             assert_eq!(
                 view.record.state,
                 if consumed {
@@ -5822,7 +5820,7 @@ pub(in crate::policy_state) mod tests {
                 WindowStoreLock::acquire_for(store.path(), &profile.policy_window_state_key_id)
                     .unwrap();
             assert!(refused(recorder.revoke_held(&lock, [1; 32])));
-            assert!(recorder.take_committed().is_empty());
+            assert!(recorder.recorder.take_committed().is_empty());
             drop(recorder);
             drop(lock);
             assert!(rows.entries.is_empty(), "{name}: no audit row");
@@ -5876,7 +5874,7 @@ pub(in crate::policy_state) mod tests {
         )
         .unwrap();
         deleted(recorder.revoke_held(&lock, id));
-        assert!(recorder.take_committed().is_empty());
+        assert!(recorder.recorder.take_committed().is_empty());
         drop(recorder);
         assert_eq!(fx.rows.entries.len(), audit_count);
         assert!(!fx.store.path().exists());

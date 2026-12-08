@@ -499,7 +499,7 @@ pub fn end_operation_attempt(
 /// # Errors
 ///
 /// The errors of [`end_operation_attempt`].
-pub fn end_operation_attempt_committed(
+fn end_operation_attempt_committed(
     window: &PersistedWindowStore,
     profile: &Profile,
     writer: &AuditWriterHandle,
@@ -577,10 +577,6 @@ pub struct WalletSubmissionRecorder<'a> {
     operation: Option<OperationAttempt>,
     pre_exposure_ledger: Option<u32>,
     observation: Option<crate::policy_state::WindowObservation>,
-    /// The transitions the attempt ends committed, until
-    /// [`Self::take_committed`] moves them out. The submit layer's callbacks
-    /// take `&self`, so a mutex holds them.
-    committed: std::sync::Mutex<CommittedBatch>,
     exposed: std::sync::Mutex<std::collections::HashMap<String, String>>,
     failed_exposed_approval: std::sync::Mutex<Option<String>>,
 }
@@ -684,7 +680,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
             operation: None,
             pre_exposure_ledger: None,
             observation: None,
-            committed: std::sync::Mutex::default(),
             exposed: std::sync::Mutex::default(),
             failed_exposed_approval: std::sync::Mutex::default(),
         }
@@ -843,17 +838,6 @@ impl<'a> WalletSubmissionRecorder<'a> {
         });
     }
 
-    /// Moves out the transitions the recorder's attempt ends committed since
-    /// the last call, and leaves its batch empty.
-    pub fn take_committed(&self) -> CommittedBatch {
-        std::mem::take(
-            &mut *self
-                .committed
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        )
-    }
-
     /// Records `end` for the recorder's operation attempt. The submission's
     /// own result stands either way, so a failure is logged; the attempt
     /// then stays `Sending` until recovery reads it.
@@ -861,21 +845,14 @@ impl<'a> WalletSubmissionRecorder<'a> {
         let (Some(attempt), Some(writer)) = (self.operation, self.audit.as_ref()) else {
             return;
         };
-        let mut committed = CommittedBatch::default();
-        let ended = end_operation_attempt_committed(
+        if let Err(error) = end_operation_attempt(
             &self.window,
             self.profile,
             writer,
             &self.request_id,
             attempt,
             end,
-            &mut committed,
-        );
-        self.committed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .append(committed);
-        if let Err(error) = ended {
+        ) {
             tracing::warn!(
                 profile = %self.profile_name,
                 tool = %self.tool,
@@ -5580,6 +5557,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn scope_refusals_preserve_submission_state_and_warn_for_outcomes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -5695,6 +5673,55 @@ mod tests {
                 window_before
             );
         }
+        let linked = crate::operation_entry::tests::StoreLinked::new();
+        let attempt = linked
+            .begin(&mut crate::policy_state::CommittedBatch::default())
+            .unwrap();
+        let attempt_recorder = WalletSubmissionRecorder::new(
+            &linked.fx.profile,
+            "ops",
+            "stellar_pay_commit",
+            Some("stellar:mainnet".to_owned()),
+            PolicyDecision::Allow,
+            vec![],
+            vec![],
+            ReceiptStore::open_at(dir.path(), "ops").unwrap(),
+            linked.fx.store.clone(),
+            Some(Arc::clone(&linked.writer)),
+            None,
+            "request",
+            1_000,
+        )
+        .with_operation(Some(attempt));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = linked.writer.lock().unwrap();
+            std::panic::resume_unwind(Box::new("poison audit writer"));
+        }));
+        assert!(linked.writer.is_poisoned());
+        capture.clear();
+        attempt_recorder.end_unsent_attempt("auth.signer_unavailable");
+        let log = capture.captured_str();
+        assert!(
+            log.contains(
+                "submission record: the operation attempt's end was not recorded; it stays sending until recovery reads it"
+            ),
+            "{log}"
+        );
+        assert!(
+            log.contains("ops")
+                && log.contains("stellar_pay_commit")
+                && log.contains("submission.record_unavailable"),
+            "{log}"
+        );
+        let order = crate::policy_state::BusinessId::parse("order-1").unwrap();
+        let stored =
+            crate::policy_state::OperationStatus::new(&linked.fx.store, &linked.fx.profile)
+                .view(&order)
+                .unwrap()
+                .unwrap();
+        assert_eq!(stored.operation_id, attempt.operation_id);
+        assert_eq!(stored.state, OperationState::Sending);
+        assert_eq!(stored.attempts, attempt.attempt_index);
     }
 
     #[tokio::test]
@@ -9381,9 +9408,9 @@ mod tests {
             assert_eq!(before["state"], "sending");
         }
 
-        /// The recorder accumulates the edges its attempt ends commit, an
-        /// unsent cleanup through the stage-marked wrapper and a sent
-        /// outcome through the callback, and each drain moves them out once.
+        /// The recorder ends a refused attempt as `NotSent` through the
+        /// stage-marked wrapper and ends a transport failure after send as
+        /// `SentOutcomeUnknown` through the outcome callback.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]
@@ -9391,12 +9418,6 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let edges = |batch: CommittedBatch| -> Vec<_> {
-                batch
-                    .into_iter()
-                    .map(|edge| (edge.operation_id(), edge.state(), edge.attempt_index()))
-                    .collect()
-            };
             let sub = submission();
             let fx = LedgerFixture::new("operation-drain-unsent", NOW);
             let (attempt, _) = fx.linked_attempt(sub.binding.clone(), &[], "order-1");
@@ -9405,15 +9426,14 @@ mod tests {
                     .with_operation(Some(attempt)),
             );
             staged.end_refused_attempt("auth.signer_unavailable");
-            assert_eq!(
-                edges(staged.take_committed()),
-                vec![(
-                    attempt.operation_id,
-                    OperationState::NotSent,
-                    Some(attempt.attempt_index)
-                )]
-            );
-            assert!(staged.take_committed().is_empty());
+            let order_1 = crate::policy_state::BusinessId::parse("order-1").unwrap();
+            let unsent = crate::policy_state::OperationStatus::new(&fx.window, &fx.profile)
+                .view(&order_1)
+                .unwrap()
+                .unwrap();
+            assert_eq!(unsent.operation_id, attempt.operation_id);
+            assert_eq!(unsent.state, OperationState::NotSent);
+            assert_eq!(unsent.attempts, attempt.attempt_index);
 
             let fx = LedgerFixture::new("operation-drain-sent", NOW);
             let (attempt, authorization) = fx.linked_attempt(sub.binding.clone(), &[], "order-2");
@@ -9432,15 +9452,14 @@ mod tests {
                     },
                 )
                 .await;
-            assert_eq!(
-                edges(recorder.take_committed()),
-                vec![(
-                    attempt.operation_id,
-                    OperationState::SentOutcomeUnknown,
-                    Some(attempt.attempt_index)
-                )]
-            );
-            assert!(recorder.take_committed().is_empty());
+            let order_2 = crate::policy_state::BusinessId::parse("order-2").unwrap();
+            let unknown = crate::policy_state::OperationStatus::new(&fx.window, &fx.profile)
+                .view(&order_2)
+                .unwrap()
+                .unwrap();
+            assert_eq!(unknown.operation_id, attempt.operation_id);
+            assert_eq!(unknown.state, OperationState::SentOutcomeUnknown);
+            assert_eq!(unknown.attempts, attempt.attempt_index);
         }
 
         /// The recorder's outcome ends the attempt, after the exposure the

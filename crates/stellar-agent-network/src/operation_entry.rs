@@ -1253,7 +1253,7 @@ pub fn begin_classic_attempt(
 /// # Errors
 ///
 /// The errors of [`begin_classic_attempt`].
-pub fn begin_classic_attempt_committed(
+fn begin_classic_attempt_committed(
     store: &PersistedWindowStore,
     profile: &Profile,
     writer: &AuditWriterHandle,
@@ -2111,7 +2111,7 @@ impl OperationAudit for ConsentOnlyAudit {
 /// `approval.revoked` when the store refuses because the record is revoked,
 /// at any time after the revocation; otherwise the refusals of
 /// [`ApprovalRecorder::record_consent`] and
-/// [`ApprovalRecorder::record_consent_with_delivery`], rendered through
+/// `ApprovalRecorder::record_consent_with_delivery`, rendered through
 /// [`operation_refusal`].
 pub fn commit_consent(
     store: &PersistedWindowStore,
@@ -2178,7 +2178,7 @@ impl ConsentAdmission<'_> {
     ///
     /// # Errors
     ///
-    /// The refusals of [`require_consent_evidence_inventory`], of `open`
+    /// The refusals of `require_consent_evidence_inventory`, of `open`
     /// when no record names the operation, of evidence initialization, of
     /// [`sweep_ended_consent_evidence`], of [`Self::reacquire`], and those of
     /// `present`.

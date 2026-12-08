@@ -6,6 +6,4 @@
 //! file, and [`WindowStoreLock::acquire_for`] answers
 //! [`StateLockError::WriterLocked`] while another holder owns it.
 
-pub use stellar_agent_core::policy::state_lock::{
-    StateLockError, WindowStoreLock, window_lock_path,
-};
+pub use stellar_agent_core::policy::state_lock::{StateLockError, WindowStoreLock};

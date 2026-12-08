@@ -205,7 +205,7 @@ impl CheckedFloor {
         clippy::too_many_arguments,
         reason = "binds independent checked proofs"
     )]
-    pub fn for_mint<C: CheckedChain>(
+    pub(crate) fn for_mint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
         policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
         tool: &stellar_agent_core::policy::ToolDescriptor,
@@ -231,10 +231,6 @@ impl CheckedFloor {
     #[allow(
         clippy::too_many_arguments,
         reason = "binds the shared observation and both evaluations"
-    )]
-    #[allow(
-        dead_code,
-        reason = "shared composed floors precede protected Testnet execution"
     )]
     pub(crate) fn for_restricted_mint<C: CheckedChain>(
         context: &CheckedWriteContext<C>,
@@ -605,7 +601,7 @@ pub struct ClassicFloorRequest<'a> {
 ///
 /// # Errors
 ///
-/// The readiness, observed read, and exposure errors of [`FloorSource::read_requesting`].
+/// The readiness, observed read, and exposure errors of `FloorSource::read_requesting`.
 pub async fn read_classic_floor(
     request: ClassicFloorRequest<'_>,
 ) -> Result<Option<FloorSource>, FloorSourceError> {
@@ -683,7 +679,7 @@ impl FloorSource {
     /// # Errors
     ///
     /// The errors of [`FloorSource::read`].
-    pub async fn read_requesting(
+    async fn read_requesting(
         client: &crate::StellarRpcClient,
         account_id: &str,
         trustline_assets: &[crate::Asset],
@@ -732,7 +728,7 @@ impl FloorSource {
         clippy::too_many_arguments,
         reason = "forwards the independent checked proofs"
     )]
-    pub fn checked_floor<C: CheckedChain>(
+    pub(crate) fn checked_floor<C: CheckedChain>(
         &self,
         context: &CheckedWriteContext<C>,
         policy: &VerifiedPolicy,
@@ -903,7 +899,7 @@ impl Tally {
 /// in every mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Admission {
-    /// A write outside a mainnet mint: an exceeded allowance refuses with
+    /// A write outside an authorization mint: an exceeded allowance refuses with
     /// the policy denial.
     Restrictive,
     /// A mint under policy authority: an exceeded allowance refuses with

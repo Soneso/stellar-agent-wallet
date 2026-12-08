@@ -2115,7 +2115,7 @@ pub(super) fn check_mint_lineage(
 
 /// Collects the audit rows one commit appends, before the window write, and
 /// the state edges those rows name.
-pub(super) struct AuditBatch<'a> {
+struct AuditBatch<'a> {
     request_id: &'a str,
     chain_id: &'static str,
     commit: CommitId,
@@ -3679,7 +3679,7 @@ enum RecorderBackend<'a> {
 /// lock precedes the window lock.
 ///
 /// The recorder keeps the state edges of every successful commit until
-/// [`Self::take_committed`] moves them out.
+/// `Self::take_committed` moves them out.
 pub struct OperationRecorder<'a> {
     backend: RecorderBackend<'a>,
     profile: &'a Profile,
@@ -5475,7 +5475,7 @@ impl<'a> OperationRecorder<'a> {
 
     /// Moves out the transitions this recorder's steps committed since the
     /// last call, in commit order, and leaves its batch empty.
-    pub fn take_committed(&mut self) -> CommittedBatch {
+    pub(crate) fn take_committed(&mut self) -> CommittedBatch {
         std::mem::take(&mut self.committed)
     }
 
@@ -8234,9 +8234,9 @@ pub(crate) mod tests {
     use crate::clock::{TestClockGuard, set_now_ms_for_test};
     use crate::mainnet::digest::BindingFacts;
     use crate::mainnet::types::{AuthorizationDomain, MainnetConsumer};
+    use crate::policy_state::ChainScope;
     use crate::policy_state::ledger::{ClaimExpect, DomainBinding, PolicyAuthorityBinding};
     use crate::policy_state::store::{RETENTION_MS, ResetConsent, ResetError};
-    use crate::policy_state::{ChainScope, WatchClass, WatchedOperation};
 
     mod ephemeral;
     pub(crate) mod progress;
@@ -12133,7 +12133,7 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut fx = Fx::new();
-        let (handle, attempt) = decided_attempt(&mut fx, 1);
+        let (_, attempt) = decided_attempt(&mut fx, 1);
         let external = PersistedWindowStore::at_path(fx.store.path().to_owned());
         let mut external_rows = Sink::default();
         OperationRecorder::new(&external, &fx.profile, &mut external_rows, "cli")
@@ -12149,15 +12149,6 @@ pub(crate) mod tests {
             Some(LookupOutcome::Replay(view)) if view.state == OperationState::Succeeded
         ));
         assert_eq!(committed, vec![]);
-        assert_eq!(
-            OperationStatus::new(&fx.store, &fx.profile)
-                .watch_classes(T0)
-                .unwrap(),
-            vec![WatchedOperation {
-                operation_id: handle.id(),
-                class: WatchClass::Settled,
-            }]
-        );
     }
 
     #[test]
