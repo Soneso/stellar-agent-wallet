@@ -163,7 +163,7 @@ def run_case(script, case):
             assert "FAIL" not in result.stdout, result.stdout
         if label == "contradictory mode":
             assert "contradictory DOCS_ONLY=true and RUST_INPUTS=true" in result.stdout, result.stdout
-            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == 23, result.stdout
+            assert result.stdout.count("cannot select a rule with invalid DOCS_ONLY or RUST_INPUTS") == len(module.EXPECTED_JOBS - {"changes"}), result.stdout
         if label in ("docs-only success", "docs precedence"):
             for job in module.EXPECTED_JOBS - {"changes"}:
                 state = "success" if job in DOCS_REQUIRED else "skipped"
