@@ -25,9 +25,9 @@
 //! and the sealed use's payload. No public constructor or trait builds or
 //! copies authority.
 //!
-//! All uses except signed Soroban expose identity, expiry, signer, and
-//! endpoint. Shared operational checks compare one candidate fact a
-//! consumer holds with the bound one and return `Ok(())` or
+//! All uses except signed Soroban expose identity, expiry, and signer public
+//! key. Shared operational checks compare one candidate fact a consumer holds
+//! with the bound one and return `Ok(())` or
 //! [`MainnetAuthorizationError::Refused`] naming the precondition.
 //! `consume_expect` combines the bound facts with the consumer's recomputed
 //! ones into the expectation the ledger compares at consumption. The retained
@@ -455,14 +455,6 @@
 //! use stellar_agent_network::{CheckedChain, mainnet::authorization::{Authorization, SignedSorobanIntent}};
 //! fn inspect<C: CheckedChain>(a: &Authorization<C, SignedSorobanIntent>) { a.signer_public_key(); }
 //! ```
-//! ```compile_fail,E0599
-//! use stellar_agent_network::{CheckedChain, mainnet::authorization::{Authorization, SignedSorobanIntent}};
-//! fn inspect<C: CheckedChain>(a: &Authorization<C, SignedSorobanIntent>) { a.signer_role(); }
-//! ```
-//! ```compile_fail,E0599
-//! use stellar_agent_network::{CheckedChain, mainnet::authorization::{Authorization, SignedSorobanIntent}};
-//! fn inspect<C: CheckedChain>(a: &Authorization<C, SignedSorobanIntent>) { a.endpoint(); }
-//! ```
 //!
 //! The consuming transition neither reverses nor reuses its input:
 //! ```compile_fail,E0308
@@ -610,8 +602,8 @@ impl FeeBumpRole for Submit {
 /// The endpoint an authorization binds: the authority and the client its
 /// identity was established through.
 pub(crate) struct EndpointBinding {
-    pub(crate) authority: String,
-    pub(crate) client_id: u64,
+    pub(in crate::mainnet) authority: String,
+    pub(in crate::mainnet) client_id: u64,
 }
 
 /// The signer an authorization binds.
@@ -656,7 +648,7 @@ impl AuthorityBinding {
     }
 
     /// The authority the ledger compares at claim and consumption.
-    pub(crate) fn mint_authority(&self) -> crate::policy_state::MintAuthority {
+    pub(in crate::mainnet) fn mint_authority(&self) -> crate::policy_state::MintAuthority {
         match self {
             Self::Approval(approval) => crate::policy_state::MintAuthority::Approval {
                 nonce: approval.nonce.clone(),
@@ -698,20 +690,20 @@ pub(crate) struct Header<C: CheckedChain> {
         dead_code,
         reason = "the stored marker makes feature-disabled Mainnet headers uninhabited"
     )]
-    pub(crate) chain_marker: C,
+    pub(in crate::mainnet) chain_marker: C,
     pub(crate) claim: ClaimTarget,
     pub(crate) id: AuthorizationId,
     pub(crate) profile: String,
     pub(crate) chain: Caip2,
     pub(crate) domain: AuthorizationDomain,
     pub(crate) consumer: MainnetConsumer,
-    pub(crate) endpoint: Option<EndpointBinding>,
-    pub(crate) signer: SignerBinding,
+    pub(in crate::mainnet) endpoint: Option<EndpointBinding>,
+    pub(in crate::mainnet) signer: SignerBinding,
     pub(crate) policy: PolicyBinding,
-    pub(crate) enablement_nonce_digest: [u8; 32],
+    pub(in crate::mainnet) enablement_nonce_digest: [u8; 32],
     pub(crate) authority: AuthorityBinding,
-    pub(crate) reservation: Option<WindowReservation>,
-    pub(crate) witness_subject: Option<[u8; 32]>,
+    pub(in crate::mainnet) reservation: Option<WindowReservation>,
+    pub(in crate::mainnet) witness_subject: Option<[u8; 32]>,
     pub(crate) submission_anchor: Option<crate::policy_state::SubmissionAnchor>,
     /// The oracle a transaction submission may consult about a negative
     /// answer; `None` outside a minted transaction authorization.
@@ -843,21 +835,27 @@ impl<C: CheckedChain> Header<C> {
             .map_err(crate::mainnet::refusal::store_error)
     }
 
-    pub(crate) fn check_profile(&self, profile: &str) -> Result<(), MainnetAuthorizationError> {
+    pub(in crate::mainnet) fn check_profile(
+        &self,
+        profile: &str,
+    ) -> Result<(), MainnetAuthorizationError> {
         require(self.profile == profile, P::ProfileMismatch)
     }
 
     /// Requires `store` to be the claim store, the store whose ledger minted
     /// the record (`StoreMismatch`). Both handles open the profile's resolved
     /// store path. An unequal store path refuses without I/O or canonicalization.
-    pub(crate) fn check_store(
+    pub(in crate::mainnet) fn check_store(
         &self,
         store: &crate::policy_state::PersistedWindowStore,
     ) -> Result<(), MainnetAuthorizationError> {
         require(self.claim.store.path() == store.path(), P::StoreMismatch)
     }
 
-    pub(crate) fn check_chain(&self, chain: Caip2) -> Result<(), MainnetAuthorizationError> {
+    pub(in crate::mainnet) fn check_chain(
+        &self,
+        chain: Caip2,
+    ) -> Result<(), MainnetAuthorizationError> {
         require(
             !C::CHAIN.is_mainnet() || (chain.is_mainnet() && self.chain.is_mainnet()),
             P::ChainNotMainnet,
@@ -868,7 +866,7 @@ impl<C: CheckedChain> Header<C> {
         )
     }
 
-    pub(crate) fn check_consumer(
+    pub(in crate::mainnet) fn check_consumer(
         &self,
         consumer: MainnetConsumer,
     ) -> Result<(), MainnetAuthorizationError> {
@@ -1043,7 +1041,7 @@ pub struct SorobanIntentInner {
 }
 
 impl SorobanIntentInner {
-    pub(crate) fn check_intent_digest(
+    pub(in crate::mainnet) fn check_intent_digest(
         &self,
         digest: &[u8; 32],
     ) -> Result<(), MainnetAuthorizationError> {
@@ -1199,21 +1197,6 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
         self.header.signer.public_key
     }
 
-    /// The bound signer's role.
-    #[must_use]
-    pub fn signer_role(&self) -> SignerRole {
-        self.header.signer.role
-    }
-
-    /// The bound endpoint authority and client, or its absence.
-    #[must_use]
-    pub fn endpoint(&self) -> Option<(&str, u64)> {
-        self.header
-            .endpoint
-            .as_ref()
-            .map(|endpoint| (endpoint.authority.as_str(), endpoint.client_id))
-    }
-
     /// Requires `profile` to be the bound profile.
     ///
     /// # Errors
@@ -1254,7 +1237,7 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_signer(
+    pub(crate) fn check_signer(
         &self,
         public_key: &[u8; 32],
         role: SignerRole,
@@ -1269,7 +1252,7 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_endpoint(
+    pub(crate) fn check_endpoint(
         &self,
         candidate: Option<(&str, u64)>,
     ) -> Result<(), MainnetAuthorizationError> {
@@ -1367,7 +1350,7 @@ impl<C: CheckedChain, U: AuthorizationUse + use_sealed::Observable> Authorizatio
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the condition.
-    pub fn check_not_expired(&self, now_ms: u64) -> Result<(), MainnetAuthorizationError> {
+    pub(crate) fn check_not_expired(&self, now_ms: u64) -> Result<(), MainnetAuthorizationError> {
         self.header.check_not_expired(now_ms)
     }
 
@@ -1462,7 +1445,7 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_unsigned_envelope(
+    pub(crate) fn check_unsigned_envelope(
         &self,
         sha256: &[u8; 32],
     ) -> Result<(), MainnetAuthorizationError> {
@@ -1480,7 +1463,7 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+    pub(crate) fn check_tx_hash(&self, hash: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
         match &self.payload.binding {
             DomainBinding::Transaction { tx_hash, .. } => require(hash == tx_hash, P::TxHash),
             _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
@@ -1493,7 +1476,7 @@ impl<C: CheckedChain> Authorization<C, Transaction> {
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_source_sequence(
+    pub(crate) fn check_source_sequence(
         &self,
         source: &str,
         sequence: i64,
@@ -1517,7 +1500,7 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
         dead_code,
         reason = "Soroban signing entry consumers require mainnet-write"
     )]
-    pub(crate) fn entries(
+    pub(in crate::mainnet) fn entries(
         &self,
     ) -> &[stellar_agent_core::policy::v1::criteria::state_store::WindowEntry] {
         &self.payload.entries
@@ -1543,7 +1526,10 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_intent_digest(&self, digest: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
+    pub(in crate::mainnet) fn check_intent_digest(
+        &self,
+        digest: &[u8; 32],
+    ) -> Result<(), MainnetAuthorizationError> {
         self.payload.check_intent_digest(digest)
     }
 
@@ -1553,7 +1539,7 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
     /// # Errors
     ///
     /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_entry(
+    pub(in crate::mainnet) fn check_entry(
         &self,
         nonce: i64,
         signature_expiration_ledger: u32,
@@ -1567,31 +1553,10 @@ impl<C: CheckedChain> Authorization<C, SorobanIntent> {
 }
 
 impl<C: CheckedChain> Authorization<C, X402Submit> {
-    /// Requires `id` to be the used intent the release continues.
-    ///
-    /// # Errors
-    ///
-    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_intent_record(
-        &self,
-        id: AuthorizationId,
-    ) -> Result<(), MainnetAuthorizationError> {
-        require(id == self.payload.intent_record, P::IntentRecordMismatch)
-    }
-
-    /// Requires `sha256` to be the bound final envelope identity.
-    ///
-    /// # Errors
-    ///
-    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_final_envelope(&self, sha256: &[u8; 32]) -> Result<(), MainnetAuthorizationError> {
-        self.final_envelope(sha256).map(|_| ())
-    }
-
     /// The bound final envelope identity and root invocation digest, once
     /// `sha256` is that identity: a binding of another domain refuses
     /// `BindingMismatch`, another identity `FinalEnvelope`.
-    pub(crate) fn final_envelope(
+    pub(in crate::mainnet) fn final_envelope(
         &self,
         sha256: &[u8; 32],
     ) -> Result<([u8; 32], [u8; 32]), MainnetAuthorizationError> {
@@ -1603,24 +1568,6 @@ impl<C: CheckedChain> Authorization<C, X402Submit> {
                 require(sha256 == final_envelope_sha256, P::FinalEnvelope)?;
                 Ok((*final_envelope_sha256, *root_invocation_digest))
             }
-            _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-        }
-    }
-
-    /// Requires `digest` to be the bound root invocation digest.
-    ///
-    /// # Errors
-    ///
-    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_root_invocation(
-        &self,
-        digest: &[u8; 32],
-    ) -> Result<(), MainnetAuthorizationError> {
-        match &self.payload.binding {
-            DomainBinding::X402Submit {
-                root_invocation_digest,
-                ..
-            } => require(digest == root_invocation_digest, P::RootInvocation),
             _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
         }
     }
@@ -1694,46 +1641,13 @@ impl<C: CheckedChain, R: FeeBumpRole> Authorization<C, FeeBump<R>> {
     }
 }
 
-impl<C: CheckedChain> Authorization<C, MessageSign> {
-    /// Requires every component of `domain` and the content digest to be
-    /// the bound ones, each on its own.
-    ///
-    /// # Errors
-    ///
-    /// [`MainnetAuthorizationError::Refused`] naming the mismatch.
-    pub fn check_message(
-        &self,
-        domain: &MessageDomain,
-        content_digest: &[u8; 32],
-    ) -> Result<(), MainnetAuthorizationError> {
-        check_message_binding(&self.payload.binding, domain, content_digest)
-    }
-}
-
-/// Requires every component of `domain` and the content digest to be the ones
-/// `binding` holds, each on its own; a binding of another domain refuses.
-pub(crate) fn check_message_binding(
-    binding: &DomainBinding,
-    domain: &MessageDomain,
-    content_digest: &[u8; 32],
-) -> Result<(), MainnetAuthorizationError> {
-    match binding {
-        DomainBinding::Message {
-            domain: bound,
-            content_digest: bound_content,
-            ..
-        } => check_message_domain(bound, bound_content, domain, content_digest),
-        _ => Err(MainnetAuthorizationError::Refused(P::BindingMismatch)),
-    }
-}
-
 /// Requires every component of `domain` and `content_digest` to be the bound
 /// ones, each on its own: the home domain, the web authentication domain, the
 /// server key, then the content.
 ///
-/// The one definition of the message comparisons, which the authorization's
-/// check and the SEP-10 challenge check share.
-pub(crate) fn check_message_domain(
+/// The SEP-10 challenge check, `check_challenge_against_receipt`, compares
+/// through this function.
+pub(in crate::mainnet) fn check_message_domain(
     bound: &MessageDomain,
     bound_content: &[u8; 32],
     domain: &MessageDomain,
@@ -2027,14 +1941,8 @@ pub(crate) mod tests {
                         {
                             return;
                         }
-                        let mut header =
+                        let header =
                             assemble(context, store, request, minted, audit, present).unwrap();
-                        let role = if present {
-                            SignerRole::AgentSigner
-                        } else {
-                            SignerRole::Sep10Ephemeral
-                        };
-                        header.signer.role = role;
                         let payload: fn(&MintRequest) -> <$use as AuthorizationUse>::Payload =
                             $payload;
                         let auth = Authorization::<crate::Testnet, $use> {
@@ -2045,9 +1953,11 @@ pub(crate) mod tests {
                             "id" => assert_eq!(auth.id(), AuthorizationId::from_bytes([51; 32])),
                             "expiry" => assert_eq!(auth.expires_at_ms(), 553),
                             "key" => assert_eq!(auth.signer_public_key(), [62; 32]),
-                            "role" => assert_eq!(auth.signer_role(), role),
                             "endpoint" | "endpoint_absent" | "endpoint_present" => assert_eq!(
-                                auth.endpoint(),
+                                auth.header
+                                    .endpoint
+                                    .as_ref()
+                                    .map(|e| (e.authority.as_str(), e.client_id)),
                                 present.then_some(("endpoint-secret", 61))
                             ),
                             "debug" => assert_eq!(
@@ -2138,7 +2048,7 @@ pub(crate) mod tests {
         #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         fn authorization_testnet_accessors_share_header() {
-            for field in ["id", "expiry", "key", "role", "endpoint"] {
+            for field in ["id", "expiry", "key", "endpoint"] {
                 observe(field);
             }
             observe_signed();
@@ -2914,63 +2824,44 @@ pub(crate) mod tests {
                                     intent_record: AuthorizationId::from_bytes([81; 32]),
                                 },
                             };
+                            assert_eq!(a.final_envelope(&[1; 32]), Ok(([1; 32], [2; 32])));
                             assert_eq!(
-                                a.check_intent_record(AuthorizationId::from_bytes([81; 32])),
-                                Ok(())
-                            );
-                            assert_eq!(
-                                a.check_intent_record(AuthorizationId::from_bytes([0; 32])),
-                                refused(P::IntentRecordMismatch)
-                            );
-                            assert_eq!(a.check_final_envelope(&[1; 32]), Ok(()));
-                            assert_eq!(a.check_final_envelope(&[0; 32]), refused(P::FinalEnvelope));
-                            assert_eq!(a.check_root_invocation(&[2; 32]), Ok(()));
-                            assert_eq!(
-                                a.check_root_invocation(&[0; 32]),
-                                refused(P::RootInvocation)
+                                a.final_envelope(&[0; 32]).map(|_| ()),
+                                refused(P::FinalEnvelope)
                             );
                         }
-                        DomainBinding::Message { domain, .. } => {
-                            let a = Authorization::<crate::Testnet, MessageSign> {
-                                header: h,
-                                payload: MessageSignInner {
-                                    binding: binding.clone(),
-                                },
-                            };
+                        DomainBinding::Message {
+                            domain,
+                            content_digest,
+                            ..
+                        } => {
                             let mut wrong = MessageDomain {
                                 home_domain: "wrong".into(),
                                 web_auth_domain: "wrong".into(),
                                 server_key: [0; 32],
                             };
                             assert_eq!(
-                                a.check_message(&wrong, &[0; 32]),
+                                check_message_domain(domain, content_digest, &wrong, &[0; 32]),
                                 refused(P::MessageHomeDomain)
                             );
                             wrong.home_domain = domain.home_domain.clone();
                             assert_eq!(
-                                a.check_message(&wrong, &[0; 32]),
+                                check_message_domain(domain, content_digest, &wrong, &[0; 32]),
                                 refused(P::MessageWebAuthDomain)
                             );
                             wrong.web_auth_domain = domain.web_auth_domain.clone();
                             assert_eq!(
-                                a.check_message(&wrong, &[0; 32]),
+                                check_message_domain(domain, content_digest, &wrong, &[0; 32]),
                                 refused(P::MessageServerKey)
                             );
                             wrong.server_key = domain.server_key;
                             assert_eq!(
-                                a.check_message(&wrong, &[0; 32]),
+                                check_message_domain(domain, content_digest, &wrong, &[0; 32]),
                                 refused(P::MessageContent)
                             );
-                            assert_eq!(a.check_message(domain, &[2; 32]), Ok(()));
                             assert_eq!(
-                                check_message_binding(
-                                    &DomainBinding::Soroban {
-                                        intent_digest: [0; 32]
-                                    },
-                                    domain,
-                                    &[2; 32]
-                                ),
-                                refused(P::BindingMismatch)
+                                check_message_domain(domain, content_digest, domain, &[2; 32]),
+                                Ok(())
                             );
                         }
                         _ => {
@@ -3885,8 +3776,6 @@ pub(crate) mod tests {
             assert_eq!(a.id(), id);
             assert_eq!(a.expires_at_ms(), 1_500);
             assert_eq!(a.signer_public_key(), [1; 32]);
-            assert_eq!(a.signer_role(), SignerRole::AgentSigner);
-            assert_eq!(a.endpoint(), Some(("rpc.example:443", 3)));
         }
 
         /// An approval authorization whose record of an enforced kind lives in
@@ -4058,8 +3947,6 @@ pub(crate) mod tests {
                 refused(m.check_witness_subject(Some([4; 32]))),
                 P::WitnessSubject
             );
-            assert_eq!(m.endpoint(), None);
-            assert_eq!(m.signer_role(), SignerRole::Sep10Ephemeral);
         }
 
         #[test]
@@ -4206,20 +4093,13 @@ pub(crate) mod tests {
                     intent_record: parent,
                 },
             };
-            submit.check_intent_record(parent).unwrap();
             assert_eq!(
-                refused(submit.check_intent_record(AuthorizationId::from_bytes(ID))),
-                P::IntentRecordMismatch
+                submit.final_envelope(&[0x66; 32]).unwrap(),
+                ([0x66; 32], [0x77; 32])
             );
-            submit.check_final_envelope(&[0x66; 32]).unwrap();
             assert_eq!(
-                refused(submit.check_final_envelope(&[0x67; 32])),
+                refused(submit.final_envelope(&[0x67; 32]).map(|_| ())),
                 P::FinalEnvelope
-            );
-            submit.check_root_invocation(&[0x77; 32]).unwrap();
-            assert_eq!(
-                refused(submit.check_root_invocation(&[0x78; 32])),
-                P::RootInvocation
             );
         }
 
@@ -4298,7 +4178,16 @@ pub(crate) mod tests {
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let f = Fixture::new();
             let m = f.message();
-            m.check_message(&message_domain(), &[0x33; 32]).unwrap();
+            let DomainBinding::Message {
+                domain: bound_domain,
+                content_digest: bound_content,
+                ..
+            } = &m.payload.binding
+            else {
+                panic!("message binding");
+            };
+            check_message_domain(bound_domain, bound_content, &message_domain(), &[0x33; 32])
+                .unwrap();
             let cases = [
                 (
                     MessageDomain {
@@ -4327,7 +4216,15 @@ pub(crate) mod tests {
                 (message_domain(), [0x34; 32], P::MessageContent),
             ];
             for (domain, content, precondition) in cases {
-                assert_eq!(refused(m.check_message(&domain, &content)), precondition);
+                assert_eq!(
+                    refused(check_message_domain(
+                        bound_domain,
+                        bound_content,
+                        &domain,
+                        &content
+                    )),
+                    precondition
+                );
             }
         }
 

@@ -7904,8 +7904,11 @@ mod tests {
             assert!(record.get("parent").is_none(), "{case}");
             assert!(wire["holds"].as_array().is_none_or(Vec::is_empty), "{case}");
             assert_eq!(auth.signer_public_key(), EPHEMERAL, "{case}");
-            assert_eq!(auth.signer_role(), super::super::SignerRole::Sep10Ephemeral);
-            assert_eq!(auth.endpoint(), None, "{case}");
+            assert_eq!(
+                auth.header.signer.role,
+                super::super::SignerRole::Sep10Ephemeral
+            );
+            assert_eq!(auth.check_endpoint(None), Ok(()), "{case}");
             let header = &auth.header;
             assert_eq!(header.consumer, MainnetConsumer::X402Authenticated);
             assert_eq!(header.issued_at_ms, minted_at, "{case}");
@@ -8413,9 +8416,9 @@ mod tests {
             assert!(auth.is_ok(), "message mint: {auth:?}");
             let auth = auth.unwrap();
             let id = auth.id();
-            assert_eq!(auth.endpoint(), None);
+            auth.check_endpoint(None).unwrap();
             assert_eq!(
-                auth.signer_role(),
+                auth.header.signer.role,
                 crate::mainnet::SignerRole::Sep10Ephemeral
             );
             assert_eq!(auth.signer_public_key(), message.ephemeral_public_key);
@@ -10032,7 +10035,10 @@ mod tests {
             let message = message_facts([1; 32], EPHEMERAL);
             let auth =
                 resolve_message_sign(f.message_request(&intent, &message, &authority)).unwrap();
-            assert_eq!(auth.signer_role(), super::super::SignerRole::Sep10Ephemeral);
+            assert_eq!(
+                auth.header.signer.role,
+                super::super::SignerRole::Sep10Ephemeral
+            );
             (auth.id(), auth.expires_at_ms())
         } else {
             let server = f.server().await;

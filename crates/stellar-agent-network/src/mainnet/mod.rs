@@ -63,9 +63,10 @@ pub use refusal::{
     AccountingRefusal, MainnetAuthorizationError, MainnetPrecondition, TotalEpochRefusal,
 };
 pub(crate) use types::HoldOwner;
+pub(crate) use types::SignerRole;
 pub use types::{
     AuditFacts, AuthorizationDomain, AuthorizationId, ConsumeBindingKind, MainnetConsumer,
-    MessageDomain, RecomputedFacts, SignerRole,
+    MessageDomain, RecomputedFacts,
 };
 
 #[cfg(test)]

@@ -200,7 +200,7 @@ async fn message_entries_are_checked_chain_typed() {
         let auth: Authorization<Testnet, MessageSign> = p.message_authorization(&facts);
         assert_eq!(auth.header.chain, Caip2::Testnet);
         assert_eq!(auth.header.profile, p.context.profile_name());
-        assert_eq!(auth.signer_role(), super::SignerRole::Sep10Ephemeral);
+        assert_eq!(auth.header.signer.role, super::SignerRole::Sep10Ephemeral);
         assert_eq!(auth.signer_public_key(), facts.ephemeral_public_key);
         assert_eq!(auth.header.issued_at_ms, p.now);
         let end = auth.expires_at_ms();
@@ -252,7 +252,7 @@ async fn message_mint_binds_actual_chain_and_scoped_authority() {
         );
         assert_eq!(auth.header.chain, Caip2::Testnet);
         assert_eq!(auth.header.consumer, MainnetConsumer::X402Authenticated);
-        assert_eq!(auth.endpoint(), None);
+        auth.check_endpoint(None).unwrap();
         assert!(auth.header.witness_subject.is_none());
         assert!(auth.header.reservation.is_none());
         assert!(auth.header.submission_anchor.is_none());
@@ -1554,7 +1554,7 @@ async fn captured_approval_end_bounds_message() {
     let facts = Payment::message_facts(HOME);
     let auth = p.message_authorization(&facts);
     assert_eq!(auth.expires_at_ms(), end);
-    assert_eq!(auth.signer_role(), super::SignerRole::Sep10Ephemeral);
+    assert_eq!(auth.header.signer.role, super::SignerRole::Sep10Ephemeral);
     let reopened = PersistedWindowStore::at_path(p.store.path().to_path_buf());
     let records = reopened
         .open_authorizations(p.context.profile(), p.now + 1_234)

@@ -1443,7 +1443,7 @@ Checked classic submission accepts protected Testnet through the library in both
 Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
 Construction stays private, with no public raw authorization factory.
 Current public authorized message execution remains Mainnet-only; public protected-Testnet writes remain latched.
-Shared observations expose identity, expiry, signer, and endpoint without claiming authority.
+Shared observations expose identity, expiry, and signer public key without claiming authority.
 Signed Soroban exposes only identity and redacted Debug output.
 Its consuming transition relinquishes signing authority and need not produce a signature.
 Its private continuation checks the same retained header and intent facts.

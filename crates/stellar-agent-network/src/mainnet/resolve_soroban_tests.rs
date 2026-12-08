@@ -2286,7 +2286,6 @@ async fn soroban_continuation_consumes_once_without_cross_chain_release() {
             .unwrap();
         assert_eq!(digest, approval_subject_classic(&envelope));
         assert_eq!(root, root_invocation_digest(&p.root).unwrap());
-        assert_eq!(child.check_final_envelope(&digest), Ok(()));
         let id = child.id();
         consume_soroban_submit(&p.context, child, &envelope, &p.store).unwrap();
         // After reopening, neither the intent nor its release is open again.

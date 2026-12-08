@@ -220,7 +220,7 @@ pub enum MainnetConsumer {
 /// The role a signer acts in under an authorization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SignerRole {
+pub(crate) enum SignerRole {
     /// The profile's enrolled agent signer.
     AgentSigner,
     /// The fee payer of a fee bump: the enrolled agent key.

@@ -7625,44 +7625,62 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use MainnetPrecondition as P;
-        let l = Ledger::new();
-        let (_intent, parent, child) = used_intent(&l);
-        let minted = l.mint(&child).unwrap();
-        let release = |intent_record, final_envelope_sha256, root_invocation_digest| {
-            ConsumptionBinding::PayloadRelease {
-                intent_record,
-                final_envelope_sha256,
-                root_invocation_digest,
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let l = Ledger::on_chain(chain, true);
+            let (_intent, parent, child) = used_intent(&l);
+            let other_intent = l.request(soroban(2), vec![hold(40)]);
+            let other_parent = l.mint(&other_intent).unwrap();
+            l.consume(
+                &other_intent,
+                &other_parent,
+                &consumption_of(&other_intent.binding),
+            )
+            .unwrap();
+            let minted = l.mint(&child).unwrap();
+            let release = |intent_record, final_envelope_sha256, root_invocation_digest| {
+                ConsumptionBinding::PayloadRelease {
+                    intent_record,
+                    final_envelope_sha256,
+                    root_invocation_digest,
+                }
+            };
+            let cases = [
+                (
+                    release(None, [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(minted.id), [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(other_parent.id), [1; 32], Some([0x41; 32])),
+                    P::IntentRecordMismatch,
+                ),
+                (
+                    release(Some(parent.id), [2; 32], Some([0x41; 32])),
+                    P::FinalEnvelope,
+                ),
+                (release(Some(parent.id), [1; 32], None), P::RootInvocation),
+                (
+                    release(Some(parent.id), [1; 32], Some([0; 32])),
+                    P::RootInvocation,
+                ),
+            ];
+            for (binding, precondition) in cases {
+                assert_eq!(
+                    refusal(l.consume(&child, &minted, &binding)),
+                    precondition,
+                    "{chain:?}"
+                );
             }
-        };
-        let cases = [
-            (
-                release(None, [1; 32], Some([0x41; 32])),
-                P::IntentRecordMismatch,
-            ),
-            (
-                release(Some(minted.id), [1; 32], Some([0x41; 32])),
-                P::IntentRecordMismatch,
-            ),
-            (
-                release(Some(parent.id), [2; 32], Some([0x41; 32])),
-                P::FinalEnvelope,
-            ),
-            (release(Some(parent.id), [1; 32], None), P::RootInvocation),
-            (
-                release(Some(parent.id), [1; 32], Some([0; 32])),
-                P::RootInvocation,
-            ),
-        ];
-        for (binding, precondition) in cases {
-            assert_eq!(refusal(l.consume(&child, &minted, &binding)), precondition);
+            l.consume(
+                &child,
+                &minted,
+                &release(Some(parent.id), [1; 32], Some([0x41; 32])),
+            )
+            .unwrap();
         }
-        l.consume(
-            &child,
-            &minted,
-            &release(Some(parent.id), [1; 32], Some([0x41; 32])),
-        )
-        .unwrap();
     }
 
     /// A payload release refuses while the record of its own approval is
