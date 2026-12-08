@@ -2707,6 +2707,20 @@ mod tests {
         }
     }
 
+    fn test_account_id(g: &str) -> AccountId {
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
+        AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
+    }
+
+    fn trustline_ledger_key_b64(owner: &str, asset: stellar_xdr::TrustLineAsset) -> String {
+        LedgerKey::Trustline(LedgerKeyTrustLine {
+            account_id: test_account_id(owner),
+            asset,
+        })
+        .to_xdr_base64(stellar_xdr::Limits::none())
+        .unwrap()
+    }
+
     // ─── fetch_trustline_entry ────────────────────────────────────────────────
 
     mod trustline_entry {
@@ -2721,30 +2735,16 @@ mod tests {
         const OTHER: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
         const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-        fn account(g: &str) -> AccountId {
-            let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
-            AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
-        }
-
         fn usd(issuer: &str) -> TrustLineAsset {
             TrustLineAsset::CreditAlphanum4(AlphaNum4 {
                 asset_code: AssetCode4(*b"USD\0"),
-                issuer: account(issuer),
+                issuer: test_account_id(issuer),
             })
-        }
-
-        fn key(owner: &str, asset: TrustLineAsset) -> String {
-            LedgerKey::Trustline(LedgerKeyTrustLine {
-                account_id: account(owner),
-                asset,
-            })
-            .to_xdr_base64(stellar_xdr::Limits::none())
-            .unwrap()
         }
 
         fn entry(owner: &str, asset: TrustLineAsset) -> TrustLineEntry {
             TrustLineEntry {
-                account_id: account(owner),
+                account_id: test_account_id(owner),
                 asset,
                 balance: 25,
                 limit: 1_000,
@@ -2785,7 +2785,7 @@ mod tests {
         #[tokio::test]
         async fn present_entry_is_returned() {
             let server = answer(serde_json::json!([{
-                "key": key(OWNER, usd(ISSUER)),
+                "key": trustline_ledger_key_b64(OWNER, usd(ISSUER)),
                 "xdr": data(entry(OWNER, usd(ISSUER))),
                 "lastModifiedLedgerSeq": 6,
             }]))
@@ -2805,7 +2805,7 @@ mod tests {
         #[tokio::test]
         async fn another_key_refuses() {
             let server = answer(serde_json::json!([{
-                "key": key(OTHER, usd(ISSUER)),
+                "key": trustline_ledger_key_b64(OTHER, usd(ISSUER)),
                 "xdr": data(entry(OTHER, usd(ISSUER))),
                 "lastModifiedLedgerSeq": 6,
             }]))
@@ -2817,7 +2817,7 @@ mod tests {
         async fn an_entry_of_another_account_or_asset_refuses() {
             for wrong in [entry(OTHER, usd(ISSUER)), entry(OWNER, usd(OTHER))] {
                 let server = answer(serde_json::json!([{
-                    "key": key(OWNER, usd(ISSUER)),
+                    "key": trustline_ledger_key_b64(OWNER, usd(ISSUER)),
                     "xdr": data(wrong),
                     "lastModifiedLedgerSeq": 6,
                 }]))
@@ -2829,7 +2829,7 @@ mod tests {
         #[tokio::test]
         async fn malformed_entry_data_refuses() {
             let server = answer(serde_json::json!([{
-                "key": key(OWNER, usd(ISSUER)),
+                "key": trustline_ledger_key_b64(OWNER, usd(ISSUER)),
                 "xdr": "AAAA////",
                 "lastModifiedLedgerSeq": 6,
             }]))
@@ -2840,7 +2840,7 @@ mod tests {
         #[tokio::test]
         async fn a_duplicated_key_refuses() {
             let one = serde_json::json!({
-                "key": key(OWNER, usd(ISSUER)),
+                "key": trustline_ledger_key_b64(OWNER, usd(ISSUER)),
                 "xdr": data(entry(OWNER, usd(ISSUER))),
                 "lastModifiedLedgerSeq": 6,
             });
@@ -3224,19 +3224,30 @@ mod tests {
         );
     }
 
-    /// `project_home_domain` returns `Some(domain)` when the byte slice is a
-    /// valid populated home_domain from an XDR entry (simulated path through
-    /// `project_account_entry`).
+    /// `project_account_entry` projects a populated XDR `AccountEntry.home_domain`
+    /// onto `AccountView.home_domain`.
     #[test]
     fn home_domain_field_populated_from_xdr_entry_when_set() {
-        // Simulate the XDR projection path: `project_home_domain` is the
-        // same function called by `project_account_entry`.
-        let bytes = b"example.com";
-        let result = project_home_domain(bytes);
+        use stellar_xdr::{AccountEntry, AccountEntryExt, SequenceNumber, String32, Thresholds};
+
+        const OWNER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let entry = AccountEntry {
+            account_id: test_account_id(OWNER),
+            balance: 100,
+            seq_num: SequenceNumber(1),
+            num_sub_entries: 0,
+            inflation_dest: None,
+            flags: 0,
+            home_domain: String32(b"example.com".to_vec().try_into().unwrap()),
+            thresholds: Thresholds([1, 0, 0, 0]),
+            signers: vec![].try_into().unwrap(),
+            ext: AccountEntryExt::V0,
+        };
+        let view = project_account_entry(OWNER, &entry).unwrap();
         assert_eq!(
-            result.as_deref(),
+            view.home_domain.as_deref(),
             Some("example.com"),
-            "valid ASCII home_domain must be projected"
+            "valid ASCII home_domain must be projected onto AccountView"
         );
     }
 
@@ -3312,11 +3323,6 @@ mod tests {
         const OTHER: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
         const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
-        fn account_id(g: &str) -> AccountId {
-            let pk = stellar_strkey::ed25519::PublicKey::from_string(g).unwrap();
-            AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0)))
-        }
-
         fn usdc() -> Asset {
             Asset::from_code_and_issuer("USDC", ISSUER).unwrap()
         }
@@ -3325,18 +3331,9 @@ mod tests {
             Asset::from_code_and_issuer("EURC", ISSUER).unwrap()
         }
 
-        fn tl_key_b64(owner: &str, asset: TrustLineAsset) -> String {
-            LedgerKey::Trustline(LedgerKeyTrustLine {
-                account_id: account_id(owner),
-                asset,
-            })
-            .to_xdr_base64(Limits::none())
-            .unwrap()
-        }
-
         fn tl_entry(owner: &str, asset: TrustLineAsset, balance: i64) -> TrustLineEntry {
             TrustLineEntry {
-                account_id: account_id(owner),
+                account_id: test_account_id(owner),
                 asset,
                 balance,
                 limit: 1_000_000_000,
@@ -3402,7 +3399,7 @@ mod tests {
         #[tokio::test]
         async fn native_trustline_refused_on_both_paths() {
             let native_tl = entry_obj(
-                &tl_key_b64(OWNER, TrustLineAsset::Native),
+                &trustline_ledger_key_b64(OWNER, TrustLineAsset::Native),
                 &tl_data_b64(OWNER, TrustLineAsset::Native, 10_000_000),
             );
             for assets in [vec![Asset::Native], vec![], vec![usdc()]] {
@@ -3479,7 +3476,7 @@ mod tests {
         async fn foreign_trustline_key_refused_on_both_paths() {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let bad = entry_obj(
-                &tl_key_b64(OTHER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OTHER, usdc_tl.clone()),
                 &tl_data_b64(OWNER, usdc_tl, 5_000_000),
             );
             assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
@@ -3489,7 +3486,7 @@ mod tests {
         async fn unrequested_trustline_asset_refused_on_both_paths() {
             let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
             let extra = entry_obj(
-                &tl_key_b64(OWNER, eurc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, eurc_tl.clone()),
                 &tl_data_b64(OWNER, eurc_tl, 5_000_000),
             );
             for assets in [vec![], vec![usdc()]] {
@@ -3502,7 +3499,7 @@ mod tests {
         async fn non_trustline_data_for_trustline_key_refused_on_both_paths() {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let bad = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl),
+                &trustline_ledger_key_b64(OWNER, usdc_tl),
                 &account_entry_xdr_with_balance(OWNER, 25_000_000),
             );
             assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
@@ -3512,7 +3509,7 @@ mod tests {
         async fn foreign_trustline_entry_refused_on_both_paths() {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let bad = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                 &tl_data_b64(OTHER, usdc_tl, 5_000_000),
             );
             assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
@@ -3524,7 +3521,7 @@ mod tests {
             let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
             for wrong_asset in [eurc_tl, TrustLineAsset::Native] {
                 let bad = entry_obj(
-                    &tl_key_b64(OWNER, usdc_tl.clone()),
+                    &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                     &tl_data_b64(OWNER, wrong_asset, 5_000_000),
                 );
                 assert_malformed_on_both_paths(&[usdc()], vec![owner_account_obj(), bad]).await;
@@ -3535,11 +3532,11 @@ mod tests {
         async fn conflicting_duplicate_trustline_refused_on_both_paths() {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let first = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                 &tl_data_b64(OWNER, usdc_tl.clone(), 10_000_000),
             );
             let second = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                 &tl_data_b64(OWNER, usdc_tl, 20_000_000),
             );
             assert_malformed_on_both_paths(
@@ -3553,7 +3550,7 @@ mod tests {
         async fn excess_duplicate_trustline_refused_on_both_paths() {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let one = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                 &tl_data_b64(OWNER, usdc_tl, 10_000_000),
             );
             assert_malformed_on_both_paths(
@@ -3573,13 +3570,13 @@ mod tests {
             let name =
                 String64::from(stellar_xdr::StringM::<64>::try_from(b"extra".to_vec()).unwrap());
             let data_key = LedgerKey::Data(LedgerKeyData {
-                account_id: account_id(OWNER),
+                account_id: test_account_id(OWNER),
                 data_name: name.clone(),
             })
             .to_xdr_base64(Limits::none())
             .unwrap();
             let data_xdr = LedgerEntryData::Data(DataEntry {
-                account_id: account_id(OWNER),
+                account_id: test_account_id(OWNER),
                 data_name: name,
                 data_value: DataValue(vec![1u8].try_into().unwrap()),
                 ext: DataEntryExt::V0,
@@ -3598,11 +3595,11 @@ mod tests {
             let usdc_tl = usdc().to_xdr_trust_line_asset().unwrap();
             let eurc_tl = eurc().to_xdr_trust_line_asset().unwrap();
             let usdc_obj = entry_obj(
-                &tl_key_b64(OWNER, usdc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, usdc_tl.clone()),
                 &tl_data_b64(OWNER, usdc_tl, 10_000_000),
             );
             let eurc_obj = entry_obj(
-                &tl_key_b64(OWNER, eurc_tl.clone()),
+                &trustline_ledger_key_b64(OWNER, eurc_tl.clone()),
                 &tl_data_b64(OWNER, eurc_tl, 20_000_000),
             );
             let assets = [usdc(), eurc(), usdc()];

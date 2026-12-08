@@ -375,14 +375,17 @@ async fn mcp_primary_success_keeps_receipt_unresolved() {
 
 /// Across all four classic MCP tools on both envelope and canonical commit
 /// routes, preparing a distinct operation B before A submits (with a distinct
-/// `max_time`) and committing B while A's pair remains unresolved refuses
-/// before signing with owner-only details naming A's hash.
+/// `max_time`) and committing B while A's pair remains unresolved, or while the
+/// receipt store is corrupt or the window lock is held, refuses before signing
+/// with zero additional signer reads (and owner-only details naming A's hash on
+/// the unresolved-pair refusal).
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_unresolved_pair_refuses_before_signing() {
     use std::sync::atomic::Ordering;
+    use stellar_agent_core::policy::state_lock::WindowStoreLock;
     use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 
     for tool in Tool::ALL {
@@ -447,7 +450,12 @@ async fn mcp_unresolved_pair_refuses_before_signing() {
             // Restart server to reset in-memory floor and hit the durable pre-sign pair gate directly.
             run.restart().unwrap();
             run.control.clear();
-            let refused = wire(&tool.commit(&run.f.server, second_commit).await.unwrap());
+            let refused = wire(
+                &tool
+                    .commit(&run.f.server, second_commit.clone())
+                    .await
+                    .unwrap(),
+            );
             assert_owner_only_pair_refusal(&refused, &a_tx_hash, &[&b_bid, &b_unsigned_hex]);
             assert_eq!(
                 run.seed_reads(),
@@ -472,6 +480,67 @@ async fn mcp_unresolved_pair_refuses_before_signing() {
             assert_eq!(
                 b_view.attempts, 0,
                 "{tool:?}/{envelope}: B opened no attempt"
+            );
+
+            // Corrupt receipt store refuses before signing with zero additional signer reads.
+            let receipt_path = ReceiptStore::open(&profile_name)
+                .unwrap()
+                .file_path()
+                .unwrap();
+            let good_receipts = std::fs::read(&receipt_path).unwrap();
+            let window_before = std::fs::read(run.f.server.window_store.path()).unwrap();
+            std::fs::write(&receipt_path, b"{not valid json").unwrap();
+            let corrupt_refused = wire(
+                &tool
+                    .commit(&run.f.server, second_commit.clone())
+                    .await
+                    .unwrap(),
+            );
+            std::fs::write(&receipt_path, &good_receipts).unwrap();
+            assert_eq!(
+                corrupt_refused["ok"], false,
+                "{tool:?}/{envelope}: corrupt receipt store must refuse: {corrupt_refused}"
+            );
+            assert_eq!(
+                run.seed_reads(),
+                1,
+                "{tool:?}/{envelope}: corrupt receipt refusal must not read signer"
+            );
+            assert_eq!(
+                run.control.count("sendTransaction"),
+                0,
+                "{tool:?}/{envelope}: zero sends on corrupt receipt"
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before
+            );
+
+            // Held window store lock refuses before signing with zero additional signer reads.
+            let win_lock = WindowStoreLock::acquire_for(
+                run.f.server.window_store.path(),
+                &run.f.server.security_profile().policy_window_state_key_id,
+            )
+            .unwrap();
+            let lock_refused = wire(&tool.commit(&run.f.server, second_commit).await.unwrap());
+            drop(win_lock);
+            assert_eq!(
+                lock_refused["ok"], false,
+                "{tool:?}/{envelope}: held window lock must refuse: {lock_refused}"
+            );
+            assert_eq!(
+                run.seed_reads(),
+                1,
+                "{tool:?}/{envelope}: held window lock refusal must not read signer"
+            );
+            assert_eq!(
+                run.control.count("sendTransaction"),
+                0,
+                "{tool:?}/{envelope}: zero sends on held window lock"
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before
             );
             drop(clock);
         }

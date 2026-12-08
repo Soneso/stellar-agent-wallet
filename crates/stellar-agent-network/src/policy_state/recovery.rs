@@ -6607,19 +6607,7 @@ mod tests {
             .with_borrow(|trace| assert_eq!(trace, &["expire", "legacy", "recovery", "release"]));
     }
 
-    /// The methods `server` receives, in order.
-    async fn methods(server: &MockServer) -> Vec<String> {
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                body["method"].as_str().unwrap().to_owned()
-            })
-            .collect()
-    }
+    use crate::poll_test_support::rpc_methods as methods;
 
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]

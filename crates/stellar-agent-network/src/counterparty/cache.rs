@@ -1572,41 +1572,25 @@ mod tests {
         let (recovered_domain, read_body, fetched_at) = read_and_verify_cache(&path, &key).unwrap();
         assert_eq!(read_body, body);
         assert_eq!(recovered_domain, home_domain);
-        // fetched_at is HMAC-bound — must match what was written.
+        // fetched_at is HMAC-bound and must match what was written.
         let expected_ts = SystemTime::UNIX_EPOCH + Duration::from_secs(TEST_FETCHED_AT);
         assert_eq!(
             fetched_at, expected_ts,
             "fetched_at must be recovered from HMAC-protected header"
         );
-    }
 
-    /// Touching the mtime of a cache file must NOT change the `fetched_at` /
-    /// `expires_at` returned by `list_cached` because `fetched_at` is
-    /// HMAC-bound in the file body, not derived from `mtime`.
-    #[test]
-    fn touch_mtime_does_not_change_fetched_at() {
-        let dir = TempDir::new().unwrap();
-        let key = [0xAB_u8; 32];
-        let home_domain = "circle.com";
-        let body = b"VERSION = \"2.0.0\"";
-        let tag = compute_hmac_v2(
-            &key,
-            home_domain,
-            fetched_at_unix_s_to_i64(TEST_FETCHED_AT),
-            body,
-        )
-        .unwrap();
-        let path = dir.path().join("circle_com.toml.cache");
-        write_cache_atomic(dir.path(), &path, &tag, home_domain, TEST_FETCHED_AT, body).unwrap();
-
-        // Simulate an attacker touching the mtime forward by 2 hours.
-        // On Unix, set the access + modification times.
-        // We just verify that read_and_verify_cache ignores mtime entirely.
-        let (_, _, fetched_at) = read_and_verify_cache(&path, &key).unwrap();
-        let expected = SystemTime::UNIX_EPOCH + Duration::from_secs(TEST_FETCHED_AT);
+        // Mutating the file mtime forward must not change the recovered fetched_at.
+        let shifted_mtime = expected_ts + Duration::from_secs(7_200);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(shifted_mtime)
+            .unwrap();
+        let (_, _, fetched_at_after_touch) = read_and_verify_cache(&path, &key).unwrap();
         assert_eq!(
-            fetched_at, expected,
-            "fetched_at must come from HMAC-protected body, not mtime"
+            fetched_at_after_touch, expected_ts,
+            "fetched_at must come from HMAC-protected body, not file mtime"
         );
     }
 

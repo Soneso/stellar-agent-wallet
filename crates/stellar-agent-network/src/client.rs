@@ -1697,6 +1697,7 @@ mod tests {
         for (passphrase, version, valid) in [
             (MAINNET_PASSPHRASE, min, true),
             (MAINNET_PASSPHRASE, max, true),
+            (TESTNET_PASSPHRASE, min, false),
             (TESTNET_PASSPHRASE, max, false),
         ] {
             for entry in 0..2 {
@@ -1720,26 +1721,29 @@ mod tests {
                     .identity_requests
                     .load(std::sync::atomic::Ordering::Relaxed);
                 let requests = server.received_requests().await.unwrap().len();
+                let cell = format!("passphrase={passphrase}, version={version}, entry={entry}");
                 if !stellar_agent_core::build_info::MAINNET_WRITE {
                     assert_eq!(
                         result.unwrap_err().code(),
-                        "network.mainnet_write_forbidden"
+                        "network.mainnet_write_forbidden",
+                        "{cell}"
                     );
-                    assert_eq!(attempts, 0);
-                    assert_eq!(requests, 0);
+                    assert_eq!(attempts, 0, "{cell}");
+                    assert_eq!(requests, 0, "{cell}");
                 } else if valid {
-                    let identity = result.unwrap();
-                    assert_eq!(identity.chain_id(), Some(Caip2::Mainnet));
-                    assert_eq!(identity.protocol_version(), version);
-                    assert_eq!(attempts, 1);
-                    assert_eq!(requests, 1);
+                    let identity = result.expect(&cell);
+                    assert_eq!(identity.chain_id(), Some(Caip2::Mainnet), "{cell}");
+                    assert_eq!(identity.protocol_version(), version, "{cell}");
+                    assert_eq!(attempts, 1, "{cell}");
+                    assert_eq!(requests, 1, "{cell}");
                 } else {
                     assert_eq!(
                         result.unwrap_err().code(),
-                        "network.endpoint_network_mismatch"
+                        "network.endpoint_network_mismatch",
+                        "{cell}"
                     );
-                    assert_eq!(attempts, 1);
-                    assert_eq!(requests, 1);
+                    assert_eq!(attempts, 1, "{cell}");
+                    assert_eq!(requests, 1, "{cell}");
                 }
             }
         }
@@ -2571,73 +2575,6 @@ mod tests {
             "{out}"
         );
         assert!(out.ends_with("\"..."), "{out}");
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    #[test]
-    fn check_mainnet_endpoint_refuses_feature_off_without_request() {
-        let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            client
-                .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-                .await
-        });
-        assert_eq!(
-            client
-                .identity_requests
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        let error = result.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_write_forbidden");
-    }
-
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    async fn check_mainnet_endpoint_accepts_mainnet() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(
-                    stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-                ),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let identity = StellarRpcClient::new(&server.uri())
-            .unwrap()
-            .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-        assert_eq!(identity.chain_id(), Some(Caip2::Mainnet));
-    }
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    async fn check_mainnet_endpoint_refuses_testnet() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(
-                    stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                ),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let error = StellarRpcClient::new(&server.uri())
-            .unwrap()
-            .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "network.endpoint_network_mismatch");
     }
 
     /// A prepared read whose identity names another client sends no request

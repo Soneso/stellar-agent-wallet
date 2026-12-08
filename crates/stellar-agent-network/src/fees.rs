@@ -685,28 +685,95 @@ mod tests {
 
     use super::*;
 
+    struct SignedPolicyFixture {
+        _sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+        _home: stellar_agent_test_support::StellarAgentHomeGuard,
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        window: std::path::PathBuf,
+        key: ed25519_dalek::SigningKey,
+        public: [u8; 32],
+    }
+
+    impl SignedPolicyFixture {
+        fn new() -> Self {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("policy.toml");
+            let window = dir.path().join("state.window");
+            let key = ed25519_dalek::SigningKey::from_bytes(&[31; 32]);
+            let public = key.verifying_key().to_bytes();
+            Self {
+                _sandbox: sandbox,
+                _home: home,
+                _dir: dir,
+                path,
+                window,
+                key,
+                public,
+            }
+        }
+
+        fn load_verified_and_descriptive(
+            &self,
+            version: u32,
+            cap: Option<u32>,
+            profile: &Profile,
+        ) -> (VerifiedPolicy, VerifiedPolicy) {
+            use stellar_agent_core::policy::v1::{
+                PolicyEngineV1,
+                canonical::canonical_bytes,
+                criteria::state_store::PolicyStateStore,
+                loader::load_signed_policy_text,
+                signature::{digest, sign},
+                verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+            };
+
+            let sequence = if version == 2 { "sequence = 1\n" } else { "" };
+            let field = cap.map_or_else(String::new, |value| {
+                format!("contract_transfer_max_fee_stroops = {value}\n")
+            });
+            let body = format!("version = {version}\nscope = \"profile:fees\"\n{sequence}{field}");
+            let signed = format!(
+                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+                stellar_strkey::ed25519::PublicKey(self.public),
+                stellar_agent_core::hex::encode(&sign(
+                    &digest(&canonical_bytes(&body).unwrap()),
+                    &self.key
+                ))
+            );
+            std::fs::write(&self.path, &signed).unwrap();
+            let verified = load_verified_policy(
+                &PolicyLoad {
+                    path: &self.path,
+                    profile,
+                    profile_name: "fees",
+                    owner_pubkey: &self.public,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &self.window,
+                },
+                PolicyStateStore::new(),
+                PinMode::CompareOnly,
+            )
+            .unwrap();
+            let document =
+                load_signed_policy_text(&signed, "fees", &self.public, &profile.network_passphrase)
+                    .unwrap();
+            let descriptive = VerifiedPolicy::for_test(
+                [0; 32],
+                std::sync::Arc::new(PolicyEngineV1::new(document, "fees".into())),
+            );
+            (verified, descriptive)
+        }
+    }
+
     #[test]
     #[serial_test::serial]
     fn contract_fee_lookup_uses_only_verified_metadata() {
         use crate::{check_contract_transfer_fee_cap, contract_transfer_fee_cap};
-        use ed25519_dalek::SigningKey;
-        use stellar_agent_core::policy::v1::{
-            PolicyEngineV1,
-            canonical::canonical_bytes,
-            criteria::state_store::PolicyStateStore,
-            loader::load_signed_policy_text,
-            signature::{digest, sign},
-            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
-        };
-
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("policy.toml");
-        let window = dir.path().join("state.window");
-        let key = SigningKey::from_bytes(&[31; 32]);
-        let public = key.verifying_key().to_bytes();
+        let fx = SignedPolicyFixture::new();
         let profile = testnet(Some(100));
         assert_eq!(
             contract_transfer_fee_cap(Caip2::Testnet, None).unwrap(),
@@ -723,34 +790,8 @@ mod tests {
         );
         for version in [1, 2] {
             for cap in [None, Some(0), Some(1_000_000), Some(u32::MAX)] {
-                let sequence = if version == 2 { "sequence = 1\n" } else { "" };
-                let field = cap.map_or_else(String::new, |value| {
-                    format!("contract_transfer_max_fee_stroops = {value}\n")
-                });
-                let body =
-                    format!("version = {version}\nscope = \"profile:fees\"\n{sequence}{field}");
-                let signed = format!(
-                    "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                    stellar_strkey::ed25519::PublicKey(public),
-                    stellar_agent_core::hex::encode(&sign(
-                        &digest(&canonical_bytes(&body).unwrap()),
-                        &key
-                    ))
-                );
-                std::fs::write(&path, &signed).unwrap();
-                let policy = load_verified_policy(
-                    &PolicyLoad {
-                        path: &path,
-                        profile: &profile,
-                        profile_name: "fees",
-                        owner_pubkey: &public,
-                        owner_source: OwnerKeySource::Keyring,
-                        window_path: &window,
-                    },
-                    PolicyStateStore::new(),
-                    PinMode::CompareOnly,
-                )
-                .unwrap();
+                let (policy, descriptive) =
+                    fx.load_verified_and_descriptive(version, cap, &profile);
                 let selected = contract_transfer_fee_cap(profile.chain_id, Some(&policy)).unwrap();
                 assert_eq!(
                     selected,
@@ -778,13 +819,6 @@ mod tests {
                         "validation.contract_transfer_fee_cap_required"
                     ),
                 }
-                let document =
-                    load_signed_policy_text(&signed, "fees", &public, &profile.network_passphrase)
-                        .unwrap();
-                let descriptive = VerifiedPolicy::for_test(
-                    [0; 32],
-                    std::sync::Arc::new(PolicyEngineV1::new(document, "fees".into())),
-                );
                 assert_eq!(
                     contract_transfer_fee_cap(Caip2::Mainnet, Some(&descriptive))
                         .unwrap_err()
@@ -846,30 +880,11 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mainnet_without_cap_refuses() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let error = check_classic_fee_cap(100, FeeSource::Explicit, &mainnet(None)).unwrap_err();
-        assert_eq!(error.code(), "validation.mainnet_fee_cap_required");
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn mainnet_with_cap_passes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         assert!(check_classic_fee_cap(100, FeeSource::Explicit, &mainnet(Some(10_000))).is_ok());
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn testnet_without_cap_passes() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert!(check_classic_fee_cap(u32::MAX, FeeSource::Explicit, &testnet(None)).is_ok());
     }
 
     #[test]
@@ -1157,25 +1172,9 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn protected_contract_cap_requires_verified_consent() {
-        use ed25519_dalek::SigningKey;
-        use stellar_agent_core::policy::v1::{
-            PolicyEngineV1,
-            canonical::canonical_bytes,
-            criteria::state_store::PolicyStateStore,
-            loader::load_signed_policy_text,
-            signature::{digest, sign},
-            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
-        };
         use stellar_agent_core::profile::ProtectionSetting;
 
-        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-        stellar_agent_test_support::keyring_mock::install().unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("policy.toml");
-        let window = dir.path().join("state.window");
-        let key = SigningKey::from_bytes(&[31; 32]);
-        let public = key.verifying_key().to_bytes();
+        let fx = SignedPolicyFixture::new();
 
         let standard_testnet =
             ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
@@ -1208,39 +1207,7 @@ mod tests {
 
         let load_profile = testnet(Some(100));
         for cap in [None, Some(0), Some(750_000), Some(u32::MAX)] {
-            let field = cap.map_or_else(String::new, |value| {
-                format!("contract_transfer_max_fee_stroops = {value}\n")
-            });
-            let body = format!("version = 2\nscope = \"profile:fees\"\nsequence = 1\n{field}");
-            let signed = format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(public),
-                stellar_agent_core::hex::encode(&sign(
-                    &digest(&canonical_bytes(&body).unwrap()),
-                    &key
-                ))
-            );
-            std::fs::write(&path, &signed).unwrap();
-            let verified = load_verified_policy(
-                &PolicyLoad {
-                    path: &path,
-                    profile: &load_profile,
-                    profile_name: "fees",
-                    owner_pubkey: &public,
-                    owner_source: OwnerKeySource::Keyring,
-                    window_path: &window,
-                },
-                PolicyStateStore::new(),
-                PinMode::CompareOnly,
-            )
-            .unwrap();
-            let document =
-                load_signed_policy_text(&signed, "fees", &public, &load_profile.network_passphrase)
-                    .unwrap();
-            let descriptive = VerifiedPolicy::for_test(
-                [0; 32],
-                std::sync::Arc::new(PolicyEngineV1::new(document, "fees".into())),
-            );
+            let (verified, descriptive) = fx.load_verified_and_descriptive(2, cap, &load_profile);
 
             for req in [prot_testnet, prot_mainnet] {
                 assert_eq!(

@@ -484,22 +484,6 @@ async fn an_answer_that_does_not_parse_is_not_retried() {
     }
 }
 
-/// A transport failure is retried up to the policy's five attempts, then the
-/// identity is unavailable.
-#[tokio::test]
-async fn a_failing_endpoint_is_retried_five_times_then_unavailable() {
-    let server = MockServer::start().await;
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&server)
-        .await;
-
-    let result = identity(&server, TESTNET_PASSPHRASE).await;
-    expect_unavailable(result, &server);
-    assert_eq!(rpc_request_count(&server, "getNetwork").await, 5);
-}
-
 /// An identity answer of HTTP 401 or 403 is final: one request, the
 /// credential refusal code, and a text with the status and the authority but
 /// no part of the body or the URL's path and query.

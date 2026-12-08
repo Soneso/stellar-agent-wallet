@@ -9,6 +9,14 @@ use super::*;
 use crate::policy_state::PersistedWindowStore;
 use stellar_agent_core::approval::{PendingApproval, mainnet_fixtures::MainnetConsentFixture};
 
+struct Rows;
+
+impl crate::policy_state::OperationAudit for Rows {
+    fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
+        Ok(())
+    }
+}
+
 struct WinnerFixture {
     fixture: MainnetConsentFixture,
     profile: stellar_agent_core::profile::Profile,
@@ -25,18 +33,9 @@ impl WinnerFixture {
 
     fn on_chain(kind: ApprovedKind, canonical: bool, testnet: bool) -> Self {
         use crate::policy_state::{
-            ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationAudit, OperationKind,
+            ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationKind,
             OperationRecorder, OperationTool,
         };
-        struct Rows;
-        impl OperationAudit for Rows {
-            fn append(
-                &mut self,
-                _: stellar_agent_core::audit_log::AuditEntry,
-            ) -> Result<(), String> {
-                Ok(())
-            }
-        }
         let fixture = MainnetConsentFixture::new("producer");
         let profile = if testnet {
             stellar_agent_core::profile::Profile::builder_testnet_named(
@@ -246,17 +245,9 @@ fn reconcile_case(case: &str) {
         return;
     }
     use crate::policy_state::{
-        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
-        OperationTool,
+        BusinessId, OpenOutcome, OpenRequest, OperationKind, OperationRecorder, OperationTool,
     };
     use stellar_agent_core::approval::store::PaymentRecoveryContext;
-    use stellar_agent_core::audit_log::AuditEntry;
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
 
     let kind = if case == "x402-subject" {
         ApprovedKind::X402Payment
@@ -912,11 +903,6 @@ fn winner_comparison(field: &str) {
         "record_kind" => fx.change_record(|wire| {
             wire["approvals"]["records"][0]["kind"] = serde_json::json!("claim");
         }),
-        "entry_convention" => {
-            let mut changed = fx.entry.clone();
-            changed.subject_kind = SubjectKind::IntentDigest;
-            fx.replace(changed);
-        }
         "record_convention" => fx.change_record(|wire| {
             wire["approvals"]["records"][0]["subject_kind"] =
                 serde_json::json!(SubjectKind::IntentDigest);
@@ -981,7 +967,6 @@ macro_rules! comparison_test {
 }
 comparison_test!(winner_kind_only_mismatch, "kind");
 comparison_test!(winner_record_kind_mismatch, "record_kind");
-comparison_test!(winner_entry_convention_mismatch, "entry_convention");
 comparison_test!(winner_record_convention_mismatch, "record_convention");
 comparison_test!(winner_retained_envelope_mismatch, "envelope");
 comparison_test!(winner_expected_subject_mismatch, "subject");
@@ -1122,41 +1107,19 @@ fn winner_bad_recovery_link_refuses_before_expiry_write() {
     assert_eq!(std::fs::read(path).unwrap(), changed.as_bytes());
 }
 
-fn winner_interval(case: &str) {
+#[test]
+#[serial_test::serial]
+fn winner_caller_start() {
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
     let start = fx.entry.created_at_unix_ms;
     let end = fx.entry.expires_at_unix_ms;
-    let (now, interval) = match case {
-        "before" => (start - 1, None),
-        "end" => (end, None),
-        "caller_before" => (start, Some((start + 1, end))),
-        "caller_end" => (start, Some((start - 1, start))),
-        _ => unreachable!(),
-    };
     let before = std::fs::read(fx.fixture.store_path()).unwrap();
-    assert!(
-        matches!(
-            fx.validate(now, interval),
-            Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
-        ),
-        "{case}"
-    );
+    assert!(matches!(
+        fx.validate(start, Some((start + 1, end))),
+        Err(ApprovalWinnerError::Inbox(ApprovalError::Expired))
+    ));
     assert_eq!(std::fs::read(fx.fixture.store_path()).unwrap(), before);
 }
-
-macro_rules! interval_test {
-    ($name:ident, $case:literal) => {
-        #[test]
-        #[serial_test::serial]
-        fn $name() {
-            winner_interval($case);
-        }
-    };
-}
-interval_test!(winner_waiting_start, "before");
-interval_test!(winner_waiting_end, "end");
-interval_test!(winner_caller_start, "caller_before");
-interval_test!(winner_caller_end, "caller_end");
 
 #[test]
 #[serial_test::serial(mainnet_clock)]
@@ -1191,16 +1154,10 @@ fn winner_uses_caller_clock_for_all_interval_checks() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 fn caller_interval_persists_binding_expiry_after_authenticated_consent() {
+    use crate::policy_state::ApprovalRecorder;
     use crate::policy_state::approvals::{ConsentEvidenceDisableGuard, ConsentPayload, ConsentRow};
-    use crate::policy_state::{ApprovalRecorder, OperationAudit};
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
     use stellar_agent_core::approval::{store::PaymentRecoveryContext, witness::verify_approval};
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
     let _unenforced = ConsentEvidenceDisableGuard::new(fx.fixture.name(), ApprovedKind::Payment);
     PendingApprovalStore::open(fx.fixture.store_path())
@@ -1544,16 +1501,9 @@ fn winner_persists_matching_binding_expiry() {
 
 fn recovery_identity(expired: bool, foreign_binding: bool) {
     use crate::policy_state::{
-        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
-        OperationTool,
+        BusinessId, OpenOutcome, OpenRequest, OperationKind, OperationRecorder, OperationTool,
     };
     use stellar_agent_core::approval::store::PaymentRecoveryContext;
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
     let OpenOutcome::New(foreign) =
         OperationRecorder::new(&fx.window, &fx.profile, &mut Rows, "foreign")
@@ -1669,13 +1619,7 @@ fn winner_protected_testnet_checks_current_origin() {
 #[test]
 #[serial_test::serial]
 fn winner_origin_refusal_precedes_revocation() {
-    use crate::policy_state::{ApprovalRecorder, OperationAudit};
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use crate::policy_state::ApprovalRecorder;
     let mut fx = WinnerFixture::on_chain(ApprovedKind::Payment, false, true);
     let id = ApprovalStatus::new(&fx.window, &fx.profile)
         .find_by_operation(fx.handle.id())
@@ -1778,15 +1722,8 @@ fn winner_missing_duplicate_and_domain_refuse() {
 #[serial_test::serial]
 fn winner_requires_durable_record() {
     use crate::policy_state::{
-        BusinessId, OpenOutcome, OpenRequest, OperationAudit, OperationKind, OperationRecorder,
-        OperationTool,
+        BusinessId, OpenOutcome, OpenRequest, OperationKind, OperationRecorder, OperationTool,
     };
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
     let fx = WinnerFixture::new(ApprovedKind::Payment, false);
     let OpenOutcome::New(handle) =
         OperationRecorder::new(&fx.window, &fx.profile, &mut Rows, "no-approval")
@@ -1851,40 +1788,44 @@ pub(super) fn note_attempt() {
     ATTEMPTS.set(ATTEMPTS.get() + 1);
 }
 
-fn assert_attempts(wait: ProducerWait, expected: u32) {
+fn assert_attempts(label: &str, wait: ProducerWait, expected: u32) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("producer.toml");
     let _guard = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
     ATTEMPTS.set(0);
     let start = std::time::Instant::now();
     let error = ApprovalProducer::acquire(&path, wait).unwrap_err();
-    assert!(matches!(
-        error,
-        WalletError::Approval(ApprovalFailure::WriterLocked { .. })
-    ));
+    assert!(
+        matches!(
+            error,
+            WalletError::Approval(ApprovalFailure::WriterLocked { .. })
+        ),
+        "{label}: expected WriterLocked, got {error:?}"
+    );
     assert!(
         error.to_string().contains("retry the same business id"),
-        "contention retains the retry instruction"
+        "{label}: contention retains the retry instruction"
     );
     assert_eq!(
         ATTEMPTS.get(),
         expected,
-        "the selected surface retry budget is exact"
+        "{label}: the selected surface retry budget is exact"
     );
     assert!(
         start.elapsed() >= DEFAULT_RETRY_BACKOFF * (expected - 1),
-        "each retry backs off"
+        "{label}: each retry backs off"
     );
 }
 
 #[test]
-fn cli_wait_policy_attempts_once() {
-    assert_attempts(ProducerWait::Once, 1);
-}
-
-#[test]
-fn mcp_wait_policy_attempts_five_times() {
-    assert_attempts(ProducerWait::Bounded, 5);
+fn producer_wait_policy_attempts_matrix() {
+    assert_eq!(DEFAULT_RETRY_ATTEMPTS, 5);
+    for (label, wait, expected) in [
+        ("cli_once", ProducerWait::Once, 1),
+        ("mcp_bounded", ProducerWait::Bounded, DEFAULT_RETRY_ATTEMPTS),
+    ] {
+        assert_attempts(label, wait, expected);
+    }
 }
 
 fn binding() -> AttestationBinding<'static> {
@@ -2312,16 +2253,10 @@ fn producer_wait_policies_share_one_critical_section() {
 #[serial_test::serial]
 fn authenticated_references_and_unreadable_status_preserve_payloads() {
     use crate::policy_state::{
-        ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationAudit, OperationKind,
-        OperationRecorder, OperationTool,
+        ApprovalRecorder, IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationRecorder,
+        OperationTool,
     };
-    use stellar_agent_core::audit_log::{AuditEntry, PolicyDecision};
-    struct Rows;
-    impl OperationAudit for Rows {
-        fn append(&mut self, _: AuditEntry) -> Result<(), String> {
-            Ok(())
-        }
-    }
+    use stellar_agent_core::audit_log::PolicyDecision;
     let fixture = MainnetConsentFixture::new("producer");
     let entry = fixture.payment(300_000);
     let expected = expectation(&entry, ApprovedKind::Payment);

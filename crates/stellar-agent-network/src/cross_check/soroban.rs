@@ -333,20 +333,7 @@ mod tests {
         server
     }
 
-    async fn methods(server: &MockServer) -> Vec<String> {
-        server
-            .received_requests()
-            .await
-            .unwrap()
-            .iter()
-            .map(|request| {
-                serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
-                    .as_str()
-                    .unwrap()
-                    .to_owned()
-            })
-            .collect()
-    }
+    use crate::poll_test_support::rpc_methods as methods;
 
     async fn witness_from(server: &MockServer) -> Result<CrossCheckOutcome, WalletError> {
         let envelope = envelope(100);
@@ -1039,32 +1026,35 @@ mod tests {
     }
 
     #[test]
-    fn soroban_digest_changes_with_the_envelope() {
-        assert_ne!(
-            digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER).unwrap(),
-            digest::soroban_inputs_digest(&envelope(101), &[entry()], PRIMARY_LEDGER).unwrap()
-        );
-    }
-
-    #[test]
-    fn soroban_digest_changes_with_the_ledger() {
-        assert_ne!(
-            digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER).unwrap(),
-            digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER + 1).unwrap()
-        );
-    }
-
-    #[test]
-    fn soroban_digest_changes_with_the_invocation() {
-        assert_ne!(
-            digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER).unwrap(),
-            digest::soroban_inputs_digest(
-                &envelope(100),
-                &[entry_with(7, 0, ScVal::Void, 10_000_001)],
-                PRIMARY_LEDGER
-            )
-            .unwrap()
-        );
+    fn soroban_digest_sensitivity_matrix() {
+        let baseline =
+            digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER).unwrap();
+        let cases = [
+            (
+                "envelope",
+                digest::soroban_inputs_digest(&envelope(101), &[entry()], PRIMARY_LEDGER).unwrap(),
+            ),
+            (
+                "primary_ledger",
+                digest::soroban_inputs_digest(&envelope(100), &[entry()], PRIMARY_LEDGER + 1)
+                    .unwrap(),
+            ),
+            (
+                "root_invocation",
+                digest::soroban_inputs_digest(
+                    &envelope(100),
+                    &[entry_with(7, 0, ScVal::Void, 10_000_001)],
+                    PRIMARY_LEDGER,
+                )
+                .unwrap(),
+            ),
+        ];
+        for (label, mutated) in cases {
+            assert_ne!(
+                baseline, mutated,
+                "mutating {label} must change soroban_inputs_digest"
+            );
+        }
     }
 
     #[test]
@@ -1099,37 +1089,40 @@ mod tests {
     }
 
     #[test]
-    fn compare_ledger_accepts_an_oracle_two_ledgers_behind() {
-        compare_ledger(PRIMARY_LEDGER, PRIMARY_LEDGER - 2, EXPIRATION).unwrap();
-        compare_ledger(PRIMARY_LEDGER, PRIMARY_LEDGER, EXPIRATION).unwrap();
-    }
-
-    #[test]
-    fn compare_ledger_refuses_an_oracle_three_ledgers_behind() {
-        assert_eq!(
-            ledger_divergence(compare_ledger(
-                PRIMARY_LEDGER,
+    fn compare_ledger_bounds_matrix() {
+        let cases = [
+            ("lag_2_accepted", PRIMARY_LEDGER - 2, None),
+            ("lag_0_accepted", PRIMARY_LEDGER, None),
+            (
+                "lag_3_refused",
                 PRIMARY_LEDGER - 3,
-                EXPIRATION
-            )),
-            WitnessField::LedgerSkew
-        );
-    }
-
-    #[test]
-    fn compare_ledger_accepts_an_oracle_ahead_of_the_primary() {
-        compare_ledger(PRIMARY_LEDGER, PRIMARY_LEDGER + 5, EXPIRATION).unwrap();
-        compare_ledger(PRIMARY_LEDGER, EXPIRATION - 1, EXPIRATION).unwrap();
-    }
-
-    #[test]
-    fn compare_ledger_refuses_an_oracle_at_or_past_the_expiration() {
-        for oracle in [EXPIRATION, EXPIRATION + 1] {
-            assert_eq!(
-                ledger_divergence(compare_ledger(PRIMARY_LEDGER, oracle, EXPIRATION)),
-                WitnessField::Expiration,
-                "oracle at {oracle}"
-            );
+                Some(WitnessField::LedgerSkew),
+            ),
+            ("ahead_5_accepted", PRIMARY_LEDGER + 5, None),
+            ("before_expiration_accepted", EXPIRATION - 1, None),
+            (
+                "at_expiration_refused",
+                EXPIRATION,
+                Some(WitnessField::Expiration),
+            ),
+            (
+                "past_expiration_refused",
+                EXPIRATION + 1,
+                Some(WitnessField::Expiration),
+            ),
+        ];
+        for (label, oracle, expected_field) in cases {
+            let result = compare_ledger(PRIMARY_LEDGER, oracle, EXPIRATION);
+            match expected_field {
+                None => result.unwrap_or_else(|err| {
+                    panic!("{label}: oracle={oracle} must be accepted, got {err:?}")
+                }),
+                Some(field) => assert_eq!(
+                    ledger_divergence(result),
+                    field,
+                    "{label}: oracle={oracle} must diverge on {field:?}"
+                ),
+            }
         }
     }
 }

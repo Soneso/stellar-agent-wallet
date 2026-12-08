@@ -3248,10 +3248,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn shared_delivery_case(case: &str) {
-        shared_delivery_on_chain(case, stellar_agent_core::profile::caip2::Caip2::Mainnet);
-    }
-
     fn shared_delivery_on_chain(case: &str, chain: stellar_agent_core::profile::caip2::Caip2) {
         struct Rows;
         impl OperationAudit for Rows {
@@ -3363,41 +3359,23 @@ pub(crate) mod tests {
     #[test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
-    fn protected_testnet_delivery_preserves_refusals() {
-        for case in [
-            "queued",
-            "direct",
-            "floor",
-            "corrupt",
-            "acquisition",
-            "unenforced",
-            "poisoned",
-            "ended",
-            "shared",
-        ] {
-            shared_delivery_on_chain(case, stellar_agent_core::profile::caip2::Caip2::Testnet);
+    fn protected_delivery_preserves_refusals() {
+        use stellar_agent_core::profile::caip2::Caip2;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            for case in [
+                "queued",
+                "direct",
+                "floor",
+                "corrupt",
+                "acquisition",
+                "unenforced",
+                "poisoned",
+                "ended",
+                "shared",
+            ] {
+                shared_delivery_on_chain(case, chain);
+            }
         }
-    }
-
-    macro_rules! shared_delivery_tests {
-        ($($name:ident => $case:literal),+ $(,)?) => {$(
-            #[test]
-            #[serial_test::serial(mainnet_clock)]
-            #[serial_test::serial]
-            fn $name() { shared_delivery_case($case); }
-        )+};
-    }
-
-    shared_delivery_tests! {
-        shared_delivery_drains_exact_queued_consent => "queued",
-        shared_delivery_checks_direct_consent => "direct",
-        shared_delivery_refuses_floor_at_execution_end => "floor",
-        shared_delivery_refuses_corrupt_evidence => "corrupt",
-        shared_delivery_propagates_acquisition_refusal => "acquisition",
-        shared_delivery_unenforced_skips_acquisition => "unenforced",
-        shared_delivery_refuses_poisoned_writer => "poisoned",
-        shared_delivery_checks_ended_floor_after_release => "ended",
-        shared_delivery_shared_refusal_precedes_acquisition => "shared",
     }
 
     #[test]

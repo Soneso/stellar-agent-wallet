@@ -790,28 +790,29 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn testnet_passphrase_is_canonical() {
+    fn passphrase_is_canonical_for_chain() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        assert_eq!(
-            NetworkContext::from_profile(&profile(Caip2::Testnet)).network_passphrase(),
-            TESTNET_PASSPHRASE
-        );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn mainnet_passphrase_is_derived_from_chain() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let mut profile = profile(Caip2::Mainnet);
-        profile.network_passphrase = "not the passphrase".to_owned();
-        assert_eq!(
-            NetworkContext::from_profile(&profile).network_passphrase(),
-            MAINNET_PASSPHRASE
-        );
+        for (label, chain, corrupt_passphrase, expected) in [
+            ("testnet", Caip2::Testnet, None, TESTNET_PASSPHRASE),
+            (
+                "mainnet_corrupt_stored",
+                Caip2::Mainnet,
+                Some("not the passphrase"),
+                MAINNET_PASSPHRASE,
+            ),
+        ] {
+            let mut p = profile(chain);
+            if let Some(corrupt) = corrupt_passphrase {
+                p.network_passphrase = corrupt.to_owned();
+            }
+            assert_eq!(
+                NetworkContext::from_profile(&p).network_passphrase(),
+                expected,
+                "canonical passphrase mismatch for cell {label}"
+            );
+        }
     }
 
     #[test]
@@ -1353,6 +1354,8 @@ mod tests {
                 set_credential(&mut profile, role, 1);
             }
             stellar_agent_core::profile::loader::save_to_dir("context", &profile, dir).unwrap();
+            let profile_path = dir.join("context.toml");
+            let before_bytes = std::fs::read(&profile_path).unwrap();
             let reads = credential_reads();
             let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
             #[cfg(feature = "test-hooks")]
@@ -1364,6 +1367,7 @@ mod tests {
             assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
             assert!(mutations.mutations().is_empty());
             assert_eq!(std::fs::read_dir(dir).unwrap().count(), entries);
+            assert_eq!(std::fs::read(&profile_path).unwrap(), before_bytes);
         });
     }
 

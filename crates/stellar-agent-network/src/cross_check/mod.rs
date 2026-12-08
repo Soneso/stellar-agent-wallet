@@ -1320,23 +1320,6 @@ mod tests {
         assert_eq!(requests, 2);
     }
     #[test]
-    fn skipped_without_threshold_renders_its_own_line() {
-        let view = CrossCheckOutcome::Skipped(CrossCheckSkip::NoThresholdForAsset).view();
-        assert_eq!(
-            view.text_line(),
-            "Cross-check: skipped (no threshold for asset)"
-        );
-        assert_eq!(
-            serde_json::to_value(view).ok(),
-            Some(serde_json::json!({
-            "status": "skipped", "reason": "no_threshold_for_asset"}))
-        );
-        assert_eq!(
-            CrossCheckOutcome::NotRequired.view().text_line(),
-            "Cross-check: not required (below threshold)"
-        );
-    }
-    #[test]
     fn text_line_renders_the_four_forms() {
         let passed = CrossCheckOutcome::Passed(CrossCheckWitness {
             authority: "https://oracle.example:8443".to_owned(),

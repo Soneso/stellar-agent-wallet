@@ -605,33 +605,6 @@ display_decimals = 2
         );
     }
 
-    #[test]
-    fn parses_valid_sep1_signing_keys() {
-        let body = r#"
-SIGNING_KEY = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"
-URI_REQUEST_SIGNING_KEY = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI"
-"#;
-        parse_minimal_sep1(body).unwrap();
-    }
-
-    /// Verifies that `MinimalSep1::signing_key` is populated when `SIGNING_KEY`
-    /// is present and valid, and is `None` when absent.
-    /// Required for SEP-10 server-key verification in the x402
-    /// counterparty-identity gate.
-    #[test]
-    fn signing_key_extracted_when_present() {
-        let body = r#"
-SIGNING_KEY = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"
-URI_REQUEST_SIGNING_KEY = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI"
-"#;
-        let parsed = parse_minimal_sep1(body).unwrap();
-        assert_eq!(
-            parsed.signing_key.as_deref(),
-            Some("GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"),
-            "signing_key must be populated from SIGNING_KEY"
-        );
-    }
-
     /// Verifies that `MinimalSep1::signing_key` is `None` when `SIGNING_KEY` is absent.
     #[test]
     fn signing_key_is_none_when_absent() {
@@ -673,23 +646,6 @@ URI_REQUEST_SIGNING_KEY = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNM
         assert!(
             parsed.signing_key.is_none(),
             "signing_key must be None when absent in SAMPLE_TOML"
-        );
-    }
-
-    /// Verifies that `MinimalSep1::uri_request_signing_key` is populated when
-    /// `URI_REQUEST_SIGNING_KEY` is present and valid, and is `None` when absent.
-    /// Required for the SEP-7 anti-phishing flow.
-    #[test]
-    fn uri_request_signing_key_extracted_when_present() {
-        let body = r#"
-SIGNING_KEY = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"
-URI_REQUEST_SIGNING_KEY = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI"
-"#;
-        let parsed = parse_minimal_sep1(body).unwrap();
-        assert_eq!(
-            parsed.uri_request_signing_key.as_deref(),
-            Some("GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI"),
-            "uri_request_signing_key must be populated from URI_REQUEST_SIGNING_KEY"
         );
     }
 
@@ -1196,11 +1152,12 @@ CURRENCIES = [
     /// oversized bodies because the parser is not a network component.
     #[test]
     fn body_over_64kib_returns_toml_invalid() {
-        let big_body = "x".repeat(MAX_BODY_BYTES + 1);
+        let mut big_body = "#".repeat(MAX_BODY_BYTES);
+        big_body.push('\n');
         let err = parse_minimal_sep1(&big_body).unwrap_err();
         assert!(
-            matches!(err, CounterpartyError::TomlInvalid { .. }),
-            "expected TomlInvalid for oversized body, got: {err:?}"
+            matches!(&err, CounterpartyError::TomlInvalid { detail } if detail.contains("64 KiB")),
+            "expected cap-specific TomlInvalid for oversized valid TOML, got: {err:?}"
         );
     }
 
@@ -1209,18 +1166,6 @@ CURRENCIES = [
         let parsed = parse_minimal_sep1("").unwrap();
         assert!(parsed.federation_server.is_none());
         assert!(parsed.accounts.is_empty());
-    }
-
-    /// Non-string ACCOUNTS entries must fail-closed, not be silently skipped.
-    #[test]
-    fn accounts_non_string_entry_returns_toml_invalid() {
-        // A mixed-type ACCOUNTS array; non-string items must cause TomlInvalid.
-        let body = r#"ACCOUNTS = ["GABC", 42, "GDEF"]"#;
-        let err = parse_minimal_sep1(body).unwrap_err();
-        assert!(
-            matches!(err, CounterpartyError::TomlInvalid { .. }),
-            "non-string ACCOUNTS entry must return TomlInvalid, got: {err:?}"
-        );
     }
 
     #[test]

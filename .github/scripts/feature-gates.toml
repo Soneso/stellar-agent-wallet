@@ -20,7 +20,7 @@ crate = [
   {name = "stellar-agent-mcp", positive = 91, negative = 11, mixed = 0, cfg_attr = 1, cfg_macro = 3, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mcp-macros", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-mpp", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
-  {name = "stellar-agent-network", positive = 107, negative = 7, mixed = 0, cfg_attr = 1, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
+  {name = "stellar-agent-network", positive = 105, negative = 6, mixed = 0, cfg_attr = 1, cfg_macro = 0, required_features = 2, doctest = 0, unassigned = 20},
   {name = "stellar-agent-nonce", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-pool", positive = 0, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 0, unassigned = 0},
   {name = "stellar-agent-sep10", positive = 16, negative = 0, mixed = 0, cfg_attr = 0, cfg_macro = 0, required_features = 0, doctest = 3, unassigned = 0},
@@ -277,6 +277,9 @@ ungated = [
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/message::mod tests::fn the_ephemeral_signer_fact_names_the_key_and_the_sep10_role", change = "message-authorization-receipts"},
   {crate = "stellar-agent-network", identity = "stellar-agent-network:src/mainnet/message::impl MessageUseReceipt::fn new", change = "message-authorization-receipts"},
   {crate = "stellar-agent-cli", identity = "stellar-agent-cli:src/commands/tx/status::mod tests::fn status_selector_matrix_testnet", change = "status-receipt-selection"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/client::mod tests::fn check_mainnet_endpoint_refuses_feature_off_without_request", change = "chain-aware-endpoint-probes"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/client::mod tests::fn check_mainnet_endpoint_accepts_mainnet", change = "chain-aware-endpoint-probes"},
+  {crate = "stellar-agent-network", identity = "stellar-agent-network:src/client::mod tests::fn check_mainnet_endpoint_refuses_testnet", change = "chain-aware-endpoint-probes"},
 ]
 moved = [
   {crate = "stellar-agent-x402", from = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign", to = "stellar-agent-x402:src/exact::fn create_payment_with_pre_sign_and_timeout", change = "x402-authority-hooks"},

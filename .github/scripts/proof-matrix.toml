@@ -228,7 +228,7 @@
 # stellar-agent-core / lib / approval::presence::tests::protected_testnet_opt_in_reverifies_consent
 # stellar-agent-core / lib / approval::inspection::tests::protected_testnet_inspection_reverifies_retained_receipts
 # stellar-agent-network / lib / operation_entry::tests::protected_testnet_consent_restart_keeps_one_authority
-# stellar-agent-network / lib / operation_entry::tests::protected_testnet_delivery_preserves_refusals
+# stellar-agent-network / lib / operation_entry::tests::protected_delivery_preserves_refusals
 # These establish actual-chain core verification, persistence and retained inspection.
 # These library tests do not activate CLI/MCP protected-testnet execution.
 # Actual-chain Soroban intent use and release through the library entries, in both builds.

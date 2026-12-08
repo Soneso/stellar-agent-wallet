@@ -1,16 +1,6 @@
 use super::*;
 use crate::policy_state::operations::tests::progress::progress;
 
-fn homed() -> (
-    Rig,
-    StellarAgentHomeGuard,
-    stellar_agent_test_support::sandbox::StateSandbox,
-) {
-    let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let guard = StellarAgentHomeGuard::new(home.path());
-    (Rig::new(), guard, home)
-}
-
 #[tokio::test]
 #[serial]
 async fn recovery_progress_reads_verified_attempt() {

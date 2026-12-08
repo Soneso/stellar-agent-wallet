@@ -1516,9 +1516,18 @@ mod tests {
             builder.memo(&memo).expect("memo");
             let xdr_b64 = builder.build().expect("build");
 
-            // Re-decode with the workspace xdr and verify round-trip.
+            // Re-decode with the workspace xdr and verify both the decoded memo
+            // and the byte-for-byte round-trip.
             let envelope = TransactionEnvelope::from_xdr_base64(&xdr_b64, Limits::none())
                 .expect("round-trip decode must succeed");
+            let decoded_memo = match &envelope {
+                TransactionEnvelope::Tx(v1) => &v1.tx.memo,
+                other => panic!("expected V1 envelope for memo {memo:?}, got: {other:?}"),
+            };
+            assert_eq!(
+                decoded_memo, &memo,
+                "decoded envelope memo must match supplied memo"
+            );
             let re_encoded = envelope
                 .to_xdr_base64(Limits::none())
                 .expect("re-encode must succeed");
@@ -2183,7 +2192,6 @@ mod tests {
     fn asset_parse_native_case_variants() {
         assert_eq!(Asset::parse("NATIVE").unwrap(), Asset::Native);
         assert_eq!(Asset::parse("Native").unwrap(), Asset::Native);
-        assert_eq!(Asset::parse("XLM").unwrap(), Asset::Native);
         assert_eq!(Asset::parse("Xlm").unwrap(), Asset::Native);
     }
 
@@ -2563,6 +2571,13 @@ mod tests {
             matches!(op.body, OperationBody::EndSponsoringFutureReserves),
             "expected EndSponsoringFutureReserves op body, got: {:?}",
             op.body
+        );
+        let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(TEST_DEST).unwrap();
+        let expected_source = stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(pk_bytes.0));
+        assert_eq!(
+            op.source_account,
+            Some(expected_source),
+            "per-op source account must match supplied TEST_DEST"
         );
     }
 

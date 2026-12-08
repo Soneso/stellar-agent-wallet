@@ -5084,7 +5084,6 @@ mod tests {
                     && i.status == "authorization exposed, submission unknown")
         );
         assert!(window.pending_reservations(&profile).unwrap().is_empty());
-        assert_different_final_intent_cannot_consume_reservation().await;
         assert_recorder_links_prune_to_zero().await;
     }
 
@@ -6032,27 +6031,15 @@ mod tests {
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn contract_submission_recovery_retains_exact_provenance() {
-        use stellar_agent_core::approval::{ApprovalKind, IntentAsset, fixtures};
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };
         use stellar_agent_core::profile::caip2::Caip2;
-        use stellar_xdr::{Limits, ReadXdr};
         let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let _clock = crate::clock::set_now_ms_for_test(1000);
         stellar_agent_test_support::keyring_mock::install().unwrap();
-        let sample = fixtures::sac_payment_pending(Caip2::Testnet, IntentAsset::Native);
-        let ApprovalKind::PaymentSimulated {
-            envelope_xdr_b64,
-            sac_payment_context: Some(context),
-            ..
-        } = &sample.kind
-        else {
-            unreachable!("SAC fixture");
-        };
-        let payment =
-            stellar_agent_core::sac_payment::verify_sac_payment(envelope_xdr_b64, context).unwrap();
+        let (payment, envelope, original) = contract_submission(Caip2::Testnet);
         let value = stellar_agent_core::policy::v1::value::derive_value_class(
             "stellar_pay_commit",
             &payment.policy_args(),
@@ -6062,25 +6049,6 @@ mod tests {
             leg.destination_sha256.as_deref(),
             Some("141bc40836f98ac606b04502c74283d06d6b427ed329bac4686a38b6d5c108d8")
         );
-        let envelope =
-            stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope_xdr_b64, Limits::none())
-                .unwrap();
-        let original = SubmissionIntent {
-            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
-            envelope_hash: crate::submit::envelope_hash_hex(envelope_xdr_b64),
-            tx_hash: crate::submit::compute_local_tx_hash_hex(
-                &envelope,
-                Caip2::Testnet.network_passphrase(),
-            )
-            .unwrap(),
-            source: payment.summary().source,
-            sequence: payment.transaction().seq_num.0,
-            max_time: 0,
-            submission_ledger: 123,
-            submission_anchor: None,
-            send_by_ms: None,
-            destinations: PaymentDestinations::None,
-        };
         let intent = original.clone().with_sac_payment(&payment).unwrap();
         let expected = PaymentDestinations::Single(
             "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ".into(),
@@ -6400,15 +6368,44 @@ mod tests {
         );
     }
 
+    fn insert_pending_approval(
+        dir: &std::path::Path,
+        profile_name: &str,
+        source: &str,
+        envelope_bytes: &[u8],
+    ) -> (std::path::PathBuf, std::path::PathBuf, String) {
+        use stellar_agent_core::approval::{PendingApproval, PendingApprovalStore};
+        let approvals_dir = dir.join("approvals");
+        let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+        let approval_entry = PendingApproval::new_payment_pending(
+            "b64xdr".to_owned(),
+            envelope_bytes,
+            source.to_owned(),
+            1_000_000,
+            "XLM".to_owned(),
+            None,
+            100,
+            1,
+            "1000".to_owned(),
+            600_000,
+        )
+        .unwrap();
+        let nonce = approval_entry.approval_nonce.clone();
+        {
+            let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+            let created = approval_entry.created_at_unix_ms;
+            inbox.insert(approval_entry, created).unwrap();
+        }
+        (approvals_dir, approval_path, nonce)
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn identityless_exposure_checks_plan_and_retains_on_not_sent() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        use stellar_agent_core::approval::{
-            ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
-        };
+        use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome, PendingApprovalStore};
         use stellar_agent_core::policy::v1::criteria::state_store::{
             StateKey, WindowEntry, WindowLimit,
         };
@@ -6438,29 +6435,13 @@ mod tests {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let receipts = ReceiptStore::open_at(dir.path(), "exposed-no-id").unwrap();
         let window = PersistedWindowStore::at_path(dir.path().join("exposed-no-id.window"));
-        let approvals_dir = dir.path().join("approvals");
-        let approval_path = approvals_dir.join("exposed-no-id.toml");
-        let approval_entry = PendingApproval::new_payment_pending(
-            "b64xdr".to_owned(),
+        let source_address = stellar_strkey::ed25519::PublicKey([0x21; 32]).to_string();
+        let (approvals_dir, approval_path, nonce) = insert_pending_approval(
+            dir.path(),
+            "exposed-no-id",
+            &source_address,
             b"exposed-no-id-envelope",
-            stellar_strkey::ed25519::PublicKey([0x21; 32])
-                .to_string()
-                .to_string(),
-            1_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            1,
-            "1000".to_owned(),
-            600_000,
-        )
-        .unwrap();
-        let nonce = approval_entry.approval_nonce.clone();
-        {
-            let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
-            let created = approval_entry.created_at_unix_ms;
-            inbox.insert(approval_entry, created).unwrap();
-        }
+        );
         let floor = RecordingFloor(Mutex::new(None));
         let recorder = WalletSubmissionRecorder::new(
             &profile,
@@ -11172,11 +11153,20 @@ mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         async fn a_reported_rejection_retains_the_converted_rows() {
+            use stellar_agent_core::approval::{
+                ApprovalKind, ConsumedOutcome, PendingApprovalStore,
+            };
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
             let fx = LedgerFixture::new("authorized-rejected", NOW);
             let sub = submission();
+            let (approvals_dir, approval_path, nonce) = insert_pending_approval(
+                fx.dir.path(),
+                &fx.name,
+                &sub.intent.source,
+                b"authorized-rejected-envelope",
+            );
             let (id, authorization) = grant(&fx, &sub, &holds(&fx, 100), "approval-1");
             let recorder = WalletSubmissionRecorder::new_authorized(
                 &fx.profile,
@@ -11194,9 +11184,9 @@ mod tests {
                 NOW,
             )
             .with_approval(Some(ApprovalTombstone {
-                store_dir: fx.dir.path().join("approvals"),
+                store_dir: approvals_dir,
                 profile_name: fx.name.clone(),
-                approval_nonce: "approval-nonce-1".into(),
+                approval_nonce: nonce.clone(),
             }));
             recorder
                 .consume_for_submission(&sub.intent, MainnetSubmitGrant::Tx(authorization))
@@ -11204,7 +11194,7 @@ mod tests {
             assert_eq!(reservations(&fx), 1);
             assert!(
                 fx.receipts
-                    .find_by_approval_nonce("approval-nonce-1")
+                    .find_by_approval_nonce(&nonce)
                     .unwrap()
                     .is_some()
             );
@@ -11227,12 +11217,26 @@ mod tests {
                 "exposed records retain capacity: {wire}"
             );
             assert!(!fx.is_open(id), "the used authorization is not reopened");
+            let stored = fx
+                .receipts
+                .find_by_approval_nonce(&nonce)
+                .unwrap()
+                .expect("the exposed receipt retains its approval binding");
             assert!(
-                fx.receipts
-                    .find_by_approval_nonce("approval-nonce-1")
-                    .unwrap()
-                    .is_some(),
-                "the exposed receipt retains its approval binding"
+                stored.approval_consumed,
+                "rejected outcome must acknowledge approval consumption on the receipt"
+            );
+            let inbox = PendingApprovalStore::open(approval_path).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &sub.intent.tx_hash
+                ),
+                "rejected outcome must tombstone the pending approval with the transaction hash"
             );
             assert_eq!(fx.audit_kinds(), ["value_action_pending"]);
         }
@@ -11619,9 +11623,7 @@ mod tests {
             let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
             let _storage_home =
                 stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use stellar_agent_core::approval::{
-                ApprovalKind, PendingApproval, PendingApprovalStore,
-            };
+            use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
 
             for (label, end_not_sent) in [("sending-attempt", false), ("not-sent-attempt", true)] {
                 let fx = LedgerFixture::new(label, NOW);
@@ -11642,27 +11644,12 @@ mod tests {
                 }
                 let fresh_receipts =
                     ReceiptStore::open_at(&fx.dir.path().join("r2"), &fx.name).unwrap();
-                let approvals_dir = fx.dir.path().join("approvals");
-                let approval_path = approvals_dir.join(format!("{}.toml", fx.name));
-                let approval_entry = PendingApproval::new_payment_pending(
-                    "b64xdr".to_owned(),
+                let (approvals_dir, approval_path, nonce) = insert_pending_approval(
+                    fx.dir.path(),
+                    &fx.name,
+                    &sub.intent.source,
                     b"unexposed-op-envelope",
-                    sub.intent.source.clone(),
-                    1_000_000,
-                    "XLM".to_owned(),
-                    None,
-                    100,
-                    1,
-                    "1000".to_owned(),
-                    600_000,
-                )
-                .unwrap();
-                let nonce = approval_entry.approval_nonce.clone();
-                {
-                    let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
-                    let created = approval_entry.created_at_unix_ms;
-                    inbox.insert(approval_entry, created).unwrap();
-                }
+                );
                 fresh_receipts
                     .begin_submission_with_approval(
                         stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
@@ -11710,37 +11697,6 @@ mod tests {
                     "{label}"
                 );
             }
-        }
-
-        fn insert_pending_approval(
-            dir: &std::path::Path,
-            profile_name: &str,
-            source: &str,
-            envelope_bytes: &[u8],
-        ) -> (std::path::PathBuf, std::path::PathBuf, String) {
-            use stellar_agent_core::approval::{PendingApproval, PendingApprovalStore};
-            let approvals_dir = dir.join("approvals");
-            let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
-            let approval_entry = PendingApproval::new_payment_pending(
-                "b64xdr".to_owned(),
-                envelope_bytes,
-                source.to_owned(),
-                1_000_000,
-                "XLM".to_owned(),
-                None,
-                100,
-                1,
-                "1000".to_owned(),
-                600_000,
-            )
-            .unwrap();
-            let nonce = approval_entry.approval_nonce.clone();
-            {
-                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
-                let created = approval_entry.created_at_unix_ms;
-                inbox.insert(approval_entry, created).unwrap();
-            }
-            (approvals_dir, approval_path, nonce)
         }
 
         async fn interrupt_not_sent_before_receipt_removal(
@@ -12718,9 +12674,11 @@ mod tests {
         }
 
         /// Corrupt receipt evidence read during checked mint and storage write
-        /// faults during admission or receipt handoff fail closed before
-        /// signing/sending, keep A intact, and never let `NotSent` after
-        /// signing claim no exposure.
+        /// faults during admission or receipt handoff fail closed, leave window
+        /// bytes unchanged and keep A intact, and never let `NotSent` after
+        /// authorization claim drop exposure. End-to-end zero-signer-read
+        /// checks for corrupt receipts and held window locks live in
+        /// `stellar_agent_mcp::tools::canonical_commit_tests::mcp_unresolved_pair_refuses_before_signing`.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]

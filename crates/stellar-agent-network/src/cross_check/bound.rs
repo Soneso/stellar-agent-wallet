@@ -2485,7 +2485,7 @@ mod tests {
 
         // Asymmetric Soroban height bounds on protected testnet (primary=1000, expiration=1060):
         // oracle 998 (lag 2) passes; 997 (lag 3) refuses; 1059 (ahead < exp) passes;
-        // 1060 (== exp) and 1061 (> exp) refuse — both below-threshold and required simulation.
+        // 1060 (== exp) and 1061 (> exp) refuse, for both below-threshold and required simulation.
         let height_cases = [
             (998u32, true),
             (997, false),
