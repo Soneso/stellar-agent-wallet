@@ -230,18 +230,23 @@ locked_mint_order_test!(locked_pending_none_early, false, "early", None);
 #[serial(mainnet_clock)]
 #[serial]
 fn mint_caps_at_the_record_execution_expiry() {
-    for offset in [0, 899_999, 900_000, 900_001] {
+    for offset in [
+        0,
+        APPROVAL_EXECUTION_MAX_MS - 1,
+        APPROVAL_EXECUTION_MAX_MS,
+        APPROVAL_EXECUTION_MAX_MS + 1,
+    ] {
         let mut fx = Fx::new(86_400_000);
         fx.open();
         let consent = fx.consent().record.consent.unwrap();
-        let end = consent.consent_at_ms + 900_000;
+        let end = consent.consent_at_ms + APPROVAL_EXECUTION_MAX_MS;
         assert_eq!(consent.execution_expires_at_ms, end);
         fx.clock.set(consent.consent_at_ms + offset);
         let mut request = fx.mint_request();
         request.authorization_ttl_ms = 2_000_000;
         let before = fx.bytes();
         let result = fx.store.mint_authorization(fx.fixture.profile(), &request);
-        if offset < 900_000 {
+        if offset < APPROVAL_EXECUTION_MAX_MS {
             assert_eq!(
                 result.unwrap().expires_at_ms,
                 end,
@@ -265,15 +270,14 @@ fn x402_intent_request(fx: &Fx) -> MintRequest {
     request
 }
 
-/// Mints and consumes `request` as the parent, then returns its submission
-/// child request.
-fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
+/// Consumes a minted Soroban x402 parent authorization under its retained intent.
+pub(super) fn consume_retained_intent(
+    fx: &Fx,
+    request: &MintRequest,
+    minted: &super::super::ledger::MintedRecord,
+) -> Result<super::super::ledger::ConsumeReceipt, WindowStoreError> {
     use super::super::ledger::{ConsumeExpect, ConsumptionBinding};
     use crate::mainnet::{AuditFacts, RecomputedFacts};
-    let parent = fx
-        .store
-        .mint_authorization(fx.fixture.profile(), &request)
-        .unwrap();
     let audit = AuditFacts {
         log_path_digest: [1; 32],
         segment: [2; 32],
@@ -288,7 +292,7 @@ fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
         request.policy_digest,
         request.authority.clone(),
         None,
-        parent.bindings_digest,
+        minted.bindings_digest,
         audit,
         &RecomputedFacts {
             content_digest: request.binding.content_digest(),
@@ -296,16 +300,24 @@ fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
             audit,
         },
     );
-    fx.store
-        .consume_authorization(
-            fx.fixture.profile(),
-            parent.id,
-            &expect,
-            &ConsumptionBinding::RetainedIntent {
-                intent_digest: fx.facts.intent_digest,
-            },
-        )
+    fx.store.consume_authorization(
+        fx.fixture.profile(),
+        minted.id,
+        &expect,
+        &ConsumptionBinding::RetainedIntent {
+            intent_digest: fx.facts.intent_digest,
+        },
+    )
+}
+
+/// Mints and consumes `request` as the parent, then returns its submission
+/// child request.
+pub(super) fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
+    let parent = fx
+        .store
+        .mint_authorization(fx.fixture.profile(), &request)
         .unwrap();
+    consume_retained_intent(fx, &request, &parent).unwrap();
     request.parent = Some(parent.id);
     request.operation = None;
     request.binding = DomainBinding::X402Submit {

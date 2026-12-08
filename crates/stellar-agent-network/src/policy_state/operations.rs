@@ -8527,25 +8527,8 @@ pub(crate) mod tests {
             handle: &OperationHandle,
             request: &MintRequest,
         ) -> Result<AttemptStarted, WindowStoreError> {
-            let envelope =
-                (!matches!(handle.intent(), IntentSlot::X402 { .. })).then(|| AttemptEnvelope {
-                    xdr: "AAAAENVELOPE".to_owned(),
-                    unsigned_envelope_sha256: match handle.intent() {
-                        IntentSlot::Envelope {
-                            unsigned_envelope_sha256,
-                            ..
-                        } => *unsigned_envelope_sha256,
-                        IntentSlot::Canonical { .. } | IntentSlot::X402 { .. } => [0xee; 32],
-                    },
-                });
-            self.recorder().begin_attempt(
-                handle,
-                &AttemptRequest {
-                    envelope,
-                    authorization: AttemptAuthorization::Mint(Box::new(request.clone())),
-                    send_by_ms: u64::MAX,
-                },
-            )
+            self.recorder()
+                .begin_attempt(handle, &mint_attempt(handle, request))
         }
 
         /// Runs one attempt of `handle` to `NotIncluded` under a policy
@@ -13485,6 +13468,17 @@ pub(crate) mod tests {
             )
             .unwrap_err();
         assert_eq!(code(&err), "internal.unexpected_state");
+        // Before the authorization's mint timestamp, live adoption does not run.
+        fx.clock.set(T0 - 1);
+        let pre_mint = OperationStatus::new(&fx.store, &fx.profile)
+            .check_transition(
+                handle.id(),
+                None,
+                OperationState::Authorized,
+                &TransitionEvidence::default(),
+            )
+            .unwrap_err();
+        assert_eq!(code(&pre_mint), "internal.unexpected_state");
         assert_eq!(file_bytes(&fx), before_bytes);
     }
 
@@ -15797,21 +15791,8 @@ pub(crate) mod tests {
             .unwrap();
         // Each changed policy is pinned first, so the mint's own prechecks
         // pass and the successor's policy check alone refuses.
-        let repin = |fx: &Fx, sequence: i64, digest: [u8; 32]| {
-            let lock = WindowStoreLock::acquire_for(
-                fx.store.path(),
-                &fx.profile.policy_window_state_key_id,
-            )
-            .unwrap();
-            pin::write_for_test(
-                &lock,
-                &PinScope::for_profile(fx.store.path(), &fx.profile),
-                &Pin::new(sequence, digest, owner_of(11)).unwrap(),
-            )
-            .unwrap();
-        };
         for (sequence, digest) in [(7, [8; 32]), (8, [7; 32])] {
-            repin(&fx, sequence, digest);
+            repin_policy(&fx, sequence, digest);
             let mut changed = fx.operation_mint_request(&handle, tx(13), fx.policy(), vec![]);
             changed.policy_sequence = sequence;
             changed.policy_digest = digest;
@@ -15826,7 +15807,7 @@ pub(crate) mod tests {
                 "{sequence}: {error:?}"
             );
         }
-        repin(&fx, 7, [7; 32]);
+        repin_policy(&fx, 7, [7; 32]);
         assert!(progress::progress(&fx, 3).retry_eligible);
         let started = fx.begin_mint(&handle, &mint).unwrap();
         assert_eq!(started.attempt_index, 2);
@@ -15848,45 +15829,13 @@ pub(crate) mod tests {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let repin = |fx: &Fx, sequence: i64, digest: [u8; 32]| {
-            let lock = WindowStoreLock::acquire_for(
-                fx.store.path(),
-                &fx.profile.policy_window_state_key_id,
-            )
-            .unwrap();
-            pin::write_for_test(
-                &lock,
-                &PinScope::for_profile(fx.store.path(), &fx.profile),
-                &Pin::new(sequence, digest, owner_of(11)).unwrap(),
-            )
-            .unwrap();
-        };
-        let linked_begin = |fx: &mut Fx, handle: &OperationHandle| {
-            fx.recorder().begin_attempt(
-                handle,
-                &AttemptRequest {
-                    envelope: Some(AttemptEnvelope {
-                        xdr: "AAAAENVELOPE".to_owned(),
-                        unsigned_envelope_sha256: match handle.intent() {
-                            IntentSlot::Envelope {
-                                unsigned_envelope_sha256,
-                                ..
-                            } => *unsigned_envelope_sha256,
-                            IntentSlot::Canonical { .. } | IntentSlot::X402 { .. } => [0xee; 32],
-                        },
-                    }),
-                    authorization: AttemptAuthorization::Linked,
-                    send_by_ms: u64::MAX,
-                },
-            )
-        };
         for (n, sequence, digest) in [(1_u8, 7, [8; 32]), (2, 8, [7; 32])] {
             let mut fx = Fx::new();
             let (handle, commit) = checked_not_included_in(&mut fx, n, linkable(n));
             fx.recorder()
                 .acknowledge_projection(handle.id(), 1, commit)
                 .unwrap();
-            repin(&fx, sequence, digest);
+            repin_policy(&fx, sequence, digest);
             let mut linked = fx.operation_mint_request(&handle, tx(n + 20), fx.policy(), vec![]);
             linked.policy_sequence = sequence;
             linked.policy_digest = digest;
@@ -15900,7 +15849,7 @@ pub(crate) mod tests {
             });
             fx.store.mint_authorization(&fx.profile, &linked).unwrap();
             let before = fs::read(fx.store.path()).unwrap();
-            let error = linked_begin(&mut fx, &handle).unwrap_err();
+            let error = begin_linked(&mut fx, &handle).unwrap_err();
             assert!(
                 matches!(&error, WindowStoreError::UnexpectedState { detail }
                     if detail.contains("another policy")),
@@ -15920,7 +15869,7 @@ pub(crate) mod tests {
             attempt_index: 2,
         });
         fx.store.mint_authorization(&fx.profile, &linked).unwrap();
-        assert_eq!(linked_begin(&mut fx, &handle).unwrap().attempt_index, 2);
+        assert_eq!(begin_linked(&mut fx, &handle).unwrap().attempt_index, 2);
     }
 
     /// Pins `sequence` and `digest` as another writer does, under its own
@@ -17148,16 +17097,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_cancelled_clear_keeps_the_total_debit() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let handle = started(&mut fx, 1, 6, true);
             fx.recorder()
@@ -17184,16 +17124,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn public_non_inclusion_keeps_the_total_debit() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let handle = started(&mut fx, 1, 6, true);
             fx.recorder()
@@ -17223,16 +17154,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn release_unused_releases_a_total_hold() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let handle = fx.open_new(&request("order-1", linkable(1)));
             let authority = fx.fresh_policy();
@@ -17256,16 +17178,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn release_linked_unused_releases_a_total_hold() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let handle = fx.open_new(&request("order-1", linkable(1)));
             let mut linked =
@@ -17301,16 +17214,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn public_unsent_evidence_keeps_the_total() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for consumed in [false, true] {
                 let mut fx = Fx::new();
                 let handle = started(&mut fx, 1, 6, consumed);
@@ -17495,16 +17399,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_checked_decision_releases_the_total_debit() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for transition in [
                 failed(),
                 DecidedTransition::NotIncluded(not_included_proof()),
@@ -17556,7 +17451,7 @@ pub(crate) mod tests {
                     let mut fx = provenance::testnet_fx(setting);
                     let (_, _, auth_id) = decided_total_attempt(&mut fx, 1, shape);
                     assert_eq!(total_of(&fx, [7; 32]), 6);
-                    repin(&fx, [8; 32]);
+                    repin_policy(&fx, 8, [8; 32]);
                     fx.store
                         .record_authorized(&fx.profile, &[total_in(10, [8; 32])])
                         .unwrap();
@@ -17615,16 +17510,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_checked_decision_releases_every_shape_of_the_attempt() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for shape in ["held", "consumed", "expired"] {
                 for transition in [
                     failed(),
@@ -17664,16 +17550,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn only_a_fresh_checked_failure_or_non_inclusion_releases() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             decided_total_attempt(&mut fx, 1, "consumed");
             let attempt = snapshot(&fx, 1);
@@ -17721,16 +17598,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn the_release_follows_the_commit_counter() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for seam in [
                 super::super::super::store::COMMIT_FAULT_AFTER_PREPARED,
                 super::super::super::store::COMMIT_FAULT_AFTER_COUNTER,
@@ -17758,21 +17626,12 @@ pub(crate) mod tests {
             }
         }
 
-        /// Recovery steps of version 12 state read no pin.
+        /// Recovery steps on total-budget state read no pin.
         #[test]
         #[serial(mainnet_clock)]
         #[serial]
         fn recovery_needs_no_pin() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let handle = started(&mut fx, 1, 6, false);
             let unused = fx.mint_request(tx(2), fx.fresh_policy(), vec![total(2)]);
@@ -17802,16 +17661,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn retirement_refuses_a_total_operation_mint() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let _ = fx.open_new(&request("order-1", canonical(1)));
             let mut wire = fx.wire();
@@ -17899,16 +17749,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_rolled_back_clock_cannot_revive_a_reused_hold() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (request, minted) = live_linked_hold(&mut fx);
             fx.clock.set(minted.expires_at_ms);
@@ -17941,16 +17782,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_reservation_never_reuses_an_unswept_live_hold() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for seam in [
                 super::super::super::store::COMMIT_FAULT_AFTER_PREPARED,
                 super::super::super::store::COMMIT_FAULT_AFTER_COUNTER,
@@ -17999,16 +17831,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn hydration_and_admission_agree_beside_live_and_exposed_holds() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             started(&mut fx, 1, 2, false);
             let exposed = started(&mut fx, 2, 3, false);
@@ -18063,21 +17886,6 @@ pub(crate) mod tests {
             total_in_file(&fx.wire(), &total_key(), epoch).unwrap().0
         }
 
-        /// Pins the digest `digest` at sequence 8.
-        fn repin(fx: &Fx, digest: [u8; 32]) {
-            let lock = WindowStoreLock::acquire_for(
-                fx.store.path(),
-                &fx.profile.policy_window_state_key_id,
-            )
-            .unwrap();
-            pin::write_for_test(
-                &lock,
-                &PinScope::for_profile(fx.store.path(), &fx.profile),
-                &Pin::new(8, digest, owner_of(11)).unwrap(),
-            )
-            .unwrap();
-        }
-
         /// D7 holds 6; the pin moves to D8, which admits 10. The checked
         /// failure of D7's attempt then releases D7's 6 and cannot reduce
         /// D8's 10, also when the decision is replayed.
@@ -18085,19 +17893,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_release_after_a_repin_cannot_credit_the_new_digest() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             const D8: [u8; 32] = [8; 32];
             let mut fx = Fx::new();
             decided_total_attempt(&mut fx, 1, "consumed");
@@ -18107,7 +17903,7 @@ pub(crate) mod tests {
                 )
             });
             assert_eq!(total_of(&fx, [9; 32]), 2);
-            repin(&fx, D8);
+            repin_policy(&fx, 8, D8);
             fx.store
                 .record_authorized(&fx.profile, &[total_in(10, D8)])
                 .unwrap();
@@ -18139,19 +17935,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_replay_after_a_reset_cannot_credit_the_new_allocation() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (handle, attempt, _) = decided_total_attempt(&mut fx, 1, "consumed");
             let reset = |fx: &Fx, id: &str| {
@@ -18215,16 +17999,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_open_projection_survives_two_collections() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (handle, attempt, _) = decided_total_attempt(&mut fx, 1, "consumed");
             let commit = fx
@@ -18254,16 +18029,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn final_released_totals_age_out_before_capacity_is_checked() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             projected_failure(&mut fx);
             fx.rewrite(|wire| {
@@ -18306,16 +18072,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_counted_total_of_the_same_age_survives_the_pruning() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             projected_failure(&mut fx);
             push_total_row(
@@ -18830,16 +18587,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_rollback_before_the_reuse_keeps_the_hold() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (request, minted) = live_linked_hold(&mut fx);
             fx.clock.set(minted.expires_at_ms + 5);
@@ -18859,16 +18607,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_rollback_between_two_reuses_keeps_the_expiry() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let fx = Fx::new();
             let request = fx.mint_request(tx(1), fx.fresh_policy(), vec![total(6)]);
             let minted = fx.store.mint_authorization(&fx.profile, &request).unwrap();
@@ -18894,16 +18633,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_claim_under_a_rolled_back_clock_stays_counted() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (request, minted) = live_linked_hold(&mut fx);
             fx.clock.set(minted.expires_at_ms);
@@ -18925,16 +18655,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_operation_step_commits_the_expiry_before_reuse() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (request, minted) = live_linked_hold(&mut fx);
             fx.clock.set(minted.expires_at_ms);
@@ -18957,16 +18678,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_reset_between_expiry_and_rollback_keeps_the_total() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             let mut fx = Fx::new();
             let (_, minted) = live_linked_hold(&mut fx);
             fx.clock.set(minted.expires_at_ms);
@@ -19019,16 +18731,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_operation_mint_checks_the_shape_before_its_prechecks() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             for defect in ["malformed pin", "future timestamp"] {
                 let mut fx = Fx::new();
                 let handle = fx.open_new(&request("order-1", canonical(1)));
@@ -19085,16 +18788,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_operation_mint_refuses_a_total_limit_on_a_windowed_key() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             shape_refusal(
                 WindowEntry::new(
                     StateKey::new("ops", 1, "native", 86_400),
@@ -19113,16 +18807,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_operation_mint_refuses_an_amount_limit_on_a_total_key() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let (_guard, _home) = progress::homed();
             shape_refusal(
                 WindowEntry::new(
                     total_key(),
@@ -19392,6 +19077,17 @@ pub(crate) mod tests {
         }
     }
 
+    fn matched_exposure(n: u8, max_time: u64) -> ExposureIdentity {
+        let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
+        ExposureIdentity::Classic {
+            envelope_sha256: signed,
+            tx_hash: [n ^ 0x80; 32],
+            sequence: 100 + i64::from(n),
+            max_time,
+            receipt: stellar_agent_core::hex::encode(&signed),
+        }
+    }
+
     /// Checked outcomes and sequence-only releases persist durable tagged
     /// pair-release evidence that survives age compaction, cap compaction,
     /// tombstone pruning, reopen, and store reset, while enforcing exact key
@@ -19468,17 +19164,6 @@ pub(crate) mod tests {
                 &TransitionEvidence::default(),
             )
             .unwrap();
-
-        let matched_exposure = |n: u8, max_time: u64| {
-            let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
-            ExposureIdentity::Classic {
-                envelope_sha256: signed,
-                tx_hash: [n ^ 0x80; 32],
-                sequence: 100 + i64::from(n),
-                max_time,
-                receipt: stellar_agent_core::hex::encode(&signed),
-            }
-        };
 
         // 2. Checked Succeeded WITHOUT prior sequence_released marker (seq 102).
         let op_b = fx.open_new(&request("compact-succ", canonical(2)));
@@ -19826,31 +19511,49 @@ pub(crate) mod tests {
             super::super::store::check_snapshot(&future_ver),
             Err(WindowStoreError::UnsupportedVersion)
         ));
-        for mut bad in [
-            wire_after.clone(),
-            wire_after.clone(),
-            wire_after.clone(),
-            wire_after,
-        ] {
-            let idx = 0;
-            if bad.pair_releases[idx].primary_ledger != 0 {
-                // Case 1: zero ledger
-                bad.pair_releases[idx].primary_ledger = 0;
-                assert!(super::super::store::check_snapshot(&bad).is_err());
-            }
-            // Case 2: unmatched ledgers when !outcome_checked
+        let idx = 0;
+        // Case 1: zero primary ledger.
+        if wire_after.pair_releases[idx].primary_ledger != 0 {
+            let mut bad = wire_after.clone();
+            bad.pair_releases[idx].primary_ledger = 0;
+            assert!(
+                super::super::store::check_snapshot(&bad).is_err(),
+                "zero primary ledger"
+            );
+        }
+        // Case 2: unmatched ledgers when !outcome_checked.
+        {
+            let mut bad = wire_after.clone();
             bad.pair_releases[idx].primary_ledger = 10;
             bad.pair_releases[idx].witness_ledger = 11;
             bad.pair_releases[idx].outcome_checked = false;
-            assert!(super::super::store::check_snapshot(&bad).is_err());
-            // Case 3: empty source
-            bad.pair_releases[idx].witness_ledger = 10;
-            bad.pair_releases[idx].source.clear();
-            assert!(super::super::store::check_snapshot(&bad).is_err());
-            // Case 4: non-mainnet chain
-            bad.pair_releases[idx].source = SOURCE.to_owned();
-            bad.pair_releases[idx].chain = ChainScope::for_chain(Caip2::Testnet);
-            assert!(super::super::store::check_snapshot(&bad).is_err());
+            assert!(
+                super::super::store::check_snapshot(&bad).is_err(),
+                "unmatched ledgers when !outcome_checked"
+            );
+        }
+        // Cases 3 & 4: empty source and scope mismatch under both outcome_checked states.
+        for outcome_checked in [false, true] {
+            let mut empty_source = wire_after.clone();
+            empty_source.pair_releases[idx].primary_ledger = 10;
+            empty_source.pair_releases[idx].witness_ledger = 10;
+            empty_source.pair_releases[idx].outcome_checked = outcome_checked;
+            empty_source.pair_releases[idx].source.clear();
+            assert!(
+                super::super::store::check_snapshot(&empty_source).is_err(),
+                "empty source (outcome_checked={outcome_checked})"
+            );
+
+            let mut scope_mismatch = wire_after.clone();
+            scope_mismatch.pair_releases[idx].primary_ledger = 10;
+            scope_mismatch.pair_releases[idx].witness_ledger = 10;
+            scope_mismatch.pair_releases[idx].outcome_checked = outcome_checked;
+            scope_mismatch.pair_releases[idx].source = SOURCE.to_owned();
+            scope_mismatch.pair_releases[idx].chain = ChainScope::for_chain(Caip2::Testnet);
+            assert!(
+                super::super::store::check_snapshot(&scope_mismatch).is_err(),
+                "scope mismatch (outcome_checked={outcome_checked})"
+            );
         }
         let _ = tx_a;
     }
@@ -20169,17 +19872,6 @@ pub(crate) mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
 
-        let matched_exposure = |n: u8| {
-            let signed: [u8; 32] = Sha256::digest(envelope_text(n)).into();
-            ExposureIdentity::Classic {
-                envelope_sha256: signed,
-                tx_hash: [n ^ 0x80; 32],
-                sequence: 100 + i64::from(n),
-                max_time: 0,
-                receipt: stellar_agent_core::hex::encode(&signed),
-            }
-        };
-
         let seed_settled_pre_v22 = |fx: &mut Fx, n_ok: u8, n_bad: u8| {
             let mut ids = Vec::new();
             for (label, n) in [("pre-v22-ok", n_ok), ("pre-v22-bad", n_bad)] {
@@ -20213,7 +19905,7 @@ pub(crate) mod tests {
                     )
                     .unwrap();
                 fx.recorder()
-                    .expose(op.id(), 1, &matched_exposure(n), Some(10))
+                    .expose(op.id(), 1, &matched_exposure(n, 0), Some(10))
                     .unwrap();
                 fx.recorder()
                     .transition(
@@ -20264,11 +19956,9 @@ pub(crate) mod tests {
                     && let Some(bad) = section.records.iter_mut().find(|r| r.id == bad_op)
                     && let Some(exposure) = bad.attempts[0].exposure.as_mut()
                 {
-                    exposure.source = Some(
-                        stellar_strkey::ed25519::PublicKey([0x77; 32])
-                            .to_string()
-                            .to_string(),
-                    );
+                    exposure.source = Some(ToString::to_string(
+                        &stellar_strkey::ed25519::PublicKey([0x77; 32]),
+                    ));
                 }
             });
             ((ok_op, ok_auth), (bad_op, bad_auth))

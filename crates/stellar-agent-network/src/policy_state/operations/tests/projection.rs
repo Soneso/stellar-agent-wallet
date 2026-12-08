@@ -1,6 +1,6 @@
 //! Status selection and the stored operation projection.
 
-use super::progress::{READS, homed};
+use super::progress::{READS, homed, on_next_read};
 use super::*;
 
 fn view(fx: &Fx, id: OperationId) -> OperationProjection {
@@ -39,7 +39,23 @@ fn operation_projection_state_matrix() {
     let (_guard, _home) = homed();
     let mut fx = Fx::new();
     let prepared = fx.open_new(&request("prepared", canonical(1)));
+    let store_clone = PersistedWindowStore::at_path(fx.store.path().to_path_buf());
+    let profile_clone = fx.profile.clone();
+    let prepared_id = prepared.id();
+    let _interleave = on_next_read(move || {
+        let mut sink = Sink::default();
+        OperationRecorder::new(&store_clone, &profile_clone, &mut sink, "interleave")
+            .transition(
+                prepared_id,
+                None,
+                OperationState::Expired,
+                &TransitionEvidence::default(),
+            )
+            .unwrap();
+    });
+    READS.set(0);
     let opened = view(&fx, prepared.id());
+    assert_eq!(READS.get(), 1, "projection reads one authenticated image");
     assert_eq!(opened.state, OperationState::Prepared);
     assert!(opened.attempts.is_empty());
     assert_eq!(
@@ -53,6 +69,14 @@ fn operation_projection_state_matrix() {
         "the opening transition"
     );
     assert_eq!(opened.hold, Some(HoldProjection { held: false }));
+    READS.set(0);
+    let interleaved = view(&fx, prepared.id());
+    assert_eq!(READS.get(), 1, "follow-up projection reads one image");
+    assert_eq!(
+        interleaved.state,
+        OperationState::Expired,
+        "interleaved commit takes effect only on a later read"
+    );
 
     let crashed = fx.open_new(&request("pre-exposure", canonical(2)));
     let mint = fx.operation_mint_request(&crashed, tx(2), fx.policy(), vec![hold(10)]);

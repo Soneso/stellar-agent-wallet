@@ -46,19 +46,7 @@ mod chain_tests {
     ];
 
     fn pending(chain: Caip2) -> SubmissionHold {
-        SubmissionHold {
-            destinations: Default::default(),
-            chain_scope: ChainScope::for_chain(chain),
-            submission_anchor: None,
-            id: "cd".repeat(32),
-            tx_hash: "ab".repeat(32),
-            source: SOURCE.to_owned(),
-            sequence: 9,
-            max_time: 0,
-            pending_since_ms: T0,
-            submission_ledger: 512,
-            operator_required: false,
-        }
+        submission_hold(chain, "cd".repeat(32), "ab".repeat(32), 512)
     }
 
     #[test]

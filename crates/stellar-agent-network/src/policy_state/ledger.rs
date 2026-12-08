@@ -1476,23 +1476,11 @@ fn parent_domain(child: AuthorizationDomain) -> Option<AuthorizationDomain> {
 /// fn inspect(p: &WindowReservation) { let _ = &p.id; }
 /// ```
 ///
-/// ```
-/// use stellar_agent_network::policy_state::WindowReservation;
-/// fn need(_: Option<WindowReservation>) {}
-/// need(None);
-/// ```
-///
 /// The `profile` field cannot be projected outside this crate.
 ///
 /// ```compile_fail,E0616
 /// use stellar_agent_network::policy_state::WindowReservation;
 /// fn inspect(p: &WindowReservation) { let _ = &p.profile; }
-/// ```
-///
-/// ```
-/// use stellar_agent_network::policy_state::WindowReservation;
-/// fn need(_: Option<WindowReservation>) {}
-/// need(None);
 /// ```
 ///
 pub struct WindowReservation {
@@ -3379,11 +3367,90 @@ pub(crate) mod tests {
     const RECORD_MS: u64 = 900_000;
     const SOURCE: &str = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM";
     const FEE_SOURCE: &str = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGN";
+    const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const AUDIT: AuditFacts = AuditFacts {
         segment: [0; 32],
         log_path_digest: [5; 32],
         anchored_count: 10,
     };
+
+    fn sign_policy_toml(body: &str) -> (String, [u8; 32], [u8; 32]) {
+        use ed25519_dalek::{Signer as _, SigningKey};
+        let d = stellar_agent_core::policy::v1::signature::digest(
+            &stellar_agent_core::policy::v1::canonical::canonical_bytes(body).unwrap(),
+        );
+        let key = SigningKey::from_bytes(&[11; 32]);
+        let verifying = key.verifying_key().to_bytes();
+        let text = format!(
+            "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(verifying),
+            stellar_agent_core::hex::encode(&key.sign(&d).to_bytes())
+        );
+        (text, d, verifying)
+    }
+
+    fn tool_descriptor(name: &'static str) -> stellar_agent_core::policy::ToolDescriptor {
+        stellar_agent_core::policy::ToolDescriptor::from_registration(
+            &stellar_agent_core::policy::McpToolRegistration {
+                name,
+                destructive_hint: true,
+                read_only_hint: false,
+                chain_id_required: true,
+                value_kind: stellar_agent_core::policy::ToolValueKind::MovesValue,
+            },
+        )
+    }
+
+    fn native_leg(
+        kind: stellar_agent_core::policy::v1::value::ActionKind,
+        amount: i128,
+    ) -> stellar_agent_core::policy::v1::value::ValueClass {
+        stellar_agent_core::policy::v1::value::ValueClass::single(
+            stellar_agent_core::policy::v1::value::ValueLeg {
+                kind,
+                amount: Some(amount),
+                asset: Some("native".to_owned()),
+                destination: Some(DEST.to_owned()),
+            },
+        )
+    }
+
+    fn submission_hold(
+        chain: Caip2,
+        id: String,
+        tx_hash: String,
+        submission_ledger: u32,
+    ) -> SubmissionHold {
+        SubmissionHold {
+            destinations: Default::default(),
+            chain_scope: crate::policy_state::ChainScope::for_chain(chain),
+            id,
+            tx_hash,
+            source: SOURCE.to_owned(),
+            sequence: 9,
+            max_time: 0,
+            pending_since_ms: T0,
+            submission_ledger,
+            submission_anchor: None,
+            operator_required: false,
+        }
+    }
+
+    fn sandbox_home() -> (
+        stellar_agent_test_support::StellarAgentHomeGuard,
+        stellar_agent_test_support::sandbox::StateSandbox,
+    ) {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            sandbox
+                .path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        (home, sandbox)
+    }
 
     include!("ledger_composed_tests.rs");
     include!("ledger_floor_tests.rs");
@@ -3759,19 +3826,8 @@ pub(crate) mod tests {
         /// Records a pending reservation on a 60-second window and commits its
         /// accounting expiry, which owes an undelivered audit event.
         fn owe_expiry(&self) {
-            let mut reservation = SubmissionHold {
-                destinations: Default::default(),
-                id: "cd".repeat(32),
-                tx_hash: "ab".repeat(32),
-                source: SOURCE.to_owned(),
-                sequence: 9,
-                max_time: 0,
-                pending_since_ms: T0,
-                submission_ledger: 1_000,
-                submission_anchor: None,
-                operator_required: false,
-                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Mainnet),
-            };
+            let mut reservation =
+                submission_hold(Caip2::Mainnet, "cd".repeat(32), "ab".repeat(32), 1_000);
             reservation.max_time = T0 / 1000 + 60;
             let entry = WindowEntry::new(
                 StateKey::new("ledger", 1, "native", 60),
@@ -5539,7 +5595,7 @@ pub(crate) mod tests {
             }
         }
         let l = capability_ledger();
-        let mut audit = NullAudit;
+        let mut audit = super::super::approvals::tests::Rows::default();
         let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "open")
             .open(&OpenRequest {
                 business_id: Some(BusinessId::parse("generic-exposure").unwrap()),
@@ -6706,21 +6762,7 @@ pub(crate) mod tests {
             .record_pending(
                 &l.profile,
                 &[hold(200)],
-                &SubmissionHold {
-                    destinations: Default::default(),
-                    chain_scope: crate::policy_state::ChainScope::for_chain(
-                        stellar_agent_core::profile::caip2::Caip2::Mainnet,
-                    ),
-                    id: "a".repeat(64),
-                    tx_hash: "b".repeat(64),
-                    source: SOURCE.to_owned(),
-                    sequence: 9,
-                    max_time: 0,
-                    pending_since_ms: T0,
-                    submission_ledger: 1,
-                    submission_anchor: None,
-                    operator_required: false,
-                },
+                &submission_hold(Caip2::Mainnet, "a".repeat(64), "b".repeat(64), 1),
             )
             .unwrap();
         l.mint(&l.request(tx(1), vec![hold(300)])).unwrap();
@@ -6873,7 +6915,7 @@ pub(crate) mod tests {
             assert_eq!(
                 l.record(old.id),
                 old,
-                "the literal launch-base unrestricted message record loads"
+                "the version-9 unrestricted message record loads"
             );
             let total = WindowEntry::new(
                 StateKey::new("ledger", 1, "total:native", 0),
@@ -7196,20 +7238,6 @@ pub(crate) mod tests {
         };
         l.store
             .consume_authorization(&l.profile, minted.id, &above, &binding)
-            .unwrap();
-    }
-
-    #[test]
-    #[serial(mainnet_clock)]
-    #[serial]
-    fn a_consume_accepts_the_audit_count_at_equality() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let l = Ledger::new();
-        let request = l.request(message(1), vec![]);
-        let minted = l.mint(&request).unwrap();
-        l.consume(&request, &minted, &consumption_of(&request.binding))
             .unwrap();
     }
 
@@ -7912,19 +7940,7 @@ pub(crate) mod tests {
             .record_pending(
                 &l.profile,
                 &[hold(1)],
-                &SubmissionHold {
-                    destinations: Default::default(),
-                    chain_scope: crate::policy_state::ChainScope::for_chain(chain),
-                    id: "db".repeat(32),
-                    tx_hash: "b".repeat(64),
-                    source: SOURCE.to_owned(),
-                    sequence: 9,
-                    max_time: 0,
-                    pending_since_ms: T0,
-                    submission_ledger: 1,
-                    submission_anchor: None,
-                    operator_required: false,
-                },
+                &submission_hold(chain, "db".repeat(32), "b".repeat(64), 1),
             )
             .unwrap();
         let request = l.request(tx(1), vec![hold(5)]);
@@ -8141,7 +8157,7 @@ pub(crate) mod tests {
     #[test]
     fn pruning_never_drops_an_open_record() {
         let mut wire = WireFile {
-            version: 4,
+            version: WIRE_VERSION_LEDGER,
             ..WireFile::default()
         };
         let open = sample(AuthorizationState::Open, 0, None);
@@ -8174,17 +8190,16 @@ pub(crate) mod tests {
 
     // ── window state reset retention ────────────────────────────────────
 
-    /// How a reset keeps a record.
+    /// Expected outcome of a reset for one approval-backed authorization state.
     #[derive(Debug, Clone, Copy)]
-    enum Kept {
-        /// Equal to the record before the reset.
+    enum ResetExpect {
+        /// Refused because the record still holds open capacity.
+        Refused,
+        /// Retained equal to the record before the reset.
         Unchanged,
-        /// Expired and settled at the store clock, unused, with an `Always`
-        /// release row.
+        /// Retained as expired and settled at the store clock, unused, with an
+        /// `Always` release row.
         Settled,
-        /// Expired and settled at the store clock after a claim, without a
-        /// disposition.
-        SettledClaimed,
     }
 
     /// A mint of another binding that copies `request`'s approval nonce.
@@ -8251,20 +8266,19 @@ pub(crate) mod tests {
             l.claim(&request, &minted).unwrap();
             (request, minted.id)
         };
-        let cases: [(&str, Setup, u64, Kept, bool); 5] = [
-            ("used", used, T0 + 10_000, Kept::Unchanged, false),
+        let cases: [(&str, Setup, u64, ResetExpect); 5] = [
+            ("used", used, T0 + 10_000, ResetExpect::Unchanged),
             (
                 "invalidated",
                 invalidated,
                 T0 + 10_000,
-                Kept::Unchanged,
-                false,
+                ResetExpect::Unchanged,
             ),
-            ("expired", open, T0 + TTL_MS, Kept::Settled, false),
-            ("open", open, T0 + 10_000, Kept::Settled, true),
-            ("claimed", claimed, T0 + 10_000, Kept::SettledClaimed, true),
+            ("expired", open, T0 + TTL_MS, ResetExpect::Settled),
+            ("open", open, T0 + 10_000, ResetExpect::Refused),
+            ("claimed", claimed, T0 + 10_000, ResetExpect::Refused),
         ];
-        for (name, setup, clock, kept, holds_capacity) in cases {
+        for (name, setup, clock, expect) in cases {
             let l = Ledger::with_approvals();
             let (request, id) = setup(&l);
             end_operation(&l, &request);
@@ -8272,7 +8286,7 @@ pub(crate) mod tests {
             let before = l.record(id);
             let bytes = l.bytes();
             let result = l.reset(T0 + APPROVAL_MS + 1);
-            if holds_capacity {
+            if matches!(expect, ResetExpect::Refused) {
                 assert!(
                     matches!(
                         result,
@@ -8291,9 +8305,10 @@ pub(crate) mod tests {
             let wire = l.wire();
             assert!(wire.entries.is_empty(), "{name}");
             assert!(wire.holds.is_empty(), "{name}");
-            let expected = match kept {
-                Kept::Unchanged => before,
-                Kept::Settled => WireAuthorization {
+            let expected = match expect {
+                ResetExpect::Refused => unreachable!(),
+                ResetExpect::Unchanged => before,
+                ResetExpect::Settled => WireAuthorization {
                     state: AuthorizationState::Expired,
                     settled_ms: Some(clock),
                     disposition: Some(Disposition::Unused),
@@ -8301,11 +8316,6 @@ pub(crate) mod tests {
                         ReleaseClass::ProvedUnspent,
                         wire.authorizations[0].native_release.unwrap().commit_id,
                     )),
-                    ..before
-                },
-                Kept::SettledClaimed => WireAuthorization {
-                    state: AuthorizationState::Expired,
-                    settled_ms: Some(clock),
                     ..before
                 },
             };
@@ -8578,7 +8588,7 @@ pub(crate) mod tests {
     #[test]
     fn the_sweep_marks_expiry_at_equality_and_keeps_history() {
         let mut wire = WireFile {
-            version: 4,
+            version: WIRE_VERSION_LEDGER,
             ..WireFile::default()
         };
         let mut due = sample(AuthorizationState::Open, 1, None);
@@ -8663,7 +8673,7 @@ pub(crate) mod tests {
         let mut held = sample(AuthorizationState::Open, 1, None);
         held.reservation = Some(held.id);
         let valid = WireFile {
-            version: 4,
+            version: WIRE_VERSION_LEDGER,
             authorizations: vec![
                 held.clone(),
                 sample(AuthorizationState::Expired, 2, Some(9)),
@@ -8673,13 +8683,15 @@ pub(crate) mod tests {
         };
         validate(&valid).unwrap();
         validate(&WireFile {
-            version: 4,
+            version: WIRE_VERSION_LEDGER,
             ..WireFile::default()
         })
         .unwrap();
 
         let broken: Vec<(&str, Breakage)> = vec![
-            ("history below version 4", |w| w.version = 3),
+            ("history below version 4", |w| {
+                w.version = WIRE_VERSION_LEDGER - 1
+            }),
             ("repeated identity", |w| {
                 let copy = w.authorizations[1].clone();
                 w.authorizations.push(copy);
@@ -8997,7 +9009,7 @@ pub(crate) mod tests {
     #[test]
     fn an_authenticated_intent_with_its_parent_reads() {
         let mut wire = WireFile {
-            version: 4,
+            version: WIRE_VERSION_LEDGER,
             authorizations: vec![sample(AuthorizationState::Expired, 2, Some(9))],
             ..WireFile::default()
         };
@@ -9695,21 +9707,8 @@ pub(crate) mod tests {
 
         let l = Ledger::new();
         let profile = &l.profile;
-        let reservation = |id: &str| SubmissionHold {
-            destinations: Default::default(),
-            id: id.to_owned(),
-            tx_hash: "ab".repeat(32),
-            source: SOURCE.to_owned(),
-            sequence: 9,
-            max_time: 0,
-            pending_since_ms: T0,
-            submission_ledger: 1_000,
-            submission_anchor: None,
-            operator_required: false,
-            chain_scope: crate::policy_state::ChainScope::for_chain(
-                stellar_agent_core::profile::caip2::Caip2::Mainnet,
-            ),
-        };
+        let reservation =
+            |id: &str| submission_hold(Caip2::Mainnet, id.to_owned(), "ab".repeat(32), 1_000);
         let pending = "cd".repeat(32);
         l.store
             .record_pending(profile, &[hold(1)], &reservation(&pending))
@@ -9927,7 +9926,7 @@ pub(crate) mod tests {
         parent.content_digest = parent.binding.content_digest();
         let wire = WireFile {
             chain_scope: Some(crate::policy_state::ChainScope::for_chain(Caip2::Mainnet)),
-            version: 5,
+            version: super::super::store::WIRE_VERSION_CHAIN,
             authorizations: vec![parent.clone()],
             ..WireFile::default()
         };
@@ -10102,10 +10101,9 @@ pub(crate) mod tests {
         );
     }
 
-    /// A version 9 snapshot of approval authorizations, as this build's
-    /// writer serialized it: a used transaction record with its claim and
-    /// consumption, a used message record, and an open transaction record
-    /// with its hold.
+    /// A frozen version 9 wire-format snapshot of approval authorizations:
+    /// a used transaction record with its claim and consumption, a used message
+    /// record, and an open transaction record with its hold.
     const VERSION_NINE_BODY: &str = concat!(
         r#"{"chain_scope":{"chain":"stellar:mainnet","network_passphrase_sha256":[122,195,57,151,84,"#,
         r#"78,49,117,210,102,189,2,36,57,178,44,219,22,80,140,1,22,63,38,229,203,42,62,16,69,169,"#,
@@ -10400,12 +10398,13 @@ pub(crate) mod tests {
         }
     }
 
-    /// These successors use the current write version, with or without a policy
-    /// authority, and a version below 10 carrying one refuses the read.
+    /// Mints write `WIRE_VERSION_PAIR_OWNERSHIP` with or without a policy
+    /// authority, and reading a policy authority below
+    /// `WIRE_VERSION_POLICY_AUTHORITY` refuses.
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn version_ten_only_with_policy_authority() {
+    fn policy_authority_requires_at_least_its_introducing_version() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -10669,9 +10668,6 @@ pub(crate) mod tests {
             assert_eq!(survivors.len(), usize::from(kept));
         }
     }
-
-    /// Discards every row, for a test that only reads the window.
-    struct NullAudit;
 
     #[test]
     #[serial(mainnet_clock)]
@@ -11370,15 +11366,6 @@ pub(crate) mod tests {
         }
     }
 
-    impl crate::policy_state::operations::OperationAudit for NullAudit {
-        fn append(
-            &mut self,
-            _entry: stellar_agent_core::audit_log::AuditEntry,
-        ) -> Result<(), String> {
-            Ok(())
-        }
-    }
-
     /// A mint stores the operation link it names, and a link to an
     /// operation the window does not hold, or to an attempt outside the
     /// allowance, refuses without a write.
@@ -11396,7 +11383,7 @@ pub(crate) mod tests {
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
             for binding in [tx(1), soroban(1)] {
                 let l = Ledger::on_chain(chain, true);
-                let mut audit = NullAudit;
+                let mut audit = super::super::approvals::tests::Rows::default();
                 let opened = OperationRecorder::new(&l.store, &l.profile, &mut audit, "request-1")
                     .open(&OpenRequest {
                         business_id: Some(BusinessId::parse("order-1").unwrap()),
@@ -11530,33 +11517,23 @@ pub(crate) mod tests {
     mod total_budget {
         use super::super::super::store::{retire_earlier_build, total_in_file};
         use super::*;
-        use ed25519_dalek::{Signer as _, SigningKey};
         use stellar_agent_core::policy::v1::PolicyEngineV1;
-        use stellar_agent_core::policy::v1::canonical::canonical_bytes;
         use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
         use stellar_agent_core::policy::v1::loader::load_signed_policy_text;
-        use stellar_agent_core::policy::v1::signature::digest;
-        use stellar_agent_core::policy::v1::value::{ActionKind, ValueClass, ValueLeg};
-        use stellar_agent_core::policy::{
-            Decision, DenyReason, McpToolRegistration, PolicyEngine as _, ToolDescriptor,
-            ToolValueKind,
-        };
+        use stellar_agent_core::policy::v1::value::{ActionKind, ValueClass};
+        use stellar_agent_core::policy::{Decision, DenyReason, PolicyEngine as _, ToolDescriptor};
 
-        const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
         /// Past every horizon the store knows: retention, the exposure
         /// horizon, and the authorization and approval lifetimes.
         const LATE: u64 = T0 + RETENTION_MS + 30 * 86_400_000;
         /// The fixture's pinned digest, which `Ledger::request` names.
         const P7: [u8; 32] = [7; 32];
 
-        fn owner() -> SigningKey {
-            SigningKey::from_bytes(&[11; 32])
-        }
-
         struct Policy {
             text: String,
             digest: [u8; 32],
             sequence: i64,
+            owner_key: [u8; 32],
         }
 
         /// A signed v2 policy with a native `total_budget` of 10.
@@ -11567,37 +11544,21 @@ pub(crate) mod tests {
                  criteria = [{{ kind = \"total_budget\", asset = \"native\", max_stroops = 10 }}]\n\
                  decision = \"allow\"\n"
             );
-            let d = digest(&canonical_bytes(&body).unwrap());
-            let key = owner();
-            let text = format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                stellar_agent_core::hex::encode(&key.sign(&d).to_bytes())
-            );
+            let (text, digest, owner_key) = sign_policy_toml(&body);
             Policy {
                 text,
-                digest: d,
+                digest,
                 sequence,
+                owner_key,
             }
         }
 
         fn pay_tool() -> ToolDescriptor {
-            ToolDescriptor::from_registration(&McpToolRegistration {
-                name: "stellar_pay",
-                destructive_hint: true,
-                read_only_hint: false,
-                chain_id_required: true,
-                value_kind: ToolValueKind::MovesValue,
-            })
+            tool_descriptor("stellar_pay")
         }
 
         fn payment(amount: i128) -> ValueClass {
-            ValueClass::single(ValueLeg {
-                kind: ActionKind::Payment,
-                amount: Some(amount),
-                asset: Some("native".to_owned()),
-                destination: Some(DEST.to_owned()),
-            })
+            native_leg(ActionKind::Payment, amount)
         }
 
         /// The engine a CLI process builds, or an MCP dispatch refreshes:
@@ -11608,7 +11569,7 @@ pub(crate) mod tests {
             let document = load_signed_policy_text(
                 &p.text,
                 "ledger",
-                &owner().verifying_key().to_bytes(),
+                &p.owner_key,
                 &l.profile.network_passphrase,
             )
             .unwrap();
@@ -11950,16 +11911,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn total_survives_the_mcp_refresh() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -11985,16 +11937,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn total_survives_a_reopen_past_every_horizon() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12014,16 +11957,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_new_epoch_starts_at_zero() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let first = policy(7);
             l.pin(first.sequence, first.digest);
@@ -12039,16 +11973,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_expired_signed_claim_stays_counted() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12067,16 +11992,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_unresolved_send_stays_counted() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12101,16 +12017,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_unused_hold_releases() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12126,16 +12033,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn concurrent_admissions_admit_one() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12171,13 +12069,25 @@ pub(crate) mod tests {
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             });
             let admitted = results.iter().filter(|r| r.is_ok()).count();
-            assert!(
-                admitted <= 1,
-                "both admissions of 6 against 10: {results:?}"
+            assert_eq!(
+                admitted, 1,
+                "exactly one concurrent admission of 6 against 10 succeeds: {results:?}"
             );
-            if admitted == 1 {
-                assert_denied(both(&l, &p, 3, 6, T0 + 10), "the retry");
+            for loser in results.iter().filter(|r| r.is_err()) {
+                let expected = match loser {
+                    Err(WindowStoreError::WriterLocked) => true,
+                    Err(WindowStoreError::PolicyDenied { reason }) => matches!(
+                        **reason,
+                        stellar_agent_core::policy::DenyReason::TotalBudgetExhausted { .. }
+                    ),
+                    _ => false,
+                };
+                assert!(
+                    expected,
+                    "losing concurrent admission returns WriterLocked or TotalBudgetExhausted: {loser:?}"
+                );
             }
+            assert_denied(both(&l, &p, 3, 6, T0 + 10), "the retry");
         }
 
         // ── durable admission ────────────────────────────────────────────
@@ -12206,16 +12116,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn total_rows_survive_successful_pruning() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12225,30 +12126,6 @@ pub(crate) mod tests {
             l.store.record_and_persist(&l.profile, &[late]).unwrap();
             assert_eq!(sum(&l, p.digest, LATE), 6, "the total row remains");
             assert_denied(both(&l, &p, 2, 6, LATE), "after pruning");
-        }
-
-        #[test]
-        #[serial(mainnet_clock)]
-        #[serial]
-        fn an_x402_consume_stays_counted() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-            let l = Ledger::new();
-            let p = policy(7);
-            l.pin(p.sequence, p.digest);
-            retained_spend(&l, &p);
-            l.clock.set(LATE);
-            let late = WindowEntry::new(hold(1).key().clone(), LATE, 1, hold(1).limit().clone());
-            l.store.record_and_persist(&l.profile, &[late]).unwrap();
-            assert_denied(both(&l, &p, 2, 6, LATE), "after a later write");
         }
 
         /// Authorized spend of 2 and a retained Soroban consumption of 4 are
@@ -12294,16 +12171,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn assets_are_isolated_within_one_digest() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             l.mint(&l.request(tx(1), vec![total(6, P7)])).unwrap();
             let other = format!("total:{DEST}");
@@ -12315,16 +12183,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn open_holds_stay_in_their_epoch() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             l.mint(&l.request(tx(1), vec![total(6, P7)])).unwrap();
             l.pin(8, [8; 32]);
@@ -12336,16 +12195,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn an_invalidated_hold_releases() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let minted = l.mint(&l.request(tx(1), vec![total(6, P7)])).unwrap();
             assert!(
@@ -12360,16 +12210,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_mint_binds_the_hold_epoch() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let before = l.store.path().exists();
             assert!(matches!(
@@ -12387,16 +12228,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn equality_at_the_limit_passes() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let p = policy(7);
             l.pin(p.sequence, p.digest);
@@ -12411,16 +12243,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn reset_retains_a_claimed_total_once() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let request = l.request(tx(1), vec![total(6, P7)]);
             let minted = l.mint(&request).unwrap();
@@ -12454,16 +12277,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn reset_converts_each_hold_once() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             for (n, amount) in [(1_u8, 3), (2, 4)] {
                 let request = l.request(tx(n), vec![total(amount, P7)]);
@@ -12491,8 +12305,10 @@ pub(crate) mod tests {
         // ── retirement and hydration on the mainnet route ────────────────
 
         /// Rewrites the committed file through `change`, sealing it unchecked.
-        /// A file `change` lowers below version 18 loses the native coverage
-        /// marker, as an earlier build writes it.
+        /// Lowering below `WIRE_VERSION_NATIVE_COVERAGE` strips the native
+        /// coverage marker; lowering below `WIRE_VERSION_PAIR_OWNERSHIP` clears
+        /// `pair_releases`, `detached_recovery`, `pair_owned`, transaction
+        /// `max_time`, and record envelope hashes.
         fn reseal(l: &Ledger, change: impl FnOnce(&mut WireFile)) {
             use super::super::super::store;
             let mut wire = l.wire();
@@ -12521,16 +12337,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn earlier_build_content_is_not_relabelled() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             l.mint(&l.request(tx(1), vec![total(6, P7)])).unwrap();
             let consumed = l.request(tx(2), vec![total(3, P7)]);
@@ -12575,16 +12382,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn retirement_refuses_a_total_mint() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             l.mint(&l.request(tx(1), vec![hold(5)])).unwrap();
             reseal(&l, |wire| {
@@ -12615,16 +12413,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn hydration_and_admission_agree_on_the_sum() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let now = T0 + 1_000;
             // An open hold, a claimed hold, and two unclaimed holds that
@@ -12682,16 +12471,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn hydration_samples_one_clock() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             for n in [1_u8, 2] {
                 l.mint(&l.request(tx(n), vec![total(1, P7)])).unwrap();
@@ -12725,40 +12505,24 @@ pub(crate) mod tests {
                  criteria = [{{ kind = \"total_budget\", asset = \"{native_sac}\", max_stroops = 10 }}]\n\
                  decision = \"allow\"\n"
             );
-            let d = digest(&canonical_bytes(&body).unwrap());
-            let key = owner();
-            let text = format!(
-                "{body}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
-                stellar_strkey::ed25519::PublicKey(key.verifying_key().to_bytes()),
-                stellar_agent_core::hex::encode(&key.sign(&d).to_bytes())
-            );
+            let (text, digest, owner_key) = sign_policy_toml(&body);
             (
                 Policy {
                     text,
-                    digest: d,
+                    digest,
                     sequence: 9,
+                    owner_key,
                 },
                 native_sac,
             )
         }
 
         fn creation_tool() -> ToolDescriptor {
-            ToolDescriptor::from_registration(&McpToolRegistration {
-                name: "stellar_create_account",
-                destructive_hint: true,
-                read_only_hint: false,
-                chain_id_required: true,
-                value_kind: ToolValueKind::MovesValue,
-            })
+            tool_descriptor("stellar_create_account")
         }
 
         fn creation(amount: i128) -> ValueClass {
-            ValueClass::single(ValueLeg {
-                kind: ActionKind::AccountCreation,
-                amount: Some(amount),
-                asset: Some("native".to_owned()),
-                destination: Some(DEST.to_owned()),
-            })
+            native_leg(ActionKind::AccountCreation, amount)
         }
 
         /// Both layers for one call of `tool` with `value` at `now`, through
@@ -12806,16 +12570,7 @@ pub(crate) mod tests {
         }
 
         fn equivalent_asset_spellings_on_chain(chain: Caip2, protected: bool) {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::on_chain(chain, protected);
             let (p, _) = two_spelling_policy(&l);
             l.pin(p.sequence, p.digest);
@@ -12848,16 +12603,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn stored_rows_of_either_spelling_count_together() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let (_, native_sac) = two_spelling_policy(&Ledger::new());
             for stored in ["native".to_owned(), native_sac] {
                 let l = Ledger::new();
@@ -12922,16 +12668,7 @@ pub(crate) mod tests {
         #[serial(mainnet_clock)]
         #[serial]
         fn a_malformed_mint_creates_no_key() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let windowed_total = WindowEntry::new(
                 StateKey::new("ledger", 1, "native", 86_400),
                 T0,
@@ -13010,50 +12747,8 @@ pub(crate) mod tests {
         #[test]
         #[serial(mainnet_clock)]
         #[serial]
-        fn a_mint_refuses_a_total_limit_on_a_windowed_key() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-            let l = Ledger::new();
-            let entry = WindowEntry::new(
-                StateKey::new("ledger", 1, "native", 86_400),
-                T0,
-                6,
-                WindowLimit::Total {
-                    asset: "native".to_owned(),
-                    max_stroops: 10,
-                },
-            )
-            .with_epoch(Some(P7));
-            assert!(matches!(
-                l.mint(&l.request(tx(1), vec![entry])),
-                Err(WindowStoreError::Invalid { detail })
-                    if detail == "a total-budget entry's limit and key disagree"
-            ));
-            assert!(!l.store.path().exists());
-        }
-
-        #[test]
-        #[serial(mainnet_clock)]
-        #[serial]
         fn a_mint_refuses_an_amount_limit_on_a_total_key() {
-            let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            assert!(
-                guard_home
-                    .path()
-                    .join(stellar_agent_test_support::sandbox::MARKER)
-                    .is_file(),
-                "owned wallet root is marked before the home guard"
-            );
-            let _guard_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
+            let _guard_home = sandbox_home();
             let l = Ledger::new();
             let entry = WindowEntry::new(
                 StateKey::new("ledger", 1, "total:native", 0),

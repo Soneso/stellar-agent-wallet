@@ -542,12 +542,7 @@ fn durable_facts_match_the_record_and_read_without_writing() {
     );
     fx.open();
     assert!(facts(&fx).record().consent.is_none());
-    fx.payload.outbox_row = Some(
-        serde_json::from_value(serde_json::json!({
-            "g": 3, "s": 7, "digest": format!("sha256:{}", "ab".repeat(32)),
-        }))
-        .unwrap(),
-    );
+    fx.payload.outbox_row = Some(super::tests::queued_reference(7));
     fx.payload.row_provenance = None;
     let record = fx.consent().record;
     let before = fx.bytes();
@@ -1089,10 +1084,6 @@ pub(crate) struct IntentFx {
     pub(crate) facts: ApprovalFacts,
     pub(crate) policy: VerifiedPolicy,
     blob: [u8; 32],
-    #[cfg_attr(
-        not(feature = "mainnet-write"),
-        allow(dead_code, reason = "only the mainnet resolver tests move this clock")
-    )]
     pub(crate) clock: crate::clock::TestClockGuard,
     /// Keeps the legacy-consented payment unenforced.
     _unpublished: ConsentEvidenceDisableGuard,
@@ -1335,7 +1326,10 @@ impl IntentFx {
 #[serial]
 fn durable_intent_clocks_and_signed_digest_survive_retry() {
     use sha2::Digest as _;
-    for (ttl, window) in [(300_000, 300_000), (86_400_000, 900_000)] {
+    for (ttl, window) in [
+        (300_000, 300_000),
+        (APPROVAL_RULE_TTL_MAX_MS, APPROVAL_EXECUTION_MAX_MS),
+    ] {
         let fx = IntentFx::new(ttl);
         let decision = fx.fixture.decision(ttl);
         let r = fx.facts.record();

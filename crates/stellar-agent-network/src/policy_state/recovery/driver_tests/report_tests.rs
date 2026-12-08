@@ -44,10 +44,7 @@ async fn single_oversize_is_cached_terminal() {
     run.automatic_runs = 16;
     run.consecutive_stops = 16;
     run.stop.as_mut().unwrap().earliest_retry_ms = Some(recovery_retry_time(NOW, 15).unwrap());
-    fx.fx.rewrite(|wire| {
-        wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run =
-            Some(serde_json::from_value(serde_json::to_value(&run).unwrap()).unwrap())
-    });
+    fx.store_run(&run);
     fx.fx.clock.set(NOW + 86_400_000);
     let before = std::fs::read(fx.fx.store.path()).unwrap();
     let replay = fx.run(&pair).await.unwrap();
@@ -629,13 +626,6 @@ async fn status(
     .unwrap()
 }
 
-fn store_run(fx: &Fixture, run: &WireRecoveryRun) {
-    fx.fx.rewrite(|wire| {
-        wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run =
-            Some(serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap())
-    });
-}
-
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
@@ -654,7 +644,7 @@ async fn explicit_retry_starts_one_bounded_run() {
     run.automatic_runs = 16;
     run.consecutive_stops = 16;
     run.stop.as_mut().unwrap().earliest_retry_ms = Some(recovery_retry_time(NOW, 15).unwrap());
-    store_run(&fx, &run);
+    fx.store_run(&run);
     let hash = [1 ^ 0x80; 32];
     let later = NOW + 86_400_000;
     // Health observations are fresh at the later clock.
@@ -742,7 +732,7 @@ async fn explicit_retry_starts_one_bounded_run() {
     for (runs, stops) in [(1, 0), (16, 15)] {
         live.automatic_runs = runs;
         live.consecutive_stops = stops;
-        store_run(&fx, &live);
+        fx.store_run(&live);
         fx.fx.clock.set(later + 1);
         let bytes = std::fs::read(fx.fx.store.path()).unwrap();
         let owned = status(&fx, &pair, home.path(), hash, true).await;
@@ -814,7 +804,7 @@ async fn exhausted_attempt() -> (Fixture, [MockServer; 2], [MockServer; 2], [u8;
     run.automatic_runs = 16;
     run.consecutive_stops = 16;
     run.stop.as_mut().unwrap().earliest_retry_ms = Some(recovery_retry_time(NOW, 15).unwrap());
-    store_run(&fx, &run);
+    fx.store_run(&run);
     let later = fx.pair([61, 61], NOW + 86_400_000, 0).await;
     (fx, early, later, [1 ^ 0x80; 32])
 }
@@ -950,7 +940,7 @@ async fn explicit_retry_refuses_a_live_lease() {
     live.consecutive_stops = 0;
     live.run_started_ms = later;
     live.run_deadline_ms = later + 20_000;
-    store_run(&fx, &live);
+    fx.store_run(&live);
     fx.fx.clock.set(later + 1);
     let report = refused_retry(&fx, &pair, home.path(), hash).await;
     assert_eq!(report.attempts[0].view.state, RecoveryRunState::Running);

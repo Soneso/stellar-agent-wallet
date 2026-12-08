@@ -225,6 +225,13 @@ impl Fixture {
             .clone()
     }
 
+    fn store_run(&self, run: &WireRecoveryRun) {
+        self.fx.rewrite(|wire| {
+            wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run =
+                Some(serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap())
+        });
+    }
+
     async fn pair(&self, tips: [u32; 2], now: u64, sequence: i64) -> [MockServer; 2] {
         let pair = [
             endpoint(tips[0], now / 1_000).await,
@@ -433,70 +440,6 @@ async fn driver_quality_stop_then_fresh_account_pair() {
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
-async fn driver_hash_peer_failure_keeps_successful_side() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(1, NOW / 1000 - 10);
-    let pair = fx.pair([60, 60], NOW, 0).await;
-    let mut primary = absence(60, NOW);
-    primary["oldestLedger"] = json!(30);
-    override_answer(&pair[0], "getTransaction", primary).await;
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({"method":"getTransaction"})))
-        .respond_with(wiremock::ResponseTemplate::new(500))
-        .with_priority(1)
-        .mount(&pair[1])
-        .await;
-    let report = fx.run(&pair).await.unwrap();
-    assert_eq!(
-        report.requests,
-        RecoveryRequests {
-            shared: 4,
-            attempt: 2
-        }
-    );
-    let stop = report.attempts[0].stop.as_ref().unwrap();
-    assert_eq!(
-        (
-            stop.reason,
-            stop.stage,
-            stop.roles.clone(),
-            stop.earliest_retry_ms,
-            stop.target
-        ),
-        (
-            RecoveryStopReason::Transport,
-            RecoveryStage::Hash,
-            vec![RecoveryRole::Oracle],
-            Some(NOW + 30_000),
-            Some(60)
-        )
-    );
-    let record = fx.fx.record(fx.ids[0]);
-    assert_eq!(fx.run_record(0).phase, RecoveryRunPhase::Stopped);
-    assert!(record.attempts[0].recovery.is_some());
-    assert!(
-        record.attempts[0]
-            .recovery
-            .as_ref()
-            .unwrap()
-            .history_incomplete
-    );
-    assert_eq!(record.attempts[0].evidence.len(), 1);
-    assert_eq!(
-        record.attempts[0].evidence[0].endpoint,
-        EvidenceEndpoint::Primary
-    );
-    assert!(record.attempts[0].sequence_released.is_none());
-    assert!(record.attempts[0].decision.is_none());
-    assert!(fx.fx.wire().last_observation.is_some());
-    assert_eq!(fx.fx.wire().last_observation.as_ref().unwrap().ledger, 60);
-}
-
-#[tokio::test]
-#[serial(mainnet_clock)]
-#[serial]
 async fn driver_untimed_matched_release_stays_automatic() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -592,9 +535,7 @@ async fn driver_untimed_cap_and_backoff() {
                 (stop.reason, stop.stage, stop.target),
                 (RecoveryStopReason::Untimed, RecoveryStage::Hash, None)
             );
-            let delay = [
-                30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-            ][usize::from(spent - 1).min(7)];
+            let delay = crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
             assert_eq!(stop.earliest_retry_ms, Some(now + delay));
             now += delay;
             if spent == 16 {
@@ -726,9 +667,7 @@ async fn driver_cap_counts_completed_and_interrupted_reservations() {
                 .unwrap(),
             125
         );
-        let delay = [
-            30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-        ][usize::from(spent - 1).min(7)];
+        let delay = crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
         now += delay + if interrupted { 20_000 } else { 0 };
     }
     let before = serde_json::to_vec(&fx.fx.record(fx.ids[0])).unwrap();
@@ -782,9 +721,7 @@ async fn driver_sixteenth_reservation_can_finish_its_decision() {
         assert_eq!(report.evaluated, 1);
         assert_eq!(fx.run_record(0).automatic_runs, spent);
         assert!(fx.fx.record(fx.ids[0]).attempts[0].decision.is_none());
-        now += [
-            30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-        ][usize::from(spent - 1).min(7)];
+        now += crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
     }
     fx.fx.clock.set(now);
     let pair = fx.pair([62, 62], now, 0).await;
@@ -1779,13 +1716,7 @@ fn try_proxy(address: &str, request: &Value, read_timeout: Duration) -> Result<V
 }
 
 fn proxy(address: &str, request: &Value, read_timeout: Duration) -> Value {
-    use std::io::{BufRead, BufReader, Write};
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
-    stream.set_read_timeout(Some(read_timeout)).unwrap();
-    writeln!(stream, "{request}").unwrap();
-    let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
+    try_proxy(address, request, read_timeout).unwrap()
 }
 
 impl keyring_core::api::CredentialStoreApi for ProxyStore {
@@ -2832,6 +2763,15 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
             } else {
                 fx.run(&pair).await.unwrap()
             };
+            if stage == RecoveryStage::Hash {
+                assert_eq!(
+                    report.requests,
+                    RecoveryRequests {
+                        shared: 4,
+                        attempt: 2
+                    }
+                );
+            }
             let stop = report.attempts[0].stop.as_ref().unwrap();
             let reason = match defect {
                 0 => RecoveryStopReason::Transport,
@@ -2852,12 +2792,16 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
             assert_eq!(stop.earliest_retry_ms, Some(NOW + 30_000));
             let record = fx.fx.record(fx.ids[0]);
             let attempt = &record.attempts[0];
+            assert_eq!(fx.run_record(0).phase, RecoveryRunPhase::Stopped);
             assert!(attempt.decision.is_none());
             assert_eq!(
                 attempt.sequence_released.is_some(),
                 stage == RecoveryStage::Account
             );
             assert!(attempt.recovery.as_ref().unwrap().history_incomplete);
+            if stage == RecoveryStage::Hash {
+                assert_eq!(attempt.evidence.len(), 1);
+            }
             assert!(
                 attempt
                     .evidence
@@ -2869,6 +2813,10 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
                                 | (Answer::Ledger { .. }, RecoveryStage::Target)
                                 | (Answer::Account { .. }, RecoveryStage::Account)
                         ))
+            );
+            assert_eq!(
+                fx.fx.wire().last_observation.as_ref().map(|o| o.ledger),
+                Some(60)
             );
             assert_eq!(
                 OperationStatus::new(&fx.fx.store, &fx.fx.profile)

@@ -2258,7 +2258,7 @@ mod tests {
     #[test]
     #[serial]
     fn intent_witness_uses_receipt_time_and_governing_ttl() {
-        for (ttl_ms, window_ms) in [(86_400_000, 900_000), (300_000, 300_000)] {
+        for (ttl_ms, window_ms) in [(86_400_000, APPROVAL_EXECUTION_MAX_MS), (300_000, 300_000)] {
             let fixture = MainnetConsentFixture::new(NAME);
             let consented = intent_consent(&fixture, ttl_ms, |entry| {
                 entry.created_at_unix_ms -= 60_000;

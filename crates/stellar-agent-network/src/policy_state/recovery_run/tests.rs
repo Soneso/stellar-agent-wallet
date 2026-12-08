@@ -15,6 +15,16 @@ use stellar_agent_core::policy::state_lock::WindowStoreLock;
 
 const SOURCE: &str = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM";
 
+/// Expected exponential backoff schedule in milliseconds (30 s doubling up to 1 h).
+pub(in crate::policy_state) const BACKOFF_SCHEDULE_MS: [u64; 8] = [
+    30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
+];
+
+/// Expected backoff delay in milliseconds for `prior_stops` stops.
+pub(in crate::policy_state) fn expected_backoff_ms(prior_stops: u8) -> u64 {
+    BACKOFF_SCHEDULE_MS[usize::from(prior_stops).min(BACKOFF_SCHEDULE_MS.len() - 1)]
+}
+
 #[test]
 #[serial]
 fn scan_configuration_digest_vector_and_secret_free() {
@@ -665,8 +675,10 @@ fn checked_schedule_arithmetic() {
     }
     assert_eq!(recovery_deadline(u64::MAX - 20000).unwrap(), u64::MAX);
     assert_eq!(recovery_retry_time(u64::MAX - 30000, 0).unwrap(), u64::MAX);
-    assert_eq!(recovery_backoff(0), 30000);
-    assert_eq!(recovery_backoff(16), 3600000);
+    for (stops, expected) in BACKOFF_SCHEDULE_MS.iter().enumerate() {
+        assert_eq!(recovery_backoff(u8::try_from(stops).unwrap()), *expected);
+    }
+    assert_eq!(recovery_backoff(16), *BACKOFF_SCHEDULE_MS.last().unwrap());
     for max_time in [0, u64::MAX, u64::MAX - 1, u64::MAX / 1000] {
         assert_eq!(recovery_expiry(max_time), None);
         assert_eq!(
@@ -933,6 +945,27 @@ fn run_decisions_preserve_bytes_and_win_over_spent_runs() {
     }
 }
 
+fn run_commit_fault_seam(fx: &Fx, id: OperationId, old: &str, new: &str, seam: u8) {
+    use crate::policy_state::store::{COMMIT_FAULT_COMPACTION, arm_accounting_fault};
+    fx.rewrite(|wire| install(wire, id, old));
+    let lock =
+        WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
+            .unwrap();
+    let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
+    let original = fx.wire();
+    let mut next = original.clone();
+    install(&mut next, id, new);
+    let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
+    let fault = arm_accounting_fault(seam);
+    let result =
+        fx.store
+            .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
+    drop(fault);
+    drop(write_fault);
+    drop(lock);
+    assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+}
+
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
@@ -942,7 +975,6 @@ fn opaque_generation_and_stale_snapshot() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use crate::policy_state::store::{
         COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION,
-        arm_accounting_fault,
     };
     for seam in [
         0,
@@ -954,23 +986,7 @@ fn opaque_generation_and_stale_snapshot() {
         let other = unknown_with(&mut fx, 2, 10, vec![]).id();
         let old = "{ \"version\" : 99, \"duplicate\": 1, \"duplicate\":2 }";
         let new = "{  \"version\" : 98, \"duplicate\": 1, \"duplicate\":2 }";
-        fx.rewrite(|wire| install(wire, id, old));
-        let lock =
-            WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
-                .unwrap();
-        let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-        let original = fx.wire();
-        let mut next = original.clone();
-        install(&mut next, id, new);
-        let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
-        let fault = arm_accounting_fault(seam);
-        let result =
-            fx.store
-                .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
-        drop(fault);
-        drop(write_fault);
-        drop(lock);
-        assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+        run_commit_fault_seam(&fx, id, old, new, seam);
         let expected = if seam == 0 || seam == COMMIT_FAULT_AFTER_PREPARED {
             old
         } else {
@@ -1330,7 +1346,6 @@ fn valid_run_generation_seams() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use crate::policy_state::store::{
         COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION,
-        arm_accounting_fault,
     };
     for seam in [
         0,
@@ -1344,23 +1359,7 @@ fn valid_run_generation_seams() {
         candidate["automatic_runs"] = json!(2);
         candidate["consecutive_stops"] = json!(1);
         let new = candidate.to_string();
-        fx.rewrite(|wire| install(wire, id, &old));
-        let lock =
-            WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
-                .unwrap();
-        let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-        let original = fx.wire();
-        let mut next = original.clone();
-        install(&mut next, id, &new);
-        let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
-        let fault = arm_accounting_fault(seam);
-        let result =
-            fx.store
-                .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
-        drop(fault);
-        drop(write_fault);
-        drop(lock);
-        assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+        run_commit_fault_seam(&fx, id, &old, &new, seam);
         let committed = seam == COMMIT_FAULT_AFTER_COUNTER || seam == COMMIT_FAULT_COMPACTION;
         let expected = if committed { &new } else { &old };
         for _ in 0..2 {

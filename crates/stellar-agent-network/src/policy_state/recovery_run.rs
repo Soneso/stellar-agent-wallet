@@ -826,4 +826,4 @@ pub(super) fn normalize_recovery_run(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

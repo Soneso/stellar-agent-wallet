@@ -170,7 +170,9 @@ impl Fixture {
             )
             .unwrap();
         let minted = started.minted.unwrap();
-        recovery::claim_fixture_authorization(&window, &profile, &mint, &minted).unwrap();
+        window
+            .claim_minted_for_test(&profile, &mint, &minted)
+            .unwrap();
         let mut recorder = OperationRecorder::new(&window, &profile, &mut audit, "request");
         recorder
             .expose(
