@@ -178,14 +178,14 @@
 //! policy pin of [`stellar_agent_core::policy::pin`] is read, written, and
 //! compared under the same guard. [`load_into`](PersistedWindowStore::load_into) does not take the
 //! lock: the file is only ever replaced via atomic rename (temp file +
-//! `sync_data` + rename + parent-directory fsync, mirroring
+//! `sync_data` + rename, plus parent-directory fsync on Unix, mirroring
 //! [`stellar_agent_core::audit_log`]'s rotation `write_sidecar_atomic`
 //! precedent), so a concurrent reader never observes a torn write.
 //!
 //! # Retention
 //!
-//! Entries older than the largest supported criterion window (`1w` =
-//! 604,800 s) are pruned on every write once confirmed. Pending records are retained.
+//! Confirmed entries older than the largest supported window (`1w` = 604,800 s)
+//! are pruned by recording, admission, and rewrite writes; other transitions do not prune. Pending records are retained.
 //! Accounting-expiry records are retained until audit acknowledgement and
 //! receipt projection both complete. Settled authorization records stay while
 //! their approval can still be presented, and a window state reset keeps them.
@@ -271,12 +271,11 @@ pub use recovery_run::{
 pub use store::{
     AccountingDecision, ChainScope, DeliveryReport, MintOutcome, OwedAccountingExpiries,
     OwnerResetSignature, POLICY_STATE_KEY_FIELD, PersistedWindowStore, RECONCILE_BUDGET,
-    RECONCILE_MIN_AGE_MS, REPORTED_SUCCESS_CODE, RETENTION_EXPIRED_CODE, ReconcileFailure,
-    ReconcileFailureKind, ReconcileReport, ReportedAnswer, ResetConsent, ResetError, ResetOutcome,
-    ResetRecord, ScheduleTerminal, SettledSubmission, SignedIntentLegView, SignedIntentView,
-    StateDefect, SubmissionAnchor, SubmissionHold, TotalUsage, TotalUsageError, UnrecordedAnswer,
-    deliver_accounting_expiries, deliver_accounting_expiry, drain_accounting_obligations,
-    project_accounting_expiries,
+    RECONCILE_MIN_AGE_MS, ReconcileFailure, ReconcileFailureKind, ReconcileReport, ReportedAnswer,
+    ResetConsent, ResetError, ResetOutcome, ResetRecord, ScheduleTerminal, SettledSubmission,
+    SignedIntentLegView, SignedIntentView, StateDefect, SubmissionAnchor, SubmissionHold,
+    TotalUsage, TotalUsageError, UnrecordedAnswer, deliver_accounting_expiries,
+    deliver_accounting_expiry, drain_accounting_obligations, project_accounting_expiries,
 };
 pub(crate) use store::{EnvelopeExposure, UnsentReservation};
 
