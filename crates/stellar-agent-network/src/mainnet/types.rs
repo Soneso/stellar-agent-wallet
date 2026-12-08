@@ -1,10 +1,10 @@
-//! The vocabulary every mainnet authorization, its ledger record, and its
+//! The vocabulary every checked-chain authorization, its ledger record, and its
 //! refusals share.
 
 use rand_core::{OsRng, RngCore as _};
 use serde::{Deserialize, Serialize};
 
-/// The durable identity of one mainnet authorization.
+/// The durable identity of one checked-chain authorization.
 ///
 /// Drawn from the operating system's random source when the store mints the
 /// record, and checked for collision under the store's lock. The same value
@@ -14,6 +14,7 @@ pub struct AuthorizationId([u8; 32]);
 
 impl AuthorizationId {
     /// The identity with these bytes.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
@@ -21,7 +22,7 @@ impl AuthorizationId {
 
     /// The identity's bytes.
     #[must_use]
-    pub fn as_bytes(&self) -> &[u8; 32] {
+    pub(crate) fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
 
@@ -32,7 +33,7 @@ impl AuthorizationId {
     }
 
     /// Parses the stored form.
-    pub(crate) fn from_hex(hex: &str) -> Option<Self> {
+    fn from_hex(hex: &str) -> Option<Self> {
         if hex.len() != 64 || hex.bytes().any(|b| b.is_ascii_uppercase()) {
             return None;
         }
@@ -95,8 +96,12 @@ pub enum AuthorizationDomain {
 
 /// Which holds an authorization of a domain owns between its mint and its
 /// consumption.
+#[allow(
+    clippy::enum_variant_names,
+    reason = "variant names match the frozen domain table"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HoldOwner {
+pub(crate) enum HoldOwner {
     /// The action's value entries.
     ValueHolds,
     /// The fee payer's fee entries.
@@ -132,7 +137,7 @@ impl AuthorizationDomain {
 
     /// The domain's one-byte tag in the content digest.
     #[must_use]
-    pub fn tag(self) -> u8 {
+    pub(in crate::mainnet) fn tag(self) -> u8 {
         self as u8
     }
 
@@ -151,7 +156,7 @@ impl AuthorizationDomain {
 
     /// Which holds an authorization of this domain owns.
     #[must_use]
-    pub fn hold_owner(self) -> HoldOwner {
+    pub(crate) fn hold_owner(self) -> HoldOwner {
         match self {
             Self::Transaction | Self::FeeBumpInner | Self::Soroban => HoldOwner::ValueHolds,
             Self::FeeBumpOuter => HoldOwner::FeeHolds,
@@ -183,7 +188,7 @@ impl AuthorizationDomain {
 
 /// The verb an authorization is minted for and may be consumed by.
 ///
-/// One variant per verb that writes on mainnet; a check compares the
+/// One variant per verb that writes on a checked chain; a check compares the
 /// consuming verb with the authorization's, so authority minted for one verb
 /// never serves another.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -227,7 +232,7 @@ pub enum SignerRole {
 impl SignerRole {
     /// The role's one-byte tag in the signer fact digest.
     #[must_use]
-    pub fn tag(self) -> u8 {
+    pub(in crate::mainnet) fn tag(self) -> u8 {
         match self {
             Self::AgentSigner => 1,
             Self::FeePayer => 2,
@@ -255,7 +260,7 @@ pub struct MessageDomain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AuditFacts {
     /// The hash the active segment's first entry links to.
-    pub segment: [u8; 32],
+    pub(crate) segment: [u8; 32],
     /// The digest of the active log path.
     pub log_path_digest: [u8; 32],
     /// The anchored entry count, read only when the anchor covers the tip.
@@ -271,9 +276,9 @@ pub struct AuditFacts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecomputedFacts {
     /// The content digest of the action, under the authorization's domain.
-    pub content_digest: [u8; 32],
+    pub(crate) content_digest: [u8; 32],
     /// The digest of the window entries the action holds.
-    pub entries_digest: [u8; 32],
+    pub(crate) entries_digest: [u8; 32],
     /// The fresh audit facts.
     pub audit: AuditFacts,
 }

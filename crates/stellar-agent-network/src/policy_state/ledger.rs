@@ -1324,7 +1324,7 @@ pub(super) struct MintOptions {
 /// The policy authority a record is minted under: the decision that allowed
 /// the action without an approval, and the end of the authority it grants.
 ///
-/// Its digest, [`crate::mainnet::digest::policy_authority_digest`], binds the
+/// Its digest, the policy authority digest that [`crate::mainnet::digest`] lays out, binds the
 /// record's authority into the header's bindings and its expectations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolicyAuthorityBinding {

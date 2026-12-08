@@ -59,7 +59,7 @@ impl ToolsetRestriction {
     /// destination equals the decoded destination exactly, the asset equals
     /// it canonically, and the amount equals it. The grant must not have
     /// expired. `detail` receives the escaped raw toolset and action.
-    pub(crate) fn bind<C: crate::CheckedChain>(
+    pub(in crate::mainnet) fn bind<C: crate::CheckedChain>(
         &self,
         context: &crate::CheckedWriteContext<C>,
         consumer: super::MainnetConsumer,

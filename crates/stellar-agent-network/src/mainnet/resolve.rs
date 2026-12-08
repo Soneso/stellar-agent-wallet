@@ -445,7 +445,7 @@ use stellar_agent_core::mainnet::{enablement::EnablementRecord, verified_policy:
 use stellar_xdr::{Preconditions, SorobanAuthorizationEntry, SorobanAuthorizedInvocation};
 
 /// Default lifetime of a mainnet authorization, in seconds.
-pub const MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
+const MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
 /// On-chain lifetime of a classic mainnet envelope, counted from its build time.
 /// This equals the authorization ceiling that `authorization_ttl_seconds` may not exceed.
 pub const MAINNET_CLASSIC_DEADLINE_SECONDS: u64 = MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT as u64;
@@ -494,7 +494,7 @@ pub fn check_classic_deadline(
 /// Maximum age of an audit readiness proof, in seconds.
 ///
 /// A proof verified after the current clock is also refused as stale.
-pub const MAINNET_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
+pub(in crate::mainnet) const MAINNET_AUDIT_READINESS_TTL_SECONDS: u64 = 120;
 
 /// The tools and the approval kind of one classic consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -599,7 +599,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
         };
         let source = stellar_strkey::ed25519::PublicKey(signer)
             .to_string()
-            .to_string();
+            .as_str()
+            .to_owned();
         super::refusal::require(
             source_key == Some(signer) && effective_source == Some(source.as_str()),
             MainnetPrecondition::SourceAccount,
@@ -669,7 +670,8 @@ impl<'a, C: CheckedChain> OperationContext<'a, C> {
     ) -> Result<String, MainnetAuthorizationError> {
         let payer = stellar_strkey::ed25519::PublicKey(signer)
             .to_string()
-            .to_string();
+            .as_str()
+            .to_owned();
         super::refusal::require(
             matches!(
                 from,
@@ -1207,7 +1209,7 @@ fn invalidate<C: CheckedChain>(
 /// keyring, lock, or integrity failure of the store, is logged once at warn
 /// as a cleanup failure and leaves the record open until its lifetime ends;
 /// the caller returns its own refusal either way.
-pub(crate) fn invalidate_after_refused_consume<C: CheckedChain>(
+fn invalidate_after_refused_consume<C: CheckedChain>(
     store: &PersistedWindowStore,
     context: &CheckedWriteContext<C>,
     id: AuthorizationId,
@@ -2024,7 +2026,7 @@ mod enabled {
         /// toolset and action. Both evaluations start from the payment value
         /// derived from the authoritative arguments and classify recipients
         /// independently. No identity or cache view is supplied: a signed
-        /// mainnet policy holds no home-domain criterion. The image reserves
+        /// protected policy holds no home-domain criterion. The image reserves
         /// nothing; the locked mint rechecks durable headroom.
         fn evaluate(
             &self,
@@ -2144,7 +2146,8 @@ mod enabled {
             execution_end_ms,
         }))
     }
-    /// Authorizes the signature of one classic mainnet transaction.
+    /// Validates classic signing inputs on a checked chain and returns a pending
+    /// authorization before minting.
     ///
     /// The envelope's shape, its signatures and its on-chain deadline are
     /// checked before the endpoint identity probe, so an envelope refused on
@@ -3066,8 +3069,7 @@ mod enabled {
             report(
                 "consume_message_sign",
                 (|| {
-                    auth.header.check_profile(context.profile_name())?;
-                    auth.header.check_chain(context.chain())?;
+                    receipt_context(context, &auth.header)?;
                     auth.header.check_store(store)
                 })(),
             )?;

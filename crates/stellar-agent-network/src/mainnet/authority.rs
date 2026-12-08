@@ -2,12 +2,11 @@
 //! the verified policy's own decision.
 //!
 //! [`MainnetAuthority::from_decision`] is the one way from a
-//! [`MainnetDecision`] to an authority. An `Allow` without an approval
-//! witness becomes [`MainnetAuthority::Policy`]; a decision with a witness
-//! becomes [`MainnetAuthority::Approval`]; an approval requirement without a
-//! witness is [`AuthorityError::ApprovalRequired`] and never policy
-//! authority. The factory reads no clock: each authority governs from
-//! the decision's evaluation instant for the decision's governing lifetime.
+//! [`MainnetDecision`] to an authority; its documentation gives the decision
+//! table. An approval requirement without a witness is
+//! [`AuthorityError::ApprovalRequired`] and never policy authority. The
+//! factory reads no clock: each authority governs from the decision's
+//! evaluation instant for the decision's governing lifetime.
 //!
 //! A [`PolicyAuthority`] has private fields and is neither copied nor
 //! persisted, like the approval witness:
@@ -61,7 +60,7 @@ pub struct ApprovalAuthority<'w> {
 
 impl ApprovalAuthority<'_> {
     /// The policy decision that bounds the witness.
-    pub(crate) fn bound(&self) -> &PolicyAuthority {
+    pub(in crate::mainnet) fn bound(&self) -> &PolicyAuthority {
         &self.bound
     }
 
@@ -155,7 +154,7 @@ impl PolicyAuthority {
 
     /// The binding an authorization record persists for this authority.
     #[must_use]
-    pub fn binding(&self) -> PolicyAuthorityBinding {
+    pub(in crate::mainnet) fn binding(&self) -> PolicyAuthorityBinding {
         PolicyAuthorityBinding {
             policy_digest: self.policy_digest,
             policy_sequence: self.policy_sequence,

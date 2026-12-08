@@ -1,13 +1,13 @@
-//! The proof that a submission consumed its mainnet authorization.
+//! The proof that a submission consumed its checked-chain authorization.
 //!
-//! A mainnet send depends on this proof. Only this crate constructs it, in the
+//! An authorized send depends on this proof. Only this crate constructs it, in the
 //! wallet recorder after the authorization ledger committed the consumption,
 //! so a recorder implemented elsewhere cannot report a consumption that did
 //! not happen: the trait's default refuses instead.
 
 use super::AuthorizationId;
 
-/// What a recorder returns once it consumed a mainnet authorization for a
+/// What a recorder returns once it consumed a checked-chain authorization for a
 /// submission.
 ///
 /// Its fields are private, it has no `Clone`, `Default`, or serde

@@ -126,13 +126,13 @@ pub struct CanonicalCheck<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CanonicalMatch {
     /// The digest of the intent reconstructed from the envelope.
-    pub digest: IntentDigest,
+    pub(crate) digest: IntentDigest,
     /// The envelope's sequence number.
-    pub sequence: i64,
+    pub(crate) sequence: i64,
     /// The fee per operation in stroops.
-    pub fee_stroops: u32,
+    pub(crate) fee_stroops: u32,
     /// The deadline in Unix seconds.
-    pub max_time_s: u64,
+    pub(crate) max_time_s: u64,
 }
 
 /// Matches the unsigned envelope `unsigned_envelope_b64` against
@@ -241,15 +241,20 @@ fn exact_memo(memo: &Memo) -> Option<MemoFact> {
     }
 }
 
+/// Maximum byte length of a `stellar_xdr::AssetCode4` code; codes of length
+/// 1..=4 use `AssetCode4`, and codes of length 5..=12 use
+/// `stellar_xdr::AssetCode12`.
+const ASSET_CODE4_MAX_LEN: usize = 4;
+
 /// A nonempty ASCII alphanumeric asset code with trailing zero padding and
-/// canonical width: 1-4 characters in four bytes or 5-12 in twelve bytes.
+/// canonical width: 1-4 characters in `AssetCode4` or 5-12 in `AssetCode12`.
 fn exact_issued(code: &[u8], issuer: &stellar_xdr::AccountId, wide: bool) -> Option<IntentAsset> {
     let length = code
         .iter()
         .position(|byte| *byte == 0)
         .unwrap_or(code.len());
     if length == 0
-        || (wide && length <= 4)
+        || (wide && length <= ASSET_CODE4_MAX_LEN)
         || !code[..length].iter().all(u8::is_ascii_alphanumeric)
         || code[length..].iter().any(|byte| *byte != 0)
     {
@@ -335,7 +340,7 @@ pub fn witnessed_claim_payload(
 /// # Errors
 /// Returns `network.witness_unavailable` for missing evidence and
 /// `simulation.divergence` for different approved facts.
-pub fn require_witnessed_claim(
+pub(crate) fn require_witnessed_claim(
     intent: &ClassicIntent,
     witness: Option<&crate::cross_check::CrossCheckWitness>,
 ) -> Result<(), stellar_agent_core::error::WalletError> {

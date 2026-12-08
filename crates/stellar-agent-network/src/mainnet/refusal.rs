@@ -522,7 +522,7 @@ impl TotalEpochRefusal {
 
     /// The validation error the agent receives.
     #[must_use]
-    pub fn validation_error(&self) -> stellar_agent_core::error::ValidationError {
+    pub(crate) fn validation_error(&self) -> stellar_agent_core::error::ValidationError {
         use stellar_agent_core::error::ValidationError;
         match self {
             Self::Unavailable { detail } => ValidationError::TotalEpochUnavailable {

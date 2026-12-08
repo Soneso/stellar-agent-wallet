@@ -69,7 +69,7 @@
 //! its spend across legs.
 //!
 //! Evaluations of the same payment can compose their holds through
-//! [`crate::mainnet::holds::size_evaluated_holds`]. Each descriptor uses its own
+//! `crate::mainnet::holds::size_evaluated_holds`. Each descriptor uses its own
 //! evaluated recipient class. Explicit composition retains one debit per
 //! complete key and epoch, with the tighter compatible limit. Singleton calls
 //! retain repeated criteria. Mint admits the entire vector under its existing

@@ -14,8 +14,8 @@
 //! - [`crate::clock`]: the shared clock; its canonical path is
 //!   `stellar_agent_network::clock`, and `stellar_agent_network::mainnet::clock`
 //!   re-exports it for compatibility.
-//! - [`consumed`]: the proof a mainnet send depends on, that the submission
-//!   consumed its authorization.
+//! - [`consumed`]: the proof an authorized send depends on, that the submission
+//!   consumed its checked-chain authorization.
 //! - [`digest`]: the content, entries, and bindings digests, and the shared
 //!   subjects and labels by the names their consumers use.
 //! - [`message`]: the SEP-10 message facts, the message use receipt, and the
@@ -44,9 +44,9 @@ pub mod consumed;
 pub mod digest;
 #[cfg(all(feature = "mainnet-write", any(test, feature = "test-helpers")))]
 pub(crate) mod fixtures;
-pub mod holds;
+pub(crate) mod holds;
 pub mod message;
-pub(crate) mod mint;
+mod mint;
 pub(crate) mod refusal;
 pub mod resolve;
 #[cfg(test)]
@@ -62,9 +62,10 @@ pub use crate::clock;
 pub use refusal::{
     AccountingRefusal, MainnetAuthorizationError, MainnetPrecondition, TotalEpochRefusal,
 };
+pub(crate) use types::HoldOwner;
 pub use types::{
-    AuditFacts, AuthorizationDomain, AuthorizationId, ConsumeBindingKind, HoldOwner,
-    MainnetConsumer, MessageDomain, RecomputedFacts, SignerRole,
+    AuditFacts, AuthorizationDomain, AuthorizationId, ConsumeBindingKind, MainnetConsumer,
+    MessageDomain, RecomputedFacts, SignerRole,
 };
 
 #[cfg(test)]

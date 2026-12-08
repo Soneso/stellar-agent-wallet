@@ -79,7 +79,7 @@ struct ConsumedMessage<C: CheckedChain> {
 impl<C: CheckedChain> MessageUseReceipt<C> {
     /// The receipt of the consumed authorization `inner`, whose message
     /// binding held `facts`.
-    pub(crate) fn new(
+    pub(in crate::mainnet) fn new(
         inner: super::authorization::Authorization<C, super::authorization::MessageSign>,
         facts: MessageFacts,
     ) -> Self {
@@ -87,7 +87,7 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
     }
 
     /// Checks the retained profile, checked chain and claim store before a continuation.
-    pub(crate) fn check_owner(
+    pub(in crate::mainnet) fn check_owner(
         &self,
         context: &crate::CheckedWriteContext<C>,
         store: &crate::policy_state::PersistedWindowStore,
@@ -116,12 +116,14 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
     }
 
     /// The content digest the consumed authorization bound.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn content_digest(&self) -> [u8; 32] {
         self.0.facts.content_digest
     }
 
     /// The ephemeral key the consumed authorization bound.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn ephemeral_public_key(&self) -> [u8; 32] {
         self.0.facts.ephemeral_public_key
@@ -129,7 +131,7 @@ impl<C: CheckedChain> MessageUseReceipt<C> {
 
     /// The consumed authorization's header, whose profile, chain and claim store
     /// an authenticated payment compares through [`Self::check_owner`].
-    pub(crate) fn header(&self) -> &super::authorization::Header<C> {
+    pub(in crate::mainnet) fn header(&self) -> &super::authorization::Header<C> {
         &self.0.inner.header
     }
 }
@@ -170,7 +172,7 @@ pub fn check_client_account(
 ///
 /// It differs from an enrolled signer's digest by its role tag and by the
 /// absence of a keyring coordinate, because the key has none.
-pub(crate) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
+pub(in crate::mainnet) fn ephemeral_signer_fact(public_key: [u8; 32]) -> [u8; 32] {
     use super::digest::{FACT_LABEL_SIGNER, FactDigest};
     let mut digest = FactDigest::new(FACT_LABEL_SIGNER);
     digest
