@@ -191,7 +191,7 @@ The `payment_required` input of both tools is one selected `accepts[]` element o
   - The ephemeral SEP-10 key is unfunded and is not the payment funding signer.
   - No SEP-45, no payee or facilitator logic, no caching or session reuse (a fresh ephemeral key per call), no on-chain submission.
   - A refused challenge or token answer reports the HTTP method, the status, and the web-auth endpoint's host. The wallet does not read the answer body.
-  - A stellar.toml syntax error reports its line and column.
+  - A `stellar.toml` syntax error reports its line and character column when available, otherwise `position unknown`. It never includes the offending source line or value.
   - The token must be a compact JWT of at most 8192 bytes, with base64url characters in every segment. Any other token refuses.
   - A mismatched SEP-10 challenge passphrase is reported as the public testnet or mainnet passphrase, or `<other network>`, including for multibyte input.
   - On an admitted mainnet server, one approval binds the payment intent and home domain. On the signing call, primary endpoint readiness runs before SEP-10; call 2 then prepares and validates the SEP-10 challenge, consumes its message authorization, and completes authentication before building the payment on the same primary client.

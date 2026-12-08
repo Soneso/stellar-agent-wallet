@@ -2,13 +2,13 @@
 //!
 //! # What this module does
 //!
-//! Provides [`fetch_stellar_toml`] — a single-shot HTTPS fetch of
+//! Provides [`fetch_stellar_toml`], a single-shot HTTPS fetch of
 //! `https://<home_domain>/.well-known/stellar.toml`.  The function:
 //!
 //! - Validates the home domain (canonical lowercase LDH, length ≤ 255)
 //!   **before** opening any network connection.
 //! - Uses HTTPS only; plain `http://` is never attempted.
-//! - Enforces a 5-second combined connect-and-read timeout.
+//! - Sets a 5-second HTTP request timeout.
 //! - Enforces a 64 KiB body size cap.
 //! - Rejects redirects (`redirect::Policy::none()`).
 //! - Rejects non-200 status codes.
@@ -25,18 +25,13 @@
 //! SEP-1 specifies that `home_domain` is a DNS hostname.  The wallet accepts
 //! `1..=255` bytes of lowercase RFC 1035 LDH syntax (`a-z`, `0-9`, `-`, `.`),
 //! rejects empty or >63-byte labels, and rejects Unicode, uppercase,
-//! underscores, URL meta-characters, and leading/trailing `.` or `-` before
-//! any I/O.
+//! underscores and URL meta-characters before any I/O.
+//! Every label must start and end with a letter or digit.
 //!
 //! # Body cap
 //!
-//! The 64 KiB cap is enforced by reading the response body chunk-by-chunk up
-//! to the limit.  A legitimate `stellar.toml` is always well under 64 KiB;
-//! the cap defends against a malicious or misconfigured server streaming a
-//! multi-megabyte body to exhaust wallet memory.
-//!
-//! This module is the fetch primitive layer of the counterparty resolution
-//! substrate.
+//! [`MAX_BODY_BYTES`] bounds memory used to buffer the response body.
+//! A body exactly at the limit is accepted; a larger body is refused.
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -52,8 +47,7 @@ use crate::counterparty::validation::is_valid_ldh_home_domain;
 
 /// Maximum allowed `stellar.toml` body size in bytes.
 ///
-/// 64 KiB is far larger than any legitimate `stellar.toml` in practice.  The
-/// cap defends against memory-exhaustion attacks from a malicious endpoint.
+/// This local memory bound applies to network buffering and parser input.
 ///
 /// Shared with the parser and public in every build.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -65,22 +59,15 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 // SSRF egress filtering
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `true` if `addr` falls within a private or reserved address space
-/// that must not be reachable via the `stellar.toml` egress path.
+/// Returns `true` for addresses blocked by the local egress policy.
 ///
-/// Rejected address classes (all listed by canonical RFC):
-///
-/// | Class | IPv4 range | IPv6 range |
-/// |---|---|---|
-/// | Loopback | 127.0.0.0/8 | ::1/128 |
-/// | Private (RFC 1918) | 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 | — |
-/// | Link-local | 169.254.0.0/16 | fe80::/10 |
-/// | Unique-local (RFC 4193) | — | fc00::/7 |
-/// | Unspecified | 0.0.0.0 | :: |
-/// | IPv4-mapped-IPv6 of any blocked IPv4 | — | ::ffff:priv/link/loop |
-///
-/// In the `#[cfg(any(test, feature = "test-loopback"))]` build, loopback
-/// addresses are NOT flagged, allowing wiremock test servers at 127.0.0.1.
+/// IPv4 blocks private, link-local, unspecified, broadcast, documentation and multicast addresses.
+/// It also blocks CGNAT (100.64.0.0/10, RFC 6598), IETF protocol assignments
+/// (192.0.0.0/24, RFC 6890), and benchmarking (198.18.0.0/15, RFC 2544).
+/// IPv6 blocks unspecified, multicast, link-local and unique-local addresses.
+/// IPv4-mapped IPv6 and NAT64's well-known prefix (64:ff9b::/96, RFC 6052)
+/// apply the IPv4 rules to the embedded address.
+/// Direct and embedded loopback addresses are blocked except under `test` or `test-loopback`.
 ///
 /// # Panics
 ///
@@ -104,9 +91,7 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
             // Benchmarking 198.18.0.0/15 (RFC 2544).
             || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
     }
-    /// Loopback check honouring the test-loopback gate: loopback is blocked
-    /// in production builds and allowed only under `test` /
-    /// `feature = "test-loopback"` so wiremock-backed tests can run.
+    /// Applies the loopback exception for `test` or `test-loopback` builds.
     fn loopback_blocked(is_loopback: bool) -> Option<bool> {
         if is_loopback {
             #[cfg(not(any(test, feature = "test-loopback")))]
@@ -147,7 +132,7 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
                 return v4_blocked(v4);
             }
             // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): the low 32 bits
-            // carry an IPv4 address — apply the same embedded-V4 policy.
+            // carry an IPv4 address subject to the same embedded-V4 policy.
             if segments[0] == 0x64 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0] {
                 let v4 = std::net::Ipv4Addr::new(
                     (segments[6] >> 8) as u8,
@@ -165,20 +150,15 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
     }
 }
 
-/// Resolves `home_domain` to a list of IP addresses and rejects the entire
-/// set if ANY resolved address falls within a private or reserved range
-/// (fail-closed: one bad address poisons the entire resolution).
+/// Resolves `home_domain` and returns a vetted `Vec<SocketAddr>` using port 443.
 ///
-/// On success, returns the `(host, Vec<SocketAddr>)` tuple suitable for
-/// `reqwest::ClientBuilder::resolve_to_addrs`.  Port 443 is used in the
-/// returned `SocketAddr` values (HTTPS).
+/// Any address rejected by `is_private_or_reserved` refuses the entire result.
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::FetchFailed`] — DNS resolution failed (I/O error).
-/// - [`CounterpartyError::FetchFailed`] — any resolved address is private /
-///   reserved (SSRF egress block; the detail does NOT include the raw IP or
-///   domain).
+/// Returns [`CounterpartyError::FetchFailed`] for DNS task or lookup failures
+/// (`transient: true`), empty results or blocked addresses (`transient: false`).
+/// The blocked-address detail omits the raw IP and domain.
 ///
 /// # Panics
 ///
@@ -270,7 +250,7 @@ pub(super) async fn read_capped_response(
 /// a compressed response could expand far beyond the caller's byte cap
 /// (decompression-bomb amplification), so the size bound must apply to the wire
 /// bytes. `redirect::Policy::none()` prevents an off-domain HTTPS hop, and
-/// `https_only(true)` rejects any `http://` URL (scheme-downgrade defence).
+/// `https_only(true)` rejects any `http://` URL (scheme-downgrade defense).
 ///
 /// Available under `test` or the `test-helpers` feature only.
 ///
@@ -306,13 +286,9 @@ pub fn build_bounded_https_client(
 
 /// Validates a counterparty home domain.
 ///
-/// Exposed as `pub` so integration tests can exercise domain validation
-/// without triggering network I/O.  In production code, this is always called
-/// via [`fetch_stellar_toml`] which enforces HTTPS and other security checks.
-///
-/// Checks that the domain is non-empty, no more than 255 bytes, lowercase LDH
-/// (`a-z`, `0-9`, `-`, `.`), has no empty or >63-byte labels, and does not
-/// start or end with `.` or `-`.
+/// Performs no I/O. Accepts 1 to 255 bytes of lowercase ASCII LDH syntax
+/// (`a-z`, `0-9`, `-`, `.`), with labels of 1 to 63 bytes.
+/// Every label must start and end with a letter or digit.
 ///
 /// # Errors
 ///
@@ -366,14 +342,14 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::HomeDomainInvalid`] — domain fails validation
+/// - [`CounterpartyError::HomeDomainInvalid`]: domain fails validation
 ///   (non-ASCII, control characters, too long, contains scheme/path).
 ///   Returned **before** any I/O.
-/// - [`CounterpartyError::FetchFailed`] — DNS resolution failure, any
+/// - [`CounterpartyError::FetchFailed`]: DNS resolution failure, any
 ///   resolved address is in a private/reserved range (SSRF egress block),
 ///   network error, timeout, non-200 HTTP status, redirect, non-`text/*`
-///   content-type, or body too large.  The detail does NOT include the raw
-///   IP address or domain.
+///   content-type, an oversized body, or invalid body UTF-8. The detail does
+///   NOT include the raw IP address or domain.
 ///
 /// # Panics
 ///
@@ -799,7 +775,7 @@ mod tests {
 
     #[test]
     fn ssrf_ipv4_mapped_ipv6_private_blocked() {
-        // ::ffff:192.168.1.1 — IPv4-mapped IPv6 of a private IPv4.
+        // IPv4-mapped IPv6 preserves the embedded private-address refusal.
         let addr: IpAddr = "::ffff:192.168.1.1".parse().unwrap();
         assert!(
             is_private_or_reserved(addr),
@@ -809,7 +785,7 @@ mod tests {
 
     #[test]
     fn ssrf_public_ipv4_allowed() {
-        // 1.1.1.1 is Cloudflare's public resolver — not in any blocked range.
+        // A public IPv4 address outside the blocked ranges remains eligible.
         assert!(
             !is_private_or_reserved("1.1.1.1".parse().unwrap()),
             "1.1.1.1 (public) must NOT be blocked"

@@ -2,35 +2,8 @@
 //!
 //! # What this module does
 //!
-//! Provides [`parse_minimal_sep1`] which extracts the subset of `stellar.toml`
-//! fields consumed by the counterparty resolution and policy subsystems:
-//!
-//! - `FEDERATION_SERVER` — URL of the federation server.
-//! - `WEB_AUTH_ENDPOINT` — URL of the SEP-10 web authentication endpoint.
-//! - `ACCOUNTS` — list of G-strkeys that belong to this operator.
-//! - `CURRENCIES` — array of currency tables (optional); preserved for
-//!   `KNOWN_ISSUER` binding checks.
-//!
-//! All fields are optional at the parser level.  The criterion checks
-//! whichever fields it needs and treats missing fields as "not declared".
-//! SEP-1 top-level URL fields are validated when present so callers fail
-//! closed on downgradeable `http://` endpoints.
-//!
-//! # Body size cap (defence-in-depth)
-//!
-//! Even though the fetch layer already enforces a 64 KiB cap, the parser
-//! re-checks the body length before parsing.  This ensures the invariant is
-//! maintained regardless of how the body reached the parser (e.g. a cache read
-//! path that does not go through `fetch_stellar_toml`).
-//!
-//! # TOML parser choice
-//!
-//! Uses `toml_edit` (workspace-pinned), which is the same crate used by the
-//! policy-file canonical-form emitter.  `toml_edit` provides a typed
-//! `DocumentMut` that allows walking the document without re-serialising.
-//!
-//! `FEDERATION_SERVER` and `WEB_AUTH_ENDPOINT` are the substrate for the
-//! SEP-10 server-key binding step.
+//! [`parse_minimal_sep1`] extracts the [`MinimalSep1`] projection for counterparty callers.
+//! Its validation contract applies to fetched bodies, cache reads and direct calls.
 
 use stellar_agent_core::profile::toml_diagnostic::toml_error_position;
 
@@ -112,8 +85,8 @@ pub struct MinimalCurrency {
 
 /// The minimal projection of a parsed `stellar.toml` document.
 ///
-/// All fields are `Option` — the parser does not mandate any specific field.
-/// Callers check individual fields according to the relevant criterion logic.
+/// No top-level field is required. Absent scalar projections are `None`, and
+/// absent collections are empty vectors. See [`parse_minimal_sep1`] for present-value validation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MinimalSep1 {
     /// The anchor-declared Stellar network passphrase, if declared.
@@ -125,7 +98,7 @@ pub struct MinimalSep1 {
     /// URL of the SEP-10 web authentication endpoint, if declared.
     pub web_auth_endpoint: Option<String>,
 
-    /// List of operator-declared account G-strkeys, if declared.
+    /// Account strings declared by the operator; the parser does not validate G-strkeys here.
     pub accounts: Vec<String>,
 
     /// Currency tables projected into structured SEP-1 fields.
@@ -146,16 +119,10 @@ pub struct MinimalSep1 {
     /// before being stored.
     pub signing_key: Option<String>,
 
-    /// The validated `TRANSFER_SERVER` HTTPS URL (SEP-6), if declared.
-    ///
-    /// Validated as HTTPS by the `EXTRA_TOP_LEVEL_HTTPS_URL_FIELDS` loop
-    /// before being stored here.
+    /// The `TRANSFER_SERVER` URL (SEP-6), validated by [`parse_minimal_sep1`] when present.
     pub transfer_server: Option<String>,
 
-    /// The validated `TRANSFER_SERVER_SEP0024` HTTPS URL (SEP-24), if declared.
-    ///
-    /// Validated as HTTPS by the `EXTRA_TOP_LEVEL_HTTPS_URL_FIELDS` loop
-    /// before being stored here.
+    /// The `TRANSFER_SERVER_SEP0024` URL (SEP-24), validated by [`parse_minimal_sep1`] when present.
     pub transfer_server_sep0024: Option<String>,
 }
 
@@ -165,31 +132,34 @@ pub struct MinimalSep1 {
 
 /// Parses a `stellar.toml` body and returns the minimal SEP-1 projection.
 ///
-/// Applies a 64 KiB body length guard before parsing (defence-in-depth;
-/// the fetch layer enforces the same limit at the network boundary).
+/// Accepts bodies up to [`MAX_BODY_BYTES`], including the limit.
+/// A non-array `ACCOUNTS` value produces an empty vector.
+/// `CURRENCIES` accepts arrays of tables or inline tables; unsupported shapes
+/// produce an empty vector, and non-table inline-array entries are skipped.
+/// Account strings and currency issuers are not checked as G-strkeys.
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::TomlInvalid`] — body exceeds 64 KiB, or is not
-///   valid TOML.  The oversized-body path returns `TomlInvalid` (not
-///   `FetchFailed`) because the parser has no knowledge of fetch failures —
-///   the oversized body is a structural input problem, not a network error.
-/// - [`CounterpartyError::KindParseError`] — kind-field parser failures on
-///   `[[CURRENCIES]]` array-of-tables and inline-table forms.  Sub-variants
-///   (see [`CounterpartyKindParseError`]):
-///     - [`UnknownKind`](CounterpartyKindParseError::UnknownKind) when the
-///       `kind` discriminator is not a recognised value.
-///     - [`MissingField`](CounterpartyKindParseError::MissingField) when a
-///       recognised kind omits a required field (e.g. `KNOWN_ISSUER` without
-///       `code` or `issuer`).
-///     - [`InvalidValue`](CounterpartyKindParseError::InvalidValue) when a
-///       kind-related field is present but malformed (non-string scalar where
-///       a string is required, or an empty / whitespace-only required string).
-///       The variant names the field and never its value.
-/// - [`CounterpartyError::TomlInvalid`] if `SIGNING_KEY` or
-///   `URI_REQUEST_SIGNING_KEY` is present but not a valid Stellar ed25519
-///   G-strkey (rejects M-strkey muxed, C-strkey contract, S-strkey secret, and
-///   malformed forms).
+/// [`CounterpartyError::TomlInvalid`] covers oversized bodies, invalid TOML syntax,
+/// and non-string members of an `ACCOUNTS` array.
+/// Present `NETWORK_PASSPHRASE`, URL and public-key fields must be strings.
+/// `SIGNING_KEY` and `URI_REQUEST_SIGNING_KEY` must be Stellar ed25519 G-strkeys.
+///
+/// URL validation covers `FEDERATION_SERVER`, `WEB_AUTH_ENDPOINT`, `AUTH_SERVER`,
+/// `TRANSFER_SERVER`, `TRANSFER_SERVER_SEP0024`, `KYC_SERVER`, `WEB_AUTH_FOR_CONTRACTS_ENDPOINT`,
+/// `HORIZON_URL`, `DIRECT_PAYMENT_SERVER` and `ANCHOR_QUOTE_SERVER`.
+/// These must parse as HTTPS URLs with a valid host.
+/// The parsed host must satisfy lowercase LDH validation; IPv4 loopback literals
+/// are also accepted in every build. URL or public-key failures return `TomlInvalid`.
+///
+/// [`CounterpartyError::KindParseError`] covers both supported currency table forms.
+/// Present `kind`, `code` and `issuer` values must be strings.
+/// A `kind` outside `G_ACCOUNT`, `C_ACCOUNT`, `KNOWN_ISSUER`, `SEP10_IDENTITY`,
+/// `HOME_DOMAIN` and `ONE_TIME_ADDRESS` returns [`CounterpartyKindParseError::UnknownKind`].
+/// `KNOWN_ISSUER` requires `code` and `issuer`; absence returns
+/// [`CounterpartyKindParseError::MissingField`], and blank values return [`CounterpartyKindParseError::InvalidValue`].
+/// Non-string `kind`, `code` or `issuer` values also return `InvalidValue`.
+/// Kind errors name fields or recognized kinds without including rejected values.
 ///
 /// # Panics
 ///
@@ -214,12 +184,7 @@ pub struct MinimalSep1 {
 /// assert_eq!(parsed.accounts.len(), 1);
 /// ```
 pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> {
-    // Defence-in-depth: enforce the 64 KiB cap before parsing.
-    // The fetch layer enforces the same limit at the network boundary; this
-    // check catches callers that bypass `fetch_stellar_toml` (e.g. cache-read
-    // path, direct test invocation).  Error variant is `TomlInvalid` because
-    // the parser has no knowledge of fetch failures — the oversized body is a
-    // structural input problem, not a network error.
+    // Cache reads and direct callers also need the parser's memory bound.
     if body.len() > MAX_BODY_BYTES {
         return Err(CounterpartyError::TomlInvalid {
             detail: format!(
@@ -242,8 +207,7 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
 
     let network_passphrase = optional_string_field(&doc, "NETWORK_PASSPHRASE")?;
 
-    // FEDERATION_SERVER and WEB_AUTH_ENDPOINT must use https://.
-    // Accepting http:// would allow downgrade attacks on the auth endpoint.
+    // HTTPS protects the declared federation and authentication endpoints.
     let federation_server = match optional_string_field(&doc, "FEDERATION_SERVER")? {
         None => None,
         Some(raw) => {
@@ -260,8 +224,7 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     };
 
-    // Validate all extra HTTPS URL fields; capture the two transfer-server
-    // fields for SEP-6 and SEP-24 resolution.
+    // Transfer-server fields support SEP-6 and SEP-24 resolution.
     let mut transfer_server: Option<String> = None;
     let mut transfer_server_sep0024: Option<String> = None;
     for field in EXTRA_TOP_LEVEL_HTTPS_URL_FIELDS {
@@ -275,9 +238,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     }
 
-    // Validate all public-key fields and capture SIGNING_KEY +
-    // URI_REQUEST_SIGNING_KEY.  After the loop, signing_key and
-    // uri_request_signing_key hold the validated values (if any).
     let mut signing_key: Option<String> = None;
     let mut uri_request_signing_key: Option<String> = None;
     for field in EXTRA_TOP_LEVEL_STELLAR_PUBLIC_KEY_FIELDS {
@@ -291,8 +251,7 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     }
 
-    // ACCOUNTS must be an array of strings; fail-closed on any non-string
-    // entry rather than silently skipping it.
+    // Refuse malformed array members so account evidence cannot be partially accepted.
     let accounts = if let Some(v) = doc.get("ACCOUNTS").and_then(|v| v.as_array()) {
         let mut result = Vec::with_capacity(v.len());
         for (i, item) in v.iter().enumerate() {
@@ -313,11 +272,6 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         Vec::new()
     };
 
-    // CURRENCIES appears as either:
-    //   - An array of tables (`[[CURRENCIES]]` TOML syntax) — `as_array_of_tables()`.
-    //   - An inline array of inline tables (`CURRENCIES = [{...}, {...}]`) — `as_array()`.
-    // We handle both forms by serialising each table entry to a string for
-    // downstream structured access.
     let currencies = match doc.get("CURRENCIES") {
         Some(v) if v.is_array_of_tables() => {
             // `[[CURRENCIES]]` array-of-tables form.
@@ -377,7 +331,7 @@ fn optional_string_field(
 
 /// Validates that a URL string from the stellar.toml uses the `https://` scheme.
 ///
-/// Rejects `http://` to prevent downgrade attacks on SEP-10 auth endpoints.
+/// Applies the URL host rules documented by [`parse_minimal_sep1`].
 fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
     if raw
         .strip_prefix("https://")
@@ -401,8 +355,7 @@ fn validate_https_url(raw: &str, field: &str) -> Result<(), CounterpartyError> {
         });
     };
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        // Allow explicit loopback endpoints for local integration seams while
-        // still rejecting public IP literals in operator-facing stellar.toml.
+        // The loopback exception supports local endpoints in every build.
         if ip.is_loopback() {
             return Ok(());
         }
@@ -1490,7 +1443,7 @@ ACCOUNTS = [
         );
     }
 
-    /// When `ACCOUNTS` is absent, `accounts` is empty — the anchoring signal
+    /// When `ACCOUNTS` is absent, `accounts` is empty; the anchoring signal
     /// falls through to "unknown", not "not_anchored".
     #[test]
     fn accounts_empty_when_absent_for_t5_anchoring() {
@@ -1505,7 +1458,7 @@ SIGNING_KEY = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"
         );
     }
 
-    /// Single-entry `ACCOUNTS` array is extracted correctly — boundary case for
+    /// A single-entry `ACCOUNTS` array is extracted correctly; a boundary case for
     /// the anchoring equality check.
     #[test]
     fn accounts_single_entry_parsed_for_t5_anchoring() {

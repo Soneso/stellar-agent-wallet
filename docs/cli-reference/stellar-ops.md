@@ -683,15 +683,21 @@ stellar-agent fees stats --output table
 
 ## `stellar-agent counterparty`
 
-Manages the per-profile cache of `stellar.toml` bindings that backs the counterparty allowlist policy (see [concepts](../concepts.md) and [protocols](../protocols.md)). None of these subcommands sign a Stellar transaction.
+Manages the per-profile cache of `stellar.toml` bindings used by counterparty policy checks (see [concepts](../concepts.md) and [protocols](../protocols.md)). None of these subcommands sign a Stellar transaction.
 
-Cache files live under the OS-conventional local data directory for the profile, for example `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/` on macOS, `~/.local/share/stellar-agent/counterparty/<profile>/` (or `$XDG_DATA_HOME/stellar-agent/counterparty/<profile>/`) on Linux, and `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\` on Windows. Each binding is HMAC-protected with the per-profile cache key; entries that fail verification are skipped on read.
+Cache files live under the profile's OS-conventional local data directory:
+
+- macOS: `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/`.
+- Linux: `~/.local/share/stellar-agent/counterparty/<profile>/`, or `$XDG_DATA_HOME/stellar-agent/counterparty/<profile>/`.
+- Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\`.
+
+Each cache entry is HMAC-protected with the selected profile key. Listing skips entries that fail verification.
 
 Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists only live cached bindings for a profile: home domain plus fetched and expiry timestamps. The command logs a warning for an entry whose HMAC fails verification and skips it. `stellar-agent counterparty refresh <domain>` rewrites the affected entry. `stellar-agent counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. Read-only (local cache read).
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference in the owner key namespace or a loaded cache key equal to the owner's public key is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -704,7 +710,11 @@ stellar-agent counterparty list --profile default
 
 ### `stellar-agent counterparty refresh <HOME_DOMAIN> [flags]`
 
-Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. Performs a network fetch and a keyring write; signs no transaction. The home domain must be lowercase LDH ASCII, 1 to 255 bytes, with labels of 1 to 63 bytes. IDN and homoglyph domains are rejected to prevent counterparty-binding spoofing.
+Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
+
+The home domain must be lowercase LDH ASCII, 1 to 255 bytes, with labels of 1 to 63 bytes. Each label starts and ends with a letter or digit. Unicode domain input is rejected.
+
+`counterparty.writer_locked` refuses immediately before fetching when another refresh holds the lock or the lock file contains unexpected content. Retry after a competing refresh finishes. Unexpected content needs investigation; refusal alone does not establish a live holder. Keep the lock file in place while a writer holds it.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
@@ -717,7 +727,7 @@ stellar-agent counterparty refresh circle.com --profile default
 
 ### `stellar-agent counterparty evict <HOME_DOMAIN> [flags]`
 
-Deletes a single cached binding, leaving other domains untouched. Exits `0` even when the cache file was already absent. Performs a local file removal; signs no transaction.
+Removes the requested domain's mapped cache file locally. Exits `0` when the file is already absent.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
@@ -730,7 +740,7 @@ stellar-agent counterparty evict circle.com --profile alice
 
 ### `stellar-agent counterparty warm-up [flags]`
 
-Refreshes the domain candidates from policy allowlist criteria containing `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` (the `CODE:ISSUER` form) are skipped. Other malformed domain values still fail refresh. Exits `1` if any refresh fails. Performs network fetches and HMAC writes; signs no transaction.
+Refreshes domain candidates from policy allowlist criteria containing `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. Exits `1` if any refresh fails. Each candidate uses the refresh operation described above.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -740,23 +750,21 @@ Refreshes the domain candidates from policy allowlist criteria containing `HOME_
 stellar-agent counterparty warm-up --profile default
 ```
 
-A `HOME_DOMAIN` binding is evidence for one hour from its fetch. An entry
-whose fetch time lies more than five minutes in the future counts as expired.
-Expired entries satisfy neither the `HOME_DOMAIN` kind of
-`counterparty_allowlist` nor `home_domain_resolved`. A policy that relies on
-the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
-one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
-criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
-keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+The shipped CLI and MCP resolver use a one-hour TTL; library callers supply
+their own TTL. Listing excludes expired entries and fetch times more than
+five minutes ahead of the host clock. Policy snapshots filter expiry once
+at construction; later queries use that frozen view.
+
+Schedule `counterparty warm-up` more often than hourly for policies relying
+on `HOME_DOMAIN` allowlist entries. For domains used only by
+`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain>`
+for each domain more often than hourly.
 
 ### `stellar-agent counterparty rotate-hmac-key [flags]`
 
-Rotates the per-profile counterparty cache HMAC key. After rotation, existing cache files fail verification and must be refreshed. Rotates a keyring secret; signs no transaction. This is the same keyring entry (`counterparty_cache_key_id`) that `stellar-agent profile rotate-counterparty-key <NAME>` rotates (see [profile and governance](profile-and-governance.md)); the two verbs are interchangeable entry points to the same rotation.
+Rotates the key at the profile's `counterparty_cache_key_id`, the same entry used by `stellar-agent profile rotate-counterparty-key <NAME>` (see [profile and governance](profile-and-governance.md)). A different key invalidates existing tags, so listing skips those files. Refresh affected domains with `counterparty refresh <domain>`; `counterparty warm-up` covers the policy candidates described above.
 
-The cache reads its HMAC key at `counterparty_cache_key_id`. With an explicit
-reference, previously cached entries read as absent until a refresh rewrites
-them.
+Key coordinates are configured in [profiles](../profiles.md#migrate-first).
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|

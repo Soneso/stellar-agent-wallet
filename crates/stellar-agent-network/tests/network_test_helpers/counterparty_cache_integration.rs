@@ -2,38 +2,34 @@
 //!
 //! # Scenarios covered
 //!
-//! 1. **First fetch mints HMAC key + writes cache** — after the first
-//!    `refresh`, the keyring contains the `stellar-agent-counterparty-<profile>`
-//!    entry and the cache file exists.
+//! 1. **First fetch**: the default-reference fixture creates its HMAC key and cache file.
+//!    A separate custom-reference test verifies the selected service and account.
 //! 2. **Listing reads the cache**: after one `refresh`, `list_cached` returns
 //!    the binding and the server sees one request.
-//! 3. **Cache HMAC mismatch (corruption — flip a byte)** — `list_cached` skips
-//!    the corrupted entry (silent skip per spec) and the underlying HMAC verify
-//!    returns `HmacMismatch`.
+//! 3. **Cache HMAC mismatch**: flipping a tag byte makes listing skip the
+//!    entry and the reader return `HmacMismatch`.
 //! 4. **Expiry filtering**: a one-nanosecond TTL listing returns nothing;
 //!    the long-TTL control lists the same file after one fetch.
-//! 5. **No keyring entry → empty list** — `list_cached` without a prior write
+//! 5. **No keyring entry**: `list_cached` without a prior write
 //!    returns an empty list.
-//! 6. **Writer-locked path** — a manually held lock causes `refresh` to return
+//! 6. **Writer-locked path**: a manually held lock causes `refresh` to return
 //!    `WriterLocked`.
-//! 7. **Raw cache format invariant** — a freshly written cache file has the v2
-//!    tag, domain, fetched-at, body-length, and body layout.
+//! 7. **Raw cache format**: a freshly written file matches the
+//!    [cache format](stellar_agent_network::counterparty::cache#cache-file-format-v2).
+//! 8. **Stale fallback**: tests cover the opt-in grace bound and permanent-error refusal.
 //!
-//! # Test isolation and serialisation
+//! # Test isolation and serialization
 //!
 //! All tests use `keyring_mock::install()` to install a fresh in-memory keyring
 //! store and `#[serial]` to prevent process-global `keyring_core::DEFAULT_STORE`
-//! races.  Each test also uses a unique profile name and a fresh `TempDir` for
-//! the cache directory.
-//!
-//! `#[serial]` is applied defensively on ALL keyring-touching tests, including
-//! early-exit tests, to prevent racy mutation of the process-global store.
+//! races. Each test uses a fresh `TempDir` for the cache directory.
 //!
 //! # Test base-URL override
 //!
 //! `StellarTomlResolver::with_test_base_url` bypasses the `https://` enforcement
 //! in `fetch_stellar_toml` by pointing the fetch at the wiremock mock server's
 //! HTTP URL directly.  This avoids the need for a real TLS endpoint in CI.
+//! Refresh still validates the domain before selecting this test path.
 
 #![allow(
     clippy::unwrap_used,
@@ -69,7 +65,7 @@ WEB_AUTH_ENDPOINT = "https://auth.example.com"
 ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
 
-/// A fake domain name — the resolver validates it before fetching.  The actual
+/// A fake domain name; the resolver validates it before fetching. The actual
 /// network request is routed to the wiremock server via `test_base_url`.
 const TEST_DOMAIN: &str = "testdomain.example";
 
@@ -118,9 +114,7 @@ async fn first_fetch_mints_key_and_writes_cache() {
         "expires_at must be after fetched_at"
     );
 
-    // Keyring entry must have been minted.
-    // The account is always "default" (not the profile name) so all profiles
-    // share one HMAC key per service (KeyringEntryRef::default_counterparty_key).
+    // This fixture selects the default service and account for its profile.
     let service = format!("stellar-agent-counterparty-{profile}");
     let entry = keyring_core::Entry::new(&service, "default").expect("entry open");
     let raw = entry
@@ -147,9 +141,7 @@ async fn first_fetch_mints_key_and_writes_cache() {
     );
 }
 
-/// A freshly minted cache file must use the documented v2 byte layout:
-/// tag || u16 home-domain length || home-domain || i64 fetched-at ||
-/// u32 body length || TOML body.
+/// A freshly minted file matches the [cache format](stellar_agent_network::counterparty::cache#cache-file-format-v2).
 #[tokio::test]
 #[serial]
 async fn first_fetch_writes_v2_cache_file_format_invariants() {
@@ -254,7 +246,7 @@ async fn first_fetch_writes_v2_cache_file_format_invariants() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 2. Second fetch hits cache (TTL not expired)
+// 2. Listing reads the fresh cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// After a successful first refresh, `list_cached` must return the binding
@@ -267,7 +259,6 @@ async fn second_call_hits_cache_ttl_not_expired() {
     let profile = unique_profile("cache-hit");
 
     let mock_server = MockServer::start().await;
-    // Mount the mock — it should only be called once (first refresh).
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(
@@ -286,13 +277,11 @@ async fn second_call_hits_cache_ttl_not_expired() {
         &mock_server.uri(),
     );
 
-    // First refresh — hits the network.
     resolver
         .refresh(TEST_DOMAIN)
         .await
         .expect("first refresh must succeed");
 
-    // list_cached — must return the cached binding without a network call.
     let cached = resolver
         .list_cached()
         .await
@@ -339,7 +328,6 @@ async fn hmac_mismatch_on_corrupted_cache() {
         &mock_server.uri(),
     );
 
-    // First refresh — writes a valid cache file.
     resolver
         .refresh(TEST_DOMAIN)
         .await
@@ -370,7 +358,6 @@ async fn hmac_mismatch_on_corrupted_cache() {
         "corrupted tag must return HmacMismatch; got: {read_result:?}"
     );
 
-    // list_cached must skip the corrupted entry (silent skip per spec).
     let cached = resolver
         .list_cached()
         .await
@@ -566,7 +553,7 @@ async fn list_cached_without_keyring_entry_returns_empty() {
     let dir = TempDir::new().expect("tmpdir");
     let profile = unique_profile("no-key");
 
-    // Deliberately DO NOT call refresh — no keyring entry is minted.
+    // Listing without refresh exercises the missing-key path.
     let client = reqwest::Client::new();
     let resolver = StellarTomlResolver::with_client(
         &profile,

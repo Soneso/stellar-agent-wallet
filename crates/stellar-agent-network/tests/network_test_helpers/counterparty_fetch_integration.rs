@@ -2,9 +2,9 @@
 //!
 //! # Scenarios covered
 //!
-//! 1. **Happy path** — wiremock returns a valid `stellar.toml` (200, text/toml).
-//! 2. **404** — resolver returns `FetchFailed` with HTTP status detail.
-//! 3. **Redirect** — wiremock returns 301; resolver returns `FetchFailed`.
+//! 1. **Happy path**: a direct HTTP test request retrieves a parseable fixture.
+//! 2. **404**: resolver returns `FetchFailed` with HTTP status detail.
+//! 3. **Redirect**: wiremock returns 301; resolver returns `FetchFailed`.
 //! 4. **Oversized body** (1 MiB, or a body without a length that never ends):
 //!    the production response validation returns a non-transient
 //!    `FetchFailed` with the over-the-limit detail. A streamed body of exactly
@@ -12,22 +12,14 @@
 //!    read failure.
 //! 5. **Non-text content-type**: the production response validation returns
 //!    a non-transient `FetchFailed` (content-type is not `text/*`).
-//! 6. **Malformed TOML** — `TomlInvalid` after a successful fetch.
-//! 7. **Missing required fields** — parser returns `Ok` with `None` fields
-//!    (SEP-1 does not mandate any field; parser is additive-optional).
-//! 8. **Invalid home domain** — `HomeDomainInvalid` before any network I/O
-//!    (non-ASCII, URL scheme included, control characters, too long).
+//! 6. **Malformed TOML**: `TomlInvalid` after a successful fetch.
+//! 7. **Version-only fixture**: the parser returns two absent URLs and two empty collections.
+//! 8. **Invalid home domain**: a 64-byte label exceeds the 63-byte cap and
+//!    returns `HomeDomainInvalid` before any network I/O.
 //!
-//! # Note on missing required fields (scenario 7)
-//!
-//! `parse_minimal_sep1` does not mandate any SEP-1 field — all fields in
-//! [`MinimalSep1`] are `Option` or `Vec` defaulting to empty.  This design is
-//! deliberate: the criterion layer decides which fields it requires.  A
-//! `stellar.toml` that is syntactically valid TOML but omits all known fields
-//! is accepted by the parser and produces an all-empty [`MinimalSep1`].  The
-//! policy criterion that consumes the resolved binding treats missing fields as
-//! "evidence not present" and applies the appropriate fail-open or fail-closed
-//! policy for the specific criterion kind.
+//! Response-validation tests call `fetch_url_with_client` with a test HTTP client.
+//! Resolver tests use the base-URL override. Neither path requires a live HTTPS endpoint.
+//! See [`parse_minimal_sep1`] for accepted values and parser refusals.
 
 #![allow(
     clippy::unwrap_used,
@@ -132,20 +124,7 @@ async fn happy_path_200_text_toml() {
 
     let host = mock_server_host(&mock_server.uri());
 
-    // The fetch function validates the domain strictly; the mock server host
-    // is a loopback address with a port — construct a client that points
-    // directly at the mock server URL by injecting a base URL override via
-    // a custom test client that resolves our fake domain to the mock server.
-    //
-    // Since `fetch_stellar_toml` always prepends `https://` and we can only
-    // get HTTPS on localhost in tests with a real TLS cert, we test the fetch
-    // layer directly using a plain `reqwest::Client` with the mock server's
-    // HTTP URL by bypassing the `fetch_stellar_toml` HTTPS requirement.
-    // Instead, we call the mock server directly to confirm the parse path works.
-    //
-    // The domain-validation + HTTPS enforcement is tested separately via the
-    // domain-validation unit tests in `fetch.rs`.  The integration test here
-    // focuses on the wiremock → parse pipeline using a direct reqwest call.
+    // A direct HTTP request isolates fixture retrieval and parsing from production TLS.
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(10))
         .redirect(reqwest::redirect::Policy::none())
@@ -278,7 +257,7 @@ async fn fetch_503_returns_transient_fetch_failed() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A 301 redirect must produce `FetchFailed` when `StellarTomlResolver::refresh`
-/// is called — the client is configured with `redirect::Policy::none()`.
+/// is called with the test client's redirect following disabled.
 #[tokio::test]
 #[serial]
 async fn fetch_redirect_returns_fetch_failed() {
@@ -556,18 +535,11 @@ async fn fetch_malformed_toml_returns_toml_invalid() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 7. Missing required fields — parser is additive-optional
+// 7. Version-only fixture
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A minimal `stellar.toml` (version field only) must be accepted by the parser
-/// with all optional fields returning `None` / empty.
-///
-/// # Note
-///
-/// `parse_minimal_sep1` imposes no mandatory fields.  All fields in
-/// [`MinimalSep1`] are `Option<String>` or `Vec<String>` defaulting to empty.
-/// The criterion layer decides which fields are required for a specific policy
-/// decision.
+/// The version-only fixture parses with absent federation and web-auth URLs,
+/// and empty account and currency collections.
 #[tokio::test]
 async fn fetch_minimal_fields_parses_with_none_values() {
     let mock_server = MockServer::start().await;
@@ -614,7 +586,7 @@ async fn fetch_minimal_fields_parses_with_none_values() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// 8. Invalid home domain — rejected before network I/O
+// 8. Invalid home domain: rejected before network I/O
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Domain validation unit tests (wiremock not required; no network I/O occurs).
