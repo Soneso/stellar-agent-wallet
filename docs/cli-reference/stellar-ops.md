@@ -883,20 +883,25 @@ For an authenticated classic attempt, `chain_status` uses the recovery result.
 An included decision supplies `SUCCESS` or `FAILED`; proven non-inclusion
 supplies `NOT_FOUND`. Without validated cached evidence it shows `UNKNOWN`.
 This path sends no additional transaction lookup. A wallet-owned record without a managed attempt also reports `UNKNOWN` until checked recovery; only an unrecorded hash keeps the primary lookup. Only a checked recovery decision settles
-the chain outcome. The decision runs once this host's clock is at least six
-seconds past the envelope's maxTime. It needs the oracle the enablement binds
-and identical answers from the primary endpoint and the oracle. It also takes
+the chain outcome. A first automatic run becomes eligible six seconds after a
+finite, representable `maxTime` expiry, otherwise at `send_by_ms`. Status or
+dispatch-time reconciliation collects evidence; eligibility alone supplies no decision. See
+[recovery scheduling](../maintainers/security-internals.md#operation-records)
+for later runs and retry limits. It needs the oracle the enablement binds.
+Inclusion requires matching status, ledger, close time, transaction hash,
+envelope and result from both endpoints. Non-inclusion requires each endpoint
+to meet the sequence or history coverage bounds. It also takes
 the profile's audit writer.
 
 A testnet target whose retained operation or compacted tombstone opened with
 `mainnet-equivalent` protections follows the same no-primary rule from its
 cached results. The stored provenance decides, not the profile's current
-setting. Its paired recovery does not run in this release: an attempt without
+setting. Its paired recovery does not run. An attempt without
 a checked decision reports `chain_status: UNKNOWN` and `NeedsEvidence` with
-its stored reason, and a committed decision shows `Included` or
+its stored reason. A committed decision shows `Included` or
 `NeverApplicable` as stored. A selected tombstone without a checked decision
-reports `UNKNOWN` with no `recovery` object. Every protected target sends no
-primary lookup. A tombstone with stored standard provenance and any other
+reports `UNKNOWN` with no `recovery` object. A tombstone with stored standard
+provenance and any other
 testnet hash keep the primary lookup.
 
 The legacy pass keeps a testnet hold pending without asking the primary when
@@ -933,18 +938,40 @@ an enablement record the verb runs no recovery stage, so `--retry-recovery`
 has no effect. A testnet profile accepts `--retry-recovery`, and it has no
 effect there either: the verb runs its recovery stage only on mainnet.
 
-A managed attempt also returns `recovery`: each attempt's typed `result`
-(`Included`, `NeverApplicable` or `NeedsEvidence`), `reason`, `class`,
-`earliest_retry_ms`, `next_action` and spent `reservations`, plus any
-`refusal` code. A detached wallet-owned mainnet subject without a retained
-operation reports its typed status under `recovery.subject`. Ordinary status replays a stop without requests until its
-retry time. `--retry-recovery` starts one new bounded run for a stopped
-attempt, also early or after `RetriesExhausted`, whose `next_action` is
-`RetryRecovery`. The run takes reservation one, so at most 15 automatic runs
-follow. It continues a saved ledger scan only after a request budget,
-deadline or interruption stop. It refuses a live lease, an earlier clock and
-unusable metadata with the `recovery.retry_refused` refusal code. It reads
-evidence only and never resubmits.
+The `recovery` object contains `attempts`, `refusal` and, when present, a
+detached `subject`. It is absent only when `attempts` is empty and neither a
+subject nor a refusal exists.
+Each `attempts` entry identifies an attempt with `operation_id`, `attempt_index`
+and `tx_hash`. Its settlement and scheduling fields are `settlement_commit_id`,
+`last_reason`, `class`, `earliest_retry_ms`, spent `reservations` and `next_unread`,
+with absent optional values serialized as null.
+The `result` discriminator and its fields share the entry's level.
+`Included` carries `status` and `ledger`. `NeverApplicable` carries `proof`.
+`NeedsEvidence` carries `reason`, `missing` and `next_action`.
+For `RetriesExhausted`, `last_reason` gives the underlying cause.
+`refusal` is null or an object containing `code` and `state_unavailable`.
+
+A detached `subject` identifies a wallet-owned mainnet transaction without a
+retained operation through `tx_hash`, its flattened result and `sequence_released`.
+Its optional `settlement_commit_id`, `class` and `earliest_retry_ms` fields are
+omitted when absent.
+
+Ordinary status retains an automatic stop until its retry time without
+repeating that attempt's evidence requests. Changed configuration can reopen
+an explicit stop before exhaustion only when it differs from a saved scan's configuration. See
+[recovery scheduling](../maintainers/security-internals.md#operation-records)
+for subsequent runs.
+`--retry-recovery` starts one new bounded evidence run for an eligible stopped
+attempt, including early or after exhaustion. The displayed `next_action` is
+advice, not the eligibility test. Eligibility requires interpreted metadata,
+no live lease and a clock at or after the stored stop time, or the run's start time when no stop is stored.
+A stopped `ClockRegression` state is ineligible.
+The run takes reservation one, so at most 15 automatic runs follow.
+It continues a saved ledger scan only after a request budget, deadline or
+interruption stop. It refuses a live lease, unusable metadata or a clock before
+the stored stop time (or run start when no stop is stored) with `recovery.retry_refused`.
+Missing evidence from the release-candidate pass takes precedence as `recovery.needs_evidence`.
+It reads evidence only and never resubmits.
 
 On mainnet, status for a terminal classic transaction also frees its native
 hold once both endpoints report a latest ledger that closed strictly after the
@@ -1033,14 +1060,16 @@ No step of the verb sends the transaction again.
 Accounting audit delivery holds the writer's exclusive lock while verifying history, checking the decision identifier, appending and acknowledging. V1 payment simulations can reconcile reservations and deliver owed accounting events.
 
 For an ordinary testnet target the verb acquires the profile's audit writer
-only to deliver an unacknowledged accounting event. On mainnet the recovery
-decision and the receipt repair take it as well, and for a protected testnet
-target the receipt repair does. While the MCP server holds that writer, the
+only to deliver an unacknowledged accounting event. On mainnet and for a protected
+testnet target, status attempts to acquire the writer even when no recovery
+decision or receipt repair is owed. While the MCP server holds that writer, the
 verb still reconciles and reports. An owed event stays owed and the refusal is
 logged at WARN. On mainnet no recovery decision runs then: an attempt without
-a checked decision answers `chain_status: UNKNOWN`,
-`record.reservation_open: true` and
-`recovery.refusal.code: audit.chain_key_unavailable`. Stop the server and run
+a checked decision answers `chain_status: UNKNOWN`.
+With settlement enabled, `recovery.refusal.code` is `audit.chain_key_unavailable`;
+without a verified enablement record, this writer refusal leaves `recovery.refusal` null.
+`record.reservation_open` is true only when a retained reservation matches the
+receipt; a missing receipt or no remaining hold gives false. Stop the server and run
 the verb again to deliver the event and settle the submission. See
 [Audit pre-flight](../mcp.md#audit-pre-flight-fail-closed) for when the server
 holds the writer.

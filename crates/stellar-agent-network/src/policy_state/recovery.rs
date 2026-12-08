@@ -6883,10 +6883,8 @@ mod tests {
         });
     }
 
-    /// The unsettled lookup on the attempt the targeted test recovers runs no
-    /// recovery stage: neither endpoint is asked for the transaction or its
-    /// ledgers, the attempt's recovery state is unchanged, no release sweep
-    /// runs, and the cached result still answers.
+    /// This attempt's unsettled lookup returns cached status without recovery
+    /// reads or a release sweep. Its recovery state stays unchanged.
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
@@ -9247,11 +9245,9 @@ mod tests {
         }
     }
 
-    /// Under paused Tokio time, `oracle_latest_ledger` and
-    /// `submission_observation` omit the oracle bound when either
-    /// `getLatestLedger` or `getLedgers` arrives on the exact deadline tick or
-    /// when the deadline has already elapsed, and return the bound when both
-    /// finish 1 ms before the deadline.
+    /// An expired deadline or either oracle read completing at the deadline
+    /// leaves the oracle bound absent. The valid fixture completing one
+    /// millisecond earlier retains the bound.
     #[tokio::test(start_paused = true)]
     async fn submission_observation_oracle_at_deadline_omits_bound() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -9464,13 +9460,10 @@ mod tests {
         }
     }
 
-    /// Claimed post-sign/pre-receipt owners (both `operation: None` and
-    /// `Sending` variants, across zero, non-total-only, and mixed holds, before
-    /// and after authorization expiry sweep) recover via authenticated unsigned
-    /// digest matching or paired post-expiry sequence evidence, reject every
-    /// mismatched or unverified input, step `Sending` through legal edges with
-    /// the agreed ledger, and project/acknowledge non-operation decisions
-    /// exactly once without fabricating an operation.
+    /// Authenticated claims can recover before a receipt exists. Checked
+    /// inclusion settles the claim. Paired post-expiry sequence evidence releases
+    /// the pair without an outcome or spending refund. Detached receipt repair
+    /// survives reopen and is idempotent.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
@@ -10076,12 +10069,10 @@ mod tests {
         }
     }
 
-    /// Legacy orphan receipts without operation records (both Unsigned and
-    /// WireRecord-verified LegacySigned identities) block same-pair claims until
-    /// checked recovery through status establishes paired inclusion or paired
-    /// post-expiry sequence evidence; missing/mismatched authenticated material
-    /// stays UNKNOWN and held, primary-only SUCCESS with zero attempts stays
-    /// UNKNOWN, and LegacySigned never releases an Unsigned-bearing record.
+    /// Under `PairExclusionPolicy::Checked`, orphan receipts block pair admission
+    /// until checked inclusion or paired post-expiry sequence-release evidence. Missing or mismatched provenance
+    /// leaves the outcome unknown. A `LegacySigned` release does not match an
+    /// unsigned-bearing record.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
@@ -10438,11 +10429,10 @@ mod tests {
         }
     }
 
-    /// Multiple claimants at one `(source, sequence)` (tested in both release
-    /// orders and across store reopen): operator clear alone never releases a
-    /// claimant, a real checked release of only one still blocks on the
-    /// remaining claimant, and a real checked release of both admits a fresh
-    /// independent operation.
+    /// Under `PairExclusionPolicy::Checked`, every claimant needs checked release
+    /// evidence before another operation acquires the `(source, sequence)` pair.
+    /// Under that policy, operator clear alone leaves
+    /// ownership intact across reopen.
     #[test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
@@ -11163,10 +11153,10 @@ mod tests {
         );
     }
 
-    /// Legacy v21 consumed orphan recovery (no operation record, binding without
-    /// `max_time`, signed-keyed legacy `WireRecord` and legacy receipt) retains
-    /// both `Unsigned` and `LegacySigned` releases, upgrades the consumed row,
-    /// and unblocks a successor B on the same `(source, sequence)`.
+    /// For a consumed orphan with no operation, a binding without `max_time` and
+    /// a signed-keyed legacy row, checked inclusion restores the row's
+    /// authenticated identities. The release retains both `Unsigned` and
+    /// `LegacySigned` tags, and the pair admits a successor.
     #[tokio::test]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]

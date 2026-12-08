@@ -651,19 +651,24 @@ index. Any other listing or tip change, a quarantine row, or a pending row
 that fails to read back discards it. An obligation in the oldest retained
 archive keeps answering until the writer prunes that archive. Content edits
 under unchanged names are refused by the next keyed acquisition. For an ordinary testnet target, `tx status` and `stellar_transaction_status` acquire the writer
-only to deliver an unacknowledged accounting event. On mainnet the recovery
-decision and the receipt repair take it as well, and for a protected testnet
-target the receipt repair does. A receipt projection that
-is owed alone completes without the writer. When the writer cannot be acquired
-or the retained history does not verify, both still render their answer. The
-refusal is logged at WARN, and the obligation stays owed. On mainnet no
+only to deliver an unacknowledged accounting event. On mainnet and for a protected
+testnet target, status attempts writer acquisition even when no recovery decision
+or committed receipt repair is owed. The accounting drain projects an acknowledged
+expiry without the writer; mainnet and protected testnet status still attempt writer acquisition. See the
+[CLI status reference](../cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags)
+for owed-event delivery and WARN behavior. When the writer cannot be acquired
+or the retained history does not verify, both still render their answer. On mainnet no
 recovery decision runs then: an attempt without a checked decision answers
-`chain_status: UNKNOWN` and `record.reservation_open: true`, and
-`recovery.refusal.code` names the writer refusal, such as
+`chain_status: UNKNOWN`.
+With `settle == true`, `recovery.refusal.code` names the writer refusal, such as
 `audit.chain_key_unavailable` for a writer another process holds.
-Where the profile has an audit writer,
-`tx receipt clear` refuses with the verifier's code, such as
-`audit.chain_broken` for a broken chain, and keeps the receipt.
+With `settle == false`, refused acquisition during receipt repair leaves `recovery.refusal` null.
+`record.reservation_open` is true only when a retained reservation matches the
+receipt; a missing receipt or no remaining hold gives false.
+Where the profile has an audit writer, `tx receipt clear` keeps the receipt
+when writer acquisition or history verification fails.
+A broken chain detected during acquisition returns `audit.chain_key_unavailable`;
+verification after acquisition returns the verifier's code, such as `audit.chain_broken`.
 
 ### Keyring-held tip anchor
 
@@ -1874,21 +1879,24 @@ or policy load failure on an installation that holds no enablement nonce.
 Every other load failure refuses with the load's own code before any client
 is built. `tx status` skips the check for a protected testnet target whose
 profile's current requirements are standard and runs the unsettled lookup. The
-dispatch-gate pass calls `settlement_allowed`, which needs the startup
-enablement record and `verify_mainnet_freshness` on mainnet and answers true
-on testnet, and uses the startup snapshot clients. The MCP status tool calls
+dispatch-gate pass uses the startup snapshot clients and calls `settlement_allowed`.
+On mainnet it requires startup `mainnet_context`, `verified_policy`, `enablement`
+and `profiles_dir`, then successful `verify_mainnet_freshness`; on testnet it answers true. The MCP status tool calls
 `settlement_allowed_for` with the selected target's requirements: false for a
-protected testnet target, whose settlement through MCP is deferred, and the
-`settlement_allowed` answer otherwise. A target without verified protected
-readiness runs no settlement step: `tx status` and the status tool call
-`transaction_status_unsettled`, the gate skips its pass, and `tx receipt
-clear` refuses with `profile.mainnet_enablement_invalid`.
+protected testnet target, which MCP does not settle, and the
+`settlement_allowed` answer otherwise. When readiness returns false, `tx status`
+and the status tool call `transaction_status_unsettled`, and the gate skips its pass.
+Readiness errors instead refuse status or dispatch with their own code.
+For `tx receipt clear`, missing enablement returns `profile.mainnet_enablement_invalid`;
+an error from `settlement_enablement` returns that refusal's code.
 `CheckedWriteContext<C>` retains one full validated disk snapshot over a sealed
 actual-chain marker. It compares the supplied chain, stored protection spelling,
 primary and secondary RPC strings, parsed oracle URL, and every role's active
 credential URL, coordinate and placement with that snapshot.
 The supplied passphrase must be canonical for its chain.
-Disagreement refuses with `disk_view_mismatch`; other fields retain disk values.
+Disagreement returns `validation.config_invalid` with reason `disk_view_mismatch`
+on testnet; mainnet logs that precondition at WARN and returns `network.mainnet_write_forbidden`.
+Other fields retain disk values.
 
 `NetworkContext::testnet_write` accepts explicitly selected, nondefault protected
 Stellar Testnet profiles in both builds. Endpoint override flags refuse even
@@ -3205,20 +3213,19 @@ with the store's generation-race retries; they take no window, audit-writer
 or inbox lock and write nothing. A retained business id names a record before
 a tombstone. A hash with it must match one of that record's retained classic
 exposures or the tombstone's result hash. A business id alone targets the latest
-exposure, so a retried operation reconciles its current attempt. The projection
+exposed classic attempt of a retained record; for a compacted tombstone it targets no exposure. The projection
 carries stored facts only: no amount, no next action and no recovery outcome.
 `submission_flow::select_status` calls `select` on both chains before any
-settlement readiness check or client. One crate-private owner,
-`submission_flow::selection::settlement_selection`, then decides from the
-selected target's normalized stored provenance, never from the current
-setting: `status_requirements` gives the readiness the CLI and MCP adapters
-check, `status_lookup` and `reconcile_stages` take their steps from it, and
-`clear_requirements` classifies a clear's exposure. A testnet target with
+settlement readiness check or client. The crate-private
+`submission_flow::selection::settlement_selection` uses normalized stored provenance
+for selected operations: `status_requirements` supplies adapter readiness, and
+`status_lookup` and `reconcile_stages` select their steps through it.
+`clear_requirements` classifies a clear's exposure through the same owner;
+an unlinked testnet exposure also uses the current protection setting to determine ambiguity. A testnet target with
 protected provenance reads `RecoveryReport::read` only: the facade calls no
 `recover_outcomes_committed` for it, consumes no recovery run and never falls
 back to the primary. A selected tombstone without a checked decision answers
-`UNKNOWN` with no subject added. The paired testnet engine belongs to
-`recovery-settlement-core`. `PersistedWindowStore::classify_exposure` is the
+`UNKNOWN` with no subject added. `PersistedWindowStore::classify_exposure` is the
 one classifier of an unlinked testnet hold or receipt. `settle_reservation`
 and `reconcile_due` call it directly on the verified window image they hold;
 `reconcile_due` does so before applying its budget. The clear reaches it through

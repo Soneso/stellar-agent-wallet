@@ -1264,17 +1264,24 @@ protections also answers from its cached results and sends no primary lookup.
 A retained attempt without a checked decision reports `UNKNOWN` with
 `NeedsEvidence`. A compacted tombstone without a checked decision reports
 `UNKNOWN` with no `recovery` object.
-This server defers its settlement and paired recovery, whatever the profile's
-current setting, and `retry_recovery` has no effect on testnet. An ordinary
+This server runs neither settlement nor paired recovery for the protected
+testnet target, whatever the profile's current setting.
+`retry_recovery` has no effect on testnet. See the
+[CLI status reference](cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags)
+for recovery output fields. An ordinary
 testnet hash keeps the primary lookup. A managed attempt also returns
-`recovery` with typed results, retry class, `earliest_retry_ms` and
-`next_action`. A detached wallet-owned mainnet subject without a retained
+`recovery` with typed results, retry class and `earliest_retry_ms`;
+`next_action` appears only for `NeedsEvidence`, and decided attempts have null
+`class` and `earliest_retry_ms`. A detached wallet-owned mainnet subject without a retained
 operation reports its typed status under `recovery.subject`. The optional `retry_recovery` argument, default `false`,
 starts one new bounded evidence run for a stopped attempt, as
 `stellar-agent tx status --retry-recovery` does. It never resubmits and
-authorizes no successor. Unknown-submission errors carry
-the shared [recovery guidance](agents.md), including a checked retry
+authorizes no successor. Unknown-submission errors using the shared submission
+error response carry [recovery guidance](agents.md), including a checked retry
 time or the typed reason that the time is unavailable.
+DEX trade and vault deposit or withdrawal errors omit that recovery guidance;
+rule-create commit manager errors omit `details` entirely.
+SEP-43 submission timeouts return `ok: true` with `status: "pending"` and no retry guidance.
 
 The classic envelopes the wallet builds on standard testnet carry no time bound, so the
 hold of a standard-testnet commit that reserved spending has no accounting horizon.
