@@ -1,31 +1,20 @@
 //! On-chain account view and the `fetch_account` RPC query.
 //!
-//! `AccountView` is the stable, serialisable projection of Stellar on-chain
-//! account state consumed by CLI commands and MCP tools. `fetch_account`
-//! queries the Stellar RPC `getLedgerEntries` method for the `LedgerKey::Account`
-//! entry, parses the returned XDR, and maps it to an `AccountView`.
+//! [`fetch_account`] reads Stellar account state through `getLedgerEntries`
+//! and projects the returned XDR into a serializable [`AccountView`].
 //!
 //! # Trustline enumeration
 //!
-//! The Stellar RPC `getLedgerEntries` supports `LedgerKey::Trustline` entries,
-//! but requires knowing the trustline key (account ID + asset) in advance —
-//! there is no "list all trustlines for account X" RPC method.  The caller
-//! passes an explicit `&[Asset]` slice to `fetch_account`; when non-empty,
-//! both the `LedgerKey::Account` entry and one `LedgerKey::Trustline` per
-//! credit asset are fetched in a **single** batched `getLedgerEntries` call.
-//! Native assets use the account entry and add no trustline key. Assets
-//! that the account does not currently trust are silently omitted from the
-//! returned `balances` list (not present = no trustline; matches Horizon
-//! semantics where trustlines that do not exist simply do not appear in the
-//! `/accounts/:id` response).
+//! The wallet requests each ledger key it needs. Callers pass the credit
+//! assets to read in the `trustline_assets` slice.
+//! One `getLedgerEntries` request contains the account key and a trustline
+//! key for each credit asset. Native assets add no trustline key.
+//! [`AccountView::balances`] defines the order and omission of projected entries.
 //!
 //! # home_domain surface
 //!
-//! `AccountEntry.home_domain` is surfaced as `AccountView.home_domain:
-//! Option<String>`.  The field is populated in `project_account_entry` by
-//! reading the XDR `String32` byte slice and validating the shared lowercase
-//! LDH `home_domain` rule.  Empty values, Unicode, uppercase, underscores, and
-//! other non-LDH bytes are mapped to `None`.
+//! [`AccountView::home_domain`] defines validation of the on-chain domain
+//! during RPC projection.
 //!
 //! # Account lookup
 //!
@@ -227,48 +216,35 @@ pub struct AccountView {
     /// XDR source: `AccountEntry.num_sub_entries` (`Uint32` / `u32`).
     pub subentry_count: u32,
 
-    /// All balances associated with this account.
+    /// Balances included in this view.
     ///
-    /// Native XLM is always first.  Trustline entries (when requested) follow
-    /// in the order specified by the `trustline_assets` argument to
-    /// [`fetch_account`]; assets the account does not currently trust are
-    /// silently omitted from the list — not represented as zero-balance
-    /// placeholders.
+    /// RPC projection puts native XLM first, followed by requested credit
+    /// trustlines in the order supplied to [`fetch_account`].
+    /// Requested trustlines absent from the response are omitted.
     pub balances: Vec<BalanceView>,
 
     /// The low, medium, high, and master-weight thresholds.
     thresholds: ThresholdsView,
 
-    /// All signers on this account (including the master key).
+    /// Additional signers from the XDR `AccountEntry.signers` list in RPC-derived views.
+    /// The projected master weight is stored separately in `thresholds.master`;
+    /// see [`ThresholdsView`].
     pub signers: Vec<SignerView>,
 
-    /// The account's self-asserted operator `home_domain`, when set on-chain.
+    /// The account's self-asserted operator domain.
     ///
-    /// Sourced from `AccountEntry.home_domain` (XDR `String32`, max 32 bytes).
-    /// `None` when the on-chain field is empty or fails lowercase LDH validation.
-    ///
-    /// Used by `CounterpartyAllowlistCriterion` (`HOME_DOMAIN` match path).
-    /// Lowercase LDH validation is applied during projection as defence-in-depth
-    /// against IDN homoglyph injection: non-LDH values produce `None` rather than
-    /// a potentially misleading or malformed string.
+    /// RPC projection decodes `AccountEntry.home_domain` (XDR `String32`, at
+    /// most 32 bytes) as UTF-8 and applies the shared
+    /// [`is_valid_ldh_home_domain`] validator.
+    /// Empty values or values rejected by decoding or validation produce `None`.
+    /// [`AccountView::new`], deserialization, and public-field assignment preserve supplied values without validation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub home_domain: Option<String>,
 
     /// Typed projection of the account's `flags` bitfield.
     ///
-    /// Sourced from `AccountEntry.flags` (`u32`).  Each bit is mapped to a
-    /// named boolean:
-    ///
-    /// - `auth_required` — `AUTH_REQUIRED_FLAG = 0x1`
-    /// - `auth_revocable` — `AUTH_REVOCABLE_FLAG = 0x2`
-    /// - `auth_immutable` — `AUTH_IMMUTABLE_FLAG = 0x4`
-    /// - `auth_clawback_enabled` — `AUTH_CLAWBACK_ENABLED_FLAG = 0x8`
-    ///
-    /// `None` when the `AccountEntry` could not be decoded (defensive).
-    /// In practice the flags are always present when `fetch_account` succeeds.
-    ///
-    /// The `auth_clawback_enabled` bit gates the `trustline` verb's clawback
-    /// disclosure check; `auth_revocable` is informational only.
+    /// Successful RPC projection supplies `Some` using [`AccountFlagsView::from_raw`].
+    /// Constructed or deserialized views can supply `None`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_flags: Option<AccountFlagsView>,
 
@@ -436,15 +412,6 @@ impl AccountView {
     /// behaviour.  Future profile-driven base_reserve overrides will validate
     /// non-negativity at the validation boundary.
     ///
-    /// # Notes on saturating arithmetic
-    ///
-    /// Returns are saturating; callers should treat the saturated `i64::MAX` case
-    /// as unreachable in practice (subentry_count protocol-capped at 1000) but
-    /// should NOT chain `checked_sub` against this value — `saturating_sub` is
-    /// the right operator at the call site, since under-reserved accounts produce
-    /// `available = 0` which is the operational signal we want to surface as
-    /// `InsufficientBalance{have:"0"}`.
-    ///
     #[must_use]
     pub fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
         // i64::from(u32) is always safe; no `as` cast.
@@ -452,10 +419,8 @@ impl AccountView {
     }
 }
 
-/// A single balance entry — either the native XLM balance or a trustline.
-///
-/// `asset` distinguishes native from non-native entries. `limit` is `None`
-/// for the native entry and `Some(...)` for trustlines.
+/// A balance entry for native XLM or a credit trustline, identified by `asset`.
+/// See [`BalanceView::limit`] for RPC limit projection.
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BalanceView {
@@ -467,12 +432,12 @@ pub struct BalanceView {
     /// Formatted via the same logic as `stellar_agent_core::StellarAmount::Display`.
     pub balance: String,
 
-    /// The trustline limit, or `None` for the native (XLM) entry.
+    /// The trustline limit in decimal asset units for RPC-derived entries;
+    /// native entries have `None`.
     ///
-    /// For trustlines, the value `Some("9223372036854775807.0000000")` indicates
-    /// that the account set no explicit limit (Stellar protocol maximum `i64`
-    /// stroops = `9_223_372_036_854_775_807`), which Horizon renders as
-    /// `"922337203685.4775807"`.  This wallet renders the raw stroop decimal.
+    /// RPC projection renders seven decimal places: `i64::MAX` stroops becomes
+    /// `Some("922337203685.4775807")`.
+    /// [`BalanceView::new`], deserialization, and public-field assignment preserve supplied strings.
     pub limit: Option<String>,
 
     /// Liabilities from open buy offers, as a 7-decimal decimal string.
@@ -516,24 +481,16 @@ impl BalanceView {
         }
     }
 
-    /// Parses the `balance` field to stroops using the canonical decimal-to-stroops
-    /// parser.
-    ///
-    /// Uses `StellarAmount::parse_with_unit` with integer-only arithmetic to
-    /// avoid f64 precision loss for large balances (≥ ~9 million XLM).
+    /// Parses `balance` to stroops with [`StellarAmount::parse_with_unit`],
+    /// using integer arithmetic to preserve precision.
     ///
     /// # Errors
     ///
     /// - [`WalletError::Validation`] wrapping a [`ValidationError`] variant if
-    ///   `self.balance` cannot be parsed as a 7-decimal XLM string.  In practice
-    ///   this should never happen for values returned by [`fetch_account`] (they
-    ///   are produced by `StellarAmount::as_xlm_decimal_string`, which always
-    ///   emits a valid 7-decimal string), but the fallible path is preserved
-    ///   for defensive handling of externally-supplied `BalanceView` instances.
+    ///   `balance` cannot be parsed as a decimal XLM amount.
     /// - [`WalletError::Validation`] wrapping [`ValidationError::AmountOutOfRange`]
-    ///   if the parsed stroop value is negative.  Defence-in-depth: on-chain
-    ///   balances are always ≥ 0; a negative result indicates a malformed RPC
-    ///   response (e.g. a leading `'-'` in the balance string).
+    ///   if the parsed stroop value is negative.
+    ///   This defense also covers caller-supplied balance strings.
     ///
     /// # Panics
     ///
@@ -562,9 +519,7 @@ impl BalanceView {
         let stroops = StellarAmount::parse_with_unit(&with_unit)
             .map(|a| a.as_stroops())
             .map_err(|e: ValidationError| WalletError::Validation(e))?;
-        // Defence-in-depth: on-chain balances are always >= 0; a negative parse
-        // result indicates a malformed RPC response (e.g. leading '-' in the
-        // balance string).
+        // Defense against negative balances also covers caller-supplied strings.
         if stroops < 0 {
             return Err(WalletError::Validation(ValidationError::AmountOutOfRange {
                 field: "the negative account balance the RPC reported".into(),
@@ -681,11 +636,14 @@ impl ThresholdsView {
 #[non_exhaustive]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SignerView {
-    /// The signer's public key as a G-strkey (ed25519) or other strkey variant.
+    /// The RPC-projected signer display: a G-strkey for Ed25519, or the
+    /// corresponding strkey variant for pre-auth-tx and hash-x.
+    /// Signed payloads display only their embedded Ed25519 public key as a G-strkey.
     pub key: String,
     /// The weight assigned to this signer.
     pub weight: u32,
-    /// The signer type: `"ed25519"`, `"hash_x"`, or `"pre_auth_tx"`.
+    /// RPC projection emits `"ed25519"`, `"hash_x"`, `"pre_auth_tx"`, or `"ed25519_signed_payload"`.
+    /// [`SignerView::new`], deserialization, and public-field assignment preserve supplied strings.
     pub signer_type: String,
 }
 
@@ -1043,15 +1001,9 @@ fn project_account_response(
         })
         .collect();
 
-    // Append trustline entries in request order.
-    //
-    // Iterating over `requested_credit_assets` guarantees that
-    // `view.balances[1..]` is in the caller-supplied credit order.  Assets
-    // the account does not trust (absent from the RPC response) are silently
-    // omitted — not represented as zero-balance placeholders.
+    // Request order determines balance order; missing trustlines contribute no entry.
     for tl_asset in &requested_credit_assets {
         let Some(tl_entry) = trustlines.get(tl_asset) else {
-            // RPC did not return this trustline — account does not trust this asset.
             continue;
         };
         let balance_view = project_trustline_entry(tl_entry)?;
@@ -1089,45 +1041,31 @@ pub(crate) async fn fetch_account_recovery(
 // Signer-set query
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Fetches the ed25519 signer set of each account in `account_ids` in a single
-/// bounded, retried `getLedgerEntries` call.
+/// Fetches Ed25519 signer sets with one `getLedgerEntries` request, retried
+/// within `deadline` for retryable failures.
 ///
-/// The set for one account is its own account-id key (the master key, which
-/// the XDR `signers` list never contains) plus every `SignerKey::Ed25519` in
-/// that list. Signer weights are not consulted: this set answers "which
-/// ed25519 keys can this account be signed by", which is what a signature's
-/// network binding is checked against; whether those signatures reach the
-/// account's thresholds is the ledger's decision, taken at apply time.
-///
-/// Hash-x and pre-auth-tx signer keys contribute nothing — no ed25519
-/// verification is possible against them — so an envelope authorised solely by
-/// one of those cannot be bound to a network here and is refused by the
-/// caller.
-///
-/// Keys are returned as raw 32-byte ed25519 public keys, taken from the XDR
-/// `AccountEntry` directly rather than round-tripping through strkeys.
+/// Each set contains the master key plus additional `SignerKey::Ed25519`
+/// keys from XDR, regardless of weight.
+/// Signed-payload, hash-x, and pre-auth-tx keys are excluded.
+/// Keys are returned as raw 32-byte Ed25519 public keys.
 ///
 /// Duplicate entries in `account_ids` are requested once.
 ///
-/// Returns the signer sets and the endpoint's `latestLedger` from the same
-/// response: it is the ledger a submission made straight after this read is
-/// recorded against.
-///
-/// The SEP-43 transaction tools read the same sets to decide whose operations
-/// the wallet's signature authorizes: a source counts when its set holds the
-/// wallet key at any weight. An error is never an empty set.
+/// Returns the signer sets and the endpoint's `latestLedger` from the same response.
+/// Signature network binding and SEP-43 source membership use these sets;
+/// membership does not establish that signatures meet account thresholds.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if an
-///   account ID is not a valid G-strkey or the RPC response cannot be decoded.
-/// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`] if any
-///   requested account has no entry in the ledger. An account that does not
-///   exist has no signer set, so its signatures cannot be bound to a network.
+///   account ID is not a valid G-strkey or the returned account XDR cannot be decoded.
+/// - [`WalletError::Network`] wrapping [`NetworkError::AccountNotFound`]
+///   if any requested account has no Account entry in the
+///   response.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcCredentialRejected`]
 ///   if the endpoint answers HTTP 401 or 403 (not retried).
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if the
-///   query does not complete before `deadline`.
+///   query fails for another transport or RPC reason, or exhausts `deadline`.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcResponseMalformed`]
 ///   if the response's `latestLedger` is 0 or does not fit a ledger sequence.
 pub async fn fetch_account_signers(
@@ -1493,21 +1431,7 @@ fn project_signer(signer: &XdrSigner) -> SignerView {
     }
 }
 
-/// Projects an XDR `home_domain` byte slice from `AccountEntry.home_domain`
-/// (a `String32`, max 32 bytes) into an `Option<String>`.
-///
-/// Returns `Some(domain)` when the byte slice decodes to UTF-8 and passes the
-/// shared lowercase LDH `home_domain` validator (`a-z`, `0-9`, `-`, `.`, no
-/// empty labels and no leading/trailing separator).  Returns `None` for an
-/// empty slice or any value rejected by that helper.
-///
-/// # Why LDH rather than just `str::from_utf8`
-///
-/// The `CounterpartyAllowlistCriterion` `HOME_DOMAIN` path performs byte-
-/// equality comparison against operator-configured allowlist entries.
-/// Accepting arbitrary Unicode or looser printable ASCII (including Cyrillic
-/// homoglyphs, uppercase variants, or underscores) would silently undermine
-/// that defence and diverge from the SEP-1 fetch/cache path.
+/// Applies the RPC projection contract documented on [`AccountView::home_domain`].
 fn project_home_domain(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -3042,7 +2966,7 @@ mod tests {
     #[test]
     fn reserves_u32_max_subentries_no_panic() {
         let view = make_view_with_subentries(u32::MAX);
-        // (2 + 4_294_967_295) * 5_000_000 = 21_474_836_485_000_000 — within i64.
+        // (2 + 4_294_967_295) * 5_000_000 = 21_474_836_485_000_000 fits i64.
         let result = view.reserves_stroops(BASE_RESERVE_STROOPS);
         assert_eq!(
             result, 21_474_836_485_000_000_i64,
@@ -3139,7 +3063,7 @@ mod tests {
     /// `take_while` alone would silently produce `"US"`.
     #[test]
     fn trim_asset_code_rejects_middle_null() {
-        // Mid-null: 'U', 'S', NUL, 'X', NUL — trailing byte after first null is non-null.
+        // The non-null 'X' after the first NUL makes this code malformed.
         let bytes = [b'U', b'S', 0, b'X', 0];
         let result = trim_asset_code(&bytes);
         assert!(
@@ -3174,27 +3098,21 @@ mod tests {
     // ─── home_domain projection tests ────────────────────────────────────────
 
     /// `project_home_domain` returns `Some("circle.com")` for the byte sequence
-    /// `b"circle.com"` — a valid strict-ASCII home_domain.
+    /// `b"circle.com"`, a valid lowercase LDH home domain.
     #[test]
     fn home_domain_field_strict_ascii_lowercase_match() {
         let result = project_home_domain(b"circle.com");
         assert_eq!(result.as_deref(), Some("circle.com"));
     }
 
-    /// `project_home_domain` returns `None` for an empty byte slice — the
-    /// on-chain `AccountEntry.home_domain` has no home_domain set.
+    /// An empty byte slice projects to `None`, representing an unset home domain.
     #[test]
     fn home_domain_field_none_when_xdr_entry_empty() {
         let result = project_home_domain(b"");
         assert!(result.is_none(), "empty slice must project to None");
     }
 
-    /// `project_home_domain` returns `None` when the byte slice contains
-    /// non-ASCII bytes (e.g. 0x80, 0x81 — high-byte Latin supplement).
-    ///
-    /// Defence-in-depth against IDN homoglyph injection: a Cyrillic 'с' (U+0441)
-    /// looks identical to ASCII 'c' but encodes as two non-ASCII bytes in UTF-8.
-    /// Strict-ASCII gating ensures the field is always byte-comparable.
+    /// The bytes 0x80 and 0x81 cannot start a UTF-8 sequence, so projection returns `None`.
     #[test]
     fn home_domain_field_none_when_xdr_entry_non_ascii() {
         // 0x80..0x81 are continuation bytes / high-byte Latin supplement.

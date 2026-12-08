@@ -1,21 +1,17 @@
 //! Live testnet integration tests for `fetch_account`.
 //!
-//! All tests in this file are marked `#[ignore]` — they are excluded from CI
-//! and must be run manually against the live Stellar testnet:
+//! All tests in this module are ignored by default. Run them manually against
+//! the live Stellar testnet:
 //!
 //! ```text
 //! cargo test -p stellar-agent-network --test network balances_live:: -- --ignored
 //! ```
 //!
-//! The testnet RPC endpoint (`https://soroban-testnet.stellar.org`) may be
-//! unavailable; these tests are expected to be flaky in offline or testnet-
-//! reset scenarios and are never relied on for CI green/red status.
-//!
-//! # What it verifies
-//!
-//! Exercises the end-to-end path (live RPC → XDR decode → AccountView),
-//! confirming that a friendbot-funded account returns a populated balances
-//! list including native XLM.
+//! The tests read accounts and a requested trustline from
+//! `https://soroban-testnet.stellar.org`.
+//! They assert a positive native balance, account absence, and omission of
+//! an absent trustline. Success depends on endpoint access and the current
+//! state of the fixture accounts.
 
 #![allow(
     clippy::unwrap_used,

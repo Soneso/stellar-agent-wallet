@@ -1,44 +1,18 @@
-//! Bridges [`AccountView`] to the
-//! `stellar_agent_core::policy::v1::AccountReservesView` and
-//! `stellar_agent_core::policy::v1::AccountIdentityView` traits used by the
-//! policy criteria.
+//! Supplies policy reserve and identity views from [`AccountView`].
 //!
-//! # Why this lives here
+//! [`AccountViewAdapter`] implements [`AccountReservesView`] and
+//! [`AccountIdentityView`], defined in the `stellar-agent-core` dependency.
+//! CLI and MCP depend on this crate and share the adapter;
+//! `stellar_agent_mcp::policy_adapter` re-exports it.
 //!
-//! `AccountView` is defined in this crate (`stellar-agent-network`), and this
-//! crate already depends on `stellar-agent-core` (where the two traits are
-//! defined) — implementing a `stellar-agent-core` trait for an
-//! `stellar-agent-network` type from within `stellar-agent-network` requires
-//! no new dependency edge and is orphan-rule-compliant (the type is local).
-//! Both `stellar-agent-mcp` and `stellar-agent-cli` already depend on this
-//! crate, so hosting the adapter here lets both consume it directly instead
-//! of duplicating it. `stellar-agent-mcp::policy_adapter` re-exports
-//! [`AccountViewAdapter`] from here so its existing public path is
-//! unchanged.
+//! Supply reserve and identity views through `EvalContext.account_view` and
+//! `EvalContext.identity_view`, respectively. Dispatch sites select the views
+//! appropriate to their evaluation.
 //!
-//! # Trait split
-//!
-//! `AccountIdentityView` is split from `AccountReservesView` to eliminate the
-//! silent-fail `home_domain()` default.  `AccountViewAdapter` implements both
-//! traits.  Callers that need HOME_DOMAIN injection supply the adapter as
-//! `identity_view`; callers that need reserve data supply it as `account_view`.
-//!
-//! # Per-tool wiring
-//!
-//! `stellar_pay` and `stellar_create_account` (MCP) and `pay` / `claim` /
-//! `accounts create` (CLI) fetch the source account and pass this adapter as
-//! `account_view` (consumed by the `minimum_reserve` criterion). `pay` (both
-//! MCP and CLI) additionally fetches the destination account and passes its
-//! adapter as `identity_view` (consumed by `home_domain_resolved`);
-//! `create_account` (both MCP and CLI) passes `None` for `identity_view`
-//! because the destination does not yet exist.
-//!
-//! Call sites that do not fetch an account call the plain
-//! `dispatch_gate` / `evaluate` path, which passes `None` for both views — so
-//! a V1 policy that configures `minimum_reserve` or `home_domain_resolved`
-//! for such a call fails closed (the criterion returns
-//! `PolicyError::CriterionEvaluationFailed` when its view is absent, denying
-//! rather than allowing the call).
+//! When evaluated, `home_domain_resolved` requires an identity view or returns
+//! `PolicyError::CriterionEvaluationFailed`. The `minimum_reserve` criterion
+//! returns that error for an absent reserve view only after its provisional
+//! evaluation and value-classification checks allow evaluation to reach the lookup.
 
 use stellar_agent_core::policy::v1::asset_equivalence::assets_equivalent;
 use stellar_agent_core::policy::v1::{
@@ -212,15 +186,8 @@ impl AccountReservesView for AccountView {
 }
 
 impl AccountIdentityView for AccountViewAdapter<'_> {
-    /// Returns the account's `home_domain` field, delegating to
-    /// `AccountView.home_domain`.
-    ///
-    /// `None` when the on-chain `AccountEntry.home_domain` was empty or
-    /// contained non-ASCII bytes at projection time (see `project_home_domain`
-    /// in this crate).
-    ///
-    /// `home_domain` lives on `AccountIdentityView` (a required impl), not on
-    /// `AccountReservesView`.
+    /// Clones [`AccountView::home_domain`], whose documentation defines the
+    /// RPC projection contract.
     fn home_domain(&self) -> Option<String> {
         self.0.home_domain.clone()
     }
