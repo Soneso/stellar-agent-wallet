@@ -1,9 +1,6 @@
-//! Tests for `stellar_agent_network::fees` — percentile selection, classic-fee
+//! Tests for `stellar_agent_network::fees`: percentile selection, classic-fee
 //! choice parsing, classic-fee resolution (with mock RPC), RPC URL validation,
 //! and `FeeStatsView`/`FeeDistribution` field mapping.
-//!
-//! Mock-RPC tests use `wiremock` + `EchoIdResponder`, mirroring the pattern in
-//! `fee_stats_integration.rs`.
 
 #![allow(
     clippy::unwrap_used,
@@ -26,11 +23,6 @@ use wiremock::{Mock, MockServer};
 // Fee-stats JSON fixture helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Builds a canonical `FeeStat` JSON object where every percentile field is
-/// unique so tests can confirm the correct field is read.
-///
-/// Field values are chosen to be small, distinct, and easily recognisable in
-/// assertion failure messages.
 #[allow(
     clippy::too_many_arguments,
     reason = "test fixture mirrors the RPC fee-stats field set"
@@ -73,10 +65,7 @@ fn fee_stat_json(
     })
 }
 
-/// Builds a `getFeeStats` result envelope suitable for `EchoIdResponder`.
-///
-/// The inclusion fee and soroban inclusion fee use distinct value sets so tests
-/// can verify that `FeeStatsView` maps each field to the correct sub-struct.
+/// Distinct values across fields and distributions expose swapped mappings.
 fn fee_stats_result_full() -> serde_json::Value {
     let inclusion = fee_stat_json(
         1000, // max
@@ -122,7 +111,7 @@ fn fee_stats_result_full() -> serde_json::Value {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FeePercentile::label — all 11 variants
+// FeePercentile::label: all 11 variants
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -181,7 +170,7 @@ fn fee_percentile_label_p99() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FeePercentile::select — verifies each variant reads the correct struct field
+// FeePercentile::select: field selection
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn distinct_distribution() -> FeeDistribution {
@@ -283,14 +272,12 @@ fn parse_fee_choice_none_returns_profile_default() {
 
 #[test]
 fn parse_fee_choice_auto_returns_auto_p95() {
-    // Bare "auto" defaults to P95.
     let choice = parse_classic_fee_choice(Some("auto")).unwrap();
     assert_eq!(choice, ClassicFeeChoice::Auto(FeePercentile::P95));
 }
 
 #[test]
 fn parse_fee_choice_auto_with_leading_space_returns_auto_p95() {
-    // Whitespace is trimmed before parsing.
     let choice = parse_classic_fee_choice(Some("  auto  ")).unwrap();
     assert_eq!(choice, ClassicFeeChoice::Auto(FeePercentile::P95));
 }
@@ -413,24 +400,20 @@ fn parse_fee_choice_float_text_returns_amount_malformed() {
 
 #[test]
 fn parse_fee_choice_negative_number_returns_amount_malformed() {
-    // "-1" does not parse as u32.
     let err = parse_classic_fee_choice(Some("-1")).unwrap_err();
     assert_eq!(err.code(), "validation.amount_malformed");
 }
 
 #[test]
 fn parse_fee_choice_u32_overflow_returns_amount_malformed() {
-    // u32::MAX + 1 must not silently wrap.
     let err = parse_classic_fee_choice(Some("4294967296")).unwrap_err();
     assert_eq!(err.code(), "validation.amount_malformed");
 }
 
 #[test]
 fn parse_fee_choice_auto_unknown_percentile_returns_amount_malformed() {
-    // "auto:p101" is not a recognised percentile label.
     let err = parse_classic_fee_choice(Some("auto:p101")).unwrap_err();
     assert_eq!(err.code(), "validation.amount_malformed");
-    // The refusal names the fee argument, never the rejected label.
     assert!(
         matches!(
             err,
@@ -444,20 +427,16 @@ fn parse_fee_choice_auto_unknown_percentile_returns_amount_malformed() {
 
 #[test]
 fn parse_fee_choice_auto_empty_percentile_returns_amount_malformed() {
-    // "auto:" with no suffix is not valid.
     let err = parse_classic_fee_choice(Some("auto:")).unwrap_err();
     assert_eq!(err.code(), "validation.amount_malformed");
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolve_classic_fee_selection — synchronous variants (no RPC)
+// ProfileDefault and Explicit: no RPC
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Helper: build a mock RPC client that will never be called. Used for
-/// ProfileDefault/Explicit tests that must NOT hit the network.
 async fn no_call_client() -> (StellarRpcClient, MockServer) {
     let server = MockServer::start().await;
-    // No mocks registered — any HTTP call would return 404.
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     (client, server)
 }
@@ -472,7 +451,6 @@ async fn resolve_profile_default_returns_default_fee_without_rpc() {
 
     assert_eq!(selection.per_op_stroops, 150);
     assert_eq!(selection.selected_fee_percentile, "profile_default");
-    // No RPC calls must be made for ProfileDefault.
     assert_eq!(
         server.received_requests().await.unwrap().len(),
         0,
@@ -508,10 +486,9 @@ async fn resolve_explicit_zero_stroops() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolve_classic_fee_selection — Auto variants (require mock RPC)
+// resolve_classic_fee_selection: Auto with mock RPC
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Verifies that `Auto(P50)` fetches fee stats and uses `inclusion_fee.p50`.
 #[tokio::test]
 async fn resolve_auto_p50_fetches_inclusion_fee_p50() {
     let server = MockServer::start().await;
@@ -527,12 +504,10 @@ async fn resolve_auto_p50_fetches_inclusion_fee_p50() {
             .await
             .unwrap();
 
-    // inclusion_fee.p50 = 160 in fee_stats_result_full()
     assert_eq!(selection.per_op_stroops, 160);
     assert_eq!(selection.selected_fee_percentile, "p50");
 }
 
-/// Verifies that `Auto(P95)` fetches fee stats and uses `inclusion_fee.p95`.
 #[tokio::test]
 async fn resolve_auto_p95_fetches_inclusion_fee_p95() {
     let server = MockServer::start().await;
@@ -548,12 +523,10 @@ async fn resolve_auto_p95_fetches_inclusion_fee_p95() {
             .await
             .unwrap();
 
-    // inclusion_fee.p95 = 210 in fee_stats_result_full()
     assert_eq!(selection.per_op_stroops, 210);
     assert_eq!(selection.selected_fee_percentile, "p95");
 }
 
-/// Verifies that `Auto(P99)` uses `inclusion_fee.p99` (not the soroban field).
 #[tokio::test]
 async fn resolve_auto_p99_uses_inclusion_fee_not_soroban() {
     let server = MockServer::start().await;
@@ -569,7 +542,6 @@ async fn resolve_auto_p99_uses_inclusion_fee_not_soroban() {
             .await
             .unwrap();
 
-    // inclusion_fee.p99 = 220 in fee_stats_result_full(); soroban p99 = 620 — must not be used.
     assert_eq!(
         selection.per_op_stroops, 220,
         "Auto must use inclusion_fee, not soroban_inclusion_fee"
@@ -577,11 +549,9 @@ async fn resolve_auto_p99_uses_inclusion_fee_not_soroban() {
     assert_eq!(selection.selected_fee_percentile, "p99");
 }
 
-/// Verifies that a fee value exceeding u32::MAX causes `AmountOutOfRange`.
 #[tokio::test]
 async fn resolve_auto_fee_exceeds_u32_max_returns_amount_out_of_range() {
     let server = MockServer::start().await;
-    // p95 value is u64::MAX — well above u32::MAX.
     let oversized_result = json!({
         "inclusionFee": {
             "max": "18446744073709551615",
@@ -625,11 +595,9 @@ async fn resolve_auto_fee_exceeds_u32_max_returns_amount_out_of_range() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// FeeStatsView::from_rpc — field mapping verification
+// FeeStatsView::from_rpc: field mapping
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Verifies that all `FeeDistribution` fields are mapped from the correct
-/// JSON positions and that the `latest_ledger` is mapped correctly.
 #[tokio::test]
 async fn fee_stats_view_all_fields_mapped_correctly() {
     let server = MockServer::start().await;
@@ -644,7 +612,6 @@ async fn fee_stats_view_all_fields_mapped_correctly() {
 
     assert_eq!(view.latest_ledger, 99999);
 
-    // inclusion_fee
     let inc = &view.inclusion_fee;
     assert_eq!(inc.max, 1000);
     assert_eq!(inc.min, 100);
@@ -663,7 +630,6 @@ async fn fee_stats_view_all_fields_mapped_correctly() {
     assert_eq!(inc.transaction_count, 42);
     assert_eq!(inc.ledger_count, 7);
 
-    // soroban_inclusion_fee
     let sob = &view.soroban_inclusion_fee;
     assert_eq!(sob.max, 5000);
     assert_eq!(sob.min, 500);
@@ -683,8 +649,6 @@ async fn fee_stats_view_all_fields_mapped_correctly() {
     assert_eq!(sob.ledger_count, 3);
 }
 
-/// Verifies that a malformed fee field in the **soroban** distribution
-/// returns `RpcResponseMalformed` (not a panic or silently wrong value).
 #[tokio::test]
 async fn fee_stats_view_malformed_soroban_fee_returns_malformed_error() {
     let server = MockServer::start().await;
@@ -697,7 +661,6 @@ async fn fee_stats_view_malformed_soroban_fee_returns_malformed_error() {
             "transactionCount": "5", "ledgerCount": "2"
         },
         "sorobanInclusionFee": {
-            // "max" contains a non-numeric string — must cause a parse error.
             "max": "NOT_A_NUMBER",
             "min": "100", "mode": "100",
             "p10": "100", "p20": "100", "p30": "100", "p40": "100",
@@ -746,7 +709,7 @@ fn validate_rpc_url_accepts_https_hosts_without_credentials() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// validate_rpc_url — error cases
+// validate_rpc_url: error cases
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[test]
@@ -818,7 +781,7 @@ fn validate_rpc_url_loopback_http_is_rejected_by_production_validator() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// validate_rpc_url_allowing_loopback — loopback bypass (test-loopback feature)
+// validate_rpc_url_allowing_loopback: loopback bypass (test-loopback feature)
 // ─────────────────────────────────────────────────────────────────────────────
 
 // Integration tests link the library crate without `cfg(test)` set on it, so
@@ -1054,8 +1017,8 @@ fn rpc_url_error_not_configured_endpoint_display_names_the_rule_not_the_url() {
     );
 }
 
-/// A credential typed into any part of a rejected RPC URL never reaches the
-/// error, whichever rule refuses the URL.
+/// RPC URLs can contain credentials outside userinfo, so rejection errors
+/// must omit the entire URL.
 #[test]
 #[serial_test::serial]
 fn a_credential_in_a_rejected_rpc_url_is_not_echoed() {
@@ -1150,11 +1113,9 @@ async fn fee_stats_view_serde_round_trip() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// resolve_classic_fee_selection — Auto with RPC error
+// resolve_classic_fee_selection: Auto with RPC error
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When the RPC server returns an HTTP 500, `Auto` selection propagates
-/// the network error instead of silently falling back to the default fee.
 #[tokio::test]
 async fn resolve_auto_propagates_rpc_error_on_http_500() {
     let server = MockServer::start().await;

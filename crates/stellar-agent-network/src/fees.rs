@@ -45,17 +45,13 @@ pub enum RpcUrlError {
     NotConfiguredEndpoint,
 }
 
-/// Per-fee-class distribution returned by `getFeeStats`. Stroops are
-/// per-operation, not per-transaction.
+/// Per-fee-class distribution returned by `getFeeStats`.
+/// Classic fees are normalized per operation; Soroban inclusion fees cover
+/// the transaction's single operation. Fee amounts are in stroops.
 ///
-/// Every fee-denominated field (`max`, `min`, `mode`, `p10`..`p99`) is
-/// encoded as a decimal string on the wire (`serde(with =
-/// "stellar_agent_core::wire_stroops::u64")`): a JSON number backed by
-/// `f64` cannot represent a `u64` stroop amount exactly once it exceeds
-/// `2^53`. `transaction_count` and `ledger_count` are counts, not
-/// stroop amounts, and stay plain JSON numbers. The Rust field types stay
-/// `u64` throughout — `select()`/`from_rpc` arithmetic is unaffected — only
-/// the wire encoding changes.
+/// When this view is serialized, fee fields (`max`, `min`, `mode`, `p10`..`p99`)
+/// are decimal strings, and counts (`transaction_count`, `ledger_count`) are
+/// JSON numbers. All Rust fields remain `u64`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeeDistribution {
     /// Maximum fee observed.
@@ -237,9 +233,7 @@ pub enum ClassicFeeChoice {
 pub struct ClassicFeeSelection {
     /// Selected per-operation fee in stroops.
     ///
-    /// Encoded as a decimal string on the wire (`serde(with =
-    /// "stellar_agent_core::wire_stroops::u32")`). The Rust field type
-    /// stays `u32` — arithmetic call sites are unaffected.
+    /// Serialized as a decimal string; the Rust field remains `u32`.
     #[serde(with = "stellar_agent_core::wire_stroops::u32")]
     pub per_op_stroops: u32,
     /// Selection label (`explicit`, `profile_default`, or percentile label).

@@ -149,14 +149,15 @@ Several flags recur across the commands on this page with the same meaning. Thei
   A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
 
 - Signer source: `--secret-env <VAR>` / `--deployer-secret-env <VAR>` (an env-var name, never the secret) or `--sign-with-ledger`, with `--account-index <INDEX>` for the Ledger derivation path (default `0`).
-- `--fee <STROOPS|auto[:pNN]>`: the classic per-operation fee. An integer sets
-  an explicit stroop value; `auto` selects the p95 percentile from
-  `getFeeStats`; `auto:pNN` selects an explicit percentile (`p50`, `p75`, `p95`,
-  `p99`). When absent, `pay`, `claim`, `accounts create`, and
+- `--fee <STROOPS|auto[:pNN]>`: the classic per-operation fee.
+  An integer from 0 through 4294967295 sets an explicit stroop value.
+  `auto` selects p95 from `getFeeStats`.
+  `auto:pNN` selects `p10` through `p90` in steps of ten,
+  `p95`, or `p99`. When absent, `pay`, `claim`, `accounts create`, and
   `accounts deploy-c` use the command default of 100 stroops and do not read
   the profile fee. `trustline` uses the profile's `classic_fee_per_op_stroops`,
-  else 100. For Soroban operations the resource fee is
-  set by simulation and is additional to this base.
+  else 100. For `accounts deploy-c`, simulation sets the resource fee,
+  which is added to this base for upload and deployment transactions.
 
 Every command prints one JSON envelope on stdout by default and exits `0` on success, `1` on any error.
 

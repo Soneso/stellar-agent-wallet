@@ -767,8 +767,7 @@ Flags:
 - `--account-index <INDEX>`: Ledger BIP-44 index. Default `0`.
 - `--network <NETWORK>`: optional assertion that must match the profile chain.
 - `--rpc-url <URL>`: optional standard-testnet override; absent uses the profile endpoint. Protected profiles refuse the flag.
-- `--fee <STROOPS|auto[:pNN]>` (optional): explicit per-op stroop fee, or `auto`
-  (p95), or `auto:p50` / `auto:p75` / `auto:p95` / `auto:p99`.
+- `--fee <STROOPS|auto[:pNN]>` (optional): see [Shared flags](stellar-ops.md#shared-flags) for accepted values.
   Absent uses the command default of 100 stroops; the profile fee is not read.
   Simulation adds the Soroban resource fee.
 - `--timeout-seconds <SECONDS>`: default `60`.
