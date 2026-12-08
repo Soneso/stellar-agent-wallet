@@ -154,7 +154,7 @@ self-test:test-check-no-direct-sasignersetbaselined-emit.sh	bash .github/scripts
 self-test:test-check-proof-matrix.py	python3 .github/scripts/test-check-proof-matrix.py	-	ci.yml	release-contracts	Self-test the proof matrix check
 self-test:test-check-ref-on-main.sh	bash .github/scripts/test-check-ref-on-main.sh	-	ci.yml	release-contracts	Self-test the ref-on-main check
 self-test:test-check-run-evidence.py	python3 .github/scripts/test-check-run-evidence.py --mutations	-	ci.yml	release-contracts	Self-test the run evidence check
-self-test:test-check-workflow-invariants.py	python3 .github/scripts/test-check-workflow-invariants.py	yaml	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-check-workflow-invariants.py	python3 .github/scripts/test-check-workflow-invariants.py	yaml	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 self-test:test-classify-docs-only.py	python3 .github/scripts/test-classify-docs-only.py	-	ci.yml	release-contracts	Self-test the docs-only classifier
 self-test:test-classify-self-tests.py	python3 .github/scripts/test-classify-self-tests.py	-	ci.yml	release-contracts	Self-test the self-test classifier
 self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	release-contracts	Self-test the CI result gate
@@ -167,14 +167,14 @@ self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-
 self-test:test-rebuild-vendored-wasm.sh	bash .github/scripts/test-rebuild-vendored-wasm.sh	shasum	vendored-wasm.yml	check	Self-test (bash 5, GNU tools)
 self-test:test-rebuild-vendored-wasm.sh-mutations	bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations	shasum	vendored-wasm.yml	check	Mutation controls
 self-test:test-run-testnet-acceptance.sh	bash .github/scripts/test-run-testnet-acceptance.sh	-	ci.yml	release-contracts	Self-test the testnet acceptance driver
-self-test:test-sync-labels.py	python3 .github/scripts/test-sync-labels.py	yaml	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-sync-labels.py	python3 .github/scripts/test-sync-labels.py	yaml	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 self-test:test-shell-exit-sentinels.py	python3 .github/scripts/test-shell-exit-sentinels.py	-	ci.yml	release-contracts	Self-test shell exit sentinels
-self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
-self-test:test-take-workflow.py-mutations	python3 .github/scripts/test-take-workflow.py --mutations	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
-self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.py	yaml,jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-take-workflow.py	python3 .github/scripts/test-take-workflow.py	yaml,jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
+self-test:test-take-workflow.py-mutations	python3 .github/scripts/test-take-workflow.py --mutations	yaml,jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
+self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.py	yaml,jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py	-	ci.yml	release-contracts	Self-test the unsigned archive validation
-self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
-self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	release-contracts	Self-test the workflow structure and the label sync
+self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
+self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh	shellcheck	install-surface.yml	install-surface	Shellcheck the preflight
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts

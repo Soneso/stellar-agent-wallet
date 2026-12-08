@@ -2254,14 +2254,14 @@ CI_RESULT_SCRIPT = ".github/scripts/ci-result.py"
 CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }})\n"
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
                    "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
-                   "sdk-v17-interop, release-contracts, windows-storage, windows-libraries, windows-console, "
+                   "sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, "
                    "platform-keyring, deploy-scripts, machete, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
 CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
 CI_RESULT_LAST_CANCEL = ("      - name: Reject a run cancelled during result checks\n"
                          "        if: always() && cancelled()\n        run: exit 1\n")
-CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}\n'
+CI_RESULT_DOCS_REQUIRED = 'DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}\n'
 CI_RESULT_TIMEOUT = "    runs-on: ubuntu-24.04\n    timeout-minutes: 10\n    permissions:\n"
 CI_FMT_HEADER = "  fmt:\n    name: fmt\n" + RUST_JOB
 CI_DENY_HEADER = "  deny:\n    name: licenses-advisories\n" + DOCS_ONLY_JOB
@@ -2347,7 +2347,7 @@ for job, header in (("fmt", CI_FMT_HEADER), ("deny", CI_DENY_HEADER)):
             (CI, header, header.replace("    needs: changes\n", dependency), 1)], 1))
     PASSING.append((f"{job} changes dependency list", [
         (CI, header, header.replace("needs: changes", "needs: [changes, feature-discipline]"), 1)]))
-for name in ("changes", "docs-tests", "feature-discipline", "release-contracts"):
+for name in ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"):
     CASES.append((f"ci-result docs-required omits {name}", "ci-result", "DOCS_REQUIRED must match", [
         (CI_RESULT_SCRIPT, CI_RESULT_DOCS_REQUIRED,
          CI_RESULT_DOCS_REQUIRED.replace(f'"{name}", ', '').replace(f', "{name}"', ''), 1)]))
@@ -2808,7 +2808,7 @@ MUTATIONS = {
         ["ci-result final cancellation can continue"]),
     "ci-result-docs-required": ('if actual != wanted:', 'if constant == "EXPECTED_JOBS" and actual != wanted:',
         [f"ci-result docs-required omits {name}" for name in
-         ("changes", "docs-tests", "feature-discipline", "release-contracts")] +
+         ("changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests")] +
         ["ci-result docs-required adds skipped job", "ci-result docs-only workflow condition differs"]),
     "ci-result-docs-condition": (
         'self.report(workflow, rule, f"{name} has an unsupported docs-only job condition")', 'pass',

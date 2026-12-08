@@ -356,7 +356,7 @@ dispatched run on `main` or on the tag in place of a missing or failed `ci.yml`
 push run of the tagged commit; the `release-ci-evidence` rule pins that check.
 See [What the release preflight refuses](releasing.md#what-the-release-preflight-refuses).
 
-The `feature-discipline`, `release-contracts`, and `install-surface` jobs keep
+The `feature-discipline`, `release-contracts`, `workflow-selftests`, and `install-surface` jobs keep
 checks unconditional, with the skill archive exception below.
 On pull requests into or pushes to `next`,
 `classify-self-tests.py` selects self-tests by changed inputs; every other event

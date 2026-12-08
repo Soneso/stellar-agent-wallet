@@ -20,7 +20,7 @@ SCRIPT = Path(__file__).with_name("ci-result.py")
 spec = importlib.util.spec_from_file_location("ci_result", SCRIPT)
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
-DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts"}
+DOCS_REQUIRED = {"changes", "docs-tests", "feature-discipline", "release-contracts", "workflow-selftests"}
 RUST_JOBS = {
     "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
     "feature-on-doc", "feature-on-test", "feature-on-test-extra",
@@ -79,7 +79,7 @@ def build_cases():
         "changes", "fmt", "clippy", "doc", "test", "test-extra", "feature-on-clippy",
         "feature-on-doc", "feature-on-test", "feature-on-test-extra", "docs-tests",
         "feature-discipline", "release-shape", "inbox-js", "mpp-interop", "sdk-v17-interop",
-        "release-contracts", "windows-storage", "windows-libraries", "windows-console",
+        "release-contracts", "workflow-selftests", "windows-storage", "windows-libraries", "windows-console",
         "platform-keyring", "deploy-scripts", "machete", "deny",
     }, "final jobs differ from aggregate"
     full = {job: {"result": "skipped" if job == "docs-tests" else "success"}
