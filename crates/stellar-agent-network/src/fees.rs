@@ -540,7 +540,7 @@ pub async fn fetch_fee_stats(client: &StellarRpcClient) -> Result<FeeStatsView, 
 /// channels and redaction contracts.
 #[derive(Debug, thiserror::Error)]
 pub enum FeeReadCompositionError {
-    /// Endpoint override validation or client construction failed in [`build_read_client`].
+    /// Endpoint override validation or client construction failed in `build_read_client`.
     #[error("{0}")]
     Client(ReadClientError),
     /// The `getFeeStats` RPC call or response parse failed in [`fetch_fee_stats`].
@@ -556,14 +556,14 @@ pub enum FeeReadCompositionError {
 ///
 /// # Order and side effects
 ///
-/// 1. Calls [`build_read_client`] once to admit any profile override origin and
+/// 1. Calls `build_read_client` once to admit any profile override origin and
 ///    construct one client with exact primary credential binding.
 /// 2. Calls [`fetch_fee_stats`] once and returns the resulting [`FeeStatsView`]
 ///    unchanged.
 ///
 /// # Errors
 ///
-/// - [`FeeReadCompositionError::Client`] when [`build_read_client`] rejects an
+/// - [`FeeReadCompositionError::Client`] when `build_read_client` rejects an
 ///   override input, credential, or transport URL before sending any request.
 /// - [`FeeReadCompositionError::Fetch`] when [`fetch_fee_stats`] fails with
 ///   HTTP 401/403 credential rejection, transport/RPC failure, or malformed

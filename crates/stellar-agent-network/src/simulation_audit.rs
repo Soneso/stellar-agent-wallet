@@ -140,11 +140,7 @@ pub fn fingerprint_soroban_auth_entries(
     envelope_xdr: &str,
 ) -> Result<AuthEntryFingerprint, WalletError> {
     let entries = extract_auth_entries(envelope_xdr)?;
-    let digests = entries
-        .iter()
-        .map(digest_entry)
-        .collect::<Result<Vec<[u8; 32]>, WalletError>>()?;
-    Ok(AuthEntryFingerprint { digests })
+    AuthEntryFingerprint::from_entries(&entries)
 }
 
 /// Verify that the envelope about to be submitted carries **exactly** the auth

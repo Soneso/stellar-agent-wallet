@@ -376,7 +376,7 @@ pub fn write_anchored_strict(
 
 /// Returns `true` when `e` is [`ValidationError::AuditLogBindingChanged`].
 #[must_use]
-pub fn is_binding_refusal(e: &WalletError) -> bool {
+fn is_binding_refusal(e: &WalletError) -> bool {
     matches!(
         e,
         WalletError::Validation(ValidationError::AuditLogBindingChanged { .. })

@@ -9,11 +9,10 @@
 //! # URL allow-listing
 //!
 //! `validate_friendbot_url` enforces a compile-time constant allow-list of
-//! permitted Friendbot hosts (`ALLOWED_FRIENDBOT_HOSTS`). Non-HTTPS URLs,
-//! URLs carrying userinfo, and hosts outside the list return
-//! [`FriendbotUrlError`]. `fund_with_friendbot` applies this rule on every
-//! route before any request leaves the host. The CLI `friendbot
-//! --friendbot-url-unchecked` escape uses
+//! permitted Friendbot hosts. Non-HTTPS URLs, URLs carrying userinfo, and
+//! hosts outside the list return [`FriendbotUrlError`].
+//! `fund_with_friendbot` applies this rule on every route before any request
+//! leaves the host. The CLI `friendbot --friendbot-url-unchecked` escape uses
 //! `fund_with_friendbot_unchecked_development` instead.
 
 use std::time::Duration;
@@ -36,7 +35,7 @@ use crate::submit::MAINNET_PASSPHRASE;
 /// Allowed Friendbot host names.
 ///
 /// Only HTTPS requests to these hosts are accepted by [`validate_friendbot_url`]
-/// and [`fund_with_friendbot`]. The list is a `pub const` array of
+/// and [`fund_with_friendbot`]. The list is a `const` array of
 /// `&'static str` so it can be compared statically without heap allocation.
 ///
 /// Entries: the SDF testnet Friendbot and the SDF futurenet Friendbot.
@@ -48,7 +47,7 @@ use crate::submit::MAINNET_PASSPHRASE;
 /// Only the CLI `friendbot --friendbot-url-unchecked` command calls
 /// [`fund_with_friendbot_unchecked_development`] to skip the host check in
 /// development or tests.
-pub const ALLOWED_FRIENDBOT_HOSTS: &[&str] =
+const ALLOWED_FRIENDBOT_HOSTS: &[&str] =
     &["friendbot.stellar.org", "friendbot-futurenet.stellar.org"];
 
 /// Errors returned by [`validate_friendbot_url`].
@@ -83,7 +82,7 @@ pub enum FriendbotUrlError {
 /// Accepts only URLs with:
 /// 1. No embedded credentials (userinfo).
 /// 2. HTTPS scheme.
-/// 3. A host name present in [`ALLOWED_FRIENDBOT_HOSTS`].
+/// 3. A host name present in the Friendbot host allow-list.
 ///
 /// This check runs inside [`fund_with_friendbot`] and at the MCP
 /// `stellar_friendbot` tool boundary. Only the CLI
@@ -97,7 +96,7 @@ pub enum FriendbotUrlError {
 /// - [`FriendbotUrlError::CredentialsInUrl`] when the URL contains userinfo.
 /// - [`FriendbotUrlError::NonHttps`] when the scheme is not `https`.
 /// - [`FriendbotUrlError::HostNotAllowed`] when the host is not in
-///   [`ALLOWED_FRIENDBOT_HOSTS`].
+///   the Friendbot host allow-list.
 ///
 /// # Examples
 ///
@@ -120,7 +119,7 @@ pub use crate::redact::redact_url_userinfo;
 /// if the chain has no known Friendbot endpoint.
 ///
 /// The MCP tool uses this when `friendbot_url` is not supplied by the caller.
-/// The returned URL is always in [`ALLOWED_FRIENDBOT_HOSTS`] — callers do not
+/// The returned URL is always in the Friendbot host allow-list — callers do not
 /// need additional validation for the default path.  The unit test
 /// `default_friendbot_urls_are_all_in_allowlist` mechanically asserts this
 /// by-construction invariant for every chain variant that returns `Some`.
@@ -174,21 +173,14 @@ fn validate_friendbot_url_inner(url: &str, allow_loopback: bool) -> Result<(), F
         return Ok(());
     }
 
-    // Reject non-HTTPS (except when loopback is requested and the host
-    // matched above — but we only reach here for non-loopback hosts).
+    // Reject non-HTTPS for non-loopback hosts.
     if parsed.scheme() != "https" {
         return Err(FriendbotUrlError::NonHttps);
     }
 
-    // Verify host is allow-listed.  The `url` crate normalises ASCII hostnames
-    // to lower-case per WHATWG URL spec §4.1, so `host` is already lower-case
-    // for plain ASCII names.  We use eq_ignore_ascii_case as defence-in-depth
-    // for any code path that constructs a host string without going through
-    // the parser.
-    let host_lower = host.to_ascii_lowercase();
     let allowed = ALLOWED_FRIENDBOT_HOSTS
         .iter()
-        .any(|h| h.eq_ignore_ascii_case(&host_lower));
+        .any(|h| h.eq_ignore_ascii_case(host));
     if !allowed {
         let allowed_list = ALLOWED_FRIENDBOT_HOSTS.join(", ");
         return Err(FriendbotUrlError::HostNotAllowed {
@@ -227,7 +219,7 @@ pub struct FriendbotResult {
     /// verification succeeded; it exists to give operators and log consumers
     /// visibility into the RPC's propagation lag on a per-call basis, rather
     /// than only when it is slow enough to be noticed some other way.
-    pub funding_confirmed_after_ms: u64,
+    funding_confirmed_after_ms: u64,
 }
 
 /// Deadline for the funding request, including connection, headers, and body.
@@ -301,11 +293,10 @@ fn reports_already_funded(body: &str) -> bool {
 /// reports [`NetworkError::FriendbotFundingNotConfirmed`].
 const FUNDING_VERIFICATION_MAX_POLLS: u32 = 10;
 
-/// Delay before each verification poll after the first (which fires
-/// immediately following the Friendbot HTTP response). Capped exponential
-/// backoff; the 9 delays here plus the 10 polls in
-/// [`FUNDING_VERIFICATION_MAX_POLLS`] sum to roughly 30 seconds of total
-/// verification window.
+/// Fixed delay schedule before each verification poll after the first, which
+/// runs immediately following the Friendbot HTTP response. The 9 delays sum to
+/// 29.5 seconds of sleep across the 10 polls in
+/// [`FUNDING_VERIFICATION_MAX_POLLS`]; RPC request durations are additional.
 const FUNDING_VERIFICATION_BACKOFF: [Duration; 9] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
@@ -317,6 +308,9 @@ const FUNDING_VERIFICATION_BACKOFF: [Duration; 9] = [
     Duration::from_secs(5),
     Duration::from_secs(5),
 ];
+
+/// Length in hexadecimal characters of a 32-byte Stellar transaction hash.
+const TX_HASH_HEX_LEN: usize = 64;
 
 /// Polls `fetch_account` against `rpc_url` until `account_id` is queryable,
 /// bounded by [`FUNDING_VERIFICATION_MAX_POLLS`] / [`FUNDING_VERIFICATION_BACKOFF`].
@@ -357,12 +351,10 @@ async fn verify_funding_landed_with(
 ) -> Result<Duration, WalletError> {
     let client = StellarRpcClient::new(rpc_url)?;
     let start = std::time::Instant::now();
-    // Polling continues through transport errors — an RPC blip mid-window is
-    // the same environmental condition the verification exists to absorb —
-    // but the FINAL failure must not misreport a persistently unreachable or
-    // misconfigured RPC as propagation lag: if the last poll's failure was
-    // anything other than the account being absent, that error is surfaced
-    // instead of `FriendbotFundingNotConfirmed`.
+    // Polling continues through transport errors so a transient RPC failure
+    // mid-window does not abort verification. If the final poll fails for any
+    // reason other than account absence, surface that error instead of
+    // `FriendbotFundingNotConfirmed`.
     let mut last_error: Option<WalletError> = None;
     for attempt in 0..max_polls {
         if attempt > 0 {
@@ -475,8 +467,7 @@ async fn send_friendbot_request(
         }));
     }
 
-    // Parse the Friendbot JSON response. The response shape is:
-    // `{"_links": {...}, "hash": "...", ...}` — we only need the hash.
+    // Parse the Friendbot JSON response; only the `hash` field is used.
     let body: serde_json::Value = response.json().await.map_err(|e| {
         WalletError::Network(NetworkError::RpcUnreachable {
             url: redact_url_authority(friendbot_url),
@@ -493,11 +484,8 @@ async fn send_friendbot_request(
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
             // A 200 OK Friendbot response without a `hash` field is
-            // structurally unexpected: either the upstream API changed or
-            // the endpoint is not a real Friendbot. Report as an RPC-layer
-            // error rather than fabricating a "unknown" success — a
-            // malicious / malfunctioning mirror could otherwise return an
-            // empty JSON body and have the wallet report success.
+            // structurally unexpected. Report an RPC-layer error rather than
+            // fabricating success.
             WalletError::Network(NetworkError::RpcUnreachable {
                 url: redact_url_authority(friendbot_url),
                 reason: "Friendbot response missing `hash` field".to_owned(),
@@ -507,7 +495,7 @@ async fn send_friendbot_request(
 
     // The hash is the Friendbot's text and is printed as received, so only
     // the transaction-hash shape is accepted.
-    if tx_hash.len() != 64 || !tx_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if tx_hash.len() != TX_HASH_HEX_LEN || !tx_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(WalletError::Network(NetworkError::RpcUnreachable {
             url: redact_url_authority(friendbot_url),
             reason: "Friendbot response hash is not 64 hex characters".to_owned(),
@@ -564,7 +552,7 @@ async fn fund_with_friendbot_inner(
 ///
 /// Mainnet is rejected structurally before any URL check or network call when
 /// `network_passphrase` matches the Stellar mainnet passphrase. Next,
-/// `friendbot_url` is validated against [`ALLOWED_FRIENDBOT_HOSTS`] via
+/// `friendbot_url` is validated against the Friendbot host allow-list via
 /// [`validate_friendbot_url`] in every build configuration, refusing unlisted
 /// URLs with zero requests. Next, `account_id` is parsed as a G-strkey.
 ///
@@ -636,7 +624,7 @@ pub async fn fund_with_friendbot(
 }
 
 /// Funds a non-mainnet account via a caller-supplied Friendbot URL without
-/// checking [`ALLOWED_FRIENDBOT_HOSTS`].
+/// checking the Friendbot host allow-list.
 ///
 /// Only the CLI `friendbot --friendbot-url-unchecked` path calls this entry
 /// for development or test endpoints. It still refuses the Stellar mainnet
@@ -699,7 +687,7 @@ pub async fn fund_with_friendbot_unchecked_development(
 ///
 /// Available only in tests or when the `test-loopback` feature is enabled.
 /// Accepts `127.0.0.1` and `localhost` over HTTP or HTTPS in addition to
-/// [`ALLOWED_FRIENDBOT_HOSTS`], and still refuses the mainnet passphrase,
+/// the Friendbot host allow-list, and still refuses the mainnet passphrase,
 /// embedded URL credentials, non-loopback non-allow-listed hosts, and an
 /// invalid account.
 ///

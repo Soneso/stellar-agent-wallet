@@ -37,9 +37,9 @@
 //!   (transport-429-on-send is not currently honoured; blind backoff is used instead).
 //!
 //! Each call site selects its classifier:
-//! - [`is_retryable_send_error`] for `send_transaction`.
-//! - [`is_retryable_poll_error`] for `get_transaction` / `get_health`.
-//! - [`is_preflight_busy`] for `simulateTransaction`, through [`retry_preflight_busy`].
+//! - `is_retryable_send_error` for `send_transaction`.
+//! - `is_retryable_poll_error` for `get_transaction` / `get_health`.
+//! - `is_preflight_busy` for `simulateTransaction`, through [`retry_preflight_busy`].
 //! - `is_retryable_identity_error` for `getNetwork`. It matches the send
 //!   classifier except that `JsonRpc(ParseError(_))` and an HTTP 401 or 403
 //!   answer are not retryable.
@@ -57,17 +57,17 @@ use rand_core::{OsRng, RngCore};
 use tokio::time::Instant;
 
 /// The JSON-RPC code for a full simulation queue.
-pub const PREFLIGHT_BUSY_CODE: i32 = -32004;
+pub(crate) const PREFLIGHT_BUSY_CODE: i32 = -32004;
 
 const SIMULATE_BUSY_ATTEMPTS: u32 = 4;
 const SIMULATE_BUSY_BASE_DELAY: Duration = Duration::from_millis(250);
 const SIMULATE_BUSY_MAX_DELAY: Duration = Duration::from_secs(1);
 
 /// The total simulation bound when the caller supplies no deadline.
-pub const SIMULATE_BUSY_TOTAL_BOUND: Duration = Duration::from_secs(60);
+const SIMULATE_BUSY_TOTAL_BOUND: Duration = Duration::from_secs(60);
 
 /// Whether the RPC error reports a full simulation queue.
-pub fn is_preflight_busy(error: &stellar_rpc_client::Error) -> bool {
+pub(crate) fn is_preflight_busy(error: &stellar_rpc_client::Error) -> bool {
     matches!(
         error,
         stellar_rpc_client::Error::JsonRpc(jsonrpsee_core::ClientError::Call(object))
@@ -171,31 +171,30 @@ where
 /// `stellar-rpc-client` does not surface `Retry-After`; delays are computed
 /// from the policy rather than server-supplied hints.  See the module-level
 /// documentation for the upstream tracking issue.
-///
-/// # Examples
-///
-/// ```
-/// use std::time::Duration;
-/// use stellar_agent_network::retry::RetryPolicy;
-///
-/// let policy = RetryPolicy::default();
-/// assert_eq!(policy.max_attempts, 5);
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RetryPolicy {
+pub(crate) struct RetryPolicy {
     /// Maximum number of attempts, including the first. Zero acts as one,
     /// so the operation always runs at least once.
-    pub max_attempts: u32,
+    pub(crate) max_attempts: u32,
 
     /// Base delay for the first retry.  Subsequent delays double per attempt
     /// before jitter is applied: `min(max_delay, base_delay × 2^attempt)`.
-    pub base_delay: Duration,
+    base_delay: Duration,
 
     /// Hard cap on any single sleep duration (before jitter reduces it to a
     /// uniform sample in `[0, cap]`).  Prevents runaway delays on high
     /// attempt counts.
-    pub max_delay: Duration,
+    max_delay: Duration,
 }
+
+/// Default RPC retry attempts in the wallet retry policy (1 initial attempt plus 4 retries).
+const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 5;
+
+/// Default base backoff delay in the wallet retry policy before full jitter.
+const DEFAULT_RETRY_BASE_DELAY: Duration = Duration::from_millis(500);
+
+/// Default per-sleep delay cap in the wallet retry policy before full jitter.
+const DEFAULT_RETRY_MAX_DELAY: Duration = Duration::from_secs(8);
 
 impl Default for RetryPolicy {
     /// Default policy: 5 attempts, 500 ms base, 8 s cap.
@@ -204,9 +203,9 @@ impl Default for RetryPolicy {
     /// `[0, min(8 s, 500 ms × 2^attempt)]`, bounded by the overall deadline.
     fn default() -> Self {
         Self {
-            max_attempts: 5,
-            base_delay: Duration::from_millis(500),
-            max_delay: Duration::from_secs(8),
+            max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
+            base_delay: DEFAULT_RETRY_BASE_DELAY,
+            max_delay: DEFAULT_RETRY_MAX_DELAY,
         }
     }
 }
@@ -250,7 +249,7 @@ pub(crate) const SEND_TRY_AGAIN_LATER: &str = "TRY_AGAIN_LATER";
 /// # Errors
 ///
 /// This function is infallible; it returns a `bool`.
-pub fn is_retryable_send_error(e: &stellar_rpc_client::Error) -> bool {
+pub(crate) fn is_retryable_send_error(e: &stellar_rpc_client::Error) -> bool {
     use stellar_rpc_client::Error as E;
     match e {
         // ── Retryable on send ─────────────────────────────────────────────
@@ -374,8 +373,20 @@ pub(crate) fn is_retryable_identity_error(e: &stellar_rpc_client::Error) -> bool
     !matches!(
         e,
         stellar_rpc_client::Error::JsonRpc(jsonrpsee_core::ClientError::ParseError(_))
-    ) && !matches!(rejected_status(e), Some(401 | 403))
+    ) && rejected_credential_status(e).is_none()
         && is_retryable_send_error(e)
+}
+
+const HTTP_UNAUTHORIZED: u16 = http::StatusCode::UNAUTHORIZED.as_u16();
+const HTTP_FORBIDDEN: u16 = http::StatusCode::FORBIDDEN.as_u16();
+
+/// Returns the HTTP status when `e` is a transport rejection with HTTP
+/// Unauthorized (401) or Forbidden (403).
+pub(crate) fn rejected_credential_status(e: &stellar_rpc_client::Error) -> Option<u16> {
+    match rejected_status(e) {
+        Some(status @ (HTTP_UNAUTHORIZED | HTTP_FORBIDDEN)) => Some(status),
+        _ => None,
+    }
 }
 
 /// Returns the HTTP status of an answer the transport rejected for its
@@ -414,7 +425,7 @@ pub(crate) fn rejected_status(e: &stellar_rpc_client::Error) -> Option<u16> {
 /// # Errors
 ///
 /// This function is infallible; it returns a `bool`.
-pub fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
+pub(crate) fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
     use stellar_rpc_client::Error as E;
     match e {
         // ── Retryable on poll ─────────────────────────────────────────────
@@ -485,9 +496,8 @@ pub fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
 /// offset drawn from `OsRng` already provides statistical separation between
 /// independent OS processes.
 ///
-/// Combined with `OsRng` output, the counter ensures per-call sequence
-/// divergence even when the OS CSPRNG happens to return the same value for
-/// successive calls (unlikely but possible on a heavily loaded system).
+/// Mixed with `OsRng` output to statistically decorrelate concurrent calls
+/// within the same process.
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Samples a full-jitter delay for the given `attempt` (0-indexed).
@@ -495,10 +505,9 @@ static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `cap = min(max_delay, base_delay × 2^attempt)`
 /// Returns a duration sampled uniformly in `[0, cap]`.
 ///
-/// The jitter seed is drawn from `rand_core::OsRng` (OS CSPRNG).  A
-/// per-call decorrelation nonce (`CALL_COUNTER`) is XOR-folded with the OS
-/// random to ensure distinct sequences across concurrent callers even if
-/// `OsRng` has low resolution.
+/// The jitter seed is drawn from `rand_core::OsRng` (OS CSPRNG) and XOR-folded
+/// with a per-call `CALL_COUNTER` nonce for statistical decorrelation across
+/// concurrent callers before scaling into `[0, cap]`.
 ///
 /// Cross-process decorrelation is out of scope: each OS process draws its own
 /// `OsRng` seed, providing statistical separation between processes without
@@ -646,33 +655,13 @@ fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Dura
 /// # Panics
 ///
 /// Never panics.
-///
-/// # Examples
-///
-/// ```no_run
-/// use std::time::Duration;
-/// use tokio::time::Instant;
-/// use stellar_agent_network::retry::{RetryPolicy, is_retryable_poll_error, retry_with_backoff};
-///
-/// # async fn run() -> Result<u32, stellar_rpc_client::Error> {
-/// let policy = RetryPolicy::default();
-/// let deadline = Instant::now() + Duration::from_secs(30);
-/// let result = retry_with_backoff(
-///     &policy,
-///     deadline,
-///     is_retryable_poll_error,
-///     || async { Ok::<u32, stellar_rpc_client::Error>(42) },
-/// ).await?;
-/// assert_eq!(result, 42);
-/// # Ok(result) }
-/// ```
 #[expect(
     clippy::result_large_err,
     reason = "the error type is stellar_rpc_client's own; this combinator passes it \
               through unchanged, and boxing here would force the wrapper onto every \
               RPC call site for an error path whose size does not matter"
 )]
-pub async fn retry_with_backoff<F, Fut, T>(
+pub(crate) async fn retry_with_backoff<F, Fut, T>(
     policy: &RetryPolicy,
     overall_deadline: Instant,
     is_retryable: fn(&stellar_rpc_client::Error) -> bool,
@@ -915,7 +904,7 @@ mod tests {
         let result = retry_preflight_busy(None, || {
             calls += 1;
             std::future::ready(if calls < 3 {
-                Err(call_error(-32004))
+                Err(call_error(PREFLIGHT_BUSY_CODE))
             } else {
                 Ok(7)
             })
@@ -938,7 +927,7 @@ mod tests {
             },
             || {
                 calls += 1;
-                std::future::ready(Err::<(), _>(call_error(-32004)))
+                std::future::ready(Err::<(), _>(call_error(PREFLIGHT_BUSY_CODE)))
             },
         )
         .await;
@@ -963,7 +952,7 @@ mod tests {
                 |_, _, _| Duration::from_millis(delay),
                 || {
                     calls += 1;
-                    std::future::ready(Err::<(), _>(call_error(-32004)))
+                    std::future::ready(Err::<(), _>(call_error(PREFLIGHT_BUSY_CODE)))
                 },
             )
             .await;
@@ -999,7 +988,11 @@ mod tests {
                     async move {
                         tokio::time::sleep(Duration::from_millis(if busy { 50 } else { 500 }))
                             .await;
-                        if busy { Err(call_error(-32004)) } else { Ok(7) }
+                        if busy {
+                            Err(call_error(PREFLIGHT_BUSY_CODE))
+                        } else {
+                            Ok(7)
+                        }
                     }
                 },
             )
@@ -1021,7 +1014,7 @@ mod tests {
                 calls += 1;
                 async {
                     tokio::time::sleep(Duration::from_secs(25)).await;
-                    Err::<(), _>(call_error(-32004))
+                    Err::<(), _>(call_error(PREFLIGHT_BUSY_CODE))
                 }
             },
         )
@@ -1033,6 +1026,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn only_the_busy_code_is_retried() {
+        assert!(is_preflight_busy(&call_error(-32004)));
         for transport in [false, true] {
             let mut calls = 0;
             let result = retry_preflight_busy(None, || {
@@ -1083,7 +1077,7 @@ mod tests {
                     },
                     || {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        std::future::ready(Err::<(), _>(call_error(-32004)))
+                        std::future::ready(Err::<(), _>(call_error(PREFLIGHT_BUSY_CODE)))
                     },
                 )
                 .await
@@ -1713,6 +1707,10 @@ mod tests {
         for (status, retryable) in [(401, false), (403, false), (429, true), (500, true)] {
             let error = rejected(status);
             assert_eq!(rejected_status(&error), Some(status));
+            assert_eq!(
+                rejected_credential_status(&error),
+                (!retryable).then_some(status)
+            );
             assert_eq!(is_retryable_identity_error(&error), retryable, "{status}");
             assert!(is_retryable_send_error(&error), "{status}");
         }

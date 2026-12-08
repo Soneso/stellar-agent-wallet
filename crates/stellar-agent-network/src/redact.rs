@@ -115,17 +115,6 @@ pub fn redact_rpc_error(err_display: &str) -> String {
     out
 }
 
-/// Renders `err` with [`std::fmt::Display`] and scrubs the text with
-/// [`redact_rpc_error`].
-///
-/// The display of a `stellar_rpc_client::Error` that carries a JSON-RPC error
-/// object holds the server's `message` and raw `data` in full. Every network
-/// error field that takes such a display goes through this helper.
-#[must_use]
-pub fn redact_rpc_error_display<E: std::fmt::Display + ?Sized>(err: &E) -> String {
-    redact_rpc_error(&err.to_string())
-}
-
 /// The most characters the escaped body of a server-derived text holds.
 ///
 /// [`escape_server_text`] and [`quote_server_text`] cut the body at this
@@ -309,7 +298,7 @@ mod tests {
 
     use super::{
         MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
-        redact_rpc_error_display, redact_url_authority,
+        redact_url_authority,
     };
 
     #[test]
@@ -578,6 +567,16 @@ mod tests {
                     "stream stream.example.com:443 closed, local.example",
                 ),
             },
+            RedactRpcErrorCase {
+                name: "strips_rendered_upstream_error_url",
+                raw: "upstream https://user:SECRET@archive.example.com:8443/rpc?token=SECRET refused",
+                expected: RedactExpectation::Exact("upstream archive.example.com:8443 refused"),
+            },
+            RedactRpcErrorCase {
+                name: "strips_echoed_host_path_and_query",
+                raw: "echo https://h.example/p?token=SECRET",
+                expected: RedactExpectation::Exact("echo h.example"),
+            },
         ];
 
         for case in CASES {
@@ -629,20 +628,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn redact_rpc_error_display_scrubs_the_rendered_error() {
-        let err = std::io::Error::other(
-            "upstream https://user:SECRET@archive.example.com:8443/rpc?token=SECRET refused",
-        );
-        assert_eq!(
-            redact_rpc_error_display(&err),
-            "upstream archive.example.com:8443 refused"
-        );
-        assert_eq!(
-            redact_rpc_error_display("echo https://h.example/p?token=SECRET"),
-            "echo h.example"
-        );
     }
 }

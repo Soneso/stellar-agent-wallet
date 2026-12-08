@@ -94,7 +94,7 @@ pub use counterparty::{
 pub use memo::parse_memo_fields;
 pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
-    redact_rpc_error_display, redact_url_authority,
+    redact_url_authority,
 };
 
 pub use account::{
@@ -105,16 +105,16 @@ pub use account::{
     validate_balance_read,
 };
 pub use builder::{Asset, ClassicOpBuilder};
-pub use client::{
-    ObservedTransaction, PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView,
-};
+pub(crate) use client::ObservedTransaction;
+pub use client::{PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView};
 pub use context::{
     CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
     NetworkContext, Testnet,
 };
+pub(crate) use endpoint_identity::MainnetOracle;
 pub use endpoint_identity::{
-    EndpointIdentity, MUXED_CONTRACT_MIN_PROTOCOL, MainnetOracle, MuxedContractAdmission,
-    ReadOracle, SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
+    EndpointIdentity, MuxedContractAdmission, ReadOracle, SUPPORTED_PROTOCOL_VERSIONS,
+    SigningLedgerObservation,
 };
 pub use fee_bump::{FeeBumpError, build_and_sign_fee_bump};
 pub use fee_bump_retry::submit_fee_bump_idempotent;
@@ -130,9 +130,8 @@ pub use fees::{
     validate_profile_rpc_url, validate_rpc_url,
 };
 pub use friendbot::{
-    ALLOWED_FRIENDBOT_HOSTS, FriendbotResult, FriendbotUrlError, default_friendbot_url,
-    fund_with_friendbot, fund_with_friendbot_unchecked_development, redact_url_userinfo,
-    validate_friendbot_url,
+    FriendbotResult, FriendbotUrlError, default_friendbot_url, fund_with_friendbot,
+    fund_with_friendbot_unchecked_development, redact_url_userinfo, validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{
@@ -140,10 +139,7 @@ pub use keyring::{
     init_platform_keyring_store, read_rpc_credential, rpc_credential_present, signer_from_keyring,
     write_rpc_credential,
 };
-pub use retry::RetryPolicy;
-pub use rpc_endpoint::{
-    ReadClientError, ReadEndpoint, build_read_client, is_credential_error, profile_rpc_client,
-};
+pub use rpc_endpoint::{ReadClientError, ReadEndpoint, is_credential_error, profile_rpc_client};
 pub use sequence_floor::{
     CATCHUP_MAX_POLLS, CATCHUP_POLL_INTERVAL, SequenceFloorHook,
     fetch_account_with_sequence_catchup,

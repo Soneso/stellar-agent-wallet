@@ -16,13 +16,13 @@ use stellar_agent_core::profile::caip2::Caip2;
 /// The Stellar protocol versions this release supports.
 ///
 /// A release adds a version to this range only after its testnet acceptance
-/// tests ran against that version. [`check_protocol_version`] refuses a
-/// mainnet endpoint outside the range and logs a warning for any other
-/// network. Profile-aware probes enforce the range on protected testnet too.
+/// tests ran against that version. Protected probes refuse an endpoint outside
+/// the range, while standard-protection probes log a warning for non-mainnet
+/// networks.
 pub const SUPPORTED_PROTOCOL_VERSIONS: RangeInclusive<u32> = 29..=30;
 
 /// The first protocol version that admits CAP-84 muxed contract addresses.
-pub const MUXED_CONTRACT_MIN_PROTOCOL: u32 = 30;
+const MUXED_CONTRACT_MIN_PROTOCOL: u32 = 30;
 
 /// Evidence that a checked endpoint admits muxed contract addresses.
 /// Only [`EndpointIdentity::muxed_contract_admission`] constructs this value.
@@ -34,7 +34,7 @@ pub struct MuxedContractAdmission {
 /// What an RPC endpoint reports about itself, after the wallet checks it.
 ///
 /// The endpoint's passphrase matches the one the caller expects, and its
-/// protocol version passes [`check_protocol_version`]. The type has no public
+/// protocol version passes the endpoint protocol check. The type has no public
 /// constructor, and two independent barriers keep it from being forged
 /// outside this crate: it is `#[non_exhaustive]`, and its fields are private.
 ///
@@ -347,7 +347,7 @@ impl<'a> ReadOracle<'a> {
     /// # Errors
     ///
     /// As [`Self::verify`].
-    pub(crate) async fn verify_once(
+    async fn verify_once(
         client: &'a crate::StellarRpcClient,
         requirements: stellar_agent_core::profile::ProtectionRequirements,
         deadline: tokio::time::Instant,
@@ -383,6 +383,7 @@ impl<'a> ReadOracle<'a> {
     }
 
     /// The requirements whose actual chain the endpoint reported.
+    #[cfg(any(test, feature = "test-helpers"))]
     #[must_use]
     pub fn requirements(self) -> stellar_agent_core::profile::ProtectionRequirements {
         self.requirements
@@ -403,61 +404,36 @@ impl std::fmt::Debug for ReadOracle<'_> {
 /// protocol version the protocol rule accepts for mainnet: the
 /// [`ReadOracle`] of mainnet requirements.
 ///
-/// [`MainnetOracle::verify`] is the only public constructor, and the
-/// crate's single-request form of it is the only other one. Both run the
-/// [`ReadOracle`] check under mainnet requirements, in both builds.
+/// [`MainnetOracle::verify_once`] runs the single-request [`ReadOracle`] check
+/// under mainnet requirements, in both builds.
 /// Outcome recovery verifies both endpoint identities before collecting evidence for a committed recovery decision.
 /// The type proves the endpoint's chain only, not a signed oracle host or an
 /// independent provider. Authorized submission confirms a negative answer
 /// through a separate crate-private verifier bound to the authorization's
 /// signed oracle host, on Mainnet and protected Testnet.
-///
-/// ```compile_fail,E0451
-/// use stellar_agent_network::{MainnetOracle, StellarRpcClient};
-/// fn forge(client: &StellarRpcClient) -> MainnetOracle<'_> { MainnetOracle { client } }
-/// ```
 #[derive(Clone, Copy)]
-pub struct MainnetOracle<'a> {
+pub(crate) struct MainnetOracle<'a> {
     client: &'a crate::StellarRpcClient,
 }
 
 impl<'a> MainnetOracle<'a> {
-    /// Checks that `client`'s endpoint serves mainnet, with the identity
-    /// probe's retries bounded by `deadline`.
+    /// Checks that `client`'s endpoint serves mainnet with exactly one
+    /// `getNetwork` request and no retry, for a caller that charges every
+    /// request it sends against an allowance.
     ///
     /// # Errors
     ///
-    /// `network.witness_unavailable` naming the oracle when the endpoint
-    /// reports another network, an unsupported protocol version, or no
-    /// identity before `deadline`; `network.rpc_credential_refused` when it
-    /// answers HTTP 401 or 403.
-    pub async fn verify(
-        client: &'a crate::StellarRpcClient,
-        deadline: tokio::time::Instant,
-    ) -> Result<Self, stellar_agent_core::error::WalletError> {
-        ReadOracle::verify(client, MAINNET_REQUIREMENTS, deadline).await?;
-        Ok(Self { client })
-    }
-
-    /// [`Self::verify`] with exactly one `getNetwork` request and no retry,
-    /// for a caller that charges every request it sends against an
-    /// allowance.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::verify`].
+    /// Returns [`crate::client::RecoveryReadError::Validation`] wrapping
+    /// `network.witness_unavailable` when the endpoint reports another network
+    /// or an unsupported protocol version; returns
+    /// [`crate::client::RecoveryReadError::Rpc`] on any transport or JSON-RPC
+    /// failure, HTTP 401 and 403 included, and when `deadline` elapses.
     pub(crate) async fn verify_once(
         client: &'a crate::StellarRpcClient,
         deadline: tokio::time::Instant,
     ) -> Result<Self, crate::client::RecoveryReadError> {
         ReadOracle::verify_once(client, MAINNET_REQUIREMENTS, deadline).await?;
         Ok(Self { client })
-    }
-
-    /// The verified client.
-    #[must_use]
-    pub fn client(self) -> &'a crate::StellarRpcClient {
-        self.client
     }
 }
 
@@ -617,39 +593,7 @@ impl<'a> SubmitOracle<'a> {
     }
 }
 
-/// Applies the protocol rule to the version an endpoint reported.
-///
-/// A version inside [`SUPPORTED_PROTOCOL_VERSIONS`] passes. Outside it, a
-/// mainnet endpoint is refused: mainnet value must not move under a protocol
-/// the release was not tested against. Any other network, testnet or one whose
-/// passphrase names no known chain, passes with one warning that carries the
-/// version and the range. Testnet upgrades ahead of mainnet, and a test
-/// network stays usable through that window.
-/// This chain-only compatibility entry cannot infer profile protection.
-/// [`StellarRpcClient::probe_endpoint`](crate::StellarRpcClient::probe_endpoint)
-/// enforces the same range on protected testnet.
-///
-/// # Errors
-///
-/// [`NetworkError::UnsupportedProtocolVersion`] when `chain` is mainnet and
-/// `version` is outside [`SUPPORTED_PROTOCOL_VERSIONS`].
-///
-/// # Examples
-///
-/// ```
-/// use stellar_agent_core::profile::caip2::Caip2;
-/// use stellar_agent_network::{SUPPORTED_PROTOCOL_VERSIONS, check_protocol_version};
-///
-/// let supported = *SUPPORTED_PROTOCOL_VERSIONS.end();
-/// assert!(check_protocol_version(Some(Caip2::Mainnet), supported).is_ok());
-/// assert!(check_protocol_version(Some(Caip2::Mainnet), supported + 1).is_err());
-/// assert!(check_protocol_version(Some(Caip2::Testnet), supported + 1).is_ok());
-/// ```
-pub fn check_protocol_version(chain: Option<Caip2>, version: u32) -> Result<(), NetworkError> {
-    check_protocol_version_for_protection(chain, version, chain.is_some_and(Caip2::is_mainnet))
-}
-
-/// Applies the same protocol verdict to actual-chain evidence and profile protection.
+/// Applies the protocol verdict to actual-chain evidence and profile protection.
 pub(crate) fn check_protocol_version_for_protection(
     chain: Option<Caip2>,
     version: u32,
@@ -814,21 +758,23 @@ mod tests {
             );
         }
 
-        // The mainnet wrapper keeps its answer and its request count in both
-        // builds, whatever the build's write capability.
+        // The mainnet wrapper keeps its single-request answer in both builds,
+        // whatever the build's write capability.
         for (passphrase, accepted) in [(MAINNET_PASSPHRASE, true), (TESTNET_PASSPHRASE, false)] {
             let rpc = identity_endpoint(passphrase, supported).await;
             let client = crate::StellarRpcClient::new(&rpc.uri()).unwrap();
-            let verified = MainnetOracle::verify(&client, deadline()).await;
-            assert_eq!(verified.is_ok(), accepted, "{passphrase}");
-            if let Err(error) = &verified {
-                assert_eq!(identity_reason(error), "network", "{error}");
-            }
             let once = MainnetOracle::verify_once(&client, deadline()).await;
             assert_eq!(once.is_ok(), accepted, "{passphrase}");
+            match (accepted, &once) {
+                (true, Ok(_)) => {}
+                (false, Err(crate::client::RecoveryReadError::Validation(error))) => {
+                    assert_eq!(identity_reason(error), "network", "{error}");
+                }
+                _ => panic!("{passphrase}: {once:?}"),
+            }
             assert_eq!(
                 rpc.received_requests().await.unwrap().len(),
-                2,
+                1,
                 "{passphrase}"
             );
         }
@@ -883,8 +829,9 @@ mod tests {
     }
 
     fn assert_refused(version: u32) {
-        let (result, warnings) =
-            with_warnings(|| check_protocol_version(Some(Caip2::Mainnet), version));
+        let (result, warnings) = with_warnings(|| {
+            check_protocol_version_for_protection(Some(Caip2::Mainnet), version, true)
+        });
         match result {
             Err(NetworkError::UnsupportedProtocolVersion {
                 protocol_version,
@@ -904,7 +851,8 @@ mod tests {
     }
 
     fn assert_one_warning(chain: Option<Caip2>, version: u32) {
-        let (result, warnings) = with_warnings(|| check_protocol_version(chain, version));
+        let (result, warnings) =
+            with_warnings(|| check_protocol_version_for_protection(chain, version, false));
         assert!(
             result.is_ok(),
             "{chain:?} at version {version} must pass; got {result:?}"
@@ -933,8 +881,9 @@ mod tests {
     #[test]
     fn mainnet_inside_the_range_passes_without_a_warning() {
         for version in [29, 30] {
-            let (result, warnings) =
-                with_warnings(|| check_protocol_version(Some(Caip2::Mainnet), version));
+            let (result, warnings) = with_warnings(|| {
+                check_protocol_version_for_protection(Some(Caip2::Mainnet), version, true)
+            });
             assert!(result.is_ok(), "protocol {version}: {result:?}");
             assert!(warnings.is_empty(), "protocol {version}: {warnings:?}");
         }
@@ -964,7 +913,8 @@ mod tests {
     fn any_network_inside_the_range_passes_without_a_warning() {
         for chain in [Some(Caip2::Testnet), None] {
             for version in SUPPORTED_PROTOCOL_VERSIONS {
-                let (result, warnings) = with_warnings(|| check_protocol_version(chain, version));
+                let (result, warnings) =
+                    with_warnings(|| check_protocol_version_for_protection(chain, version, false));
                 assert!(result.is_ok(), "{chain:?} at {version}: {result:?}");
                 assert!(warnings.is_empty(), "{chain:?} at {version}: {warnings:?}");
             }

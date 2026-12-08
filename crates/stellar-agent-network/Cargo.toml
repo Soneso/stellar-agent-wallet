@@ -31,17 +31,18 @@ test-loopback = []
 # `sign_payload_verifying_pubkey`, and `client::constructions_on_this_thread`,
 # the per-thread count of `StellarRpcClient` constructions that shows whether a
 # command reads and sends through one client. These items are gated on this
-# feature and never included in non-test builds. The opt-in send counter of
+# feature and absent when `test-hooks` is disabled. The opt-in send counter of
 # an acceptance child resolves its home through
 # `stellar_agent_core::profile::schema::sandboxed_override`, so the feature
 # enables `stellar-agent-core/test-helpers`. Enable only in
 # `[dev-dependencies]` or via `cargo test --features test-hooks`.
 test-hooks = ["stellar-agent-core/test-helpers"]
 
-# Exposes test-only public helpers (e.g. `cache::read_cache_entry`,
-# `NoopCounterpartyResolver`) gated behind this feature so they do not appear in
-# production builds. Enable only in dev-dependencies or
-# `cargo test --features test-helpers`.
+# Exposes test-only public helpers (e.g. `counterparty::cache::read_cache_entry`,
+# gated with `#[cfg(any(test, feature = "test-helpers"))]`) so they do not
+# appear in production builds. Enable only in `[dev-dependencies]` or via
+# `cargo test --features test-helpers`; never enable in production or release
+# builds.
 test-helpers = ["dep:stellar-agent-test-support", "dep:wiremock", "stellar-agent-core/test-helpers", "stellar-agent-headless-keyring/test-helpers"]
 
 # Gate end-to-end testnet acceptance tests for the fee-bump path.
@@ -50,8 +51,8 @@ testnet-acceptance = ["test-helpers"]
 
 [dependencies]
 stellar-agent-core = { workspace = true }
-# The accessors of a Soroban authorization preimage, which the mainnet intent
-# check reads its network id and invocation through.
+# The accessors of a Soroban authorization preimage, which the checked-chain
+# intent check reads its network id and invocation through.
 stellar-agent-soroban-auth = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
 # jsonrpsee-core issues the raw `getTransaction` request through the RPC
@@ -96,11 +97,11 @@ sha2 = { workspace = true }
 # URL parsing for friendbot endpoint validation.
 url = { workspace = true }
 # Cross-platform keyring access; platform backends are conditional deps below
-# that initialise the default store at startup via `init_platform_keyring_store`.
+# that initialize the default store at startup via `init_platform_keyring_store`.
 keyring-core = { workspace = true }
 # HMAC-SHA-256 for counterparty-cache integrity.
 hmac = { workspace = true }
-# Constant-time comparison for HMAC tag verification (timing side-channel defence).
+# Constant-time comparison for HMAC tag verification (timing side-channel defense).
 subtle = { workspace = true }
 # Atomic temp-file writes for the cache write path (temp + rename).
 tempfile = { workspace = true }
@@ -163,7 +164,7 @@ tracing-log = { workspace = true }
 # ledger-transport 0.10) so the types are one instance, not two.
 ledger-apdu = "=0.10.0"
 # Keyring integration tests share a process-global default store; #[serial]
-# serialises them so parallel runs do not race on the global state.
+# serializes them so parallel runs do not race on the global state.
 serial_test = { workspace = true }
 trybuild = { workspace = true }
 

@@ -29,7 +29,9 @@ use crate::endpoint_identity::{
 };
 use crate::fees::FeeStatsView;
 use crate::redact::{quote_server_text, redact_url_authority};
-use crate::retry::{RetryPolicy, is_retryable_identity_error, rejected_status, retry_with_backoff};
+use crate::retry::{
+    RetryPolicy, is_retryable_identity_error, rejected_credential_status, retry_with_backoff,
+};
 use crate::submit::MAINNET_PASSPHRASE;
 use crate::transaction_record::TransactionRecord;
 use stellar_agent_core::profile::ProtectionRequirements;
@@ -78,7 +80,7 @@ impl RpcEndpoint {
 
     /// An endpoint whose requests carry `value` at `placement`. The value
     /// itself is kept as one of the credential forms.
-    pub(crate) fn credentialed(
+    fn credentialed(
         url: &str,
         value: Zeroizing<String>,
         placement: &RpcCredentialPlacement,
@@ -126,7 +128,7 @@ impl RpcEndpoint {
     }
 
     /// Replaces every credential form in `text`, leaving URLs as they are.
-    pub(crate) fn redact_credential(&self, text: &str) -> String {
+    fn redact_credential(&self, text: &str) -> String {
         let mut out = Zeroizing::new(text.to_owned());
         for secret in &self.secrets {
             if out.contains(secret.as_str()) {
@@ -457,17 +459,17 @@ impl StellarRpcClient {
     /// when the response cannot be mapped.  The `url` field in endpoint errors
     /// is authority-only (scheme://host\[:port\]).
     pub async fn get_fee_stats(&self) -> Result<FeeStatsView, NetworkError> {
-        let response = self
-            .inner
-            .get_fee_stats()
-            .await
-            .map_err(|e| match rejected_status(&e) {
-                Some(status @ (401 | 403)) => NetworkError::RpcCredentialRejected {
-                    url: self.redacted_url(),
-                    status,
-                },
-                _ => rpc_unreachable(&self.url, "", &e),
-            })?;
+        let response =
+            self.inner
+                .get_fee_stats()
+                .await
+                .map_err(|e| match rejected_credential_status(&e) {
+                    Some(status) => NetworkError::RpcCredentialRejected {
+                        url: self.redacted_url(),
+                        status,
+                    },
+                    None => rpc_unreachable(&self.url, "", &e),
+                })?;
         FeeStatsView::from_rpc(&response)
     }
 
@@ -768,36 +770,6 @@ impl StellarRpcClient {
         Ok(TransactionRecord::from_raw(raw))
     }
 
-    /// Fetches one transaction via one `getTransaction` request and keeps
-    /// the answer's raw fields and coverage.
-    ///
-    /// The JSON answer is captured before any typed deserialization, so a
-    /// missing or invalid field stays absent here instead of failing the
-    /// read. String fields keep the endpoint's text; the creation time keeps
-    /// its raw JSON value for the caller's own time encoding.
-    ///
-    /// # Errors
-    ///
-    /// [`NetworkError::RpcUnreachable`] when the request fails or answers a
-    /// JSON-RPC error, and [`NetworkError::RpcResponseMalformed`] when the
-    /// result is not a JSON object. The `url` field is authority-only.
-    pub async fn get_transaction_observed(
-        &self,
-        hash: &stellar_xdr::Hash,
-    ) -> Result<ObservedTransaction, NetworkError> {
-        self.recovery_transaction(hash)
-            .await
-            .map_err(|error| match error {
-                RecoveryReadError::Rpc(error) => {
-                    rpc_unreachable(&self.url, GET_TRANSACTION_FAILED, &error)
-                }
-                _ => NetworkError::RpcResponseMalformed {
-                    method: "getTransaction".to_owned(),
-                    detail: "the result is not a JSON object".to_owned(),
-                },
-            })
-    }
-
     pub(crate) async fn recovery_transaction(
         &self,
         hash: &stellar_xdr::Hash,
@@ -934,7 +906,7 @@ impl StellarRpcClient {
     /// One `getNetwork` request answers both questions. Transport failures
     /// are retried with bounded exponential backoff under `deadline`, the
     /// caller's own deadline, using the classification of `sendTransaction`
-    /// ([`is_retryable_send_error`](crate::retry::is_retryable_send_error))
+    /// (`is_retryable_send_error`)
     /// with two exceptions: an answer whose body does not deserialize, for
     /// example one without `protocolVersion`, is not retried, and neither is
     /// an HTTP 401 or 403 answer, which no retry changes. A passphrase
@@ -1086,15 +1058,6 @@ impl StellarRpcClient {
         })
     }
 
-    /// Checks that the endpoint reports mainnet and a supported protocol.
-    ///
-    /// # Errors
-    /// Returns the identity probe errors, or `network.mainnet_write_forbidden`
-    /// without a request when mainnet writes are disabled.
-    pub async fn check_mainnet_endpoint(&self, deadline: Instant) -> Result<(), WalletError> {
-        self.mainnet_endpoint(deadline).await.map(|_| ())
-    }
-
     /// Returns the checked identity of the mainnet endpoint.
     ///
     /// # Errors
@@ -1125,12 +1088,12 @@ impl StellarRpcClient {
         })
         .await
         .map_err(|e| {
-            WalletError::Network(match rejected_status(&e) {
-                Some(status @ (401 | 403)) => NetworkError::RpcCredentialRejected {
+            WalletError::Network(match rejected_credential_status(&e) {
+                Some(status) => NetworkError::RpcCredentialRejected {
                     url: self.redacted_url(),
                     status,
                 },
-                _ => NetworkError::EndpointIdentityUnavailable {
+                None => NetworkError::EndpointIdentityUnavailable {
                     url: self.redacted_url(),
                 },
             })
@@ -1350,8 +1313,8 @@ impl std::fmt::Debug for PreparedSigningLedgerRead<'_> {
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
-    /// Calls to [`StellarRpcClient::new`] and [`StellarRpcClient::with_credential`]
-    /// on this thread, failed ones included.
+    /// Calls to `StellarRpcClient` constructors on the calling thread
+    /// (`new`, `with_credential`, and `with_test_transport`), failed ones included.
     static CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEND_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IDENTITY_DEADLINES: std::cell::RefCell<Vec<Instant>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1364,9 +1327,10 @@ pub fn take_identity_deadlines_for_test() -> Vec<Instant> {
     IDENTITY_DEADLINES.take()
 }
 
-/// Returns how many times [`StellarRpcClient::new`] or
-/// [`StellarRpcClient::with_credential`] has run on the calling thread, failed
-/// constructions included.
+/// Returns how many times a [`StellarRpcClient`] constructor has run on the
+/// calling thread, including [`StellarRpcClient::new`],
+/// [`StellarRpcClient::with_credential`], routed test-transport constructions,
+/// and failed constructions.
 ///
 /// A test reads it before and after one command or tool call on a
 /// current-thread runtime. The difference is the number of clients that call
@@ -1489,38 +1453,38 @@ pub(crate) fn unexpected_status(
 
 /// One endpoint's `getTransaction` answer as received, with its coverage.
 ///
-/// Built by [`StellarRpcClient::get_transaction_observed`]. A field the
+/// Built by [`StellarRpcClient::recovery_transaction`]. A field the
 /// answer omits, or holds in another JSON type, is `None`. Coverage ledgers
 /// are positive 32-bit ledger numbers or `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ObservedTransaction {
+pub(crate) struct ObservedTransaction {
     /// The status text as received.
-    pub status: Option<String>,
+    pub(crate) status: Option<String>,
     /// The including ledger.
-    pub ledger: Option<u32>,
+    pub(crate) ledger: Option<u32>,
     /// The raw `createdAt` value: a number, a string or another JSON value.
-    pub created_at: Option<serde_json::Value>,
+    pub(crate) created_at: Option<serde_json::Value>,
     /// The transaction hash text as received.
-    pub tx_hash: Option<String>,
+    pub(crate) tx_hash: Option<String>,
     /// The envelope XDR text as received.
-    pub envelope_xdr: Option<String>,
+    pub(crate) envelope_xdr: Option<String>,
     /// The result XDR text as received.
-    pub result_xdr: Option<String>,
+    pub(crate) result_xdr: Option<String>,
     /// The endpoint's latest ledger.
-    pub latest_ledger: Option<u32>,
+    pub(crate) latest_ledger: Option<u32>,
     /// The endpoint's oldest retained ledger.
-    pub oldest_ledger: Option<u32>,
+    pub(crate) oldest_ledger: Option<u32>,
     /// The raw close time at the latest retention boundary.
-    pub latest_ledger_close_time: Option<serde_json::Value>,
+    pub(crate) latest_ledger_close_time: Option<serde_json::Value>,
     /// The raw close time at the oldest retention boundary.
-    pub oldest_ledger_close_time: Option<serde_json::Value>,
+    pub(crate) oldest_ledger_close_time: Option<serde_json::Value>,
 }
 
 impl ObservedTransaction {
     /// Reads the fields of a `getTransaction` result object; `None` when
     /// `answer` is not an object.
     #[must_use]
-    pub fn from_json(answer: &serde_json::Value) -> Option<Self> {
+    pub(crate) fn from_json(answer: &serde_json::Value) -> Option<Self> {
         let object = answer.as_object()?;
         let text = |name: &str| {
             object
@@ -1573,7 +1537,7 @@ impl From<stellar_rpc_client::Error> for RecoveryReadError {
 pub(crate) struct ObservedHealth {
     pub(crate) health: GetHealthResponse,
     pub(crate) latest_close: u64,
-    pub(crate) oldest_close: u64,
+    oldest_close: u64,
 }
 
 impl ObservedHealth {
@@ -1614,8 +1578,10 @@ mod tests {
         let other_client =
             StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
         assert_ne!(client.id(), other_client.id());
+        let min = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+        let max = *crate::SUPPORTED_PROTOCOL_VERSIONS.end();
         for chain in [Caip2::Testnet, Caip2::Mainnet] {
-            for version in [28, 29, 30, 31] {
+            for version in [min - 1, min, max, max + 1] {
                 let network: stellar_rpc_client::GetNetworkResponse =
                     serde_json::from_value(serde_json::json!({
                         "passphrase": chain.network_passphrase(), "protocolVersion": version
@@ -1627,7 +1593,7 @@ mod tests {
                     !chain.is_mainnet(),
                     true,
                 );
-                if [29, 30].contains(&version) {
+                if crate::SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
                     let identity = result.unwrap();
                     assert_eq!(identity.chain_id(), Some(chain));
                     assert_eq!(identity.client_id(), client.id());
@@ -1642,9 +1608,16 @@ mod tests {
                         .u64(client.id());
                     assert_eq!(identity.fact_digest(), digest.finish());
                 } else {
-                    assert!(
-                        matches!(result, Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion {protocol_version, supported_min: 29, supported_max: 30})) if protocol_version == version)
-                    );
+                    assert!(matches!(
+                        result,
+                        Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion {
+                            protocol_version,
+                            supported_min,
+                            supported_max,
+                        })) if protocol_version == version
+                            && supported_min == min
+                            && supported_max == max
+                    ));
                 }
             }
         }
@@ -1695,7 +1668,7 @@ mod tests {
         use wiremock::{Mock, MockServer};
 
         let requirements = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
-        for entry in 0..3 {
+        for entry in 0..2 {
             let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
             let deadline = Instant::now() - std::time::Duration::from_secs(1);
             let result = match entry {
@@ -1703,8 +1676,7 @@ mod tests {
                     .probe_endpoint(requirements, deadline)
                     .await
                     .map(|_| ()),
-                1 => client.mainnet_endpoint(deadline).await.map(|_| ()),
-                _ => client.check_mainnet_endpoint(deadline).await,
+                _ => client.mainnet_endpoint(deadline).await.map(|_| ()),
             };
             let error = result.unwrap_err();
             let attempts = client
@@ -1719,12 +1691,14 @@ mod tests {
             }
         }
 
+        let min = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+        let max = *crate::SUPPORTED_PROTOCOL_VERSIONS.end();
         for (passphrase, version, valid) in [
-            (MAINNET_PASSPHRASE, 29u32, true),
-            (MAINNET_PASSPHRASE, 30, true),
-            (TESTNET_PASSPHRASE, 30, false),
+            (MAINNET_PASSPHRASE, min, true),
+            (MAINNET_PASSPHRASE, max, true),
+            (TESTNET_PASSPHRASE, max, false),
         ] {
-            for entry in 0..3 {
+            for entry in 0..2 {
                 let server = MockServer::start().await;
                 Mock::given(method("POST"))
                     .respond_with(stellar_agent_test_support::EchoIdResponder::new(
@@ -1738,12 +1712,8 @@ mod tests {
                 let client = StellarRpcClient::new(&server.uri()).unwrap();
                 let deadline = Instant::now() + std::time::Duration::from_secs(5);
                 let result = match entry {
-                    0 => client
-                        .probe_endpoint(requirements, deadline)
-                        .await
-                        .map(Some),
-                    1 => client.mainnet_endpoint(deadline).await.map(Some),
-                    _ => client.check_mainnet_endpoint(deadline).await.map(|()| None),
+                    0 => client.probe_endpoint(requirements, deadline).await,
+                    _ => client.mainnet_endpoint(deadline).await,
                 };
                 let attempts = client
                     .identity_requests
@@ -1757,10 +1727,9 @@ mod tests {
                     assert_eq!(attempts, 0);
                     assert_eq!(requests, 0);
                 } else if valid {
-                    if let Some(identity) = result.unwrap() {
-                        assert_eq!(identity.chain_id(), Some(Caip2::Mainnet));
-                        assert_eq!(identity.protocol_version(), version);
-                    }
+                    let identity = result.unwrap();
+                    assert_eq!(identity.chain_id(), Some(Caip2::Mainnet));
+                    assert_eq!(identity.protocol_version(), version);
                     assert_eq!(attempts, 1);
                     assert_eq!(requests, 1);
                 } else {
@@ -1784,7 +1753,7 @@ mod tests {
             .respond_with(stellar_agent_test_support::EchoIdResponder::new(
                 serde_json::json!({
                     "passphrase": TESTNET_PASSPHRASE,
-                    "protocolVersion": 31,
+                    "protocolVersion": max + 1,
                 }),
             ))
             .mount(&server)
@@ -1814,7 +1783,7 @@ mod tests {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
-        for entry in 0..6 {
+        for entry in 0..5 {
             let mainnet_entry = entry >= 3;
             let passphrase = if mainnet_entry {
                 MAINNET_PASSPHRASE
@@ -1873,8 +1842,7 @@ mod tests {
                     )
                     .await
                     .map(|_| ()),
-                4 => client.mainnet_endpoint(deadline).await.map(|_| ()),
-                _ => client.check_mainnet_endpoint(deadline).await,
+                _ => client.mainnet_endpoint(deadline).await.map(|_| ()),
             };
             let attempts = client
                 .identity_requests
@@ -1936,8 +1904,7 @@ mod tests {
                     )
                     .await
                     .map(|_| ()),
-                4 => client.mainnet_endpoint(expired).await.map(|_| ()),
-                _ => client.check_mainnet_endpoint(expired).await,
+                _ => client.mainnet_endpoint(expired).await.map(|_| ()),
             };
             let attempts = client
                 .identity_requests
@@ -1964,8 +1931,9 @@ mod tests {
     #[tokio::test]
     async fn oracle_read_probe_attempts_request_in_both_builds() {
         let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let error = crate::MainnetOracle::verify(
+        let error = crate::ReadOracle::verify(
             &client,
+            crate::endpoint_identity::MAINNET_REQUIREMENTS,
             Instant::now() - std::time::Duration::from_secs(1),
         )
         .await
@@ -2138,7 +2106,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
-            let observed = client.get_transaction_observed(&hash).await.unwrap();
+            let observed = client.recovery_transaction(&hash).await.unwrap();
             assert_eq!(observed.latest_ledger, latest, "{coverage}");
             assert_eq!(observed.oldest_ledger, oldest, "{coverage}");
             assert_eq!(observed.status.as_deref(), Some("NOT_FOUND"));
@@ -2151,6 +2119,13 @@ mod tests {
             ObservedTransaction::from_json(&serde_json::json!([1])),
             None
         );
+        let zero_ledger = ObservedTransaction::from_json(&serde_json::json!({
+            "ledger": 0,
+            "latestLedger": 0,
+        }))
+        .unwrap();
+        assert_eq!(zero_ledger.ledger, Some(0));
+        assert_eq!(zero_ledger.latest_ledger, None);
     }
 
     fn unreachable_parts(err: NetworkError) -> (String, String) {
@@ -2344,7 +2319,10 @@ mod tests {
     fn with_credential_refuses_a_bad_value_or_placement() {
         for (value, defect) in [
             (String::new(), RpcCredentialDefect::Empty),
-            ("a".repeat(1025), RpcCredentialDefect::TooLong),
+            (
+                "a".repeat(stellar_agent_core::profile::schema::MAX_RPC_CREDENTIAL_BYTES + 1),
+                RpcCredentialDefect::TooLong,
+            ),
             ("a\nb".to_owned(), RpcCredentialDefect::ControlCharacter),
         ] {
             let err = StellarRpcClient::with_credential(
@@ -2631,11 +2609,12 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        StellarRpcClient::new(&server.uri())
+        let identity = StellarRpcClient::new(&server.uri())
             .unwrap()
-            .check_mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
+            .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
             .await
             .unwrap();
+        assert_eq!(identity.chain_id(), Some(Caip2::Mainnet));
     }
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
@@ -2654,7 +2633,7 @@ mod tests {
             .await;
         let error = StellarRpcClient::new(&server.uri())
             .unwrap()
-            .check_mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
+            .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "network.endpoint_network_mismatch");
@@ -2953,7 +2932,10 @@ mod tests {
     async fn get_fee_stats_classifies_http_401_and_403_as_credential_rejected() {
         use wiremock::matchers::method;
         use wiremock::{Mock, MockServer, ResponseTemplate};
-        for status in [401_u16, 403_u16] {
+        for status in [
+            http::StatusCode::UNAUTHORIZED.as_u16(),
+            http::StatusCode::FORBIDDEN.as_u16(),
+        ] {
             let server = MockServer::start().await;
             Mock::given(method("POST"))
                 .respond_with(ResponseTemplate::new(status))

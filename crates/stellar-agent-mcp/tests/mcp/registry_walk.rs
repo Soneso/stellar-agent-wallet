@@ -87,7 +87,7 @@ fn balance_fee_clients_follow_validation() {
     assert_calls_in_order(
         "network read client",
         include_str!("../../../stellar-agent-network/src/rpc_endpoint.rs"),
-        "pub fn build_read_client(",
+        "pub(crate) fn build_read_client(",
         &[
             "validate_profile_rpc_url(",
             "selected.rpc_url =",

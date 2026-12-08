@@ -222,9 +222,8 @@ pub(crate) async fn check_endpoint_identity(
 /// A value verb runs this check after [`check_endpoint_identity`] on the same
 /// client and before the first account read, on every network, so the
 /// sequence, the fee, and the policy views it signs against come from an
-/// endpoint whose latest ledger closed within
-/// [`stellar_agent_network::operational::MAX_LEDGER_CLOSE_LAG`] of the host
-/// clock. A mainnet build reads the account it signs against under the same
+/// endpoint whose latest ledger closed within 60 seconds of the host clock.
+/// A mainnet build reads the account it signs against under the same
 /// `deadline` through
 /// [`stellar_agent_network::operational::read_within_readiness_deadline`],
 /// and a mainnet write hands the report to its summary. The value verbs set

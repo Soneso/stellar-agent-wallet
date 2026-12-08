@@ -112,7 +112,7 @@ pub enum BalanceReadCompositionError {
     /// A raw asset entry failed the surface-supplied conversion grammar.
     #[error("{0}")]
     Asset(WalletError),
-    /// Client construction failed in [`build_read_client`].
+    /// Client construction failed in `build_read_client`.
     #[error("{0}")]
     Client(ReadClientError),
     /// The batched ledger-entry fetch failed in [`fetch_account`].
@@ -135,7 +135,7 @@ pub enum BalanceReadCompositionError {
 ///    at the first conversion failure before client construction.
 /// 3. Removes native aliases while preserving credit order and duplicates through
 ///    [`prepare_balance_assets`].
-/// 4. Constructs one RPC client through [`build_read_client`]; no profile
+/// 4. Constructs one RPC client through `build_read_client`; no profile
 ///    resolution, policy evaluation, signing-key access, or network request runs
 ///    before this step.
 /// 5. Fetches the parsed G base account and prepared credit trustlines in one
@@ -148,7 +148,7 @@ pub enum BalanceReadCompositionError {
 ///   `raw_assets.len()` exceeds [`MAX_TRUSTLINE_ASSETS_PER_CALL`].
 /// - [`BalanceReadCompositionError::Asset`] on the first entry rejected by
 ///   `convert_asset`, before client construction or any RPC call.
-/// - [`BalanceReadCompositionError::Client`] when [`build_read_client`] rejects
+/// - [`BalanceReadCompositionError::Client`] when `build_read_client` rejects
 ///   the endpoint input, credential, or transport.
 /// - [`BalanceReadCompositionError::Fetch`] when [`fetch_account`] fails,
 ///   including transport errors, HTTP 401/403 credential rejections, missing

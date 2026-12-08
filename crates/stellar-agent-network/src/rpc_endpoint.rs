@@ -73,7 +73,9 @@ impl ReadClientError {
 /// # Errors
 /// Returns [`ReadClientError::InvalidInput`] before construction for an invalid override.
 /// Returns [`ReadClientError::Construction`] for existing credential or transport failures.
-pub fn build_read_client(endpoint: ReadEndpoint<'_>) -> Result<StellarRpcClient, ReadClientError> {
+pub(crate) fn build_read_client(
+    endpoint: ReadEndpoint<'_>,
+) -> Result<StellarRpcClient, ReadClientError> {
     match endpoint {
         ReadEndpoint::Standalone(url) => StellarRpcClient::new(&url),
         ReadEndpoint::Context(context) => context.primary_client(),
