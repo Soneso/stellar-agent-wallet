@@ -2,42 +2,31 @@
 //!
 //! # Scenarios covered
 //!
-//! 1. Happy path — store seed, look up via `signer_from_keyring`, sign, verify.
-//! 2. Pubkey mismatch — `AuthError::SignerKeyMismatch` before any signing.
-//! 3. Missing entry — `AuthError::KeyringNotFound`.
-//! 4. Invalid S-strkey stored in the keyring — specific error.
-//! 5. Lazy-load timing — delete entry after handle construction, then sign → error.
-//! 6. Memory-residue — structural zeroize-on-drop contract (compile-time + type-level).
-//! 7. Panic-injected zeroization: via production-side hook in
-//!    `sign_payload_verifying_pubkey_checked`; Drop-sentinel counter proves Drop fired.
+//! 1. Successful seed lookup, signing, and signature verification.
+//! 2. Public-key mismatch: `AuthError::SignerKeyMismatch` before signing.
+//! 3. Missing entry: `AuthError::KeyringNotFound`.
+//! 4. Invalid stored S-strkey: `AuthError::KeyringNotFound` without the stored value.
+//! 5. Deletion after handle construction: signing refuses the missing entry.
+//! 6. Cleanup trait bounds and live secret bytes before drop.
+//! 7. With `test-hooks`, a caught signing panic and a sentinel-drop counter.
 //! 8. Signature length: `sign_tx_payload` returns exactly 64 bytes.
 //! 9. Cached public key: `public_key()` returns the correct key without keyring re-load.
 //! 10. Host-swap detection: construct handle, swap entry value, sign -> `SignerKeyMismatch`.
 //!
-//! # Test isolation and serialisation
+//! # Test isolation and serialization
 //!
 //! All tests share a process-global default keyring store
 //! (`keyring_core::set_default_store`).  To prevent races from parallel test
 //! execution, every test in this file is annotated `#[serial]` using the
-//! `serial_test` crate.  Within a serial run, each test also calls
-//! `keyring_mock::install()` and uses a nanosecond-timestamp-namespaced
-//! service name to ensure entries from one test do not interfere with another.
+//! `serial_test` crate. Tests that access the store install `keyring_mock`
+//! and include their name and a nanosecond timestamp in entry service names.
 //!
-//! # Memory-residue test
+//! # Cleanup observations
 //!
-//! The equivalent test in `signing/software.rs` (`secret_accessible_before_drop`)
-//! confirms `SoftwareSigningKey`'s zeroize-on-drop contract at the type level.
-//! For the keyring path, the same contract applies: the seed bytes exist only
-//! within `sign_payload_verifying_pubkey_checked`'s stack frame.
-//! All `Zeroizing<T>` wrappers fire `Drop` on every exit path including panic.
-//!
-//! Reading freed heap pointers without `unsafe` code is not possible in safe
-//! Rust, so the test verifies the structural contract:
-//! 1. `SoftwareSigningKey` relies on field-owned cleanup (`SecretBox` or
-//!    `LockedSeed` inside `SeedHome`, each zeroizing on drop).
-//! 2. `ed25519_dalek::SigningKey` implements `ZeroizeOnDrop` (compile-time assert).
-//! 3. `Zeroizing<T>` from the `zeroize` crate is the established standard for
-//!    stack-variable clearing; its correctness is audited by the RustCrypto org.
+//! `secret_accessible_before_drop` in `signing/software.rs` compares live bytes
+//! with the input before dropping the key.
+//! The structural test here checks `ZeroizeOnDrop` bounds and live boxed bytes.
+//! See [`stellar_agent_network::signing::software`] for the seed-home custody contract.
 
 #![allow(
     clippy::unwrap_used,
@@ -224,7 +213,7 @@ async fn lazy_load_delete_then_sign_returns_error() {
         &sstrkey_for_seed(seed),
     );
 
-    // Construct the handle — this succeeds and caches the public key.
+    // Construction checks the stored key before caching its public key.
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
         .expect("handle construction must succeed");
@@ -236,8 +225,7 @@ async fn lazy_load_delete_then_sign_returns_error() {
         .delete_credential()
         .expect("delete must succeed on mock store");
 
-    // Now try to sign — must fail because the entry is gone.
-    // This proves the secret is NOT cached in the handle.
+    // A missing-entry refusal checks that signing reloads the secret.
     let payload = crate::payload_fixtures::tx_payload(0xDD);
     let result = handle.sign_tx_payload(&payload).await;
     assert!(result.is_err(), "signing after entry deletion must fail");
@@ -249,20 +237,11 @@ async fn lazy_load_delete_then_sign_returns_error() {
     assert_eq!(err.code(), "auth.keyring_not_found");
 }
 
-/// 6. Memory-residue structural contract.
-///
-/// Direct heap scanning is not feasible in safe Rust; the zeroize-on-drop
-/// contract is verified through four structural invariants instead.
+/// Checks cleanup trait bounds and boxed bytes before drop.
 #[test]
 #[serial]
 fn memory_residue_structural_contract() {
-    // Invariant 1: `SoftwareSigningKey` delegates cleanup to its seed home
-    // fields (`SecretBox::drop` zeroes the heap allocation; `LockedSeed::drop`
-    // zeroizes before unlocking).
-
-    // Invariant 2: `ed25519_dalek::SigningKey` implements `ZeroizeOnDrop`.
-    // The compile-time assertion below catches any future dep update that
-    // removes the `zeroize` feature.
+    // These bounds require cleanup support from the signing key and wrappers.
     const _: fn() = || {
         fn assert_zod<T: zeroize::ZeroizeOnDrop>() {}
         assert_zod::<ed25519_dalek::SigningKey>();
@@ -271,15 +250,11 @@ fn memory_residue_structural_contract() {
         assert_zod::<zeroize::Zeroizing<String>>();
     };
 
-    // Invariant 3: `Zeroizing<T>` from `zeroize` zeroes the wrapped value on
-    // drop — the RustCrypto-audited guarantee.
     use zeroize::Zeroizing;
     let mut probe = Zeroizing::new([0xFFu8; 32]);
     *probe = [0x00u8; 32]; // mutate to confirm the wrapper is live
-    drop(probe); // fires Zeroizing::drop — zeroizes the stack copy
+    drop(probe);
 
-    // Invariant 4: `secrecy::SecretBox<[u8; 32]>` zeroes the heap allocation
-    // on drop — the iqlusion-maintained guarantee.
     use secrecy::{ExposeSecret, SecretBox};
     let heap = SecretBox::new(Box::new([0xABu8; 32]));
     // Use boolean equality + plain assert! so the failure message does NOT
@@ -289,10 +264,10 @@ fn memory_residue_structural_contract() {
         matches,
         "SecretBox::expose_secret() did not return expected bytes"
     );
-    drop(heap); // fires SecretBox::drop — calls zeroize on the heap allocation
+    drop(heap);
 }
 
-/// 7. Panic-injected zeroisation — production-side hook.
+/// Checks that a signing panic is caught and the stack sentinel drops.
 ///
 /// Arms the `PANIC_AFTER_LOAD` hook inside `sign_payload_verifying_pubkey_checked`
 /// (compiled only under the `test-hooks` Cargo feature) and calls
@@ -304,17 +279,10 @@ fn memory_residue_structural_contract() {
 /// - The result is `Err` (panic propagated to the boundary).
 /// - `DROP_COUNTER` is >= 2 (hook incremented once + sentinel incremented once).
 ///
-/// This combination proves that `Drop` impls — including `Zeroizing::drop` —
-/// fire correctly during stack unwinding through the keyring signing path.
-/// It is the only safe-Rust mechanism for asserting Drop fires on an unwind path.
-///
 /// # Runtime note
 ///
-/// The test is a synchronous `#[test]` (not `#[tokio::test]`) because
-/// `std::panic::catch_unwind` cannot be called from inside a Tokio runtime
-/// without spawning a blocking task.  A new single-threaded runtime is built
-/// explicitly so `block_on(sign_tx_payload(...))` can be called inside the
-/// `catch_unwind` closure without "cannot block within async context" issues.
+/// The synchronous test drives async signing with a single-threaded runtime's
+/// `block_on` inside the `catch_unwind` closure.
 ///
 /// Requires: `cargo test --features stellar-agent-network/test-hooks`.
 /// The test is `#[cfg(feature = "test-hooks")]` and is absent without it.
@@ -351,9 +319,7 @@ fn panic_unwinds_through_zeroizing_scope() {
     DROP_COUNTER.store(0, Ordering::SeqCst);
     PANIC_AFTER_LOAD.store(true, Ordering::SeqCst);
 
-    // `DropSentinel` increments DROP_COUNTER when it is dropped.
-    // Placing it in the closure alongside the `sign_tx_payload` call means
-    // it is dropped when the unwind exits the closure scope — during the panic.
+    // The sentinel records unwinding out of the closure that drives signing.
     struct DropSentinel;
     impl Drop for DropSentinel {
         fn drop(&mut self) {
@@ -448,7 +414,7 @@ async fn host_swap_detected_as_signer_key_mismatch() {
         &sstrkey_for_seed(original_seed),
     );
 
-    // Construct the handle with the original seed — caches the original pubkey.
+    // Construction pins the original key for the later signing check.
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
         .expect("handle construction must succeed with original seed");
@@ -461,8 +427,7 @@ async fn host_swap_detected_as_signer_key_mismatch() {
         .set_password(&sstrkey_for_seed(swapped_seed))
         .expect("set_password must succeed for swap");
 
-    // Now try to sign — the freshly-loaded seed's pubkey differs from the
-    // cached pubkey.  The host-swap defence must catch this.
+    // The reloaded seed differs from the cached public key, so signing must refuse.
     let payload = crate::payload_fixtures::tx_payload(0x33);
     let result = handle.sign_tx_payload(&payload).await;
     assert!(result.is_err(), "host-swap must be detected");

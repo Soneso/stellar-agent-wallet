@@ -399,7 +399,7 @@ secret.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. Its `account` is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must be the signer's G-strkey (public address), not a placeholder. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
+| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. On protected profiles, `account` pins the signer's G-strkey. [`enrolled_keyring_signer`](../crates/stellar-agent-network/src/keyring.rs) validates the identity binding before loading the seed and compares the derived address with the expected source. Protected profiles also require the record key, expected source, and derived address to match the pin. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
 | `[mcp_nonce_key_alias]` | keyring ref | yes | none | Keyring entry for the HMAC nonce key. Here `account` is only a coordinate label. |
 
 The identity beside the seed names its profile and actual chain. Both protected
@@ -873,13 +873,11 @@ Consequences:
   envelope; keyring references appear as opaque `{service, account}` objects,
   never the secret.
 
-For a headless file-backed keyring, set `STELLAR_AGENT_KEYRING_BACKEND=headless-env`
-and `STELLAR_AGENT_HEADLESS_KEYRING_KEY` in the process environment. The key must
-encode 32 random bytes as URL-safe base64 without padding. See
-[Generate a headless keyring key](getting-started.md#generate-a-headless-keyring-key)
-for POSIX shell and PowerShell commands. Keep the key in your secret manager and
-reuse it for every process that opens the same store. The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring and refuse headless backends with
+For standard testnet headless deployment, see [profile setup](getting-started.md#set-up-a-profile)
+and [key generation](getting-started.md#generate-a-headless-keyring-key).
+Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
+and mainnet write readiness, require the platform keyring; the
+[readiness contract](maintainers/security-internals.md#mainnet) explains
 `network.mainnet_keyring_backend_unsupported`.
 
 ## Halt marker

@@ -3,12 +3,11 @@
 //! A Stellar signature commits to a network: the SEP-23
 //! `TransactionSignaturePayload` hashed by the signer carries
 //! `network_id = SHA-256(passphrase)`, so the same transaction signed for two
-//! networks produces two different signatures. Nothing in the wire format
-//! records which network a signature was made for — it can only be recovered
-//! by re-deriving the payload under a candidate network id and checking the
-//! signature against it.
+//! networks produces two different signatures. The wire format does not record
+//! the signature's network. Verification tests a candidate passphrase by
+//! hashing its payload and checking the signature against it.
 //!
-//! [`verify_signature_network_binding`] performs that check for every
+//! `verify_signature_network_binding` performs that check for every
 //! decorated signature on an envelope, against the ed25519 signers of the
 //! accounts whose authority the transaction actually invokes. It is the
 //! reason an envelope signed for one network cannot be submitted under
@@ -18,8 +17,9 @@
 //!
 //! - Every decorated signature must verify under the network the endpoint
 //!   serves, against some ed25519 signer of the relevant source accounts.
-//! - A signature that instead verifies under the mainnet network id is a
-//!   mainnet authorisation and is refused, whatever endpoint it was relayed to.
+//! - Endpoint-hash verification succeeds first, including for a mainnet endpoint.
+//!   Otherwise, a signature that verifies under the mainnet hash is refused
+//!   as `NetworkError::EnvelopeSignedForMainnet`.
 //! - A signature that verifies under neither is refused: an envelope carrying
 //!   a signature this layer cannot account for is not submitted.
 //! - A signature set with no signatures at all is refused before the round
@@ -34,13 +34,13 @@
 //! inner signatures to the inner transaction's sources. Muxed accounts resolve
 //! to the underlying G-account, which is where the signer set lives.
 //!
-//! An operation source that an earlier operation of the same transaction
-//! creates is absent from the ledger when the envelope is submitted and
-//! present when the operation applies. Its signer set at apply time is exactly
-//! its own master key, which is the account id, so it is derived locally
-//! rather than read. The CAP-33 sponsored-creation sandwich is built this way:
-//! the new account signs the `EndSponsoringFutureReserves` operation that
-//! names it as source, in the same transaction that creates it.
+//! The network checks every operation's signatures before applying the first operation.
+//! A source account absent then requires its account ID's own key.
+//! An earlier `SetOptions` in the same transaction does not change that requirement.
+//! For an operation source created earlier in the transaction, this verifier
+//! uses that key locally instead of fetching a ledger entry.
+//! This covers the new account's `EndSponsoringFutureReserves` signature in a
+//! CAP-33 sponsored-creation transaction.
 //!
 //! Legacy `TxV0` envelopes are refused, matching the signing path.
 
@@ -215,8 +215,8 @@ fn signature_groups(
 /// Returns the transaction's source account followed by every distinct
 /// operation-level source account.
 ///
-/// The transaction source always exists before the transaction applies — it
-/// supplies the sequence number — so it is never marked as created here.
+/// The transaction source supplies the sequence number and must already exist.
+/// It is never marked as created here.
 fn transaction_source_accounts(tx: &Transaction) -> Vec<AccountRef> {
     let mut accounts = vec![account_ref(&tx.source_account, false)];
     for (index, op) in tx.operations.iter().enumerate() {

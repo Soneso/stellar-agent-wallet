@@ -8,8 +8,7 @@
 //! [`crate::keyring::KeyringSignHandle`]. Smart-account passkey signing lives
 //! in `stellar_agent_smart_account::webauthn::passkey_signer::PasskeySignHandle`.
 //!
-//! The public alias `SigningKey` re-exports `SoftwareSigningKey` for
-//! crate-internal compatibility.
+//! [`SigningKey`] is a public alias of [`SoftwareSigningKey`].
 //!
 //! # Trait boundary
 //!
@@ -58,9 +57,7 @@ pub use payload::{
 };
 pub use software::SoftwareSigningKey;
 
-/// Crate-internal alias: `SigningKey` resolves to `SoftwareSigningKey`.
-///
-/// New code should use `SoftwareSigningKey` directly to signal intent clearly.
+/// Public alias of [`SoftwareSigningKey`].
 pub use software::SoftwareSigningKey as SigningKey;
 
 use async_trait::async_trait;

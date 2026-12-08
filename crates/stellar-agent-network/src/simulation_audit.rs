@@ -1,46 +1,18 @@
-//! Soroban simulation-audit primitive: client-side pre-submission auth-entry
-//! integrity gate.
+//! Checks that Soroban auth entries survive envelope assembly unchanged.
 //!
-//! # Purpose
+//! The smart-account submit path captures signed auth entries, resimulates with
+//! them, assembles the transaction, and signs the envelope.
+//! Before submission, [`verify_auth_entries_unchanged`] compares the envelope's
+//! entries with the captured fingerprint and refuses differences.
+//! Auth-entry signing precedes capture; envelope signing follows resimulation.
 //!
-//! This is a **client-side, pre-submission integrity gate** on the Soroban
-//! submit path.  Between the moment the wallet simulates+signs a Soroban
-//! `InvokeHostFunction` transaction and the moment it puts that envelope on the
-//! wire, a malicious or buggy intermediary (WalletConnect host, MCP transport,
-//! relayer hand-off) could mutate an auth entry.  This gate catches that
-//! client-side, before spending fees, by:
+//! # Equality contract
 //!
-//! 1. At sign time, capturing the canonical hash of each
-//!    [`SorobanAuthorizationEntry`] the wallet produced — the "expected set".
-//! 2. Immediately before submission, re-extracting the auth entries from the
-//!    exact envelope about to be submitted and re-hashing them — the "actual set".
-//! 3. Requiring **exact ordered equality**; any divergence aborts with
-//!    `WalletError::Submission(SubmissionError::AuthMismatch)` BEFORE
-//!    `sendTransaction`.
-//!
-//! # Relationship to simulation re-check
-//!
-//! The simulation re-check (`resimulate_with_signed_auth`) catches drift in
-//! simulation before signing (footprint/fee correctness); this gate catches
-//! tampering between sign and submit.  Together they bracket the sign step.
-//!
-//! # Byte-identity invariant
-//!
-//! On the wallet's own happy path the auth-entry subtree is **byte-identical**
-//! from end-of-signing through submission: no re-serialisation, re-ordering, or
-//! mutation occurs.  The tripwire in `submit_signed_invoke` is an invariant
-//! assertion — it fires only if a future refactor breaks this guarantee.
-//! The primary security value of this gate is on an **external-submit**
-//! boundary (a path where the wallet accepts a pre-signed blob from the outside
-//! and submits it).
-//!
-//! # Byte-layout (stellar-xdr)
-//!
-//! `SorobanAuthorizationEntry` has two fields: `credentials: SorobanCredentials`
-//! and `root_invocation: SorobanAuthorizedInvocation`.  This module hashes the
-//! complete canonical XDR of each entry: `sha256(entry.to_xdr(Limits::none()))`.
-//! `InvokeHostFunctionOp` carries `host_function: HostFunction` and
-//! `auth: VecM<SorobanAuthorizationEntry>`.
+//! Fingerprints compare ordered SHA-256 hashes of complete canonical
+//! [`SorobanAuthorizationEntry`] XDR, including credentials and root invocation.
+//! Both capture and verification serialize entries to compute these hashes.
+//! The envelope extractor accepts only a `Tx` containing one `InvokeHostFunction`;
+//! it rejects `TxV0` and `TxFeeBump` envelopes.
 
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::error::{AuthMismatchReason, ProtocolError, SubmissionError, WalletError};
@@ -48,21 +20,10 @@ use stellar_xdr::{
     Limits, OperationBody, ReadXdr, SorobanAuthorizationEntry, TransactionEnvelope, WriteXdr,
 };
 
-/// The set of auth-entry hashes captured from a signed Soroban
-/// [`InvokeHostFunction`][stellar_xdr::OperationBody::InvokeHostFunction]
-/// at sign time — the "expected set" for the equality check before submission.
+/// Ordered hashes of complete canonical [`SorobanAuthorizationEntry`] XDR.
 ///
-/// Opaque: the inner digests are private.  Equality is defined over the
-/// **ordered** vector of per-entry `sha256(entry XDR)` digests.
-///
-/// # Ordering
-///
-/// Equality is ordered, not a sorted multiset.  For a single
-/// `InvokeHostFunctionOp` the `auth` Vec is built in a fixed order by the
-/// wallet and the network submits/verifies the envelope byte-exact — there is
-/// no legitimate happy-path reordering.  An ordered compare is both simpler
-/// and strictly stronger: a reorder is itself a tampering signal worth
-/// catching.
+/// The digests are private. Equality compares each entry's SHA-256 digest in
+/// sequence, so reordering distinct entries changes the fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthEntryFingerprint {
     /// Ordered `sha256(entry.to_xdr(Limits::none()))` for each auth entry.
@@ -112,23 +73,22 @@ impl AuthEntryFingerprint {
     }
 }
 
-/// Compute the fingerprint of every [`SorobanAuthorizationEntry`] in a signed
-/// single-op Soroban envelope.
+/// Computes the fingerprint of every [`SorobanAuthorizationEntry`] in a
+/// single-operation Soroban envelope.
 ///
 /// Decodes `envelope_xdr` (base64 `TransactionEnvelope`), requires exactly
 /// one operation whose body is `OperationBody::InvokeHostFunction`, and hashes
 /// each auth entry via `sha256(entry.to_xdr(Limits::none()))` in order.
 ///
-/// Signer-agnostic: works on entries with `SorobanCredentials::SourceAccount`
-/// as well as `SorobanCredentials::Address` credentials.
+/// All credential variants are hashed; envelope signatures are not checked.
 ///
 /// # Errors
 ///
 /// - `WalletError::Submission(SubmissionError::AuthMismatch { reason: NotSingleInvokeHostFunction })`
-///   — the envelope is not a single-operation `InvokeHostFunction` (multi-op,
-///   `TxFeeBump`, `TxV0`, or sole operation is not `InvokeHostFunction`).
-/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` — XDR decode
-///   or encode failure.
+///   if the envelope is not a `Tx` with exactly one `InvokeHostFunction` operation.
+///   This includes `TxFeeBump` and `TxV0` envelopes.
+/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` for XDR decode
+///   or encode failures.
 ///
 /// # Examples
 ///
@@ -143,36 +103,33 @@ pub fn fingerprint_soroban_auth_entries(
     AuthEntryFingerprint::from_entries(&entries)
 }
 
-/// Verify that the envelope about to be submitted carries **exactly** the auth
-/// entries captured in `expected` at sign time.
+/// Verifies ordered canonical auth-entry equality with `expected` before submission.
 ///
 /// Fingerprints the `envelope_to_submit_xdr` and compares it ordered-equal to
 /// `expected`.  On any divergence returns
-/// [`WalletError::Submission(SubmissionError::AuthMismatch { reason })`] with
+/// `WalletError::Submission(SubmissionError::AuthMismatch { reason })` with
 /// the most specific [`AuthMismatchReason`] available:
 ///
 /// | Condition | `reason` |
 /// |-----------|----------|
 /// | Envelope is not a single `InvokeHostFunction` | `NotSingleInvokeHostFunction` |
 /// | Entry-count mismatch (before ordered compare) | `EntryCountMismatch` |
-/// | All digests equal — pass | `Ok(())` |
+/// | All digests equal | `Ok(())` |
 /// | At least one digest differs | `EntryMutated` |
 ///
-/// `EntryCountMismatch` covers both "entry was added" and "entry was removed"
-/// cases.  The ordered-compare model collapses both to a single count-mismatch
-/// discriminant rather than requiring a diff algorithm.
+/// `EntryCountMismatch` covers both added and removed entries.
 ///
 /// # Errors
 ///
-/// - `WalletError::Submission(SubmissionError::AuthMismatch { .. })` — any
-///   fingerprint divergence.
-/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` — XDR decode or
-///   encode failure.
+/// - `WalletError::Submission(SubmissionError::AuthMismatch { .. })` for
+///   unsupported envelope shapes or fingerprint divergence.
+/// - `WalletError::Protocol(ProtocolError::XdrCodecFailed)` for XDR decode or
+///   encode failures.
 ///
 /// # Redaction
 ///
-/// The error carries ONLY the [`AuthMismatchReason`] label — no entry bytes,
-/// no signature bytes, no strkeys.
+/// `AuthMismatch` carries only an [`AuthMismatchReason`] label, without entry
+/// bytes, signature bytes, or strkeys. Codec errors carry diagnostic details.
 ///
 /// # Examples
 ///
@@ -323,9 +280,8 @@ mod tests {
         }
     }
 
-    /// Build a single-op InvokeHostFunction `TransactionEnvelope` from a Vec
-    /// of auth entries.  Uses a fixed source account and sequence number — the
-    /// outer envelope structure is irrelevant for auth-entry fingerprinting.
+    /// Builds a single-operation `InvokeHostFunction` envelope with supplied auth entries.
+    /// The fixed source account and sequence number are outside the hashed entries.
     fn envelope_with_entries(entries: Vec<SorobanAuthorizationEntry>) -> TransactionEnvelope {
         let auth_vecm: VecM<SorobanAuthorizationEntry> = entries.try_into().unwrap();
         let op = Operation {

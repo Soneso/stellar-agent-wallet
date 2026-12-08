@@ -1269,7 +1269,13 @@ Windows Credential Manager requires an interactive logon session; a Windows serv
 
 ### Activation surface
 
-`stellar_agent_network::keyring::init_platform_keyring_store` checks the `STELLAR_AGENT_KEYRING_BACKEND` environment variable FIRST. It is called unchanged at every existing keyring-consuming call site across the CLI and MCP server (~25 sites). Unset: the platform keyring (unchanged default). Set to `"headless-env"` or `"headless-dpapi"`: the headless store is registered as the process default instead. Initialization NEVER falls back to the platform keyring on any failure (missing/invalid key, unsupported platform, or state-directory resolution failure all refuse). There is no profile-file `[keyring] backend = ...` surface. Only `STELLAR_AGENT_KEYRING_BACKEND` selects the backend, because most call sites have no loaded profile in scope.
+In production builds, `stellar_agent_network::keyring::init_platform_keyring_store` dispatches using `STELLAR_AGENT_KEYRING_BACKEND`.
+An unset or non-UTF-8 value selects the platform keyring; `headless-env` and `headless-dpapi` select headless storage.
+A failed headless initialization returns an error without platform fallback.
+Under `cfg(test)` or `test-helpers`, initialization keeps an existing store.
+Without one, it initializes only recognized headless backends and refuses other selections.
+CLI commands call it directly or pass it to dependency-injected handlers; some keyring-consuming paths omit it. MCP calls it once at startup, warns on failure, and continues.
+There is no profile-file `[keyring] backend = ...` surface. Only `STELLAR_AGENT_KEYRING_BACKEND` selects the backend, because most call sites have no loaded profile in scope.
 
 ### Protection modes and trust model
 
@@ -1294,7 +1300,12 @@ Both modes are tamper-evident and fail closed: XChaCha20-Poly1305 carries its ow
 
 ### Mainnet
 
-The headless store carries no generation or freshness witness. Restoring an older copy of its file together with a truncated audit log makes the tip anchor and the log agree again, so the anchor cannot prove the log was not rolled back. Audit readiness (`audit_readiness`) for a profile with mainnet protections, on mainnet or on testnet, and `profile enable-mainnet` therefore refuse a process whose active backend is not the platform keyring. Both return `network.mainnet_keyring_backend_unsupported` before the keyring initializes or any keyring entry is read. `stellar_agent_network::keyring::active_keyring_backend` reports the backend: a registered headless store answers first, then `STELLAR_AGENT_KEYRING_BACKEND`, the input backend selection reads, so a check before registration and one after agree. An unrecognized value of that variable counts as not the platform keyring. A profile with standard protections gets no readiness proof, and its paths do not check the backend.
+The headless store carries no generation or freshness witness. Restoring an older copy of its file together with a truncated audit log makes the tip anchor and the log agree again, so the anchor cannot prove the log was not rolled back.
+For protected profiles on mainnet or testnet, `require_platform_keyring` refuses every non-platform active backend with `network.mainnet_keyring_backend_unsupported`.
+`audit_readiness` applies this check before reading keyring entries; `profile enable-mainnet` delegates to the same rule.
+`stellar_agent_network::keyring::active_keyring_backend` checks a registered headless store first, then the requested `STELLAR_AGENT_KEYRING_BACKEND` value.
+Without either, it reports platform storage; an unknown requested value reports an unrecognized backend.
+Standard protections pass this backend check, but `audit_readiness` refuses to issue a readiness proof for them.
 
 ### Storage
 
@@ -4098,7 +4109,7 @@ Audit and policy wire output never carry secrets or raw argument maps:
 - Transaction hashes are redacted to first-8-last-8.
 - The `envelope_hash` is recorded unredacted because it is a SHA-256 digest with no user data.
 
-On the classic and x402 paths, server-derived text that the wallet does not validate to a fixed shape passes through `quote_server_text` or `escape_server_text`. Values validated to a fixed shape (an LDH endpoint host, strkeys, the network, amounts) are printed as validated. The scrub applies before the text reaches an error, a tool result, or a log line, and covers RPC errors, the simulation `error`, SEP-10 and stellar.toml answers, and x402 header fields. Each URL keeps its host and port, and each whitespace run becomes one space. Other control characters and non-ASCII characters become `\u{...}` escapes, and the text is cut at 200 characters. An error quotes the text. A SEP-10 answer with a non-2xx status reports the method and the status; its body is not read. See the [stellar.toml syntax-error contract](../protocols.md#x402-sep-10-counterparty-identity-gate) for position reporting and source-content redaction.
+The RPC client's error formatter and x402 text formatters use `quote_server_text` or `escape_server_text`; classic transaction-status JSON carries the endpoint's status string without either scrubber or fixed-shape validation. Values validated to a fixed shape (an LDH endpoint host, strkeys, the network, amounts) are printed as validated. The x402 identity gate quotes selected SEP-10 and stellar.toml errors at its boundary; the SEP-10 library and counterparty fetcher do not call these scrubbers. Classic Friendbot transport and JSON-parse errors use `redact_rpc_error` for URL stripping. The public [`escape_server_text` and `quote_server_text` contracts](../../crates/stellar-agent-network/src/redact.rs) define URL scrubbing, escaping, the body limit, and quote and cut-marker accounting. A SEP-10 answer with a non-2xx status reports the method and the status; its body is not read. See the [stellar.toml syntax-error contract](../protocols.md#x402-sep-10-counterparty-identity-gate) for position reporting and source-content redaction.
 
 Smart-account audit constructors require their strkey and hash fields to be pre-redacted at the call site (first-5-last-5 for addresses, first-8-last-8 for hashes) before the entry is built; the constructors do not redact internally. Policy `DenyReason` strkey/contract-id fields are redacted to first-5-last-5 at the MCP boundary, and the `_commit` verifier collapses `Expired` / `NotFound` / `AlreadyAttested` into the single wire code `policy.approval_required` so the caller cannot distinguish those internal states.
 

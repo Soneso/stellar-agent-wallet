@@ -342,8 +342,9 @@ A profile is a per-environment TOML config (schema version 2, or version 3 for a
 protected testnet profile) that binds a CAIP-2 chain id, a protection level, an
 RPC endpoint, keyring entry references, thresholds, and the active policy
 engine. A profile names keyring entries instead of holding keys. The
-signer seed, nonce key, and all HMAC keys live in the platform keyring (macOS
-Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can
+signer seed, nonce key, and HMAC keys live in the selected keyring backend.
+See [key and signing custody](architecture.md#key-and-signing-custody) for storage
+and in-memory lifetimes. An endpoint URL can
 embed a credential in its path or query on any network. Protected profiles refuse a
 username or password in the URL. The profile TOML is safe to back up only when no
 endpoint URL embeds a credential.
@@ -375,14 +376,12 @@ the default when this variable is unset. See [security-internals.md's headless
 keyring section](maintainers/security-internals.md#headless-keyring-store)
 for the trust model and protection-mode details before enabling it.
 
-The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring:
-mainnet readiness and `profile enable-mainnet` refuse a process with
-`STELLAR_AGENT_KEYRING_BACKEND` set, with
-`network.mainnet_keyring_backend_unsupported`. The headless store keeps every
-entry, the audit log's tip anchor among them, in one file with no freshness
-witness, so an older copy of that file restored beside a truncated audit log
-agrees with it.
+Headless backends serve standard testnet profiles.
+Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
+and mainnet write readiness, require the platform keyring and refuse other active
+backends with `network.mainnet_keyring_backend_unsupported`.
+See the [readiness contract](maintainers/security-internals.md#mainnet) for
+backend detection and the audit rollback limit.
 
 ### Generate a headless keyring key
 
