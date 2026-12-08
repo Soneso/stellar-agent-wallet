@@ -1,12 +1,7 @@
-//! The refusals of mainnet authorization: the closed set of preconditions a
-//! check or a ledger transition can find broken, and the one error that
-//! carries them.
+//! Errors from checked authorization checks and ledger transitions.
 //!
-//! Every refusal reaches an agent as `network.mainnet_authorization_refused`
-//! with a generic text; the precondition is for the operator's log and for
-//! tests. A build without mainnet writes reports
-//! `network.mainnet_write_forbidden` instead. A total-budget epoch refusal
-//! keeps its own `policy.total_epoch_*` code, because its remedy differs.
+//! The [WalletError conversion](enum.MainnetAuthorizationError.html#impl-From%3CMainnetAuthorizationError%3E-for-WalletError)
+//! defines their public error codes.
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 
@@ -593,18 +588,23 @@ impl MainnetAuthorizationError {
 }
 
 impl From<MainnetAuthorizationError> for WalletError {
-    /// The agent-facing error: the policy's `policy.deny.*` code for a
-    /// denial, `network.mainnet_write_forbidden` for a build without mainnet
-    /// writes, `policy.total_epoch_*` for a total-budget epoch refusal,
-    /// `policy.approval_required`, `policy.accounting_overflow` or
-    /// `policy.accounting_invalid` for an unlisted or native accounting
-    /// refusal, the closed `validation.contract_*` or
-    /// `validation.asset_contract_not_deployed` code for a contract transfer,
-    /// `simulation.divergence` for
-    /// [`MainnetPrecondition::IntentDivergence`], and
-    /// `network.mainnet_authorization_refused` for every other refused
-    /// precondition. The precondition does not cross into the error: the
-    /// caller logs it.
+    /// Converts checked authorization failures to public errors:
+    ///
+    /// - `DuplicateSequence` becomes
+    ///   [`SubmissionError::TxAlreadySubmitted`](stellar_agent_core::error::SubmissionError::TxAlreadySubmitted),
+    ///   with code `submission.tx_already_submitted`.
+    /// - Policy denials retain the reason's wire code: `policy.deny.*`,
+    ///   `account.floor_refused`, `account.unread`, or `account.stale`.
+    /// - Disabled mainnet writes return `network.mainnet_write_forbidden`.
+    /// - Total-budget epoch refusals retain `policy.total_epoch_*`.
+    /// - Accounting refusals retain `policy.approval_required`,
+    ///   `policy.accounting_overflow`, or `policy.accounting_invalid`.
+    /// - Contract-payment refusals retain `validation.contract_*` or
+    ///   `validation.asset_contract_not_deployed`.
+    /// - [`MainnetPrecondition::IntentDivergence`] returns `simulation.divergence`.
+    /// - Every other refused precondition returns `network.mainnet_authorization_refused`.
+    ///
+    /// Refused preconditions do not enter the public error; callers can log them separately.
     fn from(error: MainnetAuthorizationError) -> Self {
         match error {
             MainnetAuthorizationError::DuplicateSequence { tx_hash } => {

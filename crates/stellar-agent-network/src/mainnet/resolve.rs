@@ -444,28 +444,28 @@ use stellar_agent_core::approval::witness::ApprovedKind;
 use stellar_agent_core::mainnet::{enablement::EnablementRecord, verified_policy::VerifiedPolicy};
 use stellar_xdr::{Preconditions, SorobanAuthorizationEntry, SorobanAuthorizedInvocation};
 
-/// Default lifetime of a mainnet authorization, in seconds.
+/// Default lifetime of a checked-chain authorization, in seconds.
 const MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT: u32 = 120;
-/// On-chain lifetime of a classic mainnet envelope, counted from its build time.
+/// Maximum on-chain lifetime of a protected-chain classic envelope, in seconds from build time.
 /// This equals the authorization ceiling that `authorization_ttl_seconds` may not exceed.
 pub const MAINNET_CLASSIC_DEADLINE_SECONDS: u64 = MAINNET_AUTHORIZATION_TTL_SECONDS_DEFAULT as u64;
-/// The time a classic mainnet envelope must still have before its deadline
+/// The time a classic checked-chain envelope must still have before its deadline
 /// for a send to start, in seconds.
 ///
-/// The resolver, the MCP commit check and the submit path each refuse an
-/// envelope whose deadline lies within this margin, so a send that starts
-/// still has time to reach the network before the deadline.
+/// The resolver, MCP commit check, and authorized submit path enforce this
+/// margin to leave time for a send to reach the network.
 pub const MAINNET_SEND_MARGIN_SECONDS: u64 = 30;
 
-/// Checks the on-chain deadline of a classic mainnet envelope and returns its Unix seconds.
+/// Checks a classic checked-chain envelope's on-chain deadline and returns its Unix seconds.
 ///
 /// # Errors
 ///
-/// Refuses missing or nonzero minimum bounds, millisecond-overflowing or
-/// beyond-ceiling deadlines ([`MainnetPrecondition::DeadlineTooFar`]), elapsed
-/// deadlines ([`MainnetPrecondition::DeadlineElapsed`]), and deadlines within
-/// [`MAINNET_SEND_MARGIN_SECONDS`] of `now_ms`
-/// ([`MainnetPrecondition::DeadlineWithinMargin`]).
+/// Requires time bounds with a zero minimum and positive maximum;
+/// other preconditions or bounds return [`MainnetPrecondition::DeadlineMissing`].
+/// Millisecond overflow or a deadline beyond the ceiling returns [`MainnetPrecondition::DeadlineTooFar`].
+/// An elapsed deadline returns [`MainnetPrecondition::DeadlineElapsed`].
+/// A deadline within [`MAINNET_SEND_MARGIN_SECONDS`] of `now_ms`, including equality,
+/// returns [`MainnetPrecondition::DeadlineWithinMargin`].
 pub fn check_classic_deadline(
     cond: &Preconditions,
     now_ms: u64,

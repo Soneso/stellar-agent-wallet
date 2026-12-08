@@ -42,9 +42,12 @@ names one value operation. The id has 1 to 64 printable ASCII characters
 without a space. A missing id refuses with `validation.business_id_required`
 and a malformed one with `validation.business_id_invalid`, after the argument
 and endpoint checks and before the envelope is built. The run looks the id up before the confirmation ceremony. An unknown
-id builds the envelope and opens the operation record. A record that still
-waits signs the envelope it stores. A retained operation prints its stored
-state and does no new work: no confirmation, signature, send or audit row.
+id builds the envelope and opens the operation record.
+New and resumable canonical records rebuild from stored intent, after confirmation when policy requires approval;
+an envelope record signs its stored envelope.
+See [Approval records](../maintainers/security-internals.md#approval-records) for the canonical continuation contract.
+A replay prints stored state without confirmation, signing, or sending.
+Its lookup can adopt or expire records, append transition audit rows, and persist the updated state before returning.
 The same id with another intent refuses with `operation.business_id_conflict`
 and leaves the record unchanged. A claim names its balance id and claimant. A
 completed claim replays its stored state even after the balance left the ledger
@@ -54,12 +57,9 @@ against the retained intent before offering or reusing consent; differing
 witnessed facts refuse with `simulation.divergence` and leave the operation and
 approval unchanged (use a new business id for changed facts).
 
-A replay prints one JSON envelope whose `data` holds `status: "replayed"`,
-`business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
-and `next`. With `--output table` it prints one line instead. `next` is `none`
-once the operation ended and `wait` while it is prepared, sending or of unknown
-outcome. It is `approve` while it awaits approval and `retry` while it is
-authorized or not included. A sent attempt reads `sent_outcome_unknown` with
+A replay prints one JSON envelope whose `data` follows the network's
+[replay result contract](../../crates/stellar-agent-network/src/operation_entry.rs#L1415).
+With `--output table` it prints one line instead. A sent attempt reads `sent_outcome_unknown` with
 its transaction hash until checked recovery settles it or an eligible operator
 receipt clear cancels it. `tx status` can run checked recovery; an endpoint
 report alone leaves it unknown. A `not_included` operation admits a further attempt

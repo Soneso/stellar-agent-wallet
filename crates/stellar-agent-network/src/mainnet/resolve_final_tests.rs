@@ -1892,13 +1892,13 @@ async fn header_anchor_cases<C: CheckedChain + Send + Sync>(
     true
 }
 
-/// A canonical claim's checked rebuild compares the stored intent with the
-/// claimable balance its one final witness observed (the claim fix's
-/// comparison), on protected Testnet in both builds and on Mainnet with
-/// `mainnet-write`. With the oracle and the witness inputs agreeing on another
-/// amount while the primary still serves the stored one, the rebuild refuses
-/// `simulation.divergence`, so nothing resolves, mints, signs or sends. The
-/// complete-evidence control resolves and begins.
+/// A canonical claim's checked rebuild compares stored intent with the
+/// claimable balance observed by its final witness.
+/// This covers protected Testnet in both builds and Mainnet with `mainnet-write`.
+/// When the oracle and witness inputs agree on a different amount while the
+/// primary serves the stored amount, the rebuild refuses with `simulation.divergence`
+/// before resolution.
+/// The complete-evidence control resolves and begins.
 #[tokio::test]
 #[serial_test::serial(keyring)]
 #[serial_test::serial(mainnet_clock)]
@@ -2011,12 +2011,10 @@ pub(crate) struct ClassicApproval {
     pub(crate) operation: crate::policy_state::OperationLink,
 }
 
-/// One genuine classic case on `chain` for `consumer`: a protected profile
-/// under its own name, a signed policy allowing or requiring approval for the
-/// consumer's tool, its enablement and enrolled agent signer, mock primary and
-/// oracle endpoints that serve the source account and a claimable balance, and
-/// the checked rebuild of the consumer's stored intent with its witness and its
-/// authority. The wall clock is fixed while the case lives.
+/// A checked classic case for one chain and consumer.
+/// It retains policy, enrollment, endpoints, and rebuilt intent under a fixture clock.
+/// Witness and approval setup depend on the case options.
+/// Keep the case alive while using its requests.
 pub(crate) struct ClassicCase<C: CheckedChain> {
     pub(crate) f: MainnetConsentFixture,
     pub(crate) consumer: MainnetConsumer,

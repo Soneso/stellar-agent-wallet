@@ -7,21 +7,12 @@ authorization and independently checks it at signing and submission. All account
 and submission traffic goes through Stellar RPC.
 
 The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization. The signing primitives this crate exports enforce it too: every
-`Signer`, `KeyringSignHandle` included, takes a typed payload from
-`signing::payload`. Raw payload constructors refuse mainnet while keeping
-standard testnet, Futurenet, and custom network compatibility. Checked
-transaction and Soroban payload constructors bind the authorization's checked
-chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as
-its mainnet alias). Checked protected-Testnet payload and opaque Soroban wrapper
-construction work in both builds; authorized Soroban signing remains specialized
-to `MainnetSorobanAuthPayload`. A mainnet transaction or Soroban authorization
-payload exists only under a mainnet authorization, which cannot be produced
-without `mainnet-write`. Code running as the same OS user with access to a
-keyring entry can read its seed directly. The keyring entry is the custody
-boundary. Ordinary submission refuses the declared mainnet passphrase or known
-mainnet host before RPC. The authorized entry points accept only a sealed
-authorization. Checked protected-Testnet message mint, consume, and receipt
+authorization.
+See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
+and checked-chain authorization interfaces.
+[Authorized signing and submission](../../docs/maintainers/security-internals.md#authorized-signing-and-submission)
+explains their authority, feature, and keyring custody boundaries.
+Checked protected-Testnet message mint, consume, and receipt
 validation are available at the shared library boundary in both builds; public
 protected-Testnet execution remains latched.
 

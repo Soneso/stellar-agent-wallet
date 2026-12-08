@@ -861,7 +861,7 @@ The payment intent authorization binds the entry's nonce and signature expiratio
 
 The shared library resolves, consumes, derives and releases Soroban intents for both checked chains, in both builds; the x402 and MCP workflows call these entries with mainnet contexts only, and no public route reaches them on protected Testnet. Intent consumption, submission derivation and payload release each check the continued header's profile (`profile_mismatch`) and chain (`chain_not_mainnet` on mainnet, `chain_mismatch` on testnet), then that the store is the one that minted the record (`store_mismatch`), before any audit read or store transition. Intent consumption refuses an intent for another network (`intent_network_mismatch`) or consumer (`consumer_mismatch`), and its receipt keeps the entry's nonce and signature expiration ledger. The derivation requires exactly one final authorization entry (`derivation_mismatch` for any other count) equal to the expected entries, whose root is the consumed intent and whose `Address` or `AddressV2` credentials name the enrolled agent account (`preimage_address`) with the consumed nonce (`entry_nonce`) and signature expiration ledger (`entry_expiration`); source-account and delegated credentials refuse with `auth_entries_mismatch`.
 
-On mainnet, three consumption boundaries order the authorized path. The Message authorization of an authenticated payment is consumed before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. `consume_message_sign` consumes the Message authorization and returns `MessageUseReceipt`. The receipt carries the bound facts and owns the audit lease. `X402MainnetProofs::with_authenticated` moves the receipt into the owned payment proofs.
+On mainnet, three consumption boundaries order the authorized path. The Message authorization of an authenticated payment is consumed before the SEP-10 signature. The payment intent is consumed before the signed simulation. The submit authorization is consumed before payload release. See [Authorization records and recovery](#authorization-records-and-recovery) for message receipt facts, ownership, and continuation.
 
 On mainnet, after release authorization is consumed, the tool consumes the pending approval. A failed or absent pending-record consume withholds the payload. The `payment withheld at terminal approval` prefix marks a refusal after the signed re-simulation. The x402 tombstone's `tx_hash` contains the lowercase final-envelope digest. The digest hashes the final envelope's base64 text, rather than a chain transaction.
 
@@ -1439,42 +1439,14 @@ Intent payers must be Account addresses whose key matches the enrolled signer.
 Intent network IDs remain SHA-256 of the checked context's actual passphrase.
 Submit checks receipt profile before applying the shared actual-chain comparison.
 
-The private `Header<C>` stores a real checked chain marker in both builds.
-Assembly takes the marker, scalar chain, claim profile, and profile name from
-one checked context. An independently supplied request chain must match it.
-The constructor transfers supplied records, proof bindings, and leases without
-sampling the clock or accessing clients, keys, or the ledger.
-A checked context alone grants no signing authority.
-One `Authorization<C, U>` owns this Header and the sealed use's payload.
-The eight uses retain distinct types, with shared unsigned and signed Soroban payload storage.
-Existing mainnet names are aliases of their corresponding specializations.
-The stored Mainnet marker makes authority uninhabited without mainnet writes.
+The authorization module owns
+[the sealing boundary](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L19),
+[one signature per Soroban intent](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L40),
+and [behavior without mainnet writes](../../crates/stellar-agent-network/src/mainnet/authorization.rs#L52).
+These contracts cover private construction, observations, binding checks, expiry, and relinquished Soroban signing authority.
 Checked classic submission accepts protected Testnet through the library in both builds.
 Checked library message resolution, consumption and receipt validation work on protected Testnet in both builds.
-Construction stays private, with no public raw authorization factory.
 Current public authorized message execution remains Mainnet-only; public protected-Testnet writes remain latched.
-Shared observations expose identity, expiry, and signer public key without claiming authority.
-Signed Soroban exposes only identity and redacted Debug output.
-Its consuming transition relinquishes signing authority and need not produce a signature.
-Its private continuation checks the same retained header and intent facts.
-
-Common checks compare profile, actual chain, consumer, signer, endpoint, policy,
-enablement, authority nonce, optional reservation and witness, and audit history.
-Absent optional facts are compared too.
-A Testnet header requires both its stored chain and the candidate to be Testnet;
-either mismatch refuses with `ChainMismatch`.
-A Mainnet header retains `ChainNotMainnet` for a non-Mainnet candidate.
-Signer key precedes role, endpoint presence precedes authority and client,
-policy sequence precedes digest, and audit path precedes segment and count.
-A larger audit count passes only on the same path and segment.
-
-Expiry first requires the authorization end within its authority's governing end,
-then checks the issue-inclusive, end-exclusive wall interval.
-Approval authority rereads the authenticated evidence floor through its retained
-profile and store and requires the decision time strictly below the authorization end.
-An unreadable floor refuses as storage unavailable.
-Policy authority uses wall time without reading consent evidence.
-Passing expiry does not establish consent delivery.
 
 Claim compares operation identity even when both canonical intent digests are absent.
 A missing, extra or different operation refuses before predecessor, authority and pin checks.
@@ -1493,47 +1465,35 @@ identity record under the window-state lock before writing and zeroizes legacy
 owner-entry bytes on drop.
 
 The four full-mode classic CLI verbs and four classic MCP commits resolve
-sealed authority before signing. Endpoint identity binds the originating client,
-network, and protocol. Transaction authority binds the envelope and signer.
-Signing checks authority before key access. After checking the signer key,
-it durably claims the authorization under the window-state lock before asking
-for a signature. The lock is released before the signer runs.
-Checked transaction payload construction (`TxSigningPayload::authorized`) refuses
-fee bumps as `BindingMismatch` and checks the stored chain against `C::CHAIN`.
-It then hashes under `C::CHAIN.network_passphrase()`, refuses `TxV0` as an XDR
-codec error, and checks `check_tx_hash`. It retains the authorization's agent
-key and validity interval without reading the clock, signers, or storage.
-The keyring, software, and hardware signers check that key and interval on a
-fresh clock after the secret read or the device's key answer and immediately
-before signing. An authorization that ends during that key access produces no
-signature and refuses with `network.mainnet_authorization_refused` (`expired` or
-`not_yet_valid`). Signing checks freshness again after the signer returns and
-discards a late signature.
-Checked Soroban payload construction (`SorobanAuthPayload::authorized`) checks
-envelope type 9 or 10 (`BindingMismatch`) first. It then checks the preimage
-network id against `C::CHAIN` and checks the stored chain (`ChainNotMainnet` on
-mainnet, `ChainMismatch` on testnet). Next it checks any type 10 address
-(`PreimageAddress`), `expected_signer` (`SignerKeyMismatch`), the trusted clock
-(`wallet.clock_error`), and the full preimage checker. Construction returns an
-opaque `AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as
-its mainnet alias. The wrapper provides redacted chain-named `Debug` output,
-exposes no public inner payload, digest, or authorization accessor, and retains
-the bound agent key on its inner payload in both builds.
-Checked testnet payload construction works in both builds without a public
-signing method on the testnet wrapper. `MainnetSorobanAuthPayload::sign` remains
-specialized to mainnet and runs `check_not_expired` before the claim and after
-the signature, not inside the signer. A Soroban authorization that ends during
-the key read therefore produces a signature, which the second check discards
-before returning. Without `mainnet-write`, the `Mainnet` marker is empty, so no
-`MainnetSorobanAuthPayload` value can exist.
-The signature must verify before it is returned. A refusal after the claim keeps
-its spend counted, because a local record cannot withdraw a produced signature.
-After a post-claim signer failure, an identical authorization request refuses while the claimed record remains live.
+sealed authority before signing.
+The library's software, hardware, and keyring implementations of `Signer` accept
+typed transaction and Soroban payloads from
+[`signing::payload`](../../crates/stellar-agent-network/src/signing/payload.rs).
+Raw constructors reject mainnet while accepting standard Testnet, Futurenet, and custom networks.
+Checked transaction construction binds the chain, transaction hash, signer key, and validity interval.
+Checked Soroban construction binds the checked chain and signer in an opaque
+`AuthorizedSorobanAuthPayload<C>`; `MainnetSorobanAuthPayload` is its mainnet alias.
+Protected-Testnet payload construction works in both builds; the Soroban wrapper's signing method is specialized to Mainnet.
+Without `mainnet-write`, the `Mainnet` marker is uninhabited, so mainnet checked payloads cannot be constructed.
 
-The submit entry independently checks its grant, endpoint/client identity,
-transaction binding, and signatures on the grant's actual chain. `SubmissionRecorder::pre_send_authorized`
-durably consumes authorization before `sendTransaction`. Refusal after signing
-withholds submission; it does not establish that no signature exists.
+Transaction signing checks authority, then durably claims it before requesting a signature.
+The shipped signers check the bound key and transaction interval immediately before signing.
+The authorized signing entry checks freshness again and verifies the returned signature.
+Soroban signing checks expiry before claiming and after signing; a signature produced during expiry is discarded.
+A refusal after claiming retains spend because a local record cannot withdraw a produced signature.
+The [payload contracts](../../crates/stellar-agent-network/src/signing/payload.rs)
+and [transaction signing entry](../../crates/stellar-agent-network/src/signing/envelope_signing.rs)
+define the checks and their errors.
+
+`KeyringSignHandle` reads the seed through an entry in the registered default keyring store, either the OS platform keyring or a headless file store, to sign.
+Code running as the same OS user with access to that entry can read the seed directly.
+Typed signing APIs enforce authorization within the library; the keyring entry remains the custody boundary.
+
+Ordinary submission refuses a declared mainnet passphrase or known mainnet host before RPC.
+The [authorized submit entry](../../crates/stellar-agent-network/src/submit.rs)
+requires a sealed grant and independently checks its endpoint/client identity, transaction binding, and signatures on the grant's actual chain.
+`SubmissionRecorder::pre_send_authorized` durably consumes authorization before `sendTransaction`.
+Refusal after signing withholds submission; it does not establish that no signature exists.
 
 Pending-approval attestations on standard testnet use version 4: the version 3 fields
 (approval kind, creation time, and expiry) plus the approver, either the local
@@ -3029,10 +2989,14 @@ trustline. The route builds through `build_canonical_provisional` using its
 catch-up source view, then clips through `finalize_canonical` and obtains
 one witness over the final bytes at
 the fee per operation of the prepared envelope the record stores, bounded by
-the intent's fee bound and the current caps. Its deadline is the earlier of
-120 seconds after the rebuild and the last whole second strictly before the
-authority's end; for a successor that end is the earlier of the current
-authority's end and the record's execution end. The
+the intent's fee bound and the current caps. Its deadline follows
+[`canonical_max_time_s`](../../crates/stellar-agent-network/src/operation_entry.rs#L655)
+with the supplied authority end.
+CLI and MCP callers clip that end to the record's retained execution end;
+MCP toolset payments also clip it to the grant's end.
+Authority expires at its end, while a ledger closing exactly at `maxTime` can still include the transaction.
+The deadline therefore precedes the authority end; meeting the time bound alone does not guarantee inclusion.
+The
 policy gate evaluates the rebuilt envelope's arguments with a source read
 that requests a trustline intent's trustline, so removing a held trustline
 adds no reserve; a payment's source read requests none, as on the envelope
@@ -3454,7 +3418,7 @@ A CLI run of a canonical record shows the stored intent at the confirmation, who
 Before the ceremony, the confirmation requires the durable record's subject to equal the stored intent digest and the entry's challenge subject to equal the stored envelope's subject.
 After the confirmation it rebuilds the envelope with `rebuild_canonical`: the readiness check, the source account's current sequence, the fee the verb's `--fee` choice gives now, a fresh deadline, and the oracle check bound to the rebuilt envelope.
 Without `--fee`, `pay`, `claim`, and `accounts create` take 100 stroops per operation, and `trustline` takes the profile's `classic_fee_per_op_stroops`, else 100; a fee above the smaller of the intent's fee bound and the current cap refuses with `fees.percentile_exceeds_cap` before any side effect.
-The deadline is the earlier of 120 seconds after the rebuild and the last whole second before the end of the authority: an approval's execution end, or a policy decision's governing end. For a successor that end is the earlier of the authority's end and the record's execution end. The authority holds strictly before its end, and a ledger whose close time equals the deadline still includes the transaction, so the deadline lies strictly before the end.
+The rebuild uses the [canonical deadline rule](#operation-records), including its authority and retained execution bounds.
 It then resolves through `resolve_canonical_tx_sign` and begins through `begin_canonical_attempt`, so a refused begin leaves no authorization to invalidate.
 A run of an envelope record signs its stored envelope through `resolve_tx_sign` and the linked begin, and is never rebuilt.
 A CLI divergence renders `simulation.divergence` with the sentence that the signature was withheld and nothing was sent.

@@ -63,7 +63,7 @@ use crate::submit::envelope_hash_hex;
 /// The seed of the source account and agent signer every fixture uses.
 pub(crate) const SIGNER_SEED: [u8; 32] = [0x2a; 32];
 
-/// The sequence every fixture transaction consumes.
+/// The sequence used by the `signed_envelope` and `unsigned_envelope` helpers.
 pub(crate) const SEQUENCE: i64 = 42;
 
 /// The policy the fixtures pin and bind.
@@ -681,8 +681,7 @@ impl LedgerFixture {
         self.try_mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
     }
 
-    /// Seeds an authenticated legacy v21 snapshot with an additional Open
-    /// authorization legitimately representable before v22 pair ownership.
+    /// Seeds an authenticated v21 snapshot with an additional Open authorization.
     pub(crate) fn seed_legacy_v21_grant(
         &self,
         binding: DomainBinding,
@@ -1587,12 +1586,12 @@ impl ResolverFixture {
 
     /// The operator's witness of `entry` as `kind` over `subject`.
     ///
-    /// The entry is inserted into its own store and consented through the
-    /// production attester with a presence the fixture credential signs over
-    /// a challenge issued under the current signed policy; the witness comes
-    /// from the production producer under the same policy. The attester and
-    /// the producer read the wall clock, so `entry`'s lifetime covers the
-    /// present; the resolver reads the fixture's clock.
+    /// The entry has its own store and uses the production attester.
+    /// The fixture credential signs presence over a challenge under the current signed policy.
+    /// The production witness producer uses that same policy.
+    /// The helper clamps the network fixture time between entry creation and
+    /// the midpoint of its lifetime.
+    /// Its local wall-clock guard spans attestation and verification, then drops when the helper returns.
     pub(crate) fn attested(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
