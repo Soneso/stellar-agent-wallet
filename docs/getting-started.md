@@ -367,9 +367,9 @@ An interactive desktop logon may help. Such a failure reports
 error code when available. The `headless-env` backend has no such dependency and requires
 `STELLAR_AGENT_HEADLESS_KEYRING_KEY`, a 32-byte URL-safe-base64 key without padding.
 The CLI refuses a padded or standard-alphabet key with
-`auth.keyring_config_invalid`, and the message names the cause. The MCP server
-logs the same cause as a warning and starts without a keyring store, so its
-signing tools refuse at call time and a V1 profile fails to start.
+`auth.keyring_config_invalid`, and the message names the cause.
+The MCP server logs the cause, then attempts to load the profile's policy.
+A V1 policy needs the keyring owner key and fails startup; a Noop profile can start without a store, but signing tools refuse at call time.
 Set these variables in the process environment before running any
 `stellar-agent` or `stellar-agent-mcp` command. The platform keyring remains
 the default when this variable is unset. See [security-internals.md's headless
@@ -992,10 +992,7 @@ Ledger signing also requires this passkey ceremony when the CLI policy requires 
 See [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior),
 [Mainnet policy body](profiles.md#mainnet-policy-body), and
 [the enablement ceremony](cli-reference/profile-and-governance.md#profile-enable-mainnet).
-The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization.
-See [Authorized signing and submission](maintainers/security-internals.md#authorized-signing-and-submission)
-for the library's authority checks and keyring custody boundary.
+See [Authorized signing and submission](maintainers/security-internals.md#authorized-signing-and-submission) for mainnet signing authority and the keyring custody boundary.
 
 ### Mainnet refusal order
 

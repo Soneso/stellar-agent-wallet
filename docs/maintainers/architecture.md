@@ -84,7 +84,7 @@ See [Getting started](../getting-started.md) for installation and [Building](bui
 | Crate | Responsibility |
 | --- | --- |
 | `stellar-agent-core` | Typed amounts, errors, envelopes, profiles, policy engines, approvals, and audit records. Its `policy`, `approval`, and `audit_log` modules provide synchronous evaluation and stores, including the TOML approval store with its exclusive lifetime lock. Owns the receipt store, audit tip anchor, binding, and consent outbox. Wallet unlock and seed access are synchronous and runtime-free; Tokio bounds sequential RPC deadlines. |
-| `stellar-agent-network` | Async Stellar RPC client and wallet transaction infrastructure; see the [API catalog](../../crates/stellar-agent-network/src/lib.rs). Enforces endpoint identity, signature-network binding, witnesses, and submission recording. Owns keyring initialization, the policy window store, counterparty cache, and sequence-floor hook. The idempotent-submit APIs are library-only; shipped submission paths use ordinary, deadline-bound, and authorized entry points in [submit](../../crates/stellar-agent-network/src/submit.rs). |
+| `stellar-agent-network` | Async Stellar RPC client and wallet transaction infrastructure; see the [API catalog](../../crates/stellar-agent-network/src/lib.rs). Enforces endpoint identity, signature-network binding, witnesses, and submission recording. Owns keyring initialization, the policy window store, counterparty cache, and the sequence floor that helps avoid reusing account sequences. Library embedders use idempotent submission to detect duplicate envelopes. Shipped paths use ordinary submission, a deadline-limited variant when send time is bounded, or authorized submission for checked authority; see [submit](../../crates/stellar-agent-network/src/submit.rs). |
 | `stellar-agent-claimable` | Claimable-balance domain logic: balance-id normalization, predicate evaluation, entry and trustline fetch, and claim preview; drives the `claim` verb. |
 | `stellar-agent-sep5` | SEP-5 / BIP-44 HD ed25519 key derivation (`m/44'/148'/index'`, SLIP-0010 hardened) from a BIP-39 mnemonic or seed; no I/O or RNG. |
 | `stellar-agent-xdr-limits` | Leaf crate supplying recursion-depth and length bounds for decoding untrusted XDR. |
@@ -161,7 +161,7 @@ The forwarding recorders preserve exposed outcome translation and the authorized
 Receipt, audit and ledger writes commit separately. Refusal prevents this call's send and triggers stage-specific cleanup or exposure retention. Cleanup is best effort; failures are logged.
 Early unexposed refusals attempt to end the attached operation without removing older records.
 A repeated scope refusal after exposure retains charges and attempts unknown-outcome and approval recording.
-A matching unsent proof permits release of grant-derived records even when recorder entries are empty.
+Proof that this authorized attempt never sent permits releasing its authorization-derived records, even if the recorder has no local entries.
 Mainnet receipt claiming nests writer, window and receipt locks. Operation-backed consumption holds writer before window through exposure audit.
 The guards end before cleanup, completion or asynchronous work.
 

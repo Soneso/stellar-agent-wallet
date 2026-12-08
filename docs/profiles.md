@@ -399,7 +399,7 @@ secret.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. On protected profiles, `account` pins the signer's G-strkey. [`enrolled_keyring_signer`](../crates/stellar-agent-network/src/keyring.rs) validates the identity binding before loading the seed and compares the derived address with the expected source. Protected profiles also require the record key, expected source, and derived address to match the pin. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
+| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. On protected profiles, `account` fixes the enrolled signer's G-strkey: the identity record, requested source and address derived from the seed must all match it. On standard testnet, the seed's derived address must match the requested source. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
 | `[mcp_nonce_key_alias]` | keyring ref | yes | none | Keyring entry for the HMAC nonce key. Here `account` is only a coordinate label. |
 
 The identity beside the seed names its profile and actual chain. Both protected
@@ -593,7 +593,7 @@ fields.
 For the x402 payment tools, the oracle simulates the same unsigned transfer the
 primary simulated, and the answers are compared before the payer signs.
 Both admitted mainnet x402 tools obtain the required witness before the payer signs.
-On protected profiles, bound Soroban checks also verify the oracle ledger bound below threshold.
+See the [x402 oracle ledger requirement](protocols.md#x402-v2-exact-stellar-payer-side) for payments below the witness threshold.
 Missing required evidence refuses the payment.
 A protected profile with this URL requires `providers.oracle`, a host distinct from `rpc_url`,
 and a `[providers.primary]` record.
@@ -1032,10 +1032,9 @@ filesystems; NFS, SMB, and FUSE mounts may rename with weaker guarantees.
 
 The counterparty cache reads and mints its HMAC key at
 `counterparty_cache_key_id`, the entry `profile rotate-counterparty-key` writes.
-The reference selects the keyring service and account. Authentication depends
-on the loaded key bytes; merely naming an explicit coordinate does not
-invalidate existing tags. See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags)
-when those bytes change.
+The reference selects the keyring service and account; changing the reference preserves cache validity only if it selects the same key bytes.
+Rotation generates different bytes.
+See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags) for refreshing affected entries.
 
 ### Rotate the policy owner
 
@@ -1089,7 +1088,7 @@ on error.
 | `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags). |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
 | `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. |
-| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves total-budget usage without creating an epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. A nonce requires the pin; otherwise the pin takes precedence over enrollment. Only ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased obligations survive. Effective open or claimed authorizations, nonterminal operations and approvals inside pending waiting windows refuse reset. See the [reset command contract](cli-reference/profile-and-governance.md#profile-reset-window-state-name---reason-reason) for retained usage and lifecycle details. |
+| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified rolling-window history while preserving total-budget usage and unreleased obligations. See the [reset command contract](cli-reference/profile-and-governance.md#profile-reset-window-state-name---reason-reason) for owner authorization, audit requirements and refusal conditions. |
 
 ### Enroll the MCP signer
 

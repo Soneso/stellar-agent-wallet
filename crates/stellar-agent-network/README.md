@@ -6,12 +6,10 @@ Policy evaluation lives in `stellar-agent-core`. This crate resolves sealed
 authorization and independently checks it at signing and submission. All account
 and submission traffic goes through Stellar RPC.
 
-The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization.
+For mainnet signing restrictions, see [Authorized signing and submission](../../../docs/maintainers/security-internals.md#authorized-signing-and-submission).
 See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
 and checked-chain authorization interfaces.
-[Authorized signing and submission](../../docs/maintainers/security-internals.md#authorized-signing-and-submission)
-explains their authority, feature, and keyring custody boundaries.
+
 Checked protected-Testnet message mint, consume, and receipt
 validation are available at the shared library boundary in both builds; public
 protected-Testnet execution remains latched.

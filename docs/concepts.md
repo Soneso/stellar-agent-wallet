@@ -269,8 +269,7 @@ Witnessed invocation or schedule closure stops future use but proves no historic
 Collection transfers the full charge into settled sums, preserving duplicate criterion debits.
 Linked submission records carry receipt bookkeeping and never add another total charge.
 A final charge is a debit no supported release changes: authorized x402 or MPP
-spend, and a classic payment with a checked success. One week after its date it
-folds into one settled sum for its policy digest, scope, and asset. The sum
+spend, and a classic payment with a checked success. Once it is strictly older than one week and has no pending receipt update, a pruning write folds it into its policy, scope, and asset's settled sum. The sum
 keeps the full amount through restarts, resets, and policy changes. A debit
 whose outcome is unresolved stays an individual record. An exhausted allocation refuses with
 `policy.deny.total_budget_exhausted`. Over MCP the message names the maximum
@@ -348,13 +347,11 @@ An unreleased value or fee obligation with unknown amounts refuses floor use.
 A zero Soroban debit also refuses without a linked non-native payment intent.
 Listing and recovery remain available.
 
-A passing floor requires a native coverage marker and a balance observation
-at or above both retained ledger and close-time floors. Missing coverage or
-an observation below either floor refuses with `account.unread`.
-Retention and reset preserve unreleased value and fee obligations;
-reset sweeps expired, unclaimed, unexposed authorizations before removing eligible records and commits with retained or newly established coverage.
-Establishing coverage raises the close-time floor to at least 300 seconds
-after the store clock, bounding earlier signed obligations.
+A passing floor needs authenticated coverage: the store accounts for every unreleased native-value or fee obligation.
+The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
+Retention and reset preserve unreleased obligations.
+Reset releases expired authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
+When establishing coverage, the store requires a balance observation closing at least 300 seconds after its current clock reading, to cover earlier signed obligations.
 A transaction signed before the marker by a host whose clock later moves
 backward lies outside that guarantee.
 An unreleased legacy claim whose amounts cannot be established continues to
@@ -464,7 +461,7 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 
 <a id="accounting-horizons"></a>
 
-- Timed exposure's horizon starts with the later of its recorded execution bound and first local success observation. Add the longest of the admitted, stored bucket and queried window durations, then retain any larger stored horizon. Expiry checks each affected stored window; every horizon must pass before it removes exposure from all windows. A longer query can extend counting while exposure remains open. Equality still counts. Accounting expiry leaves `total_budget` charged.
+- Timed exposure's horizon starts with the later of its recorded execution bound and first local success observation. Add the longest window duration from the original admission, the stored accounting bucket, or the current policy query; keep any later horizon already stored. Expiry checks each affected stored window; every horizon must pass before it removes exposure from all windows. A longer query can extend counting while exposure remains open. Equality still counts. Accounting expiry leaves `total_budget` charged.
 - Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 - Checked mainnet non-inclusion releases the attempt's exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
 - Checked success retains the debit and call count as confirmed records, which age out of their recorded window.
@@ -472,11 +469,11 @@ Windowed value caps, unlisted budgets, and call limits account for submissions a
 - A reported ledger close time alone never backdates the horizon or releases spending.
 
 Authorization holds follow the [ledger lifecycle](maintainers/security-internals.md#authorization-records-and-recovery) on either Stellar chain.
-Signed smart-account intents use witnessed ledger progress to close their execution bounds.
-Timelock schedules also require a terminal-state witness.
-Closed intents count through the later of witnessed expiry observation plus the queried window and their admitted accounting horizon.
+Signed smart-account intents close only after verified ledger observations show their execution deadline has passed.
+A timelock schedule, which delays a contract call, also needs verified contract state showing it executed or was cancelled.
+Closed intents count through the later of observed expiry plus the queried window and the horizon recorded at admission.
 Equality and operator clear preserve that counting; total-budget charges remain after intent collection.
-Intents without an authenticated purpose or execution bound, or with retained allowance authority, never close and count indefinitely.
+Intents with no authenticated purpose or execution deadline, or with an allowance that still permits spending, stay open and count indefinitely.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
@@ -492,7 +489,7 @@ Each criterion compares that shared count against its own `max_calls`.
 A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
 An open unlinked untimed reservation counts there until checked inclusion or its receipt clear.
 A time-bounded one counts through the later of its own horizon and its accounting start plus that window's duration.
-Classified bound signed-intent window legs count through the later of their admitted horizon and witnessed expiry plus the queried window.
+Signed-intent calls follow the [signed-intent accounting horizons](#accounting-horizons).
 A timelock schedule also needs its terminal witness, and an intent without an authenticated purpose or execution bound counts indefinitely.
 A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
