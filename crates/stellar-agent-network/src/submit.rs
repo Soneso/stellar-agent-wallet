@@ -947,7 +947,7 @@ where
             let (grant, restriction) = (*grant).detach_restriction();
             let SubmitGrant::Tx(authorization) = &grant;
             let now_ms = crate::clock::now_ms()?;
-            mainnet_submit_gate(
+            checked_submit_gate(
                 network_passphrase,
                 &client.url.authority(),
                 client.id(),
@@ -1521,7 +1521,7 @@ enum FailureWitness<'a> {
 /// The local gate of a checked submission, before any request: the chain,
 /// the consuming verb, the expiry at `now_ms`, and the endpoint, in that
 /// order.
-fn mainnet_submit_gate<C: CheckedChain>(
+fn checked_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,

@@ -189,8 +189,8 @@ impl Signer for SoftwareSigningKey {
     /// names another signer key or its authorization is not valid
     /// immediately before signing.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        payload.check_mainnet_interval()?;
+        payload.check_authorized_signer(self).await?;
+        payload.check_authorization_interval()?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
@@ -219,7 +219,7 @@ impl Signer for SoftwareSigningKey {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
@@ -318,7 +318,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         let key = SoftwareSigningKey::new_from_bytes([7; 32]);
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
@@ -342,7 +342,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         let key = SoftwareSigningKey::new_from_bytes([7; 32]);
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];

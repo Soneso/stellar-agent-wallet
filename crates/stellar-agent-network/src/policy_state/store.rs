@@ -22266,7 +22266,7 @@ mod tests {
     /// errors in either build.
     #[test]
     #[serial]
-    fn without_the_mainnet_rules_the_generic_errors_stand() {
+    fn without_protected_rules_the_generic_errors_stand() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -22345,7 +22345,7 @@ mod tests {
     #[test]
     #[serial(mainnet_clock)]
     #[serial]
-    fn a_reset_refuses_while_a_mainnet_authorization_is_open() {
+    fn a_reset_refuses_while_an_authorization_is_open() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());

@@ -667,11 +667,11 @@ impl TxSigningPayload {
     }
 
     /// Checks the binding before the keyring, software, or hardware signer signs.
-    pub(crate) async fn check_mainnet_binding(
+    pub(crate) async fn check_authorized_signer(
         &self,
         signer: &dyn Signer,
     ) -> Result<(), WalletError> {
-        check_mainnet_binding(
+        check_authorized_signer(
             self.binding.map(|binding| binding.signer),
             signer,
             "sign_tx_payload",
@@ -692,7 +692,7 @@ impl TxSigningPayload {
     ///
     /// `network.mainnet_authorization_refused` with the `not_yet_valid` or
     /// `expired` precondition logged, or the clock's error.
-    pub(crate) fn check_mainnet_interval(&self) -> Result<(), WalletError> {
+    pub(crate) fn check_authorization_interval(&self) -> Result<(), WalletError> {
         let Some(binding) = self.binding else {
             return Ok(());
         };
@@ -897,11 +897,11 @@ impl SorobanAuthPayload {
     }
 
     /// Checks the binding before the keyring, software, or hardware signer signs.
-    pub(crate) async fn check_mainnet_binding(
+    pub(crate) async fn check_authorized_signer(
         &self,
         signer: &dyn Signer,
     ) -> Result<(), WalletError> {
-        check_mainnet_binding(
+        check_authorized_signer(
             self.authorized_signer,
             signer,
             "sign_soroban_address_auth_payload",
@@ -1124,7 +1124,7 @@ impl MessagePayload {
 }
 
 /// Checks a payload's authorized signer binding. Unbound payloads need no key lookup.
-async fn check_mainnet_binding(
+async fn check_authorized_signer(
     authorized_signer: Option<[u8; 32]>,
     signer: &dyn Signer,
     path: &'static str,

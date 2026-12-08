@@ -1415,9 +1415,10 @@ impl KeyringSignHandle {
         &self,
         payload: &TxSigningPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        let result =
-            self.sign_bytes_checked(payload.as_bytes(), || payload.check_mainnet_interval());
+        payload.check_authorized_signer(self).await?;
+        let result = self.sign_bytes_checked(payload.as_bytes(), || {
+            payload.check_authorization_interval()
+        });
         let service = redact_keyring_coord(&self.entry_ref.service);
         let account = redact_keyring_coord(&self.entry_ref.account);
         let public_key = redact_strkey_first5_last5(self.public_key().to_string().as_ref());
@@ -1495,7 +1496,7 @@ impl KeyringSignHandle {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_bytes(payload.as_bytes())
     }
 
@@ -1511,7 +1512,7 @@ impl KeyringSignHandle {
         payload: &SorobanAuthPayload,
         check: impl FnOnce() -> Result<G, WalletError> + Send,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_bytes_checked(payload.as_bytes(), check)
     }
 
@@ -2963,7 +2964,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         keyring_mock::install().expect("mock store");
         let seed = [0xBC; 32];
         let entry_ref = KeyringEntryRef::new("stellar-agent-keyring-soroban-binding", "default");
@@ -3005,7 +3006,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         keyring_mock::install().expect("mock store");
         let seed = [0xBC; 32];
         let entry_ref =

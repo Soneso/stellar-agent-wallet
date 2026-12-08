@@ -348,8 +348,8 @@ impl Signer for HardwareSigningKey {
     /// authorization that is not valid after the device returns its key,
     /// returns `network.mainnet_authorization_refused`.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        payload.check_mainnet_interval()?;
+        payload.check_authorized_signer(self).await?;
+        payload.check_authorization_interval()?;
         self.sign_hash(payload.as_bytes(), "transaction").await
     }
 
@@ -376,7 +376,7 @@ impl Signer for HardwareSigningKey {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         self.sign_hash(payload.as_bytes(), "soroban-auth-payload")
             .await
     }
@@ -1060,7 +1060,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         let own_key = [7; 32];
         let mock = MockExchange::with_success(own_key.to_vec());
         let commands = Arc::clone(&mock.commands);
@@ -1106,7 +1106,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         let own_key = [7; 32];
         let mock = MockExchange::with_success(own_key.to_vec());
         let commands = Arc::clone(&mock.commands);

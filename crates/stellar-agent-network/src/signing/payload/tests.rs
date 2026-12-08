@@ -1302,8 +1302,8 @@ async fn raw_payload_domains_keep_ordered_refusals() {
         assert_ne!(tx.as_bytes(), fb.as_bytes());
         // Unbound raw payloads require neither signer key lookup nor clock read.
         let signer = CountingSigner::new(TESTNET_OTHER_SEED);
-        tx.check_mainnet_binding(&signer).await.unwrap();
-        tx.check_mainnet_interval().unwrap();
+        tx.check_authorized_signer(&signer).await.unwrap();
+        tx.check_authorization_interval().unwrap();
         assert_eq!(signer.public_key_calls(), 0);
         assert_eq!(signer.sign_calls(), 0);
     }
@@ -1329,7 +1329,7 @@ async fn raw_payload_domains_keep_ordered_refusals() {
             let digest = SmartAccountAuthDigest::new(&pre, &rule_ids_xdr).unwrap();
             assert_ne!(soroban.as_bytes(), digest.as_bytes());
             let signer = CountingSigner::new(TESTNET_OTHER_SEED);
-            soroban.check_mainnet_binding(&signer).await.unwrap();
+            soroban.check_authorized_signer(&signer).await.unwrap();
             assert_eq!(signer.public_key_calls(), 0);
             assert_eq!(signer.sign_calls(), 0);
         }
@@ -1393,11 +1393,11 @@ async fn checked_transaction_payload_uses_capability_chain() {
         // Verify retained signer binding and interval enforcement.
         let good_signer = CountingSigner::new(TESTNET_SIGNER_SEED);
         let bad_signer = CountingSigner::new(TESTNET_OTHER_SEED);
-        payload.check_mainnet_binding(&good_signer).await.unwrap();
+        payload.check_authorized_signer(&good_signer).await.unwrap();
         assert_eq!(good_signer.public_key_calls(), 1);
         assert_eq!(good_signer.sign_calls(), 0);
         let err = payload
-            .check_mainnet_binding(&bad_signer)
+            .check_authorized_signer(&bad_signer)
             .await
             .unwrap_err();
         assert_eq!(err.code(), "network.mainnet_authorization_refused");
@@ -1405,17 +1405,17 @@ async fn checked_transaction_payload_uses_capability_chain() {
         assert_eq!(bad_signer.sign_calls(), 0);
 
         let clock = crate::clock::set_now_ms_for_test(auth.issued_at_ms());
-        payload.check_mainnet_interval().unwrap();
+        payload.check_authorization_interval().unwrap();
         clock.set(auth.expires_at_ms() - 1);
-        payload.check_mainnet_interval().unwrap();
+        payload.check_authorization_interval().unwrap();
         clock.set(auth.issued_at_ms() - 1);
         assert_eq!(
-            payload.check_mainnet_interval().unwrap_err().code(),
+            payload.check_authorization_interval().unwrap_err().code(),
             "network.mainnet_authorization_refused"
         );
         clock.set(auth.expires_at_ms());
         assert_eq!(
-            payload.check_mainnet_interval().unwrap_err().code(),
+            payload.check_authorization_interval().unwrap_err().code(),
             "network.mainnet_authorization_refused"
         );
         drop(clock);
@@ -1596,14 +1596,14 @@ async fn checked_soroban_payload_preserves_binding_and_order() {
             let other_signer = CountingSigner::new(TESTNET_OTHER_SEED);
             wrapper
                 .payload
-                .check_mainnet_binding(&matching_signer)
+                .check_authorized_signer(&matching_signer)
                 .await
                 .unwrap();
             assert_eq!(matching_signer.public_key_calls(), 1);
             assert_eq!(matching_signer.sign_calls(), 0);
             let err = wrapper
                 .payload
-                .check_mainnet_binding(&other_signer)
+                .check_authorized_signer(&other_signer)
                 .await
                 .unwrap_err();
             assert_eq!(err.code(), "network.mainnet_authorization_refused");
@@ -2562,7 +2562,7 @@ fn assert_payload_constructors_have_no_signing_primitives() {
         "expose_secret",
         "expose_secret_for_signing",
         "signature_verifies",
-        "check_mainnet_binding",
+        "check_authorized_signer",
         "claim",
         "into_signed",
     ];
