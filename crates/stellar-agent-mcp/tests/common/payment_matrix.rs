@@ -615,12 +615,22 @@ pub async fn run(route: Route, evidence_test: &str, local: bool) {
                     wire(&server.call_stellar_toolset_invoke(StellarToolsetInvokeArgs { toolset: TOOLSET_NAME.to_owned(), action: "stellar_pay".to_owned(), chain_id: Some(TESTNET_CHAIN_ID.to_owned()), args: serde_json::json!({
                 "chain_id": TESTNET_CHAIN_ID, "source": g_strkey, "destination": destination,
                 "asset": asset, "amount": amount, "memo_text": format!("consent-{required}"),
-                "classic_base": FEE_STROOPS.to_string(),
+                "fee": FEE_STROOPS.to_string(),
             }) }).await.unwrap())
                 } else {
                     wire(&server.call_stellar_pay(prepare_args).await.unwrap())
                 };
                 assert_eq!(prepared["ok"], true, "{prepared}");
+                assert_eq!(
+                    stellar_agent_core::envelope_decode::classic_summary(
+                        prepared["data"]["envelope_xdr"].as_str().unwrap(),
+                        stellar_agent_core::envelope_decode::ClassicTransactionKind::Payment,
+                    )
+                    .unwrap()
+                    .fee_stroops,
+                    FEE_STROOPS,
+                    "prepared envelope fee must match intended fee: {prepared}"
+                );
                 let mut args = serde_json::json!({
                     "chain_id": TESTNET_CHAIN_ID, "source": g_strkey, "destination": destination,
                     "asset": asset, "amount": amount, "memo_text": format!("consent-{required}"),
