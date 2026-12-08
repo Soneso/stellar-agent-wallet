@@ -31,7 +31,6 @@
 //! stale-Pending recovery check:
 //!
 //! - `TxV0` is a legacy format; `ClassicOpBuilder` always emits V1.
-//! - Fee-bump idempotent retry is handled by `fee_bump_retry`.
 //!
 //! # Idempotency key
 //!
@@ -195,12 +194,12 @@ pub async fn submit_transaction_idempotent(
 
     // ── Step 2: reject non-V1 envelopes fail-closed ────────────────────────
     //
-    // Only TransactionEnvelope::Tx (V1) is supported.  TxV0 is a legacy
-    // format that ClassicOpBuilder never emits; TxFeeBump idempotent retry is
-    // handled by fee_bump_retry.  Accepting non-V1 here would store an
-    // all-zeros placeholder as the tx_hash and potentially resubmit on
-    // stale-Pending recovery → double apply.  Fail-closed before any receipt
-    // is written or any RPC call is made.
+    // Only TransactionEnvelope::Tx (V1) is supported; TxV0 is a legacy
+    // format that ClassicOpBuilder never emits. Accepting non-V1 would store
+    // an all-zeros placeholder as the
+    // tx_hash and potentially resubmit on stale-Pending recovery, risking
+    // double apply. Fail-closed before any receipt is written or any RPC call
+    // is made.
     if !matches!(envelope, TransactionEnvelope::Tx(_)) {
         let envelope_type = match &envelope {
             TransactionEnvelope::TxV0(_) => "TxV0",
@@ -414,9 +413,6 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, WalletError> {
 /// For `TransactionEnvelope::TxFeeBump`, descends into the inner tx's
 /// preconditions — a fee-bump has no `cond` of its own (CAP-15); the inner
 /// tx's `TimeBounds.maxTime` is the correct value.
-///
-/// Used by `fee_bump_retry::submit_fee_bump_idempotent` to record the inner
-/// `max_time` in the receipt.
 pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
     let cond = match envelope {
         TransactionEnvelope::Tx(v1) => &v1.tx.cond,
@@ -2168,26 +2164,24 @@ mod tests {
     /// trigger a double-apply via the stale-Pending recovery path.
     #[tokio::test]
     async fn fee_bump_envelope_rejected_before_receipt_written() {
-        use crate::builder::{Asset, ClassicOpBuilder};
-        use crate::fee_bump::build_fee_bump;
-        use crate::signing::software::SoftwareSigningKey;
-        use stellar_agent_core::StellarAmount;
+        use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
+        use stellar_xdr::{VecM, WriteXdr};
 
-        const SRC: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        const DST: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
-        // fee-payer key matching SRC (seed [1u8; 32] → same keypair).
-        let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-
-        // Build and sign a V1 inner envelope.
-        let mut builder = ClassicOpBuilder::new(SRC, 100, "Test SDF Network ; September 2015", 100);
-        builder
-            .payment(DST, StellarAmount::from_stroops(1), &Asset::Native)
-            .unwrap();
-        let inner_signed = builder.build_and_sign(&key).await.unwrap();
-
-        // Wrap it in a fee-bump envelope (unsigned; enough for the XDR type check).
-        let fee_bump_xdr = build_fee_bump(&inner_signed, SRC, 1_000, 1_000_000)
-            .expect("build_fee_bump must succeed on valid V1 inner");
+        // Build a fee-bump envelope with a signed V1 inner transaction and an
+        // unsigned outer transaction.
+        let built = SignedTestEnvelope::builder([1u8; 32])
+            .sequence(100)
+            .fee_bump([1u8; 32])
+            .build();
+        let mut envelope =
+            TransactionEnvelope::from_xdr_base64(built.envelope_xdr(), Limits::none()).unwrap();
+        match &mut envelope {
+            TransactionEnvelope::TxFeeBump(fb) => {
+                fb.signatures = VecM::default();
+            }
+            other => panic!("expected TxFeeBump from builder, got: {other:?}"),
+        }
+        let fee_bump_xdr = envelope.to_xdr_base64(Limits::none()).unwrap();
 
         let (_dir, store) = open_temp_store();
         // A client that must never be reached.

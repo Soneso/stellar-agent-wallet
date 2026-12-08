@@ -45,8 +45,8 @@ test-hooks = ["stellar-agent-core/test-helpers"]
 # builds.
 test-helpers = ["dep:stellar-agent-test-support", "dep:wiremock", "stellar-agent-core/test-helpers", "stellar-agent-headless-keyring/test-helpers"]
 
-# Gate end-to-end testnet acceptance tests for the fee-bump path.
-# Run with: cargo test -p stellar-agent-network --features testnet-acceptance
+# Gate live testnet acceptance tests (`oracle_outcome_testnet_acceptance`).
+# Run with: cargo test -p stellar-agent-network --features testnet-acceptance,test-hooks
 testnet-acceptance = ["test-helpers"]
 
 [dependencies]
@@ -183,14 +183,6 @@ required-features = ["mainnet-write", "test-helpers"]
 [[test]]
 name = "recovery_outcomes"
 required-features = ["mainnet-write", "test-helpers"]
-
-[[test]]
-name = "fee_bump_testnet"
-required-features = ["testnet-acceptance"]
-
-[[test]]
-name = "fee_bump_idempotent_testnet"
-required-features = ["testnet-acceptance"]
 
 [[test]]
 name = "oracle_outcome_testnet_acceptance"

@@ -14,14 +14,6 @@ mod balances_live;
 mod connection_counter_control;
 #[path = "network/endpoint_identity.rs"]
 mod endpoint_identity;
-#[path = "network/fee_bump_coverage.rs"]
-mod fee_bump_coverage;
-#[path = "network/fee_bump_idempotent_integration.rs"]
-mod fee_bump_idempotent_integration;
-#[path = "network/fee_bump_retry_coverage.rs"]
-mod fee_bump_retry_coverage;
-#[path = "network/fee_bump_retry_unit.rs"]
-mod fee_bump_retry_unit;
 #[path = "network/fee_stats_integration.rs"]
 mod fee_stats_integration;
 #[path = "network/fees_unit_integration.rs"]

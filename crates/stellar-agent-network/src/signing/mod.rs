@@ -120,10 +120,6 @@ pub trait Signer: Send + Sync {
     ///   Its mainnet sibling `envelope_signing::attach_signature_authorized`
     ///   signs under a mainnet transaction authorization after the
     ///   authorization's checks.
-    /// - `fee_bump::build_and_sign_fee_bump`: the outer payload of a fee bump
-    ///   (`TransactionSignaturePayloadTaggedTransaction::TxFeeBump`, CAP-0015),
-    ///   built around the signed inner transaction after its fee source is
-    ///   checked against the signer's key.
     ///
     /// A hardware signer in blind-signing mode signs the 32 bytes it receives;
     /// the payload type is what ties them to a transaction. The keyring,

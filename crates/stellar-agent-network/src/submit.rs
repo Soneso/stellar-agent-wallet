@@ -2418,9 +2418,6 @@ async fn handle_send_failure(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Hex-encodes a byte slice (lowercase).
-///
-/// Single canonical definition shared with `idempotent_submit.rs` and
-/// `fee_bump_retry.rs`.
 pub(crate) fn bytes_to_hex(bytes: &[u8]) -> String {
     bytes
         .iter()

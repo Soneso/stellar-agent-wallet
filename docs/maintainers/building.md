@@ -1160,7 +1160,8 @@ cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features \
 ```
 
 ```bash
-cargo test -p stellar-agent-network --no-default-features --features testnet-acceptance
+cargo test -p stellar-agent-network --no-default-features \
+  --features testnet-acceptance,test-hooks --test oracle_outcome_testnet_acceptance
 ```
 
 The `testnet-acceptance` feature is dev- and CI-only and must not be enabled in any
@@ -1243,7 +1244,7 @@ testnet-acceptance --test provider_preflight_testnet_acceptance`, then repeat
 with `--features mainnet-write,testnet-acceptance`. Alternatively select
 `FILTER=provider_preflight_testnet_acceptance` through the serialized driver,
 with `MAINNET_WRITE=off` and `on`. This target needs no keyring. Its registry
-index is 61, so it belongs to `SHARE=2/2`; an unset share selects it too.
+index is 59, so it belongs to `SHARE=2/2`; an unset share selects it too.
 A complete result records the configuration identifier, actual chain, compiled
 build capability and each role's authority/protocol observations. Every invocation
 revalidates configuration and probes again using one bounded deadline.
@@ -1295,7 +1296,7 @@ no keyring and unlocks no protected route. Its evidence names only the oracle
 URL's redacted authority.
 Run the direct target with `--no-default-features --features
 testnet-acceptance,test-hooks --test oracle_outcome_testnet_acceptance`, then
-add `mainnet-write`. Its registry index is 64, so it belongs to `SHARE=1/2`; an
+add `mainnet-write`. Its registry index is 62, so it belongs to `SHARE=1/2`; an
 unset share selects it too.
 In CI the uncredentialed `oracle-build` job builds it without a share pin, and
 the credentialed `provider-execution` job runs the prebuilt binary through
@@ -1400,8 +1401,8 @@ contact actual Testnet and must pass at the same source/configuration revision.
 Through the driver, select `FILTER=platform_provisioning_testnet_acceptance`,
 `STELLAR_AGENT_TEST_KEYRING=platform` and `MAINNET_WRITE=off`, then `on`.
 The driver clears headless selectors on explicit platform selection; direct
-execution refuses contradictions. Index 62 belongs to share `1/2` and
-`browser_origin_testnet_acceptance` at index 63 belongs to share `2/2` in the
+execution refuses contradictions. Index 60 belongs to share `1/2` and
+`browser_origin_testnet_acceptance` at index 61 belongs to share `2/2` in the
 65-suite registry (33/32). An unfiltered local headless run now fails before
 building. Unrelated headless legacy filters remain supported.
 

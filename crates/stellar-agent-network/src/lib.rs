@@ -50,8 +50,6 @@ pub mod context;
 pub mod counterparty;
 pub mod cross_check;
 pub mod endpoint_identity;
-pub mod fee_bump;
-pub mod fee_bump_retry;
 pub mod fees;
 pub mod friendbot;
 pub mod idempotent_submit;
@@ -116,8 +114,6 @@ pub use endpoint_identity::{
     EndpointIdentity, MuxedContractAdmission, ReadOracle, SUPPORTED_PROTOCOL_VERSIONS,
     SigningLedgerObservation,
 };
-pub use fee_bump::{FeeBumpError, build_and_sign_fee_bump};
-pub use fee_bump_retry::submit_fee_bump_idempotent;
 #[cfg(any(test, feature = "test-loopback"))]
 pub use fees::validate_rpc_url_allowing_loopback;
 pub use fees::{
