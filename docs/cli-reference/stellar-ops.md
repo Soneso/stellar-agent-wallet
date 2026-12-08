@@ -637,17 +637,17 @@ stellar-agent trustline \
 Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 
 - Signing: No local signing or key access; Friendbot funds the account.
-- Network: `--network` accepts `testnet`, `futurenet`, or `mainnet` at the parser, but `mainnet` is structurally refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call. The endpoint URL is validated against an allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`) unless `--friendbot-url-unchecked` is set.
-- Funding verification: After a successful Friendbot HTTP response, the command polls `--rpc-url` until the funded account is queryable before reporting success. The JSON envelope's `data.funding_confirmed_after_ms` reports how long that took. If the account never becomes queryable, the command exits `1` with `network.friendbot_funding_not_confirmed` rather than reporting a Friendbot HTTP success that has not actually landed.
-- Already funded: Friendbot creates an account that does not exist yet with its starting balance, 10,000 XLM on the SDF testnet. It pays the same amount to an existing account whose XLM balance is below the starting balance. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`, naming the account. The first token reports the starting balance; the second can follow an earlier creation attempt. Check the account balance before continuing. Every other Friendbot error status exits `1` with `network.rpc_unreachable`. A success answer whose `hash` field is missing, or is not 64 hex characters, exits `1` with the same code before the funding check.
+- Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
+- Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or a plain-text message for `--output table`. The [Friendbot library contracts](../../crates/stellar-agent-network/src/friendbot.rs) define `--friendbot-url` validation, response classification, account-read verification, and `data.funding_confirmed_after_ms` timing.
+- Already funded: On `network.friendbot_account_already_funded`, check the account balance before continuing.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--account <G_STRKEY>` | Account to fund | yes | none |
 | `--network <NETWORK>` | `testnet`, `futurenet`, or `mainnet` (mainnet refused at dispatch) | optional | `testnet` |
-| `--friendbot-url <URL>` | Override the Friendbot endpoint URL; when omitted, resolves at runtime to the SDF testnet URL (`https://friendbot.stellar.org`) regardless of `--network`, so `futurenet` needs an explicit override | optional | `https://friendbot.stellar.org` (testnet) |
+| `--friendbot-url <URL>` | Override the Friendbot endpoint. The default is independent of `--network`; for `futurenet`, supply `https://friendbot-futurenet.stellar.org`. | optional | `https://friendbot.stellar.org` (testnet) |
 | `--friendbot-url-unchecked` | Bypass the URL allow-list (development/test escape hatch) | optional | `false` |
-| `--rpc-url <URL>` | Soroban RPC endpoint used to verify that funding landed; the default follows `--network` so the verification queries the network the funding targeted | optional | derived from `--network` (`https://soroban-testnet.stellar.org` / `https://rpc-futurenet.stellar.org`) |
+| `--rpc-url <URL>` | RPC endpoint for account-read verification. Choose an endpoint on the network targeted by the Friendbot URL. | optional | derived from `--network` (`https://soroban-testnet.stellar.org` / `https://rpc-futurenet.stellar.org`) |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Example: fund a testnet account:
