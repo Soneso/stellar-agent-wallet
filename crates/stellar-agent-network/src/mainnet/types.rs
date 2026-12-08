@@ -78,19 +78,26 @@ impl std::fmt::Debug for AuthorizationId {
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum AuthorizationDomain {
-    /// Signing a classic transaction.
+    /// Signing a classic transaction. Its content digest names the unsigned
+    /// transaction hash.
     Transaction = 1,
-    /// Signing the inner transaction of a fee bump.
+    /// Signing the inner transaction of a fee bump. Its content digest names
+    /// the inner transaction hash.
     FeeBumpInner = 2,
-    /// Signing the outer fee-bump transaction.
+    /// Signing the outer fee-bump transaction. Its content digest names the
+    /// outer transaction hash.
     FeeBumpOuter = 3,
-    /// Submitting a signed fee bump.
+    /// Submitting a signed fee bump. Its content digest names the outer
+    /// transaction hash.
     FeeBumpSubmit = 4,
-    /// Releasing a signed x402 payment payload.
+    /// Releasing a signed x402 payment payload. Its content digest names the
+    /// final envelope hash (`submit::envelope_hash_hex` bytes).
     X402Submit = 5,
-    /// Signing a Soroban authorization for an x402 payment intent.
+    /// Signing a Soroban authorization for an x402 payment intent. Its content
+    /// digest names the Soroban intent digest.
     Soroban = 6,
-    /// Signing a message, such as a SEP-10 challenge.
+    /// Signing a message, such as a SEP-10 challenge. Its content digest names
+    /// the message content digest.
     Message = 7,
 }
 
@@ -110,48 +117,11 @@ pub(crate) enum HoldOwner {
     NoHolds,
 }
 
-/// How an authorization of a domain is consumed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ConsumeBindingKind {
-    /// Its holds become the pending records of one submission.
-    Transaction,
-    /// Its holds become retained authorized spend.
-    RetainedIntent,
-    /// The signed payload is released with no second spend.
-    PayloadRelease,
-    /// A zero-debit record settles.
-    Message,
-}
-
 impl AuthorizationDomain {
-    /// Every domain, in tag order.
-    pub const ALL: [Self; 7] = [
-        Self::Transaction,
-        Self::FeeBumpInner,
-        Self::FeeBumpOuter,
-        Self::FeeBumpSubmit,
-        Self::X402Submit,
-        Self::Soroban,
-        Self::Message,
-    ];
-
     /// The domain's one-byte tag in the content digest.
     #[must_use]
     pub(in crate::mainnet) fn tag(self) -> u8 {
         self as u8
-    }
-
-    /// The subject the content digest of this domain names.
-    #[must_use]
-    pub fn subject(self) -> &'static str {
-        match self {
-            Self::Transaction => "unsigned transaction hash",
-            Self::FeeBumpInner => "inner transaction hash",
-            Self::FeeBumpOuter | Self::FeeBumpSubmit => "outer transaction hash",
-            Self::X402Submit => "final envelope hash (submit::envelope_hash_hex bytes)",
-            Self::Soroban => "Soroban intent digest",
-            Self::Message => "message content digest",
-        }
     }
 
     /// Which holds an authorization of this domain owns.
@@ -162,27 +132,6 @@ impl AuthorizationDomain {
             Self::FeeBumpOuter => HoldOwner::FeeHolds,
             Self::FeeBumpSubmit | Self::X402Submit | Self::Message => HoldOwner::NoHolds,
         }
-    }
-
-    /// How an authorization of this domain is consumed.
-    #[must_use]
-    pub fn consume_binding(self) -> ConsumeBindingKind {
-        match self {
-            Self::Transaction | Self::FeeBumpInner | Self::FeeBumpOuter => {
-                ConsumeBindingKind::Transaction
-            }
-            Self::Soroban => ConsumeBindingKind::RetainedIntent,
-            Self::FeeBumpSubmit | Self::X402Submit => ConsumeBindingKind::PayloadRelease,
-            Self::Message => ConsumeBindingKind::Message,
-        }
-    }
-
-    /// Whether the domain requires an endpoint binding: every domain but
-    /// [`AuthorizationDomain::Message`], which a message signing reaches
-    /// without an RPC endpoint.
-    #[must_use]
-    pub fn requires_endpoint(self) -> bool {
-        self != Self::Message
     }
 }
 
@@ -280,7 +229,7 @@ pub struct RecomputedFacts {
     /// The digest of the window entries the action holds.
     pub(crate) entries_digest: [u8; 32],
     /// The fresh audit facts.
-    pub audit: AuditFacts,
+    pub(crate) audit: AuditFacts,
 }
 
 /// Serde adapter for a 32-byte value stored as 64 lowercase hex characters.
@@ -309,40 +258,42 @@ mod tests {
 
     use super::*;
 
-    /// The table of domains, generated from the enum: tag, subject, hold
-    /// owner, and consume binding. The ledger, the digests, and the consumers
-    /// agree on exactly these seven rows.
+    /// The table of domains, generated from the enum: tag, domain, and hold
+    /// owner. The ledger, the digests, and the consumers agree on exactly
+    /// these seven rows.
     #[test]
     fn the_domain_table_is_frozen() {
-        let rows: Vec<String> = AuthorizationDomain::ALL
+        let domains = [
+            AuthorizationDomain::Transaction,
+            AuthorizationDomain::FeeBumpInner,
+            AuthorizationDomain::FeeBumpOuter,
+            AuthorizationDomain::FeeBumpSubmit,
+            AuthorizationDomain::X402Submit,
+            AuthorizationDomain::Soroban,
+            AuthorizationDomain::Message,
+        ];
+        let rows: Vec<String> = domains
             .iter()
             .map(|domain| {
                 format!(
-                    "{} | {:?} | {} | {:?} | {:?}",
+                    "{} | {:?} | {:?}",
                     domain.tag(),
                     domain,
-                    domain.subject(),
-                    domain.hold_owner(),
-                    domain.consume_binding()
+                    domain.hold_owner()
                 )
             })
             .collect();
         assert_eq!(
             rows,
             [
-                "1 | Transaction | unsigned transaction hash | ValueHolds | Transaction",
-                "2 | FeeBumpInner | inner transaction hash | ValueHolds | Transaction",
-                "3 | FeeBumpOuter | outer transaction hash | FeeHolds | Transaction",
-                "4 | FeeBumpSubmit | outer transaction hash | NoHolds | PayloadRelease",
-                "5 | X402Submit | final envelope hash (submit::envelope_hash_hex bytes) | NoHolds | PayloadRelease",
-                "6 | Soroban | Soroban intent digest | ValueHolds | RetainedIntent",
-                "7 | Message | message content digest | NoHolds | Message",
+                "1 | Transaction | ValueHolds",
+                "2 | FeeBumpInner | ValueHolds",
+                "3 | FeeBumpOuter | FeeHolds",
+                "4 | FeeBumpSubmit | NoHolds",
+                "5 | X402Submit | NoHolds",
+                "6 | Soroban | ValueHolds",
+                "7 | Message | NoHolds",
             ]
-        );
-        assert!(
-            AuthorizationDomain::ALL
-                .iter()
-                .all(|d| d.requires_endpoint() != (*d == AuthorizationDomain::Message))
         );
     }
 

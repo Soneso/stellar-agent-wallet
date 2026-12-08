@@ -6,8 +6,8 @@
 //!   [`approval_subject_x402_authenticated`]: the approval subjects.
 //! - [`envelope_hash_hex`]: the submission envelope identity, SHA-256 of the
 //!   envelope's base64 text bytes, never of the decoded XDR.
-//! - [`content_digest`]: the domain-tagged content digest of an authorization
-//!   record, which keys the duplicate-open rule.
+//! - `content_digest`: the crate-internal domain-tagged content digest of an
+//!   authorization record, which keys the duplicate-open rule.
 //! - `entries_digest`: the crate-internal digest of the window entries an
 //!   authorization holds, in order.
 //! - `bindings_digest`: the crate-internal aggregate digest over the proofs'
@@ -25,7 +25,7 @@
 //! ```
 //!
 //! with the domain tags of [`AuthorizationDomain`]; the subject each domain
-//! names is [`AuthorizationDomain::subject`].
+//! names is documented on its variant.
 //!
 //! # Entries digest
 //!
@@ -96,7 +96,7 @@ use stellar_agent_core::approval::subject::length_prefixed;
 
 /// The content digest of an authorization of `domain` over `subject`.
 #[must_use]
-pub fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 32] {
+pub(crate) fn content_digest(domain: AuthorizationDomain, subject: &[u8; 32]) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(CONTENT_LABEL);
     hasher.update([domain.tag()]);
@@ -224,7 +224,16 @@ mod tests {
             "900fdedc99bcd4071ea01a4b96085c029e211e07d5f3cd586b0589d2cfad5041",
             "35dd8e5dbd48d1bc6a95969462eabccdcc70114bde881facc332cec4d8eff120",
         ];
-        for (domain, vector) in AuthorizationDomain::ALL.iter().zip(expected) {
+        let domains = [
+            AuthorizationDomain::Transaction,
+            AuthorizationDomain::FeeBumpInner,
+            AuthorizationDomain::FeeBumpOuter,
+            AuthorizationDomain::FeeBumpSubmit,
+            AuthorizationDomain::X402Submit,
+            AuthorizationDomain::Soroban,
+            AuthorizationDomain::Message,
+        ];
+        for (domain, vector) in domains.iter().zip(expected) {
             assert_eq!(
                 hex(&content_digest(*domain, &subject)),
                 vector,

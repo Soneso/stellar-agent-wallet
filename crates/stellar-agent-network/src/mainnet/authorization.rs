@@ -18,8 +18,9 @@
 //!
 //! # The sealing boundary
 //!
-//! The window store's transitions are public and yield ledger results and
-//! reservation proofs, never signing authority. This crate's mainnet
+//! The window store's mint transition is public and its claim, consumption,
+//! and invalidation transitions are crate-internal; they yield ledger results
+//! and reservation proofs, never signing authority. This crate's mainnet
 //! resolvers assemble the private headers and use payloads of its public
 //! authorizations. One `Authorization<C, U>` holds a typed private header
 //! and the sealed use's payload. No public constructor or trait builds or
@@ -3055,8 +3056,11 @@ pub(crate) mod tests {
                             present.then_some(h.id)
                         );
                         assert_eq!(
-                            h.reservation.as_ref().map(WindowReservation::profile),
-                            present.then_some(context.profile_name())
+                            h.reservation.as_ref().map(WindowReservation::fact_digest),
+                            present.then(|| {
+                                WindowReservation::for_crate_tests(h.id, context.profile_name())
+                                    .fact_digest()
+                            })
                         );
                     }
                     "witness" => assert_eq!(h.witness_subject, present.then_some([64; 32])),

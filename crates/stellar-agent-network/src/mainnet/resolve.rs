@@ -6875,7 +6875,7 @@ mod tests {
         let server = f.server().await;
         let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
         let client = context.primary_client().unwrap();
-        for n in 0..=crate::policy_state::MAX_OPEN_AUTHORIZATIONS {
+        for n in 0..=crate::policy_state::ledger::MAX_OPEN_AUTHORIZATIONS {
             let envelope = changed_envelope(&f, |tx| {
                 tx.tx.memo =
                     stellar_xdr::Memo::Text(n.to_string().into_bytes().try_into().unwrap());
@@ -6888,7 +6888,7 @@ mod tests {
             let mut req = request(&f, &context, &client, &authority);
             req.unsigned_envelope_xdr = &envelope;
             let result = resolve_tx_sign(req).await;
-            if n < crate::policy_state::MAX_OPEN_AUTHORIZATIONS {
+            if n < crate::policy_state::ledger::MAX_OPEN_AUTHORIZATIONS {
                 result.unwrap();
             } else {
                 assert_refused(result, P::TooManyOpen, &f, &before);

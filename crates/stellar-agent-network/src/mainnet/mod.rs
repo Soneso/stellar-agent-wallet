@@ -65,8 +65,8 @@ pub use refusal::{
 pub(crate) use types::HoldOwner;
 pub(crate) use types::SignerRole;
 pub use types::{
-    AuditFacts, AuthorizationDomain, AuthorizationId, ConsumeBindingKind, MainnetConsumer,
-    MessageDomain, RecomputedFacts,
+    AuditFacts, AuthorizationDomain, AuthorizationId, MainnetConsumer, MessageDomain,
+    RecomputedFacts,
 };
 
 #[cfg(test)]

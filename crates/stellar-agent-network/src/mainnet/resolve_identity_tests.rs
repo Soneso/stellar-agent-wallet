@@ -409,7 +409,14 @@ fn resolver_continuation_types_keep_chain_and_ownership() {
         assert_eq!(header.reservation.is_some(), present);
         if let Some(reservation) = &header.reservation {
             assert_eq!(reservation.id(), AuthorizationId::from_bytes([51; 32]));
-            assert_eq!(reservation.profile(), context.profile_name());
+            assert_eq!(
+                reservation.fact_digest(),
+                crate::policy_state::WindowReservation::for_crate_tests(
+                    AuthorizationId::from_bytes([51; 32]),
+                    context.profile_name(),
+                )
+                .fact_digest()
+            );
         }
         assert!(header.submission_anchor.is_none());
         assert_eq!(header.claim.store.path(), store.path());

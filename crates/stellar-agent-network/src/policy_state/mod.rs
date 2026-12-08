@@ -231,23 +231,27 @@ pub use approvals::{
     ConsentRow, PendingApprovalFacts, RowProvenance, WireApproval,
 };
 pub use exposure_origin::ExposureOrigin;
+pub(crate) use ledger::ClaimExpect;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use ledger::OpenAuthorization;
 pub use ledger::{
-    ClaimExpect, ConsumeExpect, ConsumeReceipt, ConsumptionBinding, DomainBinding, FeeBumpFacts,
-    MAX_OPEN_AUTHORIZATIONS, MintAuthority, MintRequest, MintedRecord, NativeReservation,
-    OpenAuthorization, PolicyAuthorityBinding, SubmissionBinding, WindowReservation,
+    ConsumeExpect, ConsumeReceipt, ConsumptionBinding, DomainBinding, FeeBumpFacts, MintAuthority,
+    MintRequest, MintedRecord, NativeReservation, PolicyAuthorityBinding, SubmissionBinding,
+    WindowReservation,
 };
 pub use notices::{CommittedBatch, CommittedTransition};
+pub(crate) use operations::ConsumptionExposure;
 pub use operations::{
     AdmissibleFloors, AgreedOutcome, ApprovalLineage, AttemptAuthorization, AttemptEnvelope,
     AttemptRequest, AttemptStarted, BoundedText, BusinessId, CapacityDetail, ClearForm,
-    CommitBinding, CommitId, CommitTarget, CommittedDecision, ConsumptionExposure,
-    EndpointCoverage, EvidenceAnswer, EvidenceAuditFacts, EvidenceClassification, EvidenceEndpoint,
-    EvidenceInput, EvidenceRowInput, EvidenceSequenceClass, EvidenceVerdict, ExposureIdentity,
-    IntentSlot, LookupOutcome, NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest,
-    OperationAudit, OperationAuthority, OperationHandle, OperationId, OperationKind, OperationLink,
-    OperationProjection, OperationRecorder, OperationResult, OperationState, OperationStatus,
-    OperationTool, OperationView, RecoveryUpdate, ReleaseObligation, SequenceReleaseInput,
-    SlotKind, StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
+    CommitBinding, CommitId, CommitTarget, CommittedDecision, EndpointCoverage, EvidenceAnswer,
+    EvidenceAuditFacts, EvidenceClassification, EvidenceEndpoint, EvidenceInput, EvidenceRowInput,
+    EvidenceSequenceClass, EvidenceVerdict, ExposureIdentity, IntentSlot, LookupOutcome,
+    NotIncludedProof, ObligationKind, OpenOutcome, OpenRequest, OperationAudit, OperationAuthority,
+    OperationHandle, OperationId, OperationKind, OperationLink, OperationProjection,
+    OperationRecorder, OperationResult, OperationState, OperationStatus, OperationTool,
+    OperationView, RecoveryUpdate, ReleaseObligation, SequenceReleaseInput, SlotKind,
+    StatusSelectors, StatusTarget, TransitionEvidence, WindowObservation, X402Intent,
 };
 pub use operations::{EphemeralOperations, OperationProvenance};
 pub use recovery::{
@@ -536,7 +540,7 @@ pub enum WindowStoreError {
     /// The file already holds a record under the reservation's id.
     ///
     /// Produced by [`PersistedWindowStore::record_pending`], and by
-    /// [`PersistedWindowStore::consume_authorizations`] for an envelope the
+    /// `PersistedWindowStore::consume_authorizations` for an envelope the
     /// window holds, under the store's lock. The id is the envelope hash of the
     /// signed bytes, so the window has already counted these bytes: the
     /// submission that wrote the record settles them. The duplicate is refused
@@ -546,7 +550,7 @@ pub enum WindowStoreError {
 
     /// An earlier authorization consumed this transaction's envelope hash.
     ///
-    /// Produced by [`PersistedWindowStore::consume_authorizations`] under the
+    /// Produced by `PersistedWindowStore::consume_authorizations` under the
     /// store's lock, even when the earlier authorization had no holds.
     /// Nothing is written.
     #[error("the authorization ledger already consumed these signed bytes")]

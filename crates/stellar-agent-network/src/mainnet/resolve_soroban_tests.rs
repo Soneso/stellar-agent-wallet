@@ -1008,7 +1008,7 @@ impl Payment {
             reservation: header.reservation.as_ref().map(|reservation| {
                 crate::policy_state::WindowReservation::for_crate_tests(
                     reservation.id(),
-                    reservation.profile(),
+                    &header.profile,
                 )
             }),
             witness_subject: header.witness_subject,

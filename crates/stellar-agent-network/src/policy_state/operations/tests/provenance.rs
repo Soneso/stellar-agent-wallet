@@ -191,12 +191,12 @@ fn testnet_accounting_refusals_preserve_committed_state() {
             };
             for fail in [true, false] {
                 sink.fail = fail;
-                let result = fx.store.consume_authorization_exposing(
+                let result = fx.store.consume_authorization_unsent(
                     &fx.profile,
                     minted.id,
                     &expect,
                     &binding,
-                    ConsumptionExposure {
+                    Some(ConsumptionExposure {
                         operation_id: handle.id(),
                         attempt_index: started.attempt_index,
                         identity: identity.clone(),
@@ -205,7 +205,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                         submission_ledger: Some(512),
                         audit: &mut sink,
                         request_id: "chain-exposure",
-                    },
+                    }),
                 );
                 if fail {
                     assert!(matches!(
@@ -221,7 +221,7 @@ fn testnet_accounting_refusals_preserve_committed_state() {
                     assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
                     assert_eq!(fx.wire().holds.len(), 1);
                 } else {
-                    result.unwrap();
+                    let (_receipt, _) = result.unwrap();
                 }
             }
             assert_eq!(fx.generation(), generation + 1);

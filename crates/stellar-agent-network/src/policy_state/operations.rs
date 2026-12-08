@@ -5118,7 +5118,7 @@ fn attempt_account(wire: &WireFile, attempt: &WireAttempt) -> Option<String> {
 
 /// What a consumption commit exposes beside the consumption: one attempt's
 /// signed identity, and the writer its row is appended to.
-pub struct ConsumptionExposure<'a> {
+pub(crate) struct ConsumptionExposure<'a> {
     /// The operation the consumed authorization serves.
     pub operation_id: OperationId,
     /// The attempt the consumed authorization serves.
@@ -13652,8 +13652,9 @@ pub(crate) mod tests {
             max_time: expose_time / 1_000 + 60,
             receipt: envelope_id(7),
         };
-        fx.store
-            .consume_authorization_exposing(
+        let (_receipt, _) = fx
+            .store
+            .consume_authorization_unsent(
                 &fx.profile,
                 minted.id,
                 &ConsumeExpect::new(
@@ -13686,7 +13687,7 @@ pub(crate) mod tests {
                     submission_ledger: CONSUMED_LEDGER,
                     submission_anchor: None,
                 }),
-                ConsumptionExposure {
+                Some(ConsumptionExposure {
                     operation_id: handle.id(),
                     attempt_index: started.attempt_index,
                     identity: exposure_identity.clone(),
@@ -13695,7 +13696,7 @@ pub(crate) mod tests {
                     submission_ledger: Some(CONSUMED_LEDGER),
                     audit: &mut consume_sink,
                     request_id: "req-consume-expose-4636",
-                },
+                }),
             )
             .unwrap();
         assert_eq!(consume_sink.entries.len(), 1);
@@ -13768,53 +13769,40 @@ pub(crate) mod tests {
             let before = file_bytes(&fx);
             let generation = fx.generation();
             let mut sink = Sink::default();
-            for unsent in [false, true] {
-                let exposure = ConsumptionExposure {
-                    operation_id: handle.id(),
-                    attempt_index: started.attempt_index,
-                    identity: ExposureIdentity::Classic {
-                        envelope_sha256,
-                        tx_hash: [7 ^ 0x80; 32],
-                        sequence: 107,
-                        max_time: u64::MAX,
-                        receipt: envelope_id(7),
-                    },
-                    pre_exposure_ledger: Some(10),
-                    source: Some(SOURCE.to_owned()),
-                    submission_ledger: Some(10),
-                    audit: &mut sink,
-                    request_id: "overflow",
-                };
-                let result = if unsent {
-                    fx.store
-                        .consume_authorization_unsent(
-                            &fx.profile,
-                            minted.id,
-                            &expect,
-                            &binding,
-                            Some(exposure),
-                        )
-                        .map(|_| ())
-                } else {
-                    fx.store
-                        .consume_authorization_exposing(
-                            &fx.profile,
-                            minted.id,
-                            &expect,
-                            &binding,
-                            exposure,
-                        )
-                        .map(|_| ())
-                };
-                assert!(
-                    matches!(result, Err(WindowStoreError::AccountingOverflow)),
-                    "{result:?}"
-                );
-                assert_eq!(file_bytes(&fx), before);
-                assert_eq!(fx.generation(), generation);
-                assert!(sink.entries.is_empty());
-                assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
-            }
+            let exposure = ConsumptionExposure {
+                operation_id: handle.id(),
+                attempt_index: started.attempt_index,
+                identity: ExposureIdentity::Classic {
+                    envelope_sha256,
+                    tx_hash: [7 ^ 0x80; 32],
+                    sequence: 107,
+                    max_time: u64::MAX,
+                    receipt: envelope_id(7),
+                },
+                pre_exposure_ledger: Some(10),
+                source: Some(SOURCE.to_owned()),
+                submission_ledger: Some(10),
+                audit: &mut sink,
+                request_id: "overflow",
+            };
+            let result = fx
+                .store
+                .consume_authorization_unsent(
+                    &fx.profile,
+                    minted.id,
+                    &expect,
+                    &binding,
+                    Some(exposure),
+                )
+                .map(|_| ());
+            assert!(
+                matches!(result, Err(WindowStoreError::AccountingOverflow)),
+                "{result:?}"
+            );
+            assert_eq!(file_bytes(&fx), before);
+            assert_eq!(fx.generation(), generation);
+            assert!(sink.entries.is_empty());
+            assert!(fx.record(handle.id()).attempts[0].exposure.is_none());
         }
     }
 

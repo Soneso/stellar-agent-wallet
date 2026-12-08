@@ -120,7 +120,7 @@ impl std::fmt::Debug for AuthorizedSubmissionFixture {
 /// # Errors
 ///
 /// Every refusal of
-/// [`crate::policy_state::PersistedWindowStore::consume_authorization`].
+/// `crate::policy_state::PersistedWindowStore::consume_authorization`.
 pub fn consume_minted(
     store: &crate::policy_state::PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -164,7 +164,7 @@ pub fn consume_minted(
 /// # Errors
 ///
 /// Every refusal of
-/// [`crate::policy_state::PersistedWindowStore::claim_authorization`].
+/// `crate::policy_state::PersistedWindowStore::claim_authorization`.
 pub fn claim_minted(
     store: &crate::policy_state::PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
