@@ -119,7 +119,7 @@ const HMAC_CONTEXT_LABEL: &[u8] = b"stellar-agent-policy-window/v1/body\x00";
 /// removed. A counted total-budget row is never pruned: it counts for the
 /// life of its signed policy. A final released one ages out like a windowed
 /// row ([`prune_stale`]).
-pub(super) const RETENTION_MS: u64 =
+pub(crate) const RETENTION_MS: u64 =
     stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS * 1_000;
 
 /// Bounds the chain-time observation independently of the transport timeout.

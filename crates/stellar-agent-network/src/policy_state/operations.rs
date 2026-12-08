@@ -161,7 +161,7 @@ const HISTORY_EVIDENCE_MAX: usize = 128;
 const DIAGNOSTIC_MAX: usize = 256;
 
 /// The longest agreed result XDR kept as text, in base64 bytes.
-const RESULT_XDR_MAX: usize = 2_048;
+pub(crate) const RESULT_XDR_MAX: usize = 2_048;
 
 /// The serialized allowance of a prepared decision.
 const PREPARED_DECISION_MAX: usize = 1_024;

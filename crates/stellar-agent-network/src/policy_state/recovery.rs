@@ -42,7 +42,7 @@ pub use report::{
 const ATTEMPT_REQUESTS: usize = 24;
 const SHARED_REQUESTS: usize = 4;
 const PASS_DURATION: Duration = Duration::from_secs(20);
-const OBSERVATION_AGE: Duration = Duration::from_secs(5);
+pub(crate) const OBSERVATION_AGE: Duration = Duration::from_secs(5);
 const PAGE_SIZE: usize = 1;
 
 /// The evidence a bounded recovery read cannot obtain.

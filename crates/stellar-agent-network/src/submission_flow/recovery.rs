@@ -39,14 +39,14 @@ pub(crate) struct RepairRefused {
 
 impl RepairRefused {
     /// Whether the exact decision, or the read that selects it, refused repair.
-    pub(crate) fn includes(&self, decision: CommitId) -> bool {
+    pub(in crate::submission_flow) fn includes(&self, decision: CommitId) -> bool {
         self.refused
             .iter()
             .any(|(commit, _)| commit.is_none_or(|commit| commit == decision))
     }
 
     /// The first refusal's stable code.
-    pub(crate) fn code(&self) -> &'static str {
+    pub(in crate::submission_flow) fn code(&self) -> &'static str {
         self.refused
             .first()
             .map_or("submission.record_unavailable", |(_, error)| error.code())
@@ -111,10 +111,12 @@ impl std::fmt::Display for RepairRefused {
 /// Projects the receipt of every retained committed recovery decision, then
 /// acknowledges each projection on its decision.
 ///
-/// One verified window read enumerates the decisions, acknowledged ones
-/// included; `tx_hash` selects one attempt's decision. A refused read
-/// projects nothing. Each decision is attempted in turn, and the next
-/// decision still runs after a refusal.
+/// Two verified window reads enumerate the decisions, acknowledged ones
+/// included: [`OperationStatus::committed_decisions`] for operation decisions
+/// and [`OperationStatus::detached_projections`] for detached projections;
+/// `tx_hash` selects one attempt's decisions. A refused read projects nothing.
+/// Detached projections are repaired before operation decisions, and each
+/// decision still runs after an earlier refusal.
 ///
 /// A refused projection or a refusal before the receipt rename leaves that
 /// decision's durable receipt and marker unchanged. A refusal after the
@@ -165,27 +167,14 @@ pub(crate) fn repair_committed_receipts(
         if displayed.len() < REPAIR_DECISION_DETAIL_LIMIT {
             displayed.push(decision.commit);
         }
-        let result = (|| {
-            receipts
-                .replace_checked(&decision.projection)
-                .map_err(|error| receipt_refusal(&error))?;
-            #[cfg(test)]
-            tests::after_replacement()?;
-            let mut guard = writer.lock().map_err(|_| {
-                record_unavailable(
-                    "the audit writer mutex is poisoned; acknowledgement is unavailable",
-                )
-            })?;
-            OperationRecorder::new(
-                window,
-                profile,
-                &mut *guard,
-                uuid::Uuid::new_v4().to_string(),
-            )
-            .acknowledge_detached_projection(decision.subject, decision.commit)
-            .map_err(|error| window_refusal(&error))
-        })();
-        match result {
+        match replace_and_acknowledge(
+            window,
+            profile,
+            receipts,
+            writer,
+            &decision.projection,
+            |recorder| recorder.acknowledge_detached_projection(decision.subject, decision.commit),
+        ) {
             Ok(()) => repaired.push(decision.commit),
             Err(error) => refused.push((Some(decision.commit), error)),
         }
@@ -217,6 +206,33 @@ pub(crate) fn repair_committed_receipts(
     }
 }
 
+/// Replaces one decision's receipt with `projection`, then acknowledges it
+/// through a fresh [`OperationRecorder`] under `writer`.
+fn replace_and_acknowledge(
+    window: &PersistedWindowStore,
+    profile: &Profile,
+    receipts: &ReceiptStore,
+    writer: &Arc<Mutex<AuditWriter>>,
+    projection: &CheckedReceiptProjection,
+    acknowledge: impl FnOnce(&mut OperationRecorder<'_>) -> Result<(), WindowStoreError>,
+) -> Result<(), WalletError> {
+    receipts
+        .replace_checked(projection)
+        .map_err(|error| receipt_refusal(&error))?;
+    #[cfg(test)]
+    tests::after_replacement()?;
+    let mut guard = writer.lock().map_err(|_| {
+        record_unavailable("the audit writer mutex is poisoned; acknowledgement is unavailable")
+    })?;
+    let mut recorder = OperationRecorder::new(
+        window,
+        profile,
+        &mut *guard,
+        uuid::Uuid::new_v4().to_string(),
+    );
+    acknowledge(&mut recorder).map_err(|error| window_refusal(&error))
+}
+
 /// Repairs one decision: replaces its receipt with `projection`, then
 /// acknowledges the decision. An acknowledgement of a set marker commits
 /// nothing. A refused projection or a refusal before the receipt rename
@@ -232,26 +248,14 @@ fn repair_proof(
 ) -> Result<(), WalletError> {
     #[cfg(test)]
     tests::trace("proof");
-    receipts
-        .replace_checked(&projection?)
-        .map_err(|error| receipt_refusal(&error))?;
-    #[cfg(test)]
-    tests::after_replacement()?;
-    let mut guard = writer.lock().map_err(|_| {
-        record_unavailable("the audit writer mutex is poisoned; acknowledgement is unavailable")
-    })?;
-    OperationRecorder::new(
-        window,
-        profile,
-        &mut *guard,
-        uuid::Uuid::new_v4().to_string(),
-    )
-    .acknowledge_projection(
-        decision.operation_id,
-        decision.attempt_index,
-        decision.commit_id,
-    )
-    .map_err(|error| window_refusal(&error))
+    let projection = projection?;
+    replace_and_acknowledge(window, profile, receipts, writer, &projection, |recorder| {
+        recorder.acknowledge_projection(
+            decision.operation_id,
+            decision.attempt_index,
+            decision.commit_id,
+        )
+    })
 }
 
 fn record_unavailable(detail: impl Into<String>) -> WalletError {
@@ -850,18 +854,21 @@ pub(crate) mod tests {
             panic!("the repair report supplies error context");
         };
         let mut expected = format!("checked receipt repair: 0 repaired [], {count} refused");
-        for decision in &decisions[..16] {
+        for decision in &decisions[..REPAIR_DECISION_DETAIL_LIMIT] {
             expected.push_str(&format!(
                 "; decision {} refused with submission.record_unavailable: missing_projection_fact:source",
                 decision.commit_id.to_hex()
             ));
         }
-        expected.push_str(&format!("; and {} more decisions", count - 16));
+        expected.push_str(&format!(
+            "; and {} more decisions",
+            usize::from(count) - REPAIR_DECISION_DETAIL_LIMIT
+        ));
         assert_eq!(
             detail, &expected,
             "the repair detail has the exact bounded text"
         );
-        for decision in &decisions[16..] {
+        for decision in &decisions[REPAIR_DECISION_DETAIL_LIMIT..] {
             assert!(
                 !error.to_string().contains(&decision.commit_id.to_hex()),
                 "no decision beyond the stored prefix appears in the error"
@@ -872,6 +879,7 @@ pub(crate) mod tests {
     #[test]
     #[serial]
     fn recovery_repair_detail_bounds_17_refusals() {
+        assert_eq!(REPAIR_DECISION_DETAIL_LIMIT, 16);
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             guard_home
@@ -1428,7 +1436,12 @@ pub(crate) mod tests {
         let mut rig = Rig::new();
         decided_attempt(&mut rig.fx, 1);
         let oversized = failed_result_xdr(32);
-        assert!(oversized.len() > 2_048, "{}", oversized.len());
+        assert_eq!(crate::policy_state::operations::RESULT_XDR_MAX, 2_048);
+        assert!(
+            oversized.len() > crate::policy_state::operations::RESULT_XDR_MAX,
+            "{}",
+            oversized.len()
+        );
         commit_on(
             &mut rig.fx,
             tx_hash(1),
@@ -3396,13 +3409,20 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial]
         async fn recovery_schedule_ages_pair_before_second_release() {
+            assert_eq!(
+                crate::policy_state::recovery::OBSERVATION_AGE,
+                std::time::Duration::from_secs(5)
+            );
             let (mut rig, _guard, _home) = homed();
             let first = x402_exposed(&mut rig.fx, 1, OperationState::SentOutcomeUnknown);
             let second = x402_exposed(&mut rig.fx, 2, OperationState::SentOutcomeUnknown);
             let due = pair((501, CLOSE), (501, CLOSE)).await;
             let armed = on_release(|index, deadline| {
                 if index == 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(5_100));
+                    std::thread::sleep(
+                        crate::policy_state::recovery::OBSERVATION_AGE
+                            + std::time::Duration::from_millis(100),
+                    );
                     assert!(
                         tokio::time::Instant::now() < *deadline,
                         "pair ages before the call deadline"

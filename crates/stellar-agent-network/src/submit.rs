@@ -122,8 +122,9 @@ pub(crate) use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 // Poll interval
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// How often to poll `getTransaction` for status.
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often to poll `getTransaction` for status in confirmation and retention
+/// poll loops.
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long the reads before a send may take together, counted from the
 /// start of the first.
@@ -547,7 +548,7 @@ impl PreSendBudget {
     /// [`SentByError::Elapsed`] at `stage` when `send_by` cut the read;
     /// [`NetworkError::PreSendTimeout`] naming `read` when the budget's end
     /// cut it; the read's own error when it failed before either instant.
-    pub(crate) async fn read<T, F, Fut>(
+    async fn read<T, F, Fut>(
         &self,
         stage: PreSendStage,
         read: &'static str,
@@ -1520,7 +1521,7 @@ enum FailureWitness<'a> {
 /// The local gate of a checked submission, before any request: the chain,
 /// the consuming verb, the expiry at `now_ms`, and the endpoint, in that
 /// order.
-pub(crate) fn mainnet_submit_gate<C: CheckedChain>(
+fn mainnet_submit_gate<C: CheckedChain>(
     network_passphrase: &str,
     authority: &str,
     client_id: u64,
@@ -1664,12 +1665,10 @@ where
     // Submit via `sendTransaction`, with bounded exponential-backoff retry for
     // transient transport errors and `TRY_AGAIN_LATER` answers.
     //
-    // Safety: retrying the same signed envelope is safe because the receipt
-    // the recorder wrote before the send is keyed on the envelope hash and
-    // the submission's `(source, sequence)`: a retried send that already
-    // landed is caught by that record, and a second submission for the same
-    // sequence is refused before it is built. Do NOT remove or bypass the
-    // recorder when using this retry.
+    // Retrying must reuse the exact same signed envelope bytes so Stellar
+    // sequence-number replay protection deduplicates a retry that already
+    // landed on the network. Rebuilding or re-signing with a new sequence would
+    // risk double execution.
     //
     // `TransactionSubmissionFailed` is NOT retried, it wraps both genuine
     // on-chain rejections AND transport-429-on-send, and those are
@@ -2581,7 +2580,9 @@ pub(crate) mod destination_tests;
 ///
 /// Fee bumps read their inner transaction. Legacy envelopes return an empty list.
 #[must_use]
-pub fn payment_operation_destinations(envelope: &TransactionEnvelope) -> Vec<OperationDestination> {
+pub(crate) fn payment_operation_destinations(
+    envelope: &TransactionEnvelope,
+) -> Vec<OperationDestination> {
     let tx = match envelope {
         TransactionEnvelope::Tx(v1) => &v1.tx,
         TransactionEnvelope::TxFeeBump(fb) => {
@@ -2610,7 +2611,7 @@ pub fn payment_operation_destinations(envelope: &TransactionEnvelope) -> Vec<Ope
 
 /// Payment provenance for shared muxed destinations or differing payment destinations.
 #[must_use]
-pub fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
+pub(crate) fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     let entries = payment_operation_destinations(envelope);
     if !entries
         .iter()
@@ -2734,21 +2735,13 @@ fn map_send_error(
     url: &RpcEndpoint,
     timeout_secs: u64,
 ) -> WalletError {
-    use stellar_rpc_client::Error as RpcErr;
     match e {
-        RpcErr::TransactionSubmissionFailed(msg) => {
+        stellar_rpc_client::Error::TransactionSubmissionFailed(msg) => {
             WalletError::Submission(SubmissionError::TxMalformed {
                 detail: url.scrub(msg),
             })
         }
-        RpcErr::TransactionSubmissionTimeout => WalletError::Network(NetworkError::RpcTimeout {
-            url: url.authority(),
-            timeout_secs,
-        }),
-        RpcErr::Xdr(_) => WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: url.scrub_display(e),
-        }),
-        _ => WalletError::Network(rpc_unreachable(url, "", e)),
+        other => map_rpc_error_generic(other, url, timeout_secs),
     }
 }
 
@@ -3284,6 +3277,23 @@ mod tests {
         }
     }
 
+    /// A submission timeout on the send step maps to `RpcTimeout` with the
+    /// endpoint authority and caller timeout.
+    #[test]
+    fn map_send_error_maps_a_submission_timeout() {
+        match map_send_error(
+            &stellar_rpc_client::Error::TransactionSubmissionTimeout,
+            &RpcEndpoint::plain(ENDPOINT),
+            30,
+        ) {
+            WalletError::Network(NetworkError::RpcTimeout { url, timeout_secs }) => {
+                assert_eq!(url, ENDPOINT_AUTHORITY);
+                assert_eq!(timeout_secs, 30);
+            }
+            other => panic!("expected RpcTimeout, got {other:?}"),
+        }
+    }
+
     /// Any other send error, here a JSON-RPC error object, keeps only the
     /// echoed host and port in its reason.
     #[test]
@@ -3368,6 +3378,11 @@ mod tests {
             "https://soroban-testnet.stellar.org",
         );
         assert!(result.is_ok(), "testnet inputs must pass: {result:?}");
+    }
+
+    #[test]
+    fn poll_interval_is_two_seconds() {
+        assert_eq!(POLL_INTERVAL, Duration::from_secs(2));
     }
 
     #[test]

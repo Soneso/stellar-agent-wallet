@@ -246,7 +246,7 @@ module_form = [
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8243, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8244, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
   {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 8247, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 321, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 325, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
 ]
 
 # Donor rows. Spans are at the baseline commit; deletes is the last deleting change in merge order.

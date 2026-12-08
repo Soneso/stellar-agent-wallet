@@ -227,7 +227,7 @@ impl SubmissionIntent {
     /// # Errors
     /// Returns the closed invalid-payment refusal for a different network,
     /// source, sequence, or transaction hash, or an envelope hashing failure.
-    pub fn with_sac_payment(
+    fn with_sac_payment(
         mut self,
         payment: &stellar_agent_core::sac_payment::VerifiedSacPayment,
     ) -> Result<Self, WalletError> {
@@ -837,7 +837,7 @@ impl<'a> WalletSubmissionRecorder<'a> {
     /// Ends the operation attempt as `NotSent` for a refusal before sending,
     /// including a contract-fact mismatch in a pre-send callback. Without an operation
     /// attempt or an audit writer it does nothing.
-    pub fn end_unsent_attempt(&self, code: &str) {
+    pub(crate) fn end_unsent_attempt(&self, code: &str) {
         self.end_attempt(&AttemptEnd::NotSent {
             code: code.to_owned(),
         });
@@ -902,9 +902,10 @@ impl<'a> WalletSubmissionRecorder<'a> {
         }
     }
 
-    /// Refuses the submission while the audit log's tip anchor is behind and
-    /// cannot be repaired, before anything for the submission is written.
+    /// Checks that the audit log's tip anchor is current, refusing if the
+    /// anchor is behind and cannot be repaired.
     ///
+    /// Call order relative to the receipt claim is owned by `pre_send_inner`.
     /// Takes the writer guard only for the check and drops it on return. No
     /// writer, no check: the pending row is skipped there too.
     ///
@@ -1980,7 +1981,8 @@ fn presend_refusal_code(error: &AuthorizedPathError) -> &'static str {
 /// Which way a reservation is settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WindowSettlement {
-    /// The spend was real; the records stay and keep counting.
+    /// Records the primary endpoint's success report; the records stay and
+    /// keep counting; the report's timestamp is not accounting authority.
     Confirm(Option<i64>),
     /// The spend did not happen; the records go.
     Release,
@@ -2098,14 +2100,10 @@ impl WalletSubmissionRecorder<'_> {
 
     /// Requires the envelope's network to agree with this submission's accounting.
     ///
-    /// Window entries debit the authenticated store, so the comparison reads
-    /// it. Without entries the submission debits nothing. The admission creates
-    /// the window directory and its lock file. It reads the generation entry of
-    /// the registered keyring store to detect a deleted window file. With no
-    /// window state on disk, an admission without entries writes no accounting
-    /// state. With window state on disk, it may advance or prune retained
-    /// intents, which writes the file and the generation entry. The envelope
-    /// answers to the profile alone.
+    /// Without window entries, checks `intent.chain_scope` against the profile
+    /// alone and leaves the window file unread. With window entries, reads and
+    /// compares the authenticated window store's chain scope. Refuses with
+    /// `ChainMismatch`, `ChainUnverifiable`, or the window store's read error.
     fn require_submission_scope(&self, intent: &SubmissionIntent) -> Result<(), WindowStoreError> {
         #[cfg(test)]
         if self.is_exposed(&intent.envelope_hash) && TEST_FAIL_RECHECK_SCOPE.replace(false) {
@@ -4837,10 +4835,10 @@ mod tests {
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].expiry_observed_at_ms, Some(2000));
         assert_eq!(views[0].accounting_horizon, "62000");
-        clock.set(2000 + 604_800_000);
+        clock.set(2000 + crate::policy_state::store::RETENTION_MS);
         let _proof = recorder.admit_signed_intent(&candidate).await.unwrap();
         assert_eq!(window.signed_intents("intent", &profile).unwrap().len(), 1);
-        clock.set(2001 + 604_800_000);
+        clock.set(2001 + crate::policy_state::store::RETENTION_MS);
         let _proof = recorder.admit_signed_intent(&candidate).await.unwrap();
         assert!(
             window
@@ -5223,7 +5221,7 @@ mod tests {
             window.signed_intents("intent", &profile).unwrap()[0].expiry_observed_at_ms,
             Some(2000)
         );
-        clock.set(2001 + 604_800_000);
+        clock.set(2001 + crate::policy_state::store::RETENTION_MS);
         window.observe_signed_intents(&profile, &witness).unwrap();
         let reopened = PersistedWindowStore::at_path(window.path().to_owned());
         assert!(
@@ -5235,12 +5233,15 @@ mod tests {
         let state = PolicyStateStore::new();
         reopened.load_into("intent", &profile, &state).unwrap();
         for bucket in ["native", "rate_limit"] {
-            for seconds in [60, 604_800] {
+            for seconds in [
+                60,
+                stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS,
+            ] {
                 assert_eq!(
                     state
                         .query_window(
                             &StateKey::new("intent", 1, bucket, seconds),
-                            2001 + 604_800_000
+                            2001 + crate::policy_state::store::RETENTION_MS
                         )
                         .unwrap(),
                     (0, 0)
@@ -8903,7 +8904,10 @@ mod tests {
             );
         }
 
-        /// Mints a grant over `submission` holding `holds` under `nonce`.
+        /// Mints a transaction grant over `submission` with the supplied `holds`.
+        ///
+        /// The `nonce` label is forwarded only as the fixture's unused label
+        /// argument and binds no approval evidence.
         fn grant(
             fx: &LedgerFixture,
             submission: &Submission,
@@ -12572,7 +12576,7 @@ mod tests {
                     ),
                     "{label}: {mint_err:?}"
                 );
-                // 2. Plain recorder route (no release reader) also refuses fail-closed!
+                // 2. The plain recorder also refuses without checked release evidence.
                 let plain_err = fx
                     .recorder(vec![], Some(Arc::clone(&fx.writer)))
                     .pre_send(&sub_b.intent)
@@ -12587,11 +12591,10 @@ mod tests {
             }
         }
 
-        /// Distinct source and distinct sequence proceed while an Ambiguous
-        /// unresolved same-pair receipt blocks; a real checked pair release
-        /// admits a fresh independent operation while preserving exact-envelope
-        /// replay refusal and keeping A's outcome unresolved on sequence-only
-        /// release.
+        /// A distinct sequence on the same source proceeds while an unresolved
+        /// same-pair receipt blocks; a real checked pair release admits a fresh
+        /// independent operation while preserving exact-envelope replay refusal
+        /// and keeping A's outcome unresolved on sequence-only release.
         #[tokio::test]
         #[serial(mainnet_clock)]
         #[serial]

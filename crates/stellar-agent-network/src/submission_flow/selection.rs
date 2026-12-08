@@ -18,7 +18,7 @@ use crate::policy_state::{
 
 /// What one selection is asked about.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Subject<'a> {
+pub(in crate::submission_flow) enum Subject<'a> {
     /// A status target the surfaces resolved, before settlement readiness.
     Target(&'a StatusTarget),
     /// One status lookup's transaction hash; `recorded` when a receipt or a
@@ -42,25 +42,25 @@ pub(crate) enum Subject<'a> {
 
 /// The settlement steps one subject admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Selection {
+pub(in crate::submission_flow) struct Selection {
     /// The opening requirements of the subject, or of the profile's chain
     /// for an ambiguous exposure.
-    pub(crate) requirements: ProtectionRequirements,
+    requirements: ProtectionRequirements,
     /// The exposure's opening setting is unknown: neither settled nor
     /// cleared.
-    pub(crate) ambiguous: bool,
+    ambiguous: bool,
     /// The recovery driver runs: on mainnet, and for a dispatch pass only
     /// when it replays no stored business id. The operation expiry edges
     /// follow the profile's chain alone.
-    pub(crate) recovery: bool,
+    pub(in crate::submission_flow) recovery: bool,
     /// Only authenticated records answer for the hash: the cached recovery
     /// projection runs, and the primary endpoint is never asked.
-    pub(crate) managed: bool,
+    pub(in crate::submission_flow) managed: bool,
     /// Whether the cached recovery projection, progress and checked receipt
     /// repair run for the hash.
-    pub(crate) cached: bool,
+    pub(in crate::submission_flow) cached: bool,
     /// The hash selects a compacted tombstone.
-    pub(crate) tombstone: bool,
+    pub(in crate::submission_flow) tombstone: bool,
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -85,7 +85,7 @@ pub fn settlement_selections_for_test() -> usize {
 /// - A status hash on mainnet runs the recovery driver and is managed when a
 ///   receipt, a hold or authenticated wallet material records it. On testnet
 ///   it is managed when the operation or tombstone it selects opened under
-///   protected provenance; the paired engine for it is deferred, so only the
+///   protected provenance; its paired recovery engine does not run, so only the
 ///   cached projection runs.
 /// - An exposure takes its [`ExposureOrigin`]. An ambiguous exposure establishes
 ///   no opening requirements; the selection keeps the chain's default
@@ -98,7 +98,7 @@ pub fn settlement_selections_for_test() -> usize {
 /// The verified window's integrity, keyring, clock and I/O error. A
 /// dispatch pass whose stored-id read fails returns that error; the caller
 /// runs the legacy stage alone.
-pub(crate) fn settlement_selection(
+pub(in crate::submission_flow) fn settlement_selection(
     profile: &Profile,
     window: &PersistedWindowStore,
     subject: Subject<'_>,
