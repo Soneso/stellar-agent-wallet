@@ -132,8 +132,8 @@ const TEST_AUDIT_KEY_BYTES: [u8; 32] = [0x37_u8; 32];
 /// it, also after the test deletes the audit key from it. Holding the store
 /// keeps its address from being reused by a later store. Earlier directories
 /// stay alive for the process, so a writer a finished test still references
-/// never loses its file. As a `static`, the list is never dropped, and the
-/// directories are left for the OS temp-directory cleanup policy.
+/// never loses its file. Cargo's integration-test scratch directory holds
+/// these process-lived paths outside the system temp directory.
 static TEST_AUDIT_LOG_DIRS: Mutex<Vec<(Arc<keyring_core::CredentialStore>, tempfile::TempDir)>> =
     Mutex::new(Vec::new());
 static TEST_AUDIT_PROFILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -210,7 +210,10 @@ pub fn install_test_audit_key(profile: &mut stellar_agent_core::profile::schema:
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
             &stellar_agent_core::profile::name::profile_name_for_approval(profile),
         );
-        dirs.push((store, tempfile::tempdir().expect("tempdir for audit log")));
+        dirs.push((
+            store,
+            tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir for audit log"),
+        ));
     }
     track_audit_profile(profile);
     let (_, dir) = dirs.last().expect("a current audit log directory");
@@ -259,7 +262,7 @@ pub fn install_test_audit_key_for(
         stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
             &stellar_agent_core::profile::name::profile_name_for_approval(profile),
         );
-        let dir = tempfile::tempdir()
+        let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap_or_else(|e| panic!("case {case_label}: tempdir for audit log: {e}"));
         dirs.push((store, dir));
     }

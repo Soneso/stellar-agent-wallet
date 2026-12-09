@@ -2,7 +2,7 @@
 """Exercise fragment modes with memory fixtures, Git histories, and mutation controls."""
 
 import ast
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 import io
 import multiprocessing
 import os
@@ -50,6 +50,7 @@ BODIES = {
     "alpha-entry.added.md": "- Alpha item with `code` and café.\n  Continuation.\n  * Nested item.\n",
 }
 SUBCASES_RUN = 0
+HISTORY_CLEANUP = None
 UNMERGED_REMEDY = "CHANGELOG.md differs from the clean three-way merge; a maintainer resolves and merges it."
 FRAGMENT_REMEDY = "Move entries to new fragments and remove edits from branch history."
 
@@ -71,7 +72,8 @@ class History:
     def __init__(self, body=b"- Initial.\n"):
         scratch = SCRIPT.resolve().parents[2] / "target" / "tmp"
         scratch.mkdir(parents=True, exist_ok=True)
-        self.root = Path(tempfile.mkdtemp(prefix="changelog-guard-", dir=scratch))
+        self.root = Path(HISTORY_CLEANUP.enter_context(
+            tempfile.TemporaryDirectory(prefix="changelog-guard-", dir=scratch)))
         self.git("init", "--bare", "--initial-branch=main")
         self.initial = self.commit(body)
         self.git("update-ref", "refs/remotes/origin/main", self.initial)
@@ -1165,7 +1167,7 @@ CONSTANT_SUBJECTS = {
 
 
 def run(mod, selected=None):
-    global SUBCASES_RUN
+    global SUBCASES_RUN, HISTORY_CLEANUP
     SUBCASES_RUN = 0
     failures = {}
     for name, function in cases(mod).items():
@@ -1173,7 +1175,7 @@ def run(mod, selected=None):
             continue
         try:
             before = SUBCASES_RUN
-            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with ExitStack() as HISTORY_CLEANUP, redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 function()
         except Exception as error:
             failures[name] = str(error)

@@ -517,15 +517,16 @@ else:
     if 'session-normal' in session_cases:
         import contextlib
         with tempfile.TemporaryDirectory() as temporary, contextlib.ExitStack() as cleanup:
-            chromium_tmp = '/tmp/sa-' + os.urandom(6).hex()
-            os.mkdir(chromium_tmp, 0o700)
-            cleanup.callback(os.rmdir, chromium_tmp)
+            # Chromium's socket path needs a short directory, owned by this case.
+            chromium_tmp = cleanup.enter_context(
+                tempfile.TemporaryDirectory(prefix='sa-', dir='/tmp'))
             base = Path(temporary)
             tools = base / 'tools'
             tools.mkdir()
             events = base / 'events'
             events.touch()
-            attempt_root = base / 'attempt-root'
+            # Keep the session bus socket within its platform path limit.
+            attempt_root = base / 'a'
             attempt_root.mkdir(mode=0o700)
             browser_home = attempt_root / 'home'
             browser_home.mkdir(mode=0o700)
@@ -1992,6 +1993,7 @@ fi
 # passed test, so run_suite counts the suite as passed without a build.
 mkdir -p "$ROOT/target/tmp"
 STUB=$(mktemp -d "$ROOT/target/tmp/test-run-testnet-acceptance.XXXXXX")
+trap 'cleanup_temporary_paths; rm -rf -- "$STUB"' EXIT
 export TESTNET_ATTEMPT_DIR="$STUB/attempts"
 cat > "$STUB/cargo" <<'STUB_EOF'
 #!/usr/bin/env bash
@@ -2674,11 +2676,6 @@ else
 fi
 rm -f "$STUB/sleep" "$STUB/sleeps" "$STUB/summary"
 rm -f "$STUB/cargo" "$STUB/args" "$STUB/env" "$STUB/certutil" "$STUB/certutil-args" "$STUB/uname"
-python3 - "$STUB" <<'CLEANUP'
-import shutil
-import sys
-shutil.rmtree(sys.argv[1])
-CLEANUP
 
 if [ "$test_failures" -gt 0 ]; then
   echo "$test_failures testnet acceptance driver check(s) failed" >&2

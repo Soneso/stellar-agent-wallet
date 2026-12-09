@@ -1749,8 +1749,8 @@ async fn without_sign_payment_capability_refused() {
     let _key = setup_mock_keyring();
     let toolsets_dir = TempDir::new().unwrap();
     let approval_dir = TempDir::new().unwrap();
-    let grant_dir = TempDir::new().unwrap().keep();
-    let grant_file = grant_dir.join("grants.toml");
+    let grant_dir = TempDir::new().unwrap();
+    let grant_file = grant_dir.path().join("grants.toml");
 
     write_pin_without_sign_payment(toolsets_dir.path(), TOOLSET_NAME);
 
@@ -1799,8 +1799,8 @@ async fn grant_store_empty_after_synthetic_install() {
     let _key = setup_mock_keyring();
     let toolsets_dir = TempDir::new().unwrap();
     let approval_dir = TempDir::new().unwrap();
-    let grant_dir = TempDir::new().unwrap().keep();
-    let grant_file = grant_dir.join("grants.toml");
+    let grant_dir = TempDir::new().unwrap();
+    let grant_file = grant_dir.path().join("grants.toml");
 
     write_pin_with_sign_payment(toolsets_dir.path(), TOOLSET_NAME);
 
@@ -1858,8 +1858,8 @@ async fn first_invoke_returns_approval_required() {
     let _key = setup_mock_keyring();
     let toolsets_dir = TempDir::new().unwrap();
     let approval_dir = TempDir::new().unwrap();
-    let grant_dir = TempDir::new().unwrap().keep();
-    let grant_file = grant_dir.join("grants.toml");
+    let grant_dir = TempDir::new().unwrap();
+    let grant_file = grant_dir.path().join("grants.toml");
 
     write_pin_with_sign_payment(toolsets_dir.path(), TOOLSET_NAME);
 
