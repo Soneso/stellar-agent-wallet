@@ -34,24 +34,19 @@
 //!
 //! # Signing discipline
 //!
-//! The signing key is NOT accepted here. Signing is performed by
-//! `ClassicOpBuilder::build_and_sign` before this function is called.
-//! This function receives already-signed XDR bytes and submits them as-is.
-//! Retries reuse those bytes, the signing key is never re-invoked.
+//! Submission accepts already-signed, base64-encoded envelope XDR and no signing key.
+//! Retries reuse the decoded signed envelope; they invoke no signer.
 //!
 //! # Retry policy
 //!
-//! `send_transaction` is wrapped in a bounded exponential-backoff retry
-//! (up to `RetryPolicy::default()` attempts) for transient transport errors
-//! (`TransactionSubmissionTimeout`, `JsonRpc(_)`).
-//! `TransactionSubmissionFailed` is NOT retried, it is indistinguishable from
-//! a genuine on-chain rejection at this call site.
+//! Sends use bounded exponential backoff for `TransactionSubmissionTimeout`,
+//! `JsonRpc(_)` and `TRY_AGAIN_LATER`.
+//! `TransactionSubmissionFailed` is not retried.
+//! Outcome handling separately distinguishes the no-response marker;
+//! `is_definitive_send_refusal` documents that dependency coupling.
 //!
-//! The `getTransaction` poll loop tolerates transient `JsonRpc(_)` errors by
-//! treating them like `NOT_FOUND`, the poll falls through to the deadline
-//! check and sleeps `POLL_INTERVAL`, rather than propagating an immediate
-//! `RpcUnreachable`.  This means a transient 429 on a poll does not abort the
-//! entire submission.
+//! Confirmation tolerates transient `JsonRpc(_)` errors and polls again
+//! at `POLL_INTERVAL`, with sleeps and requests bounded by the send deadline.
 //!
 //! # Deadlines
 //!
@@ -73,9 +68,7 @@
 //! under the same backoff, while neither the send-by instant nor the send
 //! deadline has passed.
 //!
-//! Retry-After limitation: `stellar-rpc-client` surfaces no typed `Retry-After`
-//! header; blind backoff is used instead.  Retry-After / transport-429-on-send
-//! is not currently honoured.
+//! [Retry-After](crate::retry#retry-after-upstream-limitation) is not honored.
 //!
 //! Caller timeouts must fit a monotonic deadline before any recording.
 //! Unrepresentable durations return `validation.config_invalid` for `timeout`.
@@ -84,7 +77,6 @@
 //! # RPC transport
 //!
 //! Submission uses `sendTransaction` / `getTransaction` RPC only (no Horizon).
-//! The retry layer applies bounded exponential backoff for transient failures.
 
 use std::time::Duration;
 use stellar_agent_core::profile::receipt::{OperationDestination, PaymentDestinations};
@@ -209,8 +201,6 @@ pub enum SubmissionSignerKind {
 ///   the current instant, before any record or request.
 /// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
 ///   `envelope_xdr` cannot be decoded or is a legacy `TxV0` envelope.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] or
-///   [`NetworkError::RpcTimeout`] on transport errors.
 /// - [`WalletError::Network`] wrapping [`NetworkError::MainnetWriteForbidden`]
 ///   if `network_passphrase` matches the mainnet passphrase, the URL appears
 ///   to target mainnet, or the endpoint reports the mainnet passphrase.
@@ -227,11 +217,19 @@ pub enum SubmissionSignerKind {
 ///   bound to the network the endpoint serves.
 /// - [`WalletError::Submission`] wrapping [`SubmissionError::TxMalformed`]
 ///   if the network rejects the transaction immediately.
-/// - [`WalletError::Submission`] wrapping [`SubmissionError::TxTimeout`] if the
-///   transaction is not confirmed within `timeout`.
 /// - [`WalletError::Ledger`] wrapping [`LedgerError::InsufficientBalance`],
 ///   [`LedgerError::TrustlineMissing`], or [`LedgerError::OpFailed`] on
 ///   on-chain failure.
+///
+/// After sending, an unknown outcome requires reconciliation using the locally
+/// computed transaction hash. [`SubmissionError::TxTimeout`] carries that hash
+/// when confirmation exceeds `timeout`.
+/// With a recorder, unknown send outcomes and nonretryable poll failures also
+/// return `TxTimeout`; without one, transport errors are mapped directly.
+///
+/// [`SubmissionError::HashMismatch`] means the send response names another
+/// transaction. It reports an unknown outcome to the recorder; reconcile
+/// the local hash, not the endpoint's returned hash.
 ///
 /// # Panics
 ///
@@ -1662,18 +1660,11 @@ where
     let retry_policy = RetryPolicy::default();
     let redacted = redact_tx_hash(&intent.tx_hash);
 
-    // Submit via `sendTransaction`, with bounded exponential-backoff retry for
-    // transient transport errors and `TRY_AGAIN_LATER` answers.
-    //
-    // Retrying must reuse the exact same signed envelope bytes so Stellar
-    // sequence-number replay protection deduplicates a retry that already
-    // landed on the network. Rebuilding or re-signing with a new sequence would
-    // risk double execution.
-    //
-    // `TransactionSubmissionFailed` is NOT retried, it wraps both genuine
-    // on-chain rejections AND transport-429-on-send, and those are
-    // indistinguishable here without fragile Display-string matching.
-    // Retry-After / transport-429-on-send is not currently honoured; blind backoff is used instead.
+    // Reuse the captured signed envelope under retry_with_backoff's
+    // network-idempotency contract.
+    // TransactionSubmissionFailed is not retried; is_definitive_send_refusal
+    // owns the separate outcome classification and its marker coupling.
+    // Retry-After is not honored; the retry module owns that limitation.
     let server_tx_hash = retry_with_backoff_started_by(
         &retry_policy,
         send_deadline,
@@ -2606,7 +2597,10 @@ pub(crate) fn payment_operation_destinations(
         .collect()
 }
 
-/// Payment provenance for shared muxed destinations or differing payment destinations.
+/// Summarizes the destinations extracted by `payment_operation_destinations`.
+///
+/// Returns `None` without an M destination, `Single` when all destinations
+/// share one M address, and `PerOperation` for any other M-containing set.
 #[must_use]
 pub(crate) fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDestinations {
     let entries = payment_operation_destinations(envelope);
@@ -2626,11 +2620,11 @@ pub(crate) fn payment_destinations(envelope: &TransactionEnvelope) -> PaymentDes
     PaymentDestinations::PerOperation(entries)
 }
 
-/// `SHA-256` over the signed envelope XDR, the identity of these exact bytes.
+/// Computes SHA-256 over the supplied base64 string's bytes, including surrounding whitespace.
 ///
-/// This is the key the submission receipt and the window reservation are
-/// stored under, so a caller that needs to name a submission in a response or
-/// an operator verb derives it the same way here.
+/// This exact string identity keys submission receipts and window reservations.
+/// It differs from the canonical network transaction hash returned by
+/// [`compute_local_tx_hash_hex`]. Decoding may trim input; this hash does not.
 #[must_use]
 pub fn envelope_hash_hex(envelope_xdr: &str) -> String {
     use sha2::{Digest as _, Sha256};
@@ -2795,32 +2789,16 @@ pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
     }
 }
 
-/// Maps a `getTransaction` FAILED response's `TransactionResult` to a typed
-/// [`WalletError`].
+/// Maps a FAILED response's typed transaction result to [`WalletError`].
 ///
-/// # TxBadSeq typed mapping
+/// `TxBadSeq` returns [`SubmissionError::SequenceNumberStale`].
+/// `TxFeeBumpInnerFailed` returns [`SubmissionError::FeeBumpInnerRejected`],
+/// carrying only the inner variant name and a first-eight/last-eight hash.
+/// `TxFeeBumpInnerSuccess` in a FAILED response maps to [`LedgerError::OpFailed`].
 ///
-/// `TransactionResultResult::TxBadSeq` is mapped to
-/// [`SubmissionError::SequenceNumberStale`] (code
-/// `submission.sequence_number_stale`).  This typed arm is matched before
-/// the catch-all `other => OpFailed` branch so that callers can match the
-/// stable error code rather than relying on Display-string substring matching.
-///
-/// # TxFeeBumpInnerFailed typed mapping
-///
-/// `TransactionResultResult::TxFeeBumpInnerFailed(pair)` is mapped to
-/// [`SubmissionError::FeeBumpInnerRejected`] (code
-/// `submission.feebump_inner_rejected`).  The inner result code is the
-/// `InnerTransactionResultResult` variant NAME only (no op-level detail);
-/// the inner tx hash is redacted to first-8-last-8.
-///
-/// `TransactionResultResult::TxFeeBumpInnerSuccess(pair)` maps defensively to
-/// `OpFailed`, the inner tx applied, so this is not a rejection path.
-///
-/// Every `FAILED` arm reaches this through [`map_failed_record`], which
-/// decodes the answer's result XDR first, so the receipt's `Failed { code }`
-/// string and the returned `WalletError` are always derived from the same
-/// XDR path.
+/// Ordinary confirmation and idempotent polling or recovery use `map_failed_record`.
+/// Authorized confirmation supplies a validated oracle result directly.
+/// These callers derive the reported failure code from the returned error.
 pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletError {
     let Some(result) = result else {
         return WalletError::Ledger(LedgerError::OpFailed {
@@ -3452,10 +3430,7 @@ mod tests {
         );
     }
 
-    /// Typed map for UNDERFUNDED surfaces InsufficientBalance.
-    ///
-    /// Decodes a known failed TransactionResult with PAYMENT_UNDERFUNDED and
-    /// asserts the correct `LedgerError::InsufficientBalance` emerges.
+    /// Typed mapping of PAYMENT_UNDERFUNDED returns `LedgerError::InsufficientBalance`.
     #[test]
     fn map_operation_result_underfunded_surfaces_insufficient_balance() {
         use stellar_xdr::OperationResultTr;

@@ -342,8 +342,9 @@ A profile is a per-environment TOML config (schema version 2, or version 3 for a
 protected testnet profile) that binds a CAIP-2 chain id, a protection level, an
 RPC endpoint, keyring entry references, thresholds, and the active policy
 engine. A profile names keyring entries instead of holding keys. The
-signer seed, nonce key, and all HMAC keys live in the platform keyring (macOS
-Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can
+signer seed, nonce key, and HMAC keys live in the selected keyring backend.
+See [key and signing custody](architecture.md#key-and-signing-custody) for storage
+and in-memory lifetimes. An endpoint URL can
 embed a credential in its path or query on any network. Protected profiles refuse a
 username or password in the URL. The profile TOML is safe to back up only when no
 endpoint URL embeds a credential.
@@ -366,23 +367,21 @@ An interactive desktop logon may help. Such a failure reports
 error code when available. The `headless-env` backend has no such dependency and requires
 `STELLAR_AGENT_HEADLESS_KEYRING_KEY`, a 32-byte URL-safe-base64 key without padding.
 The CLI refuses a padded or standard-alphabet key with
-`auth.keyring_config_invalid`, and the message names the cause. The MCP server
-logs the same cause as a warning and starts without a keyring store, so its
-signing tools refuse at call time and a V1 profile fails to start.
+`auth.keyring_config_invalid`, and the message names the cause.
+The MCP server logs the cause, then attempts to load the profile's policy.
+A V1 policy needs the keyring owner key and fails startup; a Noop profile can start without a store, but signing tools refuse at call time.
 Set these variables in the process environment before running any
 `stellar-agent` or `stellar-agent-mcp` command. The platform keyring remains
 the default when this variable is unset. See [security-internals.md's headless
 keyring section](maintainers/security-internals.md#headless-keyring-store)
 for the trust model and protection-mode details before enabling it.
 
-The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring:
-mainnet readiness and `profile enable-mainnet` refuse a process with
-`STELLAR_AGENT_KEYRING_BACKEND` set, with
-`network.mainnet_keyring_backend_unsupported`. The headless store keeps every
-entry, the audit log's tip anchor among them, in one file with no freshness
-witness, so an older copy of that file restored beside a truncated audit log
-agrees with it.
+Headless backends serve standard testnet profiles.
+Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
+and mainnet write readiness, require the platform keyring and refuse other active
+backends with `network.mainnet_keyring_backend_unsupported`.
+See the [readiness contract](maintainers/security-internals.md#mainnet) for
+backend detection and the audit rollback limit.
 
 ### Generate a headless keyring key
 
@@ -696,11 +695,8 @@ Review it before you sign it with `profile sign-policy`:
   the allocation.
 - Floor: `stellar_pay` and `stellar_pay_commit` carry a native balance floor.
   Mainnet `stellar-agent pay` reads the operating account for it.
-  A matched floor refuses `account.unread` before comparing the balance
-  until the window store carries its native coverage marker.
-  With usable observed facts and covered reservations, a breach refuses
-  `account.floor_refused`. The next store write sets the marker, and floor
-  use resumes with a balance read that closes 300 seconds later.
+  See [balance-floor coverage](concepts.md#balance-floor-coverage) for the
+  store marker, required observations and retained obligations that permit floor use.
 - Approval: shop and business presets request approval for a payment above
   their threshold.
 
@@ -996,14 +992,7 @@ Ledger signing also requires this passkey ceremony when the CLI policy requires 
 See [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior),
 [Mainnet policy body](profiles.md#mainnet-policy-body), and
 [the enablement ceremony](cli-reference/profile-and-governance.md#profile-enable-mainnet).
-The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization. The library signers enforce it too: every `Signer`, the public
-keyring handle included, signs a mainnet transaction or Soroban authorization
-payload only under a mainnet authorization. Code running as the same OS user
-with access to a keyring entry can read its seed directly. The keyring entry
-is the custody boundary.
-Authorized signing and submission independently verify sealed authority.
-Submission binds envelope signatures to the endpoint's network.
+See [Authorized signing and submission](maintainers/security-internals.md#authorized-signing-and-submission) for mainnet signing authority and the keyring custody boundary.
 
 ### Mainnet refusal order
 

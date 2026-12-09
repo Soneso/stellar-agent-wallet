@@ -2,28 +2,20 @@
 //!
 //! # What this module does
 //!
-//! Provides [`CacheLock`] — a thin wrapper around a [`std::fs::File`] whose
-//! [`std::fs::File::try_lock`] (Rust 1.89 stable) holds an OFD-advisory exclusive lock
-//! for the duration of a counterparty cache write.  The lock file lives at
+//! Provides `CacheLock`, which holds an advisory exclusive file lock
+//! for the duration of a cooperating refresh. The lock file lives at
 //! `<cache_dir>/.lock`.
 //!
 //! # Single-writer invariant
 //!
-//! At most one wallet process (or one task within a process) may write the
-//! cache directory at a time.  `CacheLock::acquire` fails immediately with
-//! [`CounterpartyError::WriterLocked`] if another holder owns the lock — there
-//! is no retry or spin.  `cache::StellarTomlResolver::refresh` returns
-//! `WriterLocked` to its caller, the CLI `counterparty refresh` or
-//! `counterparty warm-up`.  The listing that feeds the policy criteria takes
-//! no lock, so a held lock does not block criterion evaluation.
+//! Cooperating refresh writers sharing a cache directory exclude each other.
+//! `CacheLock::acquire` refuses immediately on contention or a nonempty lock file.
+//! Refresh propagates that refusal before fetching. Listing takes no lock.
 //!
 //! # Drop discipline
 //!
-//! Dropping the [`CacheLock`] explicitly releases the advisory lock before
+//! Dropping `CacheLock` explicitly releases the advisory lock before
 //! closing the file descriptor.
-//!
-//! Enforces the single-writer flock invariant for the per-profile counterparty
-//! cache directory.
 
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -36,9 +28,9 @@ use crate::counterparty::CounterpartyError;
 // CacheLock
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// An exclusive OFD-advisory lock over the counterparty cache directory.
+/// An advisory exclusive lock for cooperating counterparty refresh writers.
 ///
-/// Acquired via [`CacheLock::acquire`]; explicitly unlocked when the guard drops.
+/// Acquired via `CacheLock::acquire`; explicitly unlocked when the guard drops.
 ///
 /// Visibility: private to `counterparty` in production; `pub` under `test`
 /// or the `test-helpers` feature so integration tests can hold the lock
@@ -57,25 +49,22 @@ impl std::fmt::Debug for CacheLock {
 impl CacheLock {
     /// Acquires the exclusive OFD lock for the given lock-file path.
     ///
-    /// Opens (or creates) the file at `path` with mode `0o600`, then calls
-    /// `File::try_lock()`.  If another holder already owns the lock,
-    /// `try_lock` returns `WouldBlock` which is mapped to
-    /// [`CounterpartyError::WriterLocked`].
+    /// Opens or creates `path`. Unix creation requests mode `0o600`, subject
+    /// to the process umask; opening an existing file preserves its permissions.
+    /// Acquisition does not wait or retry.
     ///
     /// # Errors
     ///
-    /// - [`CounterpartyError::WriterLocked`] — another process or task holds
-    ///   the exclusive lock; the caller should not wait and should fall back
-    ///   to the cached value.
-    /// - [`CounterpartyError::Io`] — the lock file could not be created or
-    ///   opened (permissions, non-existent parent directory, etc.).
+    /// Returns [`CounterpartyError::WriterLocked`] on contention or unexpected file content.
+    /// Returns [`CounterpartyError::Io`] for open, creation, lock or metadata errors.
+    /// See the [cache operating instructions](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/cli-reference/stellar-ops.md#stellar-agent-counterparty-refresh-home_domain-flags)
+    /// for refusal handling.
     ///
     /// # Panics
     ///
     /// Never panics.
     pub fn acquire(path: &Path) -> Result<Self, CounterpartyError> {
-        // Open or create the lock file.  Mode 0o600 matches the cache files so
-        // the lock file itself does not widen the cache directory's ACL.
+        // Restrict access when creating a Unix lock file.
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt as _;
@@ -99,14 +88,7 @@ impl CacheLock {
             .open(path)
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
 
-        // Acquire the exclusive lock FIRST, then assert the file is empty.
-        // Checking metadata before acquiring the lock is a TOCTOU race — a
-        // concurrent writer could plant content between the check and the lock.
-        // Acquiring the lock first serialises the check.
-        //
-        // `try_lock()` is stabilised in Rust 1.89.  It acquires an exclusive
-        // advisory lock without blocking.  `TryLockError::WouldBlock` maps to
-        // `WriterLocked`; `TryLockError::Error(io_err)` maps to `Io`.
+        // Hold the lock while checking content to exclude cooperating writers.
         let file = HeldFileLock::try_lock(file).map_err(|e| match e {
             std::fs::TryLockError::WouldBlock => CounterpartyError::WriterLocked,
             std::fs::TryLockError::Error(io_err) => CounterpartyError::Io {
@@ -114,10 +96,7 @@ impl CacheLock {
             },
         })?;
 
-        // Post-lock integrity check: assert the file is empty.
-        // A pre-planted lock file with content indicates tampering — the lock
-        // file must always be an empty advisory-flock carrier.  Checking here
-        // (after lock acquisition) is race-free; we own the lock.
+        // Unexpected content refuses because the advisory lock file should be empty.
         let file_len = file
             .metadata()
             .map_err(|e| CounterpartyError::Io { kind: e.kind() })?

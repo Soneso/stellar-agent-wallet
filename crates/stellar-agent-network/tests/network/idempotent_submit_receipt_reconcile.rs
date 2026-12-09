@@ -544,7 +544,7 @@ async fn reconcile_receipt_impossible_prior_ledger_returns_ambiguous() {
     store
         .try_begin(hash, FAKE_TX_HASH, "", 0, 0, RECORDED_AT_LEDGER)
         .unwrap();
-    // Confirmed at ledger 9000 — far above what getHealth will claim.
+    // Confirmed at ledger 9000: far above what getHealth will claim.
     store
         .finalize(hash, ReceiptStatus::Success, Some(9000))
         .unwrap();
@@ -676,12 +676,8 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
 // reconcile_receipt: getHealth error on NOT_FOUND → Ambiguous
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `getTransaction` returns NOT_FOUND and `getHealth` returns a JSON-RPC
-/// error (cannot be parsed as `GetHealthResponse`), `reconcile_receipt` cannot
-/// distinguish retention-drop from re-org and returns `Ambiguous`.
-///
-/// Exercises the `Err(e)` arm of `client.get_health().await` in
-/// `reconcile_receipt`'s NOT_FOUND arm.
+/// After NOT_FOUND, a malformed health result fails deserialization.
+/// Reconciliation returns advisory Ambiguous and does not demote the stored receipt.
 #[tokio::test]
 async fn reconcile_receipt_health_error_on_not_found_returns_ambiguous() {
     let dir = tempfile::tempdir().unwrap();

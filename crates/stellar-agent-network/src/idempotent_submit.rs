@@ -1,91 +1,41 @@
 //! Idempotent transaction submission with profile-local receipt tracking.
 //!
-//! `submit_transaction_idempotent` wraps `submit_transaction_and_wait` with
-//! a [`ReceiptStore`] check-before-submit gate:
+//! [`submit_transaction_idempotent`] coordinates callers through a
+//! [`ReceiptStore`]. A terminal receipt supplies the cached outcome.
+//! A Pending receipt found by the initial store read waits for a concurrent sender;
+//! expiry triggers stale recovery using the stored transaction hash.
+//! A Pending receipt found when claiming the receipt waits but returns `RpcUnreachable` on expiry.
 //!
-//! 1. Rejects non-V1 envelopes fail-closed (see V1-only scope below).
-//! 2. Computes the idempotency key: `SHA-256(signed TransactionEnvelope XDR)`.
-//! 3. If a **terminal** receipt already exists → returns it without resubmitting.
-//! 4. If a **stale Pending** receipt exists (process died mid-submit):
-//!    - If the stored `tx_hash` is the all-zeros sentinel (unknown), returns
-//!      `Ambiguous` immediately — never resubmits a tx whose true hash is
-//!      unknown (belt-and-braces).
-//!    - Else: polls `getTransaction(tx_hash)` once.
-//!    - If terminal → finalises the receipt and returns it.
-//!    - If `FAILED` → decodes `TransactionResult` XDR via `map_failed_record`,
-//!      finalises as `Failed { code }`.
-//!    - If `NOT_FOUND` and `max_time` not yet elapsed → resubmits.
-//!    - If `NOT_FOUND` and `max_time` elapsed → finalises as `Ambiguous`.
-//! 5. Else (no receipt): calls `try_begin` (atomic winner/loser gate):
-//!    - **Winner** → submits via `submit_transaction_and_wait`, finalises.
-//!    - **Loser** (concurrent duplicate) → polls until winner finalises, returns
-//!      that receipt.  Does NOT submit.
+//! The receipt winner and eligible stale recovery use an owned send and
+//! retention-poll path. That path shares ordinary submission's mainnet guards,
+//! endpoint identity probe and signature-network binding checks.
+//! See [`submit_transaction_idempotent`] for inputs, outcomes and errors.
 //!
-//! # V1-only scope (fail-closed)
+//! # Receipt identity
 //!
-//! Only `TransactionEnvelope::Tx` (V1 envelopes) are accepted.  Non-V1
-//! envelopes (`TxV0`, `TxFeeBump`) are rejected immediately with
-//! `ProtocolError::XdrCodecFailed` before any receipt is written or any RPC
-//! call is made.  This prevents a double-apply window that would arise from
-//! storing an all-zeros placeholder as the tx hash and then resubmitting on a
-//! stale-Pending recovery check:
+//! [`crate::submit::envelope_hash_hex`] defines the exact receipt key.
+//! Decoding trims surrounding whitespace; receipt-key hashing does not.
 //!
-//! - `TxV0` is a legacy format; `ClassicOpBuilder` always emits V1.
+//! # V1-only scope
 //!
-//! # Idempotency key
-//!
-//! `SHA-256(signed TransactionEnvelope XDR bytes)` — the full envelope
-//! including signatures, distinct from the canonical tx hash.  Computed from
-//! the base64-decoded XDR without a network round-trip.
+//! Only `TransactionEnvelope::Tx` envelopes are accepted.
+//! `TxV0` and `TxFeeBump` return [`ProtocolError::XdrCodecFailed`]
+//! before receipt creation or RPC.
 //!
 //! # Retention-aware polling
 //!
-//! The poll loop calls `get_health()` on every `NOT_FOUND` poll iteration
-//! alongside `getTransaction`.  If the receipt's `recorded_at_ledger` is below
-//! the RPC's `oldest_ledger` (predates the retention floor) while still
-//! `NOT_FOUND`, the poll loop finalises `Ambiguous` and returns — it does NOT
-//! wait for a timeout.  This surfaces "we don't know" explicitly rather than
-//! allowing a silent timeout loop.
+//! Each `NOT_FOUND` poll reads `getHealth` so retention loss is detected
+//! on that iteration. If `recorded_at_ledger` predates the reported retention
+//! floor, the loop attempts to finalize `Ambiguous` and returns an error.
+//! Failed or implausible health reads keep polling until settlement or timeout.
 //!
-//! `get_health()` is called on **every** `NOT_FOUND` poll iteration.
-//! `getHealth` is an O(1) RPC call; checking every N iterations would risk
-//! spending N-1 iterations past the window close before detecting it.
-//!
-//! Retention horizon source: `get_health()` → `GetHealthResponse { latest_ledger,
-//! oldest_ledger, ledger_retention_window }` (stellar-rpc-client).  NOT
-//! `getTransaction`: a `getTransaction` answer does not carry retention
-//! information.
-//!
-//! # Re-org reconciliation
-//!
-//! [`reconcile_receipt`] re-validates a previously-`Success` receipt.  When
-//! `getTransaction` returns `NOT_FOUND` for the receipt's `tx_hash`, the
-//! function calls `get_health()` to distinguish three cases:
-//!
-//! 1. **Still canonical** — `getTransaction` returns `SUCCESS` → no change.
-//! 2. **Retention-drop** — `NOT_FOUND` AND `prior_ledger < oldest_ledger`
-//!    (the confirmation ledger is no longer in the RPC retention window) →
-//!    the eviction is a retention-drop, not a re-org.  Returns `Ambiguous`.
-//! 3. **Plausible re-org** — `NOT_FOUND` AND `oldest_ledger <= prior_ledger
-//!    <= latest_ledger` (the confirmation ledger is still within the live
-//!    retention window, yet the transaction is absent) → the eviction is
-//!    consistent with a genuine ledger re-org.  Demotes to `Reorged` via
-//!    [`ReceiptStore::finalize_reorged`], which records both the new `Reorged`
-//!    status AND the prior confirmation ledger in `prior_ledger`.
-//!
-//! Reconciliation is **lazy** — driven by the caller, not a background poller.
-//!
-//! `Reorged` demotion requires **two consecutive NOT_FOUND responses** with at
-//! least one ledger closing between them (2-poll confirmation rule).
-//! Any resubmit on `Reorged` MUST be gated by `max_time` — exactly like
-//! `Ambiguous` (safe-resubmit invariant).
+//! [`reconcile_receipt`] checks previously successful receipts when requested
+//! by the caller.
 //!
 //! # Lock discipline
 //!
-//! The [`ReceiptStore`] lock is **never** held across an `.await`.  All
-//! `.await` calls (`submit_transaction_and_wait`, `get_transaction_record`,
-//! `get_health`, `tokio::time::sleep`) happen outside the lock.  The lock is
-//! acquired only for the in-memory `HashMap` read/write + file-persist step.
+//! Synchronous [`ReceiptStore`] methods own locking; RPC calls and sleeps
+//! run outside those locks.
 
 use std::time::Duration;
 
@@ -120,34 +70,36 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 // Public API
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Submits a signed transaction idempotently, consulting the receipt store.
+/// Submits a signed V1 transaction using profile-local receipt coordination.
 ///
-/// `envelope_xdr` must be a base64-encoded, already-signed
-/// `TransactionEnvelope::Tx` (V1 only).  Non-V1 envelopes (`TxV0`, `TxFeeBump`)
-/// are rejected fail-closed with [`ProtocolError::XdrCodecFailed`] — see
-/// module-level documentation for the double-apply rationale.
+/// `envelope_xdr` must contain an already-signed, base64-encoded
+/// `TransactionEnvelope::Tx`. Receipt identity is defined by
+/// [`crate::submit::envelope_hash_hex`].
 ///
-/// `recorded_at_ledger` must be the current ledger sequence number at
-/// submission time. The poll loop finalises `Ambiguous` when this anchor
-/// predates the RPC's retention floor while the transaction is still
-/// `NOT_FOUND`, so a zero anchor turns the first not-found poll into an
-/// ambiguous result.
+/// `recorded_at_ledger` must be the current ledger sequence at submission.
+/// A `NOT_FOUND` response outside that retention window produces an
+/// ambiguous outcome; a zero anchor predates any valid retention floor.
 ///
-/// # Idempotency key
-///
-/// Computed as `SHA-256(raw bytes of the decoded TransactionEnvelope XDR)`.
+/// Confirmation or cached Success returns [`SubmissionResult`].
+/// See the [module overview](index.html) for receipt coordination and retention polling.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Protocol`] wrapping [`ProtocolError::XdrCodecFailed`] if
-///   `envelope_xdr` cannot be decoded or is not a V1 envelope.
-/// - Any error from [`crate::submit::submit_transaction_and_wait`] on the submission path.
-/// - [`WalletError::Network`] wrapping `NetworkError::RpcUnreachable` if the
-///   winner does not finalise within `LOSER_MAX_POLLS` × 500 ms.
+/// Decode and non-V1 input failures return [`ProtocolError::XdrCodecFailed`].
+/// Mainnet guards, endpoint identity and signature checks can refuse before send.
+/// Receipt-store operations can return [`WalletError::Internal`].
+/// Sending can return [`SubmissionError::HashMismatch`]. Newly observed on-chain
+/// failures use the shared typed submission or ledger mapping.
+///
+/// Send or transaction-read failures, ambiguous outcomes and an exhausted concurrent-winner wait
+/// return [`NetworkError::RpcUnreachable`]. The retention-poll deadline also
+/// returns that error after attempting to finalize `Ambiguous`.
+/// Receipt finalization failures in that poll are logged.
 ///
 /// # Panics
 ///
-/// Never panics.
+/// Panics if adding `timeout` to the current instant overflows during submission.
+/// Stale recovery can panic if a 64-byte stored transaction hash crosses a UTF-8 character boundary at a two-byte slice boundary.
 ///
 /// # Examples
 ///
@@ -242,19 +194,8 @@ pub async fn submit_transaction_idempotent(
             return receipt_to_result(receipt, &envelope_hash);
         }
 
-        // Pending receipt found.  This is ambiguous between two cases:
-        // (a) Same-process concurrent submission (another task is the winner and
-        //     is actively submitting) — we must NOT submit; poll the store.
-        // (b) Stale from a previous process that crashed mid-submit — no winner
-        //     is active; polling the store will time out.
-        //
-        // Strategy: first poll the store for `LOSER_MAX_POLLS` iterations.
-        //   - If the winner finalises → return that result.
-        //   - If the store poll times out → fall back to stale-Pending recovery
-        //     (poll `getTransaction` once, then resubmit if safe).
-        //
-        // This correctly handles case (a) without hitting the RPC, and falls
-        // through to stale-recovery for case (b).
+        // Waiting on the store gives an active sender time to finish before
+        // stale recovery considers another send.
         tracing::info!(
             envelope_hash = %redacted,
             tx_hash = %redact_tx_hash(&receipt.tx_hash),
@@ -265,7 +206,7 @@ pub async fn submit_transaction_idempotent(
             return receipt_to_result(terminal, &envelope_hash);
         }
 
-        // Store poll timed out — treat as stale Pending from a crashed process.
+        // Re-read after the wait so recovery uses the latest stored receipt.
         let stale_receipt = store
             .get(&envelope_hash)
             .map_err(|e| {
@@ -411,7 +352,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, WalletError> {
 /// Returns `0` if the envelope has no time bounds or an unbounded max time.
 ///
 /// For `TransactionEnvelope::TxFeeBump`, descends into the inner tx's
-/// preconditions — a fee-bump has no `cond` of its own (CAP-15); the inner
+/// preconditions: a fee-bump has no `cond` of its own (CAP-15); the inner
 /// tx's `TimeBounds.maxTime` is the correct value.
 pub(crate) fn extract_max_time(envelope: &TransactionEnvelope) -> u64 {
     let cond = match envelope {
@@ -475,8 +416,7 @@ async fn handle_stale_pending(
     recorded_at_ledger: u32,
     destinations: &PaymentDestinations,
 ) -> Result<SubmissionResult, WalletError> {
-    // Belt-and-braces: if the stored tx_hash is the all-zeros sentinel, the
-    // true hash is unknown.  Never resubmit — return Ambiguous immediately.
+    // An unknown stored transaction hash cannot support a safe recovery lookup.
     const ZERO_HASH_SENTINEL: &str =
         "0000000000000000000000000000000000000000000000000000000000000000";
     if receipt.tx_hash == ZERO_HASH_SENTINEL || receipt.tx_hash.is_empty() {
@@ -625,12 +565,10 @@ async fn handle_stale_pending(
     }
 }
 
-/// Polls the in-memory store until the receipt for `envelope_hash` becomes
-/// terminal, or until [`LOSER_MAX_POLLS`] × [`LOSER_POLL_INTERVAL`] elapses.
+/// Polls the receipt store for a terminal outcome up to `LOSER_MAX_POLLS` times.
 ///
-/// Returns `Ok(Some(receipt))` when a terminal receipt is found.
-/// Returns `Ok(None)` if the poll timed out (no terminal status within the
-/// window — likely a stale-Pending from a crashed process).
+/// Returns `Ok(Some(receipt))` on a terminal receipt and `Ok(None)` on exhaustion.
+/// Sleeps use `LOSER_POLL_INTERVAL`; store access adds to elapsed time.
 async fn poll_store_for_terminal(
     store: &ReceiptStore,
     envelope_hash: &str,
@@ -707,7 +645,7 @@ fn receipt_to_result(
             reason: "cached reorged receipt: transaction was rewound".to_owned(),
         })),
         ReceiptStatus::Pending => {
-            // Should not occur — callers only pass terminal receipts here.
+            // A Pending receipt cannot supply a terminal submission result.
             Err(WalletError::Internal(
                 stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: format!(
@@ -764,10 +702,8 @@ async fn pre_send_checks(
     network_passphrase: &str,
     budget: &crate::submit::UnboundedPreSendBudget,
 ) -> Result<TransactionEnvelope, WalletError> {
-    // Mainnet guard (shared with `submit_transaction_and_wait`): the
-    // passphrase comparison is the primary check; the URL heuristic is the
-    // defence-in-depth layer. Every write path carries both, before the
-    // envelope decode and before any RPC call.
+    // This idempotent path checks the declared passphrase and mainnet URL
+    // before decoding or RPC, matching ordinary submission's guards.
     crate::submit::refuse_mainnet_write(network_passphrase, client.url.as_str())
         .map_err(WalletError::Network)?;
 
@@ -820,43 +756,23 @@ async fn pre_send_checks(
     Ok(envelope)
 }
 
-/// Submits `envelope_xdr` via `sendTransaction`, then polls `getTransaction`
-/// with retention awareness, finalising the receipt on completion.
+/// Sends the signed envelope and owns its retention-aware confirmation poll.
 ///
-/// `timeout` bounds the send and the confirmation poll. The endpoint
-/// identity probe and the signer-set fetch that precede the send run under
-/// [`PRE_SEND_BUDGET`](crate::submit::PRE_SEND_BUDGET), and the send deadline
-/// is armed when the send phase begins, right before the first send attempt.
-/// The poll returns within that deadline plus
-/// [`FINAL_RETENTION_CHECK_TIMEOUT`], the bound on its one request past the
-/// deadline; see [`poll_with_retention`].
+/// Pre-send identity and signer reads share [`crate::submit::PRE_SEND_BUDGET`].
+/// The send deadline starts after the receipt-marking attempt.
+/// `timeout` bounds sends and polls; a final health read may add up to
+/// `FINAL_RETENTION_CHECK_TIMEOUT`. See `poll_with_retention`.
 ///
-/// Owns the poll loop directly — the upstream poller does not provide
-/// retention/reorg/Ambiguous semantics — and calls `get_health()` on every
-/// `NOT_FOUND` iteration to detect when the RPC retention window closes before
-/// a terminal status is received.
-///
-/// # Retention logic
-///
-/// On each `NOT_FOUND` poll:
-/// 1. Call `get_health()` → `GetHealthResponse { oldest_ledger, … }`.
-/// 2. If `recorded_at_ledger < oldest_ledger` (submission predates the
-///    retention floor) → finalise `Ambiguous`, return the corresponding error.
-///    The caller may safely resubmit after `max_time` elapses.
-/// 3. Else → continue polling.
-///
-/// Retention horizon source: `get_health()` NOT `getTransaction` —
-/// `GetTransactionResponse` carries no retention field.
+/// See [retention-aware polling](index.html#retention-aware-polling) for
+/// retention loss and degraded-health behavior.
 ///
 /// # Errors
 ///
-/// Returns the pre-send refusals, `sendTransaction` errors (including
-/// `SubmissionError::HashMismatch`) and `getTransaction` errors; receipt-store
-/// write failures are logged and never returned. A `get_health()` failure or
-/// implausible health response does not fail the submission immediately; the
-/// poll logs a warning and continues until the transaction settles or the
-/// submission deadline expires, when the receipt finalizes `Ambiguous` and
-/// [`NetworkError::RpcUnreachable`] is returned.
+/// Returns pre-send refusals, send errors, hash mismatch and nonretryable
+/// transaction-read errors. Receipt marking and retention-poll finalization
+/// failures are logged.
+/// Retention loss and deadline expiry attempt to finalize Ambiguous and
+/// return [`NetworkError::RpcUnreachable`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn submit_with_retention_poll(
     client: &StellarRpcClient,
@@ -901,15 +817,10 @@ pub(crate) async fn submit_with_retention_poll(
             Ok((envelope, tx_hash_hex, local_tx_hash_bytes))
         },
         |(envelope, tx_hash_hex, local_tx_hash_bytes), send_deadline| async move {
-            // Send the transaction, with bounded exponential-backoff retry for
-            // transient transport errors.
-            //
-            // Safety: retrying the same signed envelope is safe ONLY because the
-            // idempotency gate (try_begin + envelope_hash) ensures at most one
-            // concurrent sender owns this path.  A retried send that already
-            // landed is idempotent at the network level (DUPLICATE).
-            //
-            // TransactionSubmissionFailed is NOT retried.
+            // Reuse the captured signed envelope under retry_with_backoff's
+            // network-idempotency contract. Receipt coordination chooses the
+            // sender; each retry stays inside this send closure.
+            // TransactionSubmissionFailed is not retried.
             let retry_policy = RetryPolicy::default();
             let server_tx_hash = {
                 let inner = &client.inner;
@@ -1268,7 +1179,7 @@ where
                         }));
                     }
                     RetentionCheck::WithinWindow | RetentionCheck::HealthCheckFailed => {
-                        // Within window or health blip — keep polling.
+                        // Neither result establishes retention loss.
                     }
                 }
             }
@@ -1417,77 +1328,32 @@ impl DeadlineExit<'_> {
 /// The outcome of a single `getHealth` retention window check.
 #[derive(Debug)]
 enum RetentionCheck {
-    /// `recorded_at_ledger < oldest_ledger` (AND the health response passed
-    /// sanity validation) — submission predates the retention floor.
+    /// A valid health response places the submission below the retention floor.
     OutsideWindow {
         /// The `oldest_ledger` value returned by `getHealth`.
         oldest_ledger: u32,
     },
-    /// `recorded_at_ledger >= oldest_ledger` — still within the retention window.
+    /// A valid health response places the submission at or above the retention floor.
     WithinWindow,
-    /// `getHealth` call failed (transient) **or** the response was
-    /// untrustworthy (sanity check failed) — treat as within-window to avoid
-    /// masking a legitimate `getTransaction` result.
+    /// Health is unavailable, implausible or outside the check's deadline.
     ///
-    /// A check whose deadline passed before the request started or before its
-    /// answer was read also returns this variant.
-    ///
-    /// Degradation is observable: the calling poll path logs `tracing::warn!`
-    /// so operators can detect a persistent health-probe failure.
+    /// This result cannot establish retention loss.
     HealthCheckFailed,
 }
 
-/// Starts `health` before `deadline`, awaits its answer, and compares
-/// `recorded_at_ledger` against `oldest_ledger` to determine whether the
-/// submission has fallen outside the RPC retention window.
+/// Checks the submission ledger against the endpoint's reported retention floor.
 ///
-/// Returns [`RetentionCheck::HealthCheckFailed`] on any `getHealth` error,
-/// when the deadline expires before the request starts or its answer is read,
-/// or when the health response fails a sanity check. A health blip must not
-/// mask a legitimate `getTransaction` result.
+/// Returns `RetentionCheck::HealthCheckFailed` on a health error, deadline
+/// expiry or an implausible range. Valid ranges require `oldest_ledger > 0`
+/// and `oldest_ledger <= latest_ledger`.
+/// RPC and range failures log warnings so persistent degradation is visible.
 ///
-/// # Sanity bounds
+/// The poll checks health on each `NOT_FOUND` iteration to detect retention
+/// loss promptly. A deadline exit after `NOT_FOUND` makes one final check
+/// under `FINAL_RETENTION_CHECK_TIMEOUT`.
 ///
-/// A misconfigured or adversarial RPC could return an implausible
-/// `oldest_ledger` value to force premature `Ambiguous` (availability attack)
-/// or suppress it (masks unknown state).  The following invariants are checked
-/// before trusting the retention decision:
-///
-/// - `oldest_ledger > 0` — a zero `oldest_ledger` when `latest_ledger > 0` is
-///   structurally impossible on a healthy node and would suppress `Ambiguous`.
-/// - `oldest_ledger <= latest_ledger` — `oldest` can never exceed `latest`.
-///
-/// If either check fails, the response is treated as degraded and
-/// [`RetentionCheck::HealthCheckFailed`] is returned (caller continues
-/// polling; no Ambiguous is declared from this bad input).
-///
-/// # Degradation observability
-///
-/// Both error paths (RPC failure + sanity-check failure) log at
-/// `tracing::warn!` so persistent health-probe degradation is visible in
-/// production logs.  The fallback to within-window polling is intentional
-/// (fail-safe: do not declare Ambiguous on a transient health blip), but
-/// a persistent blip silently disabling retention-awareness warrants operator
-/// attention.
-///
-/// # Poll frequency
-///
-/// Called once per `NOT_FOUND` poll iteration in [`poll_with_retention`],
-/// under the submission deadline, and once more at that deadline under
-/// [`FINAL_RETENTION_CHECK_TIMEOUT`].
-/// `getHealth` is an O(1) RPC call (no ledger scan); the cost is one
-/// additional JSON-RPC round-trip per `NOT_FOUND` poll vs bare `getTransaction`.
-/// Checking every N iterations would delay retention-window detection by up to
-/// (N-1) × 2 s; the per-iteration cost is accepted to detect window closure
-/// promptly.
-///
-/// # RPC-trust assumption
-///
-/// The retention decision trusts the RPC node's `oldest_ledger` for
-/// availability semantics only (declaring Ambiguous when polling is abandoned).
-/// The node is assumed to be the operator's own endpoint, not adversarially
-/// controlled.  The sanity bound above provides defence-in-depth against
-/// misconfiguration or endpoint hijacking.
+/// The range checks reject obvious inconsistencies; the retention decision
+/// still relies on the endpoint's reported floor.
 async fn check_retention_window<H, HF>(
     health: &mut H,
     recorded_at_ledger: u32,
@@ -1561,86 +1427,39 @@ where
 // Re-org reconciliation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Re-validates a previously-`Success` receipt against the current chain state.
+/// Revalidates a stored Success receipt when the caller requests it.
 ///
-/// Reconciliation is lazy — driven by the caller, not a background poller.
+/// A missing receipt returns `Pending`; any non-Success status is returned
+/// unchanged. The caller supplies the envelope key; the stored transaction
+/// hash selects the RPC lookup.
 ///
-/// # What it does
+/// `SUCCESS` clears the first-miss anchor and returns `Success`.
+/// After `NOT_FOUND`, health determines whether the confirmation ledger
+/// remains within the endpoint's retention window.
+/// Retention loss, implausible health or a confirmation ledger beyond the
+/// reported latest ledger returns advisory `Ambiguous`, preserving stored Success.
 ///
-/// 1. Looks up the receipt for `envelope_hash` in the store.
-/// 2. If the receipt is not `Success`, returns the current status unchanged —
-///    only a `Success` receipt is a re-org candidate.
-/// 3. Calls `getTransaction(tx_hash)`:
-///    - `SUCCESS` → still canonical; returns `Success` (no state change).
-///    - `NOT_FOUND` → calls `get_health()` to distinguish two sub-cases:
-///      - `prior_ledger < oldest_ledger` (retention-drop): the confirmation
-///        ledger is no longer in the RPC window.  This is an unknown state,
-///        not a confirmed re-org.  Returns `Ambiguous`; the receipt is
-///        **not** demoted to `Reorged`.
-///      - `oldest_ledger <= prior_ledger <= latest_ledger` (plausible re-org):
-///        the confirmation ledger is still within the live window yet the tx
-///        is absent — consistent with a genuine ledger re-org.  Calls
-///        [`ReceiptStore::finalize_reorged`] (records `Reorged` + preserves
-///        `prior_ledger`).  Returns `Reorged`.
-///      - `get_health()` returns a degraded/untrustworthy response (see
-///        `check_retention_window`) → treats as unknown, returns `Ambiguous`.
-///    - `FAILED` or other unexpected status → logs a warning; returns the
-///      current `Success` status unchanged.
+/// The first within-window miss records the latest ledger and returns Success.
+/// A later within-window miss demotes to `Reorged` when the latest ledger reaches
+/// the first-miss ledger plus one, saturating at `u32::MAX`.
+/// `ReceiptStore::finalize_reorged` preserves the prior confirmation ledger.
+/// A subsequent `SUCCESS` clears the anchor so a later miss starts a new check.
+/// `FAILED` and unexpected statuses leave Success unchanged.
 ///
-/// # Semantics of `Reorged`
-///
-/// `Reorged` records that the transaction was confirmed, then the chain
-/// re-orged it away.  It is distinct from `Failed` (submitted and rejected)
-/// and `Ambiguous` (unknown/retention-dropped).  `Reorged.is_terminal()` is
-/// true; the receipt store records both the `Reorged` status and the
-/// pre-reorg confirmation ledger in `prior_ledger`.
-///
-/// # 2-poll confirmation
-///
-/// `Reorged` requires two consecutive `NOT_FOUND` responses with at least one
-/// ledger closing between them (health.latest_ledger ≥ first_miss_ledger + 1).
-/// This defends against read-replica lag: a lagging replica may return
-/// `NOT_FOUND` for a canonical transaction that will appear on the next poll.
-///
-/// On the first `NOT_FOUND` within the live retention window, `reconcile_receipt`
-/// records the current `latest_ledger` in `SubmissionReceipt::reorg_pending_at_ledger`
-/// via [`ReceiptStore::mark_reorg_pending`] and returns `Success` unchanged.
-/// On the second call (after at least one ledger has closed), it demotes to
-/// `Reorged`.  If the latest ledger has not advanced, it returns `Success`
-/// and defers the decision.
-///
-/// When `getTransaction` returns `SUCCESS` (transaction is still canonical),
-/// any first-miss anchor is cleared via [`ReceiptStore::clear_reorg_pending`].
-/// This ensures the 2-poll window always measures CONSECUTIVE misses: a
-/// transient miss followed by SUCCESS followed by a later miss starts a fresh
-/// 2-poll window, not a prematurely satisfied one from the stale anchor.
-///
-/// # Safe-resubmit invariant
-///
-/// Callers MUST gate any resubmit on `receipt.max_time`:
-/// - Before `max_time`: the network may still accept the original tx, creating
-///   a double-apply risk if the caller also resubmits.
-/// - After `max_time`: the original tx is structurally too late; a resubmit
-///   cannot double-apply.
-///
-/// This applies equally to `Ambiguous` and `Reorged`; `Reorged` is NOT safer
-/// to resubmit than `Ambiguous` unless `max_time` has elapsed.
-///
-/// # No receipt lookup by `tx_hash` alone
-///
-/// The store is keyed by `envelope_hash`.  The caller supplies `envelope_hash`;
-/// `tx_hash` is extracted from the stored receipt internally.
+/// Callers must honor `receipt.max_time` before replacing a transaction with
+/// an unknown outcome. Reorged is a plausible reorganization, not proof that
+/// another submission is safe.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
-///   `getTransaction` or `get_health` fails with a transport error.
-/// - [`WalletError::Internal`] wrapping `InternalError::UnexpectedState` if
-///   the receipt store operation fails.
+/// A `getTransaction` failure returns [`NetworkError::RpcUnreachable`].
+/// A `getHealth` failure returns `Ok(ReceiptStatus::Ambiguous)` without
+/// changing stored Success. Receipt-store failures return [`WalletError::Internal`].
+/// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
 ///
 /// # Panics
 ///
-/// Never panics.
+/// Can panic if a 64-byte stored transaction hash crosses a UTF-8 character boundary at a two-byte slice boundary.
 ///
 /// # Examples
 ///
@@ -1705,13 +1524,7 @@ pub async fn reconcile_receipt(
 
     match record.status() {
         "SUCCESS" => {
-            // Transaction still present — no re-org.
-            // Clear any first-miss anchor that may have been set by a prior
-            // transient NOT_FOUND.  Without this, a stale anchor combined with
-            // a much-later transient miss would demote the receipt to Reorged
-            // on a single poll (the anchor's ledger + the gap would satisfy
-            // the ≥1-ledger-advance check prematurely).  The 2-poll window
-            // must always measure CONSECUTIVE misses from a fresh anchor.
+            // Clear the first-miss anchor so a later miss starts a fresh check.
             store.clear_reorg_pending(envelope_hash).map_err(|e| {
                 WalletError::Internal(stellar_agent_core::error::InternalError::UnexpectedState {
                     detail: format!("receipt store clear_reorg_pending failed: {e}"),
@@ -1724,23 +1537,9 @@ pub async fn reconcile_receipt(
             Ok(ReceiptStatus::Success)
         }
         "NOT_FOUND" => {
-            // Transaction absent from the chain.  Call get_health to distinguish
-            // retention-drop (Ambiguous) from a plausible re-org (Reorged).
-            //
-            // 2-poll confirmation rule: A single NOT_FOUND is insufficient to
-            // demote to Reorged — a read-replica lagging by one ledger produces
-            // a spurious NOT_FOUND that resolves on the next poll.  Two
-            // consecutive NOT_FOUND responses with at least one ledger closed
-            // between them (health.latest_ledger ≥ first_miss_ledger + 1) are
-            // required before writing the Reorged state.
-            //
-            // On the FIRST NOT_FOUND: call get_health, validate sanity bounds,
-            // distinguish retention-drop (Ambiguous) vs within-window first-miss
-            // (record first-miss ledger via mark_reorg_pending, return Success
-            // unchanged — the caller will call reconcile_receipt again).
-            //
-            // On the SECOND NOT_FOUND (reorg_pending_at_ledger is set AND
-            // health.latest_ledger ≥ first_miss + 1): demote to Reorged.
+            // A miss alone cannot distinguish replica lag from a reorganization.
+            // Reconciliation requires a within-window first-miss anchor and
+            // a later within-window miss after the reported ledger advances.
             let prior_ledger = receipt.ledger; // the former Success confirmation ledger
             let first_miss = receipt.reorg_pending_at_ledger; // None on first visit
             match client.get_health().await {
@@ -1765,9 +1564,7 @@ pub async fn reconcile_receipt(
 
                     // ── Retention-drop check ────────────────────────────────
                     if prior < health.oldest_ledger {
-                        // The confirmation ledger has fallen outside the
-                        // retention window.  The RPC has simply forgotten the
-                        // tx — this is a retention-drop, not a re-org.
+                        // Retention loss cannot establish a reorganization.
                         tracing::warn!(
                             envelope_hash = %redact_tx_hash(envelope_hash),
                             prior_ledger = prior,
@@ -1796,11 +1593,7 @@ pub async fn reconcile_receipt(
                     // prior_ledger is within [oldest_ledger, latest_ledger].
                     match first_miss {
                         None => {
-                            // First NOT_FOUND within window.  Record the current
-                            // latest_ledger as the first-miss anchor.  Return
-                            // Success unchanged — one ledger must close before we
-                            // are willing to declare Reorged (read-replica lag
-                            // defence against read-replica lag.
+                            // A first miss records an anchor without demoting Success.
                             tracing::info!(
                                 envelope_hash = %redact_tx_hash(envelope_hash),
                                 prior_ledger = prior,
@@ -1828,8 +1621,7 @@ pub async fn reconcile_receipt(
                             // Second (or later) NOT_FOUND.  Check whether at
                             // least one ledger has closed since the first miss.
                             if health.latest_ledger >= first_miss_ledger.saturating_add(1) {
-                                // A new ledger has closed and the tx is still
-                                // absent — genuine re-org.  Demote to Reorged.
+                                // Ledger advance makes the repeated miss a plausible reorganization.
                                 tracing::warn!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),
                                     tx_hash = %redact_tx_hash(&receipt.tx_hash),
@@ -1852,9 +1644,7 @@ pub async fn reconcile_receipt(
                                 })?;
                                 Ok(ReceiptStatus::Reorged)
                             } else {
-                                // Latest ledger has not advanced past the first
-                                // miss yet — still the same ledger.  Too early
-                                // to confirm a re-org; return Success.
+                                // The unchanged ledger does not satisfy the demotion rule.
                                 tracing::info!(
                                     envelope_hash = %redact_tx_hash(envelope_hash),
                                     prior_ledger = prior,
@@ -1870,13 +1660,8 @@ pub async fn reconcile_receipt(
                     }
                 }
                 Err(e) => {
-                    // get_health failed — cannot distinguish retention-drop vs
-                    // re-org.  Return Ambiguous (safe: does not permit resubmit
-                    // before max_time, matches honest-non-masking stance).
-                    // Ambiguous is a transient classification: it is deliberately
-                    // NOT persisted (the stored Success is the conservative
-                    // baseline), so a later reconcile re-derives from Success.
-                    // Callers must treat this Ambiguous as advisory, not durable.
+                    // Health failure leaves the classification advisory.
+                    // Preserve stored Success so a later call can check it again.
                     tracing::warn!(
                         envelope_hash = %redact_tx_hash(envelope_hash),
                         error = %e,
@@ -1888,8 +1673,7 @@ pub async fn reconcile_receipt(
             }
         }
         other => {
-            // FAILED or unexpected — unexpected for a previously-Success receipt;
-            // log and return the current status unchanged.
+            // This answer does not justify changing the stored Success status.
             tracing::warn!(
                 envelope_hash = %redact_tx_hash(envelope_hash),
                 status = %client.url.scrub(other),

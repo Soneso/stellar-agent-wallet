@@ -105,7 +105,8 @@ pub mod mint_test_seam {
     }
 }
 
-/// The most authorizations one profile holds open at once.
+/// The open-authorization cap for non-exempt admission.
+/// Successor attempts can bypass it through `MintOptions::exempt_cap`.
 pub(crate) const MAX_OPEN_AUTHORIZATIONS: usize = 16;
 
 /// The longest invalidation reason a record keeps, in characters.
@@ -899,16 +900,17 @@ pub(super) fn sweep_expired(wire: &mut WireFile, now_ms: u64) -> bool {
     .swept
 }
 
-/// Expires open and claimed authorizations. A claim's holds become confirmed
-/// spend dated at the claim, so only window aging releases that spend; a
-/// claimed authorization keeps that conversion and gets no disposition.
+/// Expires open and claimed authorizations. Claimed or exposed holds become
+/// confirmed spend, preserving each hold's epoch. Claimed spend uses the
+/// claim time; exposed but unclaimed spend uses the mint time.
+/// Ordinary windows age converted spend out. Total-budget spend stays counted
+/// until checked failure or non-inclusion releases that authorization's debits.
 ///
-/// An authorization expiring from `Open` first adopts the waiting operation
-/// it links into `Authorized`, then becomes expired with disposition
-/// `unused` and an `Always` release row of class `proved_unspent` under
-/// `commit`, all in the caller's commit. An authorization a committed
-/// exposure names gets neither: its reservation stays counted, and its holds
-/// become confirmed spend as a claim's do.
+/// An unclaimed, unexposed authorization first adopts its linked waiting
+/// operation into `Authorized`. It expires with disposition `unused` and an
+/// `Always` release row of class `proved_unspent` under `commit`.
+/// Claimed or exposed authorizations receive neither disposition nor release
+/// from this sweep. All changes belong to the caller's commit.
 pub(super) fn sweep_expired_with(
     wire: &mut WireFile,
     now_ms: u64,
@@ -2595,26 +2597,27 @@ impl PersistedWindowStore {
     /// Mints an authorization on the profile's chain: records it, its holds, and its
     /// reservation, under the store's lock.
     ///
-    /// In one transaction, on the store's clock: the chain must be the
-    /// profile's actual Stellar chain; the request's bindings must not carry a
-    /// reservation digest; a Soroban intent's consumer must be an x402 verb;
-    /// a domain that holds nothing refuses entries; an x402 submission names a
-    /// parent and no other request does; no hold may be dated past the store
-    /// clock plus [`CLOCK_SKEW_TOLERANCE_MS`]; a policy authority must name
-    /// the request's policy; the lifetime is the earliest of the issue time
-    /// plus `authorization_ttl_ms`, the end of the authority, the retained
-    /// approval bound, the envelope's on-chain deadline, and the original restriction end.
-    /// A zero, overflowing, or already elapsed lifetime refuses; the policy pin must be present and
-    /// equal to the request's policy. These checks precede the window key, so
-    /// a refusal among them mints no key. Then expired authorizations are
-    /// swept; no open authorization may name the same domain and content,
-    /// whatever its authority; a continuation must continue a used parent of
-    /// the same profile, chain, consumer, policy, and authority that has no
-    /// child yet; and every other request under an approval must carry a
-    /// nonce that appears on no record within retention;
-    /// at most `MAX_OPEN_AUTHORIZATIONS` may be open; and the holds must be
-    /// admitted against the window's spend, its pending records, and every
-    /// other hold.
+    /// The chain must match the profile, and bindings must carry no reservation
+    /// digest. A Soroban intent requires an x402 consumer. Domains without
+    /// holds refuse entries. Holds cannot exceed the store clock plus
+    /// `CLOCK_SKEW_TOLERANCE_MS`.
+    ///
+    /// [`MintRequest::parent`] defines continuations: an x402 submission names
+    /// its used Soroban parent; an authenticated x402 intent names its used
+    /// Message parent. Other requests have no parent.
+    ///
+    /// Policy authority and the present policy pin must match the request's
+    /// policy. Lifetime is capped by `authorization_ttl_ms`, authority end,
+    /// retained approval bound, envelope deadline and original restriction end.
+    /// A zero, overflowing or elapsed lifetime refuses. These prechecks precede
+    /// the window key, so their refusals mint no key.
+    ///
+    /// After expiry sweeping, another open authorization with the same domain
+    /// and content refuses regardless of authority. A continuation requires a
+    /// childless used parent matching profile, chain, consumer, policy and authority.
+    /// Other approval requests require a nonce absent from retained records.
+    /// Admission enforces `MAX_OPEN_AUTHORIZATIONS` and counts window spend,
+    /// pending records and other holds against the requested holds.
     ///
     /// A request whose link or approval operation names an operation that
     /// holds a canonical intent refuses `IntentMismatch` and writes nothing:
@@ -2628,10 +2631,9 @@ impl PersistedWindowStore {
     /// also caps the authorization, including a continuation under a used parent.
     /// An envelope approval additionally caps it at the signed pending expiry.
     ///
-    /// After the identity is allocated, a record that holds entries sets its
-    /// reservation's fact digest in the bindings, and the aggregate bindings
-    /// digest is computed over them, stored on the record, and returned in
-    /// `MintedRecord::bindings_digest`.
+    /// A record holding entries adds its allocated reservation's fact digest
+    /// to the bindings. The aggregate digest is stored on the record and
+    /// returned in `MintedRecord::bindings_digest`.
     ///
     /// # Errors
     ///

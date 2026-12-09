@@ -6,11 +6,10 @@
 //! record, consume it durably, and validate the prepared challenge against the
 //! receipt. The public authorized SEP-10 route remains Mainnet-only.
 //! The message resolver mints a zero-value [`super::AuthorizationDomain::Message`]
-//! record over [`MessageFacts`]; the consume makes that record durably used
-//! and returns a [`MessageUseReceipt`]; and
-//! [`check_challenge_against_receipt`] compares the challenge the SEP-10
-//! client prepared with the facts the receipt holds. Every binding comparison
-//! lives here, so the SEP-10 signing point compares nothing itself.
+//! record over [`MessageFacts`]. Consumption makes that record durably used
+//! and returns a [`MessageUseReceipt`].
+//! The SEP-10 signing point delegates receipt validation to
+//! [`check_challenge_against_receipt`] before signing the prepared challenge.
 //!
 //! [`check_client_account`] also runs before the mint, so a challenge issued
 //! for another account never spends an approval.

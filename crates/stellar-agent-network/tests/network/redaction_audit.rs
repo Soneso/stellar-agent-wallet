@@ -7,22 +7,11 @@
 //! (drives `stellar-rpc-client`).  After each operation, the captured output
 //! is checked with [`stellar_agent_test_support::assert_no_secret_bytes`].
 //!
-//! # What this guards
-//!
-//! - Upstream `stellar-baselib` `tracing::*` events must not carry raw S-strkey
-//!   seeds or BIP-39 mnemonic phrases.
-//! - Network-layer `tracing::*` events at `info!` and `warn!` levels must not
-//!   expose the secret key used for signing.
-//! - The `stellar-rpc-client` RPC path (`getLedgerEntries`) must not echo any
-//!   secret-pattern present in the canned RPC envelope JSON through any
-//!   `tracing::*` event — defence-in-depth against upstream `reqwest` or
-//!   `jsonrpsee` logging the raw response body.
-//!
 //! # Filter level
 //!
-//! The subscriber uses `info` as the base level.  `debug!` and `trace!` from
-//! upstream crates are excluded by default to reduce noise; the security-
-//! relevant paths for secrets are at `info!` / `warn!` / `error!`.
+//! The common capture subscriber includes `info`, `warn`, and `error` events.
+//! The counterparty fetch-failure test uses a separate `warn` filter.
+//! These checks inspect formatted output captured by those subscribers.
 
 #![allow(
     clippy::unwrap_used,
@@ -68,10 +57,8 @@ fn make_capture_subscriber(writer: CaptureWriter) -> impl tracing::Subscriber + 
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
-/// Building a transaction via `ClassicOpBuilder` must not leak the secret key.
-///
-/// The `build` path drives `stellar-baselib` internally.  Any `tracing::*`
-/// events emitted by baselib must not contain S-strkey seeds.
+/// Successful transaction building leaves no secret-shaped text in captured
+/// output from the redacting subscriber.
 #[test]
 fn build_path_does_not_leak_secret_key() {
     let s_strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
@@ -90,8 +77,7 @@ fn build_path_does_not_leak_secret_key() {
             .expect("payment op must succeed");
         let _xdr = builder.build().expect("build must succeed");
 
-        // Inject the secret key as a tracing event field to verify the
-        // subscriber redacts it (belt-and-braces check on the capture path).
+        // A direct secret-field event exercises the formatter during capture.
         tracing::info!(note = %s_strkey, "redaction test marker");
     });
 
@@ -100,20 +86,17 @@ fn build_path_does_not_leak_secret_key() {
     assert_no_secret_bytes(&captured);
 }
 
-/// The signing path (`attach_signature`) must not leak the raw secret key bytes
-/// to any tracing subscriber.
+/// Successful signing leaves no secret-shaped text in the redacting subscriber's
+/// captured output.
 ///
 /// Uses `SoftwareSigningKey::new_from_bytes` with `TESTNET_FIXTURE_SEED` to
 /// create a signing key, then calls `attach_signature` to sign a test envelope.
-/// The captured subscriber output must not contain the S-strkey representation
-/// of the signing seed.
 ///
 /// # Design note
 ///
-/// `tracing::subscriber::with_default` only sets a thread-local override; it
-/// cannot span an `async fn` boundary.  We therefore run the async work in a
-/// `tokio::task::spawn_blocking` wrapper, which runs on a blocking thread where
-/// we can safely use `with_default` + `block_on`.
+/// `tracing::subscriber::with_default` sets a thread-local override.
+/// A blocking thread drives signing with `block_on` to keep that override
+/// active while the future is polled.
 #[tokio::test]
 async fn signing_path_does_not_leak_secret_key() {
     let s_strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
@@ -177,11 +160,10 @@ async fn signing_path_does_not_leak_secret_key() {
 
 /// BIP-39 mnemonic phrases must not appear in the captured subscriber output.
 ///
-/// Injects a 12-word BIP-39 mnemonic (the redaction layer's mnemonic detection
-/// test) and asserts `assert_no_secret_bytes` catches it.
+/// Injects a 12-word mnemonic event and checks the formatted output for absence
+/// of secret-shaped content.
 #[test]
 fn bip39_mnemonic_is_redacted_in_captured_output() {
-    // Use the same 12-word mnemonic from the observability unit tests.
     let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
     let writer = CaptureWriter::new();
     let subscriber = make_capture_subscriber(writer.clone());
@@ -215,34 +197,22 @@ fn benign_event_passes_redaction_audit() {
     });
 
     let captured = writer.captured();
-    // Must not panic — no secret bytes in this event.
     assert_no_secret_bytes(&captured);
 }
 
 // ── RPC path redaction tests ───────────────────────────────────────────────────
 
 /// A real XDR-base64 `LedgerEntryData::Account` blob for a funded testnet
-/// account.  Reused from `balances_integration.rs` — the same fixture XDR
-/// works here because the goal is to exercise the `fetch_account` deserialization
-/// path, not the account balance values.
+/// account. The fixture exercises `fetch_account` deserialization.
 const FUNDED_ACCOUNT_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAA\
      AAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
 
 /// The account address matching `FUNDED_ACCOUNT_XDR`.
 const FUNDED_ACCOUNT_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
-/// `fetch_account` must not emit the fixture S-strkey through any
-/// `tracing::*` event at `info`/`warn`/`error` level, even when the RPC
-/// response envelope contains the S-strkey as a field value.
-///
-/// # Defence-in-depth probe
-///
-/// The wiremock response JSON embeds the fixture S-strkey in a hypothetical
-/// `_debug_hint` field.  In the real Stellar RPC protocol this field does not
-/// exist; it is injected here as a paranoid probe to verify that if any
-/// upstream crate (reqwest, jsonrpsee, stellar-rpc-client) were to log the
-/// raw response body at `info!` or above, the subscriber's redaction layer
-/// catches and strips the S-strkey before it reaches any persistent destination.
+/// Captured redacting-subscriber output remains free of secret-shaped text
+/// while `fetch_account` processes a response containing a fixture S-strkey.
+/// The fixture places that value in an extra `_debug_hint` field.
 ///
 /// # Design note
 ///
@@ -251,16 +221,12 @@ const FUNDED_ACCOUNT_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6
 /// the same pattern used by `signing_path_does_not_leak_secret_key`.
 #[tokio::test]
 async fn fetch_account_rpc_path_does_not_leak_secret_key() {
-    // ── Build the fixture S-strkey (derived at runtime; never hardcoded in source).
     let s_strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
     let s_strkey_clone = s_strkey.clone();
 
-    // ── Start the wiremock server.
     let mock_server = MockServer::start().await;
     let key_xdr = account_ledger_key_xdr(FUNDED_ACCOUNT_ADDRESS);
 
-    // Embed the fixture S-strkey in the response envelope as a defence-in-depth
-    // probe — the real Stellar RPC does not return this field.
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(EchoIdResponder::new(json!({
@@ -269,9 +235,7 @@ async fn fetch_account_rpc_path_does_not_leak_secret_key() {
                     "key": key_xdr,
                     "xdr": FUNDED_ACCOUNT_XDR,
                     "lastModifiedLedgerSeq": 2552504,
-                    // Probe: S-strkey injected into the RPC envelope.  Any
-                    // upstream crate that logs the raw JSON must be caught by
-                    // the redaction subscriber.
+                    // This extra response field supplies secret-shaped input.
                     "_debug_hint": s_strkey_clone,
                 }
             ],
@@ -282,7 +246,6 @@ async fn fetch_account_rpc_path_does_not_leak_secret_key() {
 
     let mock_uri = mock_server.uri();
 
-    // ── Run fetch_account on a blocking thread under a CaptureWriter subscriber.
     let captured = tokio::task::spawn_blocking(move || {
         let writer = CaptureWriter::new();
         let subscriber = make_capture_subscriber(writer.clone());
@@ -294,14 +257,11 @@ async fn fetch_account_rpc_path_does_not_leak_secret_key() {
                 .build()
                 .expect("build single-thread runtime");
 
-            // The fetch succeeds (or fails — either way, tracing output must
-            // not contain the injected S-strkey).
+            // This test checks captured output without asserting the fetch result.
             let client = StellarRpcClient::new(&mock_uri).expect("mock URI must be valid");
             let _ = rt.block_on(fetch_account(&client, FUNDED_ACCOUNT_ADDRESS, &[]));
 
-            // Belt-and-braces: also inject the S-strkey directly into a
-            // tracing event to confirm the subscriber intercepts it on this
-            // thread.
+            // Direct injection exercises the formatter on this thread.
             tracing::info!(note = %s_strkey, "redaction probe via direct event");
         });
 
@@ -310,18 +270,14 @@ async fn fetch_account_rpc_path_does_not_leak_secret_key() {
     .await
     .expect("blocking task must not panic");
 
-    // ── Assert: no S-strkey in any captured tracing output.
     assert_no_secret_bytes(&captured);
 }
 
 // ── Counterparty-substrate redaction tests ────────────────────────────────────
 
-/// A failed counterparty fetch must not leak the home_domain string in
-/// error- or warn-level tracing events.
-///
-/// The home_domain itself is not necessarily secret, but emitting it in error
-/// logs can leak information about payment recipients to local log observers.
-/// Error messages must remain short and non-sensitive.
+/// A failed counterparty fetch leaves no home-domain marker in captured
+/// redacting-subscriber output at `warn` and `error` levels.
+/// A benign warning confirms that capture is active.
 #[tokio::test]
 async fn counterparty_fetch_failed_does_not_leak_home_domain_in_log() {
     use std::time::Duration;
@@ -344,7 +300,7 @@ async fn counterparty_fetch_failed_does_not_leak_home_domain_in_log() {
     let cache_path = cache_dir.path().to_path_buf();
 
     let writer = CaptureWriter::new();
-    // Use error+warn level only (acceptable at debug).
+    // This subscriber captures warn and error; the common helper also includes info.
     let filter = tracing_subscriber::EnvFilter::builder().parse_lossy("warn");
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
@@ -393,20 +349,14 @@ async fn counterparty_fetch_failed_does_not_leak_home_domain_in_log() {
     );
 }
 
-/// Positive control: the capture subscriber used by these tests has the
-/// redaction layer active, so a secret strkey passed into a tracing event is
-/// scrubbed before reaching the writer.
-///
-/// (The counterparty HMAC key itself is held in `Zeroizing<[u8; 32]>` and is
-/// never passed to a tracing macro on any production path; this test guards the
-/// redaction wiring that would catch an accidental strkey leak.)
+/// A directly injected fixture S-strkey is absent from the common subscriber's
+/// captured formatted output.
 #[tokio::test]
 async fn counterparty_redaction_subscriber_scrubs_secret_strkey() {
     let writer = CaptureWriter::new();
     let subscriber = make_capture_subscriber(writer.clone());
 
-    // A CRC-valid S-strkey (secret seed) — a known-secret pattern the redaction
-    // layer must scrub. If it survived verbatim, the redaction wiring is broken.
+    // A CRC-valid fixture S-strkey exercises the formatter's secret pattern.
     let secret_strkey = strkey_from_seed(VERSION_PRIVATE_KEY, &TESTNET_FIXTURE_SEED);
 
     tracing::subscriber::with_default(subscriber, || {
@@ -422,28 +372,23 @@ async fn counterparty_redaction_subscriber_scrubs_secret_strkey() {
     assert_no_secret_bytes(&writer.captured());
 }
 
-/// An I/O error from the cache layer must not expose the full cache directory
-/// path in the error envelope.
+/// A constructed cache I/O error displays its kind without the HOME path.
 ///
 /// `CounterpartyError::Io` carries only `kind` (an `io::ErrorKind`), not the
-/// full path.  This test verifies that invariant holds at the
-/// display/formatting layer.
+/// full path.
 #[test]
 fn counterparty_cache_io_error_does_not_expose_full_path() {
     use stellar_agent_network::CounterpartyError;
 
-    // Construct an Io error directly.
     let err = CounterpartyError::Io {
         kind: std::io::ErrorKind::PermissionDenied,
     };
     let display = format!("{err}");
 
-    // The display must mention the kind but not any path component.
     assert!(
         display.contains("PermissionDenied") || display.contains("permission denied"),
         "Io error display must mention the kind"
     );
-    // Must not contain HOME directory path components.
     let home = std::env::var("HOME").unwrap_or_else(|_| "/home/user".to_owned());
     assert!(
         !display.contains(&home),

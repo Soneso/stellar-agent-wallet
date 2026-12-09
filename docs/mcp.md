@@ -641,9 +641,7 @@ A mainnet commit of intent stored by `stellar_pay`, `stellar_create_account`,
 `stellar_trustline` or `stellar_claim`, including a toolset payment commit,
 sets a new deadline at the earlier of 120 seconds after the commit and the
 last whole second strictly before the end of its authority: an approval's
-execution end, or a policy decision's governing end. The authority holds
-strictly before its end, and a ledger that closes at the deadline still
-includes the transaction. A successor attempt's deadline also stays before
+execution end, or a policy decision's governing end. See [authority expiry and transaction inclusion](maintainers/security-internals.md#operation-records) for the deadline boundary and retry requirements. A successor attempt's deadline also stays before
 the execution end the first attempt set, and the signing refuses a deadline
 that does not lie before the end. A toolset grant also bounds the rebuilt
 deadline and final resolution independently enforces that limit. An approved commit signs until just before
@@ -762,9 +760,7 @@ reconciliation.
 DeFi, public SEP-43 signing, generic SEP-53 signing, and rule writes are
 excluded on mainnet. On mainnet, `stellar_toolset_invoke` admits only its exact
 `stellar_pay` and `stellar_pay_commit` actions; every other toolset action
-refuses. Wallet entry guards use
-`network.mainnet_write_forbidden`; library entry points retain their namespaced
-codes. MPP refuses with `mpp.network_forbidden`. Noop allows non-destructive
+refuses. See [protocol admission refusals](protocols.md) for wallet, library and MPP error codes. Noop allows non-destructive
 mainnet tools and refuses destructive policy decisions with `policy.engine_required`.
 
 The network layer does not take the profile's declared network on trust either.
@@ -850,18 +846,15 @@ A mainnet authorization resolver probe timeout returns
 `network.mainnet_authorization_refused`. These checks have no overall timer
 covering every read before signing.
 [Retries, deadlines, and failover](maintainers/security-internals.md#retries-deadlines-and-failover)
-gives the numbers. This release supports protocol versions 29 and 30.
-Profile-aware probes enforce this range on protected testnet and mainnet.
-Standard testnet and matching custom-passphrase probes warn outside it.
+gives the numbers. The [supported-protocol rule](cli-reference/index.md#submit-layer-network-binding)
+distinguishes profile-aware and compatibility probes.
 Protected-testnet runtime writes remain latched. Ordinary mainnet contexts
 retain their endpoint refusal; endpoint evidence grants no write authority.
-The shared probe keeps the caller's absolute deadline, even when expired.
-The network layer then fetches the relevant accounts' ed25519 signer sets.
-It verifies every decorated signature on the envelope against the network id
-the endpoint reports. An account absent from the ledger is
-`network.account_not_found`. A signature that fails under the endpoint network
-but verifies under mainnet reports `network.envelope_signed_for_mainnet`. One
-that verifies under neither network is `network.envelope_signature_unverifiable`.
+Endpoint checks use the caller's original deadline; an expired deadline grants no extra time.
+The network layer reads the source accounts' authorized Ed25519 public keys and verifies every envelope signature using the endpoint's reported network passphrase.
+An absent source returns `network.account_not_found`.
+If an earlier operation creates that source in the same transaction, verification uses the public key encoded in its account address without a ledger lookup.
+A signature valid only for mainnet returns `network.envelope_signed_for_mainnet`; one valid for neither network returns `network.envelope_signature_unverifiable`.
 An envelope
 carrying no signature is `network.envelope_unsigned`. For fee bumps, this code
 also applies when either the outer or inner transaction has no signature.
@@ -1167,13 +1160,16 @@ that expires while the oracle answers refuses `nonce.expired`.
 
 ### Cross-check status and reason
 
-The `cross_check` result carries a `status` and an optional `reason`. Only a passed
-comparison supplies an oracle witness.
+The `cross_check` result carries a `status` and an optional `reason`.
+Only `passed` includes `provider`, the oracle endpoint with sensitive URL parts removed, and `ledger`, the ledger used for comparison.
+`skipped` and `not_required` omit both fields; callers must not treat them as independent comparison evidence.
 
 | Status | Reason | Meaning |
 | --- | --- | --- |
-| `skipped` | `oracle_not_configured` | A required comparison can be skipped on standard testnet when no oracle is configured. No oracle comparison takes place. No oracle witness is supplied. |
-| `not_required` | `below_threshold` | The amount is below its effective threshold and no memo observation or unvalued operation independently requires a comparison. No oracle witness is supplied; amount thresholds do not override memo or unvalued requirements. |
+| `passed` | Omitted | The required classic observation or Soroban simulation comparison succeeds. |
+| `skipped` | `oracle_not_configured` | Standard testnet needs a comparison but has no oracle; configure one if independent verification is required. |
+| `skipped` | `no_threshold_for_asset` | Standard testnet has no comparison threshold for the payment asset, and no destination memo check requires comparison. Protected profiles refuse missing thresholds. |
+| `not_required` | `below_threshold` | The amount is below the threshold after applying profile and signed-policy limits; no memo check or operation without a valued asset requires comparison. See the [x402 oracle ledger requirement](protocols.md#x402-v2-exact-stellar-payer-side). |
 
 ### Payments and accounts
 
@@ -1243,34 +1239,35 @@ This check precedes trustline lookup and witnessing.
 Ordinary testnet keeps skipped comparisons; legacy preparation obtains no witness.
 Protected-testnet public execution remains unavailable.
 
-`stellar_pay` and `stellar_pay_commit` take at most one memo: `memo_text`, `memo_id`, `memo_hash_hex`, or `memo_return_hex`.
-`memo_text` is UTF-8 text of at most 28 bytes.
-On every network, a `memo_text` holding a control character (U+0000 to U+001F, U+007F to U+009F) or a Unicode format character (category Cf), line separator (U+2028), or paragraph separator (U+2029) is refused as invalid parameters whose message names `validation.memo_control_character` and the character, before any request is sent.
-The format characters include the zero-width non-joiner (U+200C) and joiner (U+200D), so a memo cannot carry them.
-Other non-ASCII text is accepted.
-Besides SEP-29, a version 2 policy's `memo_binding` criterion can require an exact memo kind and value for a destination and its muxed addresses.
-`stellar_pay` evaluates the parsed memo argument; `stellar_pay_commit` evaluates the memo encoded in the envelope, which caller fields cannot replace.
-A missing or different memo refuses `policy.deny.memo_binding_mismatch`, which names only the required kind.
+`stellar_pay` and `stellar_pay_commit` accept `memo_text`, `memo_id`, `memo_hash_hex`, or `memo_return_hex`.
+Empty `memo_text` is omitted before checking that at most one memo field remains; it can accompany another variant.
+See [common memo rules](cli-reference/stellar-ops.md#common-memo-rules) for text, ID and hash constraints.
+For direct `tools/call` payment calls, invalid memo text fails argument validation before the payment handler runs, with `<tool>: the arguments have a missing field or a field of the wrong type or value`.
+Through `stellar_toolset_invoke`, the same validation failure returns a JSON-RPC `invalid_params` error with a `toolset.args_deserialise: stellar_pay:` or `toolset.gated_args_deserialise: stellar_pay_commit:` prefix.
+Length validation precedes character validation; the dispatched response does not expose the character-specific validation detail.
+A signed version 2 policy can require an exact memo type and value for a destination and its muxed addresses; see [memo binding](concepts.md#v1-engine).
+Preparation checks the memo argument; commit checks the memo inside the transaction envelope being signed.
+Changing caller fields cannot change that envelope memo.
+A missing or different memo refuses `policy.deny.memo_binding_mismatch`, naming only the required kind.
 
-For an authenticated classic mainnet attempt, transaction status uses cached
-recovery evidence or `UNKNOWN` and sends no additional transaction lookup.
-On mainnet only a hash the wallet never recorded keeps the primary lookup.
-A testnet operation or tombstone that opened with `mainnet-equivalent`
-protections also answers from its cached results and sends no primary lookup.
-A retained attempt without a checked decision reports `UNKNOWN` with
-`NeedsEvidence`. A compacted tombstone without a checked decision reports
-`UNKNOWN` with no `recovery` object.
-This server defers its settlement and paired recovery, whatever the profile's
-current setting, and `retry_recovery` has no effect on testnet. An ordinary
-testnet hash keeps the primary lookup. A managed attempt also returns
-`recovery` with typed results, retry class, `earliest_retry_ms` and
-`next_action`. A detached wallet-owned mainnet subject without a retained
-operation reports its typed status under `recovery.subject`. The optional `retry_recovery` argument, default `false`,
-starts one new bounded evidence run for a stopped attempt, as
-`stellar-agent tx status --retry-recovery` does. It never resubmits and
-authorizes no successor. Unknown-submission errors carry
-the shared [recovery guidance](agents.md), including a checked retry
-time or the typed reason that the time is unavailable.
+For an authenticated classic mainnet attempt, transaction status uses verified recovery evidence or `UNKNOWN`, without an extra primary transaction lookup.
+Only a hash the wallet never recorded keeps the primary lookup on mainnet.
+A testnet operation opened with mainnet-equivalent protections also uses cached results, even after compaction replaces it with a smaller retained record.
+Without a checked decision, an attempt reports `UNKNOWN` and `NeedsEvidence`; a compacted record reports `UNKNOWN` without `recovery`.
+The server runs no settlement or paired recovery for protected testnet records, and `retry_recovery` has no effect on testnet.
+Ordinary testnet hashes keep the primary lookup.
+
+See the [CLI status reference](cli-reference/stellar-ops.md#stellar-agent-tx-status-hash-flags) for the shared recovery result schema and next steps.
+A retained operation's attempt appears under `recovery.attempts`; a wallet-owned mainnet transaction without a retained operation appears under `recovery.subject`.
+Retry `class` distinguishes automatically recoverable stops from those requiring explicit intervention.
+`earliest_retry_ms` is the earliest automatic retry time in Unix milliseconds; `next_action` advises how to resolve `NeedsEvidence`.
+Decided attempts have null `class` and `earliest_retry_ms`.
+
+The optional `retry_recovery` argument, default `false`, requests one bounded evidence run under the CLI's eligibility rules.
+It never resubmits or authorizes another transaction attempt.
+Shared unknown-submission errors carry [recovery guidance](agents.md): a validated retry time, or a reason why none is available.
+DEX trade and vault deposit or withdrawal errors omit that guidance; rule-create commit manager errors omit `details` entirely.
+SEP-43 submission timeouts return `ok: true` with `status: "pending"` and no retry guidance.
 
 The classic envelopes the wallet builds on standard testnet carry no time bound, so the
 hold of a standard-testnet commit that reserved spending has no accounting horizon.

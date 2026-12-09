@@ -399,7 +399,7 @@ secret.
 
 | Field | Type | Required | Default | Description |
 |-------|------|----------|---------|-------------|
-| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. Its `account` is the signer identity: `signer_from_keyring` verifies the loaded seed derives to it, so `account` must be the signer's G-strkey (public address), not a placeholder. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
+| `[mcp_signer_default]` | keyring ref | yes | none | Keyring entry for the default MCP signer seed. On protected profiles, `account` fixes the enrolled signer's G-strkey: the identity record, requested source and address derived from the seed must all match it. On standard testnet, the seed's derived address must match the requested source. Populate the entry with [`profile enroll-signer`](cli-reference/profile-and-governance.md#profile-enroll-signer). |
 | `[mcp_nonce_key_alias]` | keyring ref | yes | none | Keyring entry for the HMAC nonce key. Here `account` is only a coordinate label. |
 
 The identity beside the seed names its profile and actual chain. Both protected
@@ -593,7 +593,7 @@ fields.
 For the x402 payment tools, the oracle simulates the same unsigned transfer the
 primary simulated, and the answers are compared before the payer signs.
 Both admitted mainnet x402 tools obtain the required witness before the payer signs.
-On protected profiles, bound Soroban checks also verify the oracle ledger bound below threshold.
+See the [x402 oracle ledger requirement](protocols.md#x402-v2-exact-stellar-payer-side) for payments below the witness threshold.
 Missing required evidence refuses the payment.
 A protected profile with this URL requires `providers.oracle`, a host distinct from `rpc_url`,
 and a `[providers.primary]` record.
@@ -619,12 +619,10 @@ removed, and the reservation stays until the URL is restored. A mainnet profile 
 signed policy has no `[mainnet]` table runs no reconciliation either; `tx
 status` uses checked stored evidence, or `UNKNOWN` for a wallet-owned mainnet subject; only an unrecorded hash uses the primary lookup.
 For each reservation the legacy pass examines, accounting expiry runs before any primary lookup.
-A time-bounded reservation ends when examined after its accounting horizon.
-Without checked recovery, an unlinked untimed window entry
-stays until the operator clears its receipt with `stellar-agent tx receipt clear
---acknowledge --acknowledge-unbounded`.
-Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
-Intents without an authenticated purpose or execution bound never close and count indefinitely. An eligible clear cancels a linked mainnet unknown
+See [accounting horizons](concepts.md#accounting-horizons) for exposure expiry,
+untimed entries and signed-intent counting.
+Clear eligible untimed entries with `stellar-agent tx receipt clear --acknowledge --acknowledge-unbounded`.
+An eligible clear cancels a linked mainnet unknown
 operation but leaves its total-budget debit and any pending value-action row.
 Its receipt and operation record remain, and approval is not restored.
 
@@ -873,13 +871,11 @@ Consequences:
   envelope; keyring references appear as opaque `{service, account}` objects,
   never the secret.
 
-For a headless file-backed keyring, set `STELLAR_AGENT_KEYRING_BACKEND=headless-env`
-and `STELLAR_AGENT_HEADLESS_KEYRING_KEY` in the process environment. The key must
-encode 32 random bytes as URL-safe base64 without padding. See
-[Generate a headless keyring key](getting-started.md#generate-a-headless-keyring-key)
-for POSIX shell and PowerShell commands. Keep the key in your secret manager and
-reuse it for every process that opens the same store. The headless backends serve testnet.
-Running `profile enable-mainnet` in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring and refuse headless backends with
+For standard testnet headless deployment, see [profile setup](getting-started.md#set-up-a-profile)
+and [key generation](getting-started.md#generate-a-headless-keyring-key).
+Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
+and mainnet write readiness, require the platform keyring; the
+[readiness contract](maintainers/security-internals.md#mainnet) explains
 `network.mainnet_keyring_backend_unsupported`.
 
 ## Halt marker
@@ -1036,10 +1032,9 @@ filesystems; NFS, SMB, and FUSE mounts may rename with weaker guarantees.
 
 The counterparty cache reads and mints its HMAC key at
 `counterparty_cache_key_id`, the entry `profile rotate-counterparty-key` writes.
-With an explicit reference, previously cached entries read as absent until
-a refresh rewrites them. `counterparty refresh <domain>` rewrites the entry
-for that domain. `counterparty warm-up` refreshes only the `HOME_DOMAIN`
-entries of the policy allowlist.
+The reference selects the keyring service and account; changing the reference preserves cache validity only if it selects the same key bytes.
+Rotation generates different bytes.
+See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags) for refreshing affected entries.
 
 ### Rotate the policy owner
 
@@ -1090,10 +1085,10 @@ on error.
 | `stellar-agent profile enroll-owner-key` | `policy_owner_key_id` | Enrolls the owner ed25519 public key from an operator seed, stored as its G-strkey, which no 32-byte symmetric-key loader accepts. Owner readers refuse older base64 entries; enroll the owner public key again after upgrading. Sign policy files with `profile sign-policy`; re-enrolling a different key invalidates policy files signed by the previous one. |
 | `stellar-agent profile rotate-attestation-key <name>` | `attestation_key_id` | Fresh 32-byte HMAC key. Attestations minted under the old key fail verification. Unattested pending requests can still be approved under the new key. |
 | `stellar-agent profile rotate-audit-key <name>` | `audit_log_hash_chain_key_id` | Fresh 32-byte HMAC key. Rotation re-signs every existing per-file chain-root sidecar with the new key, so the whole log verifies under it; the old key stops verifying. |
-| `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. Cached `stellar.toml` entries read as absent until a refresh rewrites them. `counterparty refresh <domain>` rewrites the entry for that domain. `counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. |
+| `stellar-agent profile rotate-counterparty-key <name>` | `counterparty_cache_key_id` | Fresh 32-byte HMAC key. See [cache key rotation and recovery](cli-reference/stellar-ops.md#stellar-agent-counterparty-rotate-hmac-key-flags). |
 | `stellar-agent profile rotate-nonce-key <name>` | `mcp_nonce_key_alias` | Fresh 32-byte HMAC key. Outstanding nonces minted with the old key are invalidated. |
 | `stellar-agent profile rotate-policy-state-key <name>` | `policy_window_state_key_id` | Fresh 32-byte HMAC key. Unlike the other rotations, the accumulated window-state store is re-signed under the new key, so `per_period_cap` / `rate_limit` history and unlisted and total-budget usage are preserved. |
-| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified ordinary accrual and preserves stored total-budget entries exactly. Reset creates no epoch. A pin or enrolled owner requires `--owner-secret-env VAR`, including without mainnet enablement. The pin takes precedence; absent pins use the enrolled owner. Only genuine ownerless state permits unsigned reset. Unreadable authority and unverifiable state refuse. Stop MCP before reset. The audit row records authorization before mutation. Terminal history and unreleased reservations survive; open authorizations, nonterminal operations, and pending approvals still refuse. |
+| `stellar-agent profile reset-window-state <name> --reason <reason>` | `policy_window_state_key_id` (mints if absent) | Clears verified rolling-window history while preserving total-budget usage and unreleased obligations. See the [reset command contract](cli-reference/profile-and-governance.md#profile-reset-window-state-name---reason-reason) for owner authorization, audit requirements and refusal conditions. |
 
 ### Enroll the MCP signer
 

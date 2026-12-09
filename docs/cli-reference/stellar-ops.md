@@ -25,47 +25,41 @@ For the concepts referenced below (profiles, the policy engine, the approval spi
 ## Mainnet actions
 
 Only full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`
-enter the authorized mainnet pipeline. Staged modes remain excluded.
-[Setup and sealed authorization](index.md#mainnet-write-behavior) apply to every action.
-CLI `Allow` signs without a passkey ceremony; `RequireApproval` runs one.
-Signed policy minimums remain required.
-Protected profiles (mainnet and protected testnet) refuse runtime environment
-seeds with `validation.mainnet_secret_env_refused` before identity preflight,
-the write context, any keyring read, or any request. On mainnet, `pay`, `claim`,
-and `accounts create` sign with the enrolled seed in the keyring when no signer
-flag is given; protected-testnet runtime writes remain latched. A Ledger signer
-requires an enrolled identity. Enrollment takes `--secret-env` only, so a Ledger
-key cannot be enrolled as a protected signer.
+can sign and submit on mainnet; separate build, sign, and submit modes cannot.
+[Mainnet setup and policy requirements](index.md#mainnet-write-behavior) apply to every action.
+CLI policy `Allow` signs directly; `RequireApproval` asks the operator to confirm with a passkey.
+Runtime signing refuses environment-variable seeds on protected profiles with `validation.mainnet_secret_env_refused` before keyring or network access; protected-testnet writes first refuse with `profile.protected_writes_unavailable`.
+On mainnet, `pay`, `claim`, and `accounts create` use the enrolled keyring signer when no signer flag is given.
+Protected-testnet runtime writes are disabled.
+A Ledger signer requires an enrolled identity.
+Enrollment accepts only `--secret-env`, so a Ledger key cannot be enrolled as a protected signer.
 
 On a mainnet profile these four verbs require `--business-id <ID>`, which
 names one value operation. The id has 1 to 64 printable ASCII characters
 without a space. A missing id refuses with `validation.business_id_required`
 and a malformed one with `validation.business_id_invalid`, after the argument
 and endpoint checks and before the envelope is built. The run looks the id up before the confirmation ceremony. An unknown
-id builds the envelope and opens the operation record. A record that still
-waits signs the envelope it stores. A retained operation prints its stored
-state and does no new work: no confirmation, signature, send or audit row.
+id builds the envelope and opens the operation record.
+Records that store an intent, such as a payment's destination and amount, rebuild the transaction after any required approval.
+Records that store only an envelope sign that stored envelope.
+See [Approval records](../maintainers/security-internals.md#approval-records) for continuation rules.
+A replay prints stored state without confirmation, signing, or sending.
+Replay lookup can update expired or resumed records and audit those changes before returning.
 The same id with another intent refuses with `operation.business_id_conflict`
-and leaves the record unchanged. A claim names its balance id and claimant. A
+and leaves the record unchanged. A claim names its balance id and the account claiming it. A
 completed claim replays its stored state even after the balance left the ledger
 or its predicate expired, and another balance under the id refuses as a conflict.
-A waiting canonical claim rerun re-witnesses the balance record and compares it
-against the retained intent before offering or reusing consent; differing
-witnessed facts refuse with `simulation.divergence` and leave the operation and
-approval unchanged (use a new business id for changed facts).
+Rerunning a waiting claim checks the balance against its stored intent before asking for or reusing approval.
+Changed balance facts refuse with `simulation.divergence` and preserve the operation and approval; use a new business id for changed facts.
 
-A replay prints one JSON envelope whose `data` holds `status: "replayed"`,
-`business_id`, `operation` (`id`, `state`, `tx_hash`, `ledger`, `error_code`)
-and `next`. With `--output table` it prints one line instead. `next` is `none`
-once the operation ended and `wait` while it is prepared, sending or of unknown
-outcome. It is `approve` while it awaits approval and `retry` while it is
-authorized or not included. A sent attempt reads `sent_outcome_unknown` with
-its transaction hash until checked recovery settles it or an eligible operator
-receipt clear cancels it. `tx status` can run checked recovery; an endpoint
-report alone leaves it unknown. A `not_included` operation admits a further attempt
-only once the checked decision of its last attempt is projected onto that
-attempt's receipt. Before that projection, the run refuses with
-`recovery.retry_refused` and sends nothing. The run exits `0` for a
+A replay prints one JSON envelope whose `data` follows the network's
+[replay result contract](../../crates/stellar-agent-network/src/operation_entry.rs#L1415).
+With `--output table` it prints one line instead.
+A sent attempt remains `sent_outcome_unknown` until [status recovery](#stellar-agent-tx-status-hash-flags) verifies its outcome or an eligible receipt clear cancels it.
+An endpoint report alone leaves it unknown.
+`not_included` means recovery proved the attempt was not included.
+A further attempt must wait until that decision is saved to the previous attempt's receipt;
+otherwise the run refuses with `recovery.retry_refused` and sends nothing. The run exits `0` for a
 succeeded operation and `1` otherwise. Success output from `pay`, `claim`,
 sponsored `accounts create`, and `trustline` echoes a supplied id in
 `data.business_id` on mainnet and testnet. The field is omitted when no id is
@@ -149,14 +143,15 @@ Several flags recur across the commands on this page with the same meaning. Thei
   A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
 
 - Signer source: `--secret-env <VAR>` / `--deployer-secret-env <VAR>` (an env-var name, never the secret) or `--sign-with-ledger`, with `--account-index <INDEX>` for the Ledger derivation path (default `0`).
-- `--fee <STROOPS|auto[:pNN]>`: the classic per-operation fee. An integer sets
-  an explicit stroop value; `auto` selects the p95 percentile from
-  `getFeeStats`; `auto:pNN` selects an explicit percentile (`p50`, `p75`, `p95`,
-  `p99`). When absent, `pay`, `claim`, `accounts create`, and
+- `--fee <STROOPS|auto[:pNN]>`: the classic per-operation fee.
+  An integer from 0 through 4294967295 sets an explicit stroop value.
+  `auto` selects p95 from `getFeeStats`.
+  `auto:pNN` selects `p10` through `p90` in steps of ten,
+  `p95`, or `p99`. When absent, `pay`, `claim`, `accounts create`, and
   `accounts deploy-c` use the command default of 100 stroops and do not read
   the profile fee. `trustline` uses the profile's `classic_fee_per_op_stroops`,
-  else 100. For Soroban operations the resource fee is
-  set by simulation and is additional to this base.
+  else 100. For each `accounts deploy-c` upload or deployment transaction,
+  simulation adds a Soroban resource fee to the selected base fee: 100 stroops when `--fee` is absent.
 
 Every command prints one JSON envelope on stdout by default and exits `0` on success, `1` on any error.
 
@@ -407,10 +402,10 @@ Argument groups (enforced by the parser):
 | `[ASSET]` (positional) | `native`, `XLM`, or `CODE:ISSUER_GSTRKEY` | optional | `native` |
 | `--profile <NAME>` | Profile to evaluate operator policy against | optional | `STELLAR_AGENT_PROFILE`, else `default` |
 | `--source <G_STRKEY>` | Source account; required in every mode except `--submit-only` | conditional | none |
-| `--memo-text <STRING>` | Memo text (UTF-8, up to 28 bytes; control characters, Unicode format characters, and line or paragraph separators are refused with `validation.memo_control_character`) | one of the memo group | none |
-| `--memo-id <U64>` | Memo ID (u64 decimal) | one of the memo group | none |
-| `--memo-hash <64_HEX>` | Memo hash (64 hex chars / 32 bytes) | one of the memo group | none |
-| `--memo-return <64_HEX>` | Memo return hash (64 hex chars / 32 bytes) | one of the memo group | none |
+| `--memo-text <STRING>` | Text memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-id <U64>` | ID memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-hash <64_HEX>` | Hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
+| `--memo-return <64_HEX>` | Return-hash memo; see [memo rules](#common-memo-rules) | one of the memo group | none |
 | `--secret-env <VAR>` | Env-var name holding the source S-strkey; refused on protected profiles; mainnet signs with the enrolled seed in the keyring | signer group | none |
 | `--sign-with-ledger` | Sign with a connected Ledger | signer group | `false` |
 | `--account-index <INDEX>` | Ledger BIP-44 account index | optional | `0` |
@@ -424,6 +419,15 @@ Argument groups (enforced by the parser):
 | `--rpc-url <URL>` | Standard-testnet RPC override; protected profiles refuse | optional | profile endpoint |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 | `--use-oz-relayer` | Opt into the OZ Relayer path (not implemented; declines) | optional | `false` |
+
+<a id="common-memo-rules"></a>
+Common memo rules: text is UTF-8 with a maximum of 28 bytes, checked before character validation.
+CLI rejects overlong text with `validation.memo_invalid_type`; within the byte limit, forbidden characters return `validation.memo_control_character`.
+Text excludes control characters, invisible formatting characters such as joiners and text-direction controls, and Unicode line and paragraph separators.
+Other non-ASCII text is accepted within the byte limit.
+IDs are unsigned 64-bit decimal integers from 0 to 18446744073709551615.
+Hash and return-hash values require exactly 64 hexadecimal characters encoding 32 bytes.
+Memo parsing treats empty text as no memo; supplying `--memo-text ""` to a C/W contract destination still returns `validation.contract_payment_memo_unsupported`. CLI memo flags remain mutually exclusive even when `--memo-text` is empty.
 
 Example: send 10 XLM with a text memo. Run this line on its own, paste the source-account seed when prompted, and press Enter:
 
@@ -636,17 +640,20 @@ stellar-agent trustline \
 Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 
 - Signing: No local signing or key access; Friendbot funds the account.
-- Network: `--network` accepts `testnet`, `futurenet`, or `mainnet` at the parser, but `mainnet` is structurally refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call. The endpoint URL is validated against an allow-list (`friendbot.stellar.org`, `friendbot-futurenet.stellar.org`) unless `--friendbot-url-unchecked` is set.
-- Funding verification: After a successful Friendbot HTTP response, the command polls `--rpc-url` until the funded account is queryable before reporting success. The JSON envelope's `data.funding_confirmed_after_ms` reports how long that took. If the account never becomes queryable, the command exits `1` with `network.friendbot_funding_not_confirmed` rather than reporting a Friendbot HTTP success that has not actually landed.
-- Already funded: Friendbot creates an account that does not exist yet with its starting balance, 10,000 XLM on the SDF testnet. It pays the same amount to an existing account whose XLM balance is below the starting balance. An HTTP 400 containing `already funded` or `createAccountAlreadyExist`, ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`, naming the account. The first token reports the starting balance; the second can follow an earlier creation attempt. Check the account balance before continuing. Every other Friendbot error status exits `1` with `network.rpc_unreachable`. A success answer whose `hash` field is missing, or is not 64 hex characters, exits `1` with the same code before the funding check.
+- Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
+- Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or a plain-text message for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
+  A successful response must contain a 64-digit hexadecimal transaction hash; otherwise the command returns `network.rpc_unreachable`.
+  It then polls the account through RPC, returning `network.friendbot_funding_not_confirmed` if the final poll finds no account; other errors propagate unchanged.
+  `data.funding_confirmed_after_ms` measures this verification time, excluding the Friendbot request; it does not measure a balance increase or transaction finality.
+- Already funded: On `network.friendbot_account_already_funded`, check the account balance before continuing.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--account <G_STRKEY>` | Account to fund | yes | none |
 | `--network <NETWORK>` | `testnet`, `futurenet`, or `mainnet` (mainnet refused at dispatch) | optional | `testnet` |
-| `--friendbot-url <URL>` | Override the Friendbot endpoint URL; when omitted, resolves at runtime to the SDF testnet URL (`https://friendbot.stellar.org`) regardless of `--network`, so `futurenet` needs an explicit override | optional | `https://friendbot.stellar.org` (testnet) |
+| `--friendbot-url <URL>` | Override the Friendbot endpoint. The default is independent of `--network`; for `futurenet`, supply `https://friendbot-futurenet.stellar.org`. | optional | `https://friendbot.stellar.org` (testnet) |
 | `--friendbot-url-unchecked` | Bypass the URL allow-list (development/test escape hatch) | optional | `false` |
-| `--rpc-url <URL>` | Soroban RPC endpoint used to verify that funding landed; the default follows `--network` so the verification queries the network the funding targeted | optional | derived from `--network` (`https://soroban-testnet.stellar.org` / `https://rpc-futurenet.stellar.org`) |
+| `--rpc-url <URL>` | RPC endpoint for account-read verification. Choose an endpoint on the network targeted by the Friendbot URL. | optional | derived from `--network` (`https://soroban-testnet.stellar.org` / `https://rpc-futurenet.stellar.org`) |
 | `--output <FORMAT>` | `json` or `table` | optional | `json` |
 
 Example: fund a testnet account:
@@ -683,15 +690,22 @@ stellar-agent fees stats --output table
 
 ## `stellar-agent counterparty`
 
-Manages the per-profile cache of `stellar.toml` bindings that backs the counterparty allowlist policy (see [concepts](../concepts.md) and [protocols](../protocols.md)). None of these subcommands sign a Stellar transaction.
+Manages the per-profile cache of `stellar.toml` bindings used by counterparty policy checks (see [concepts](../concepts.md) and [protocols](../protocols.md)). None of these subcommands sign a Stellar transaction.
 
-Cache files live under the OS-conventional local data directory for the profile, for example `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/` on macOS, `~/.local/share/stellar-agent/counterparty/<profile>/` (or `$XDG_DATA_HOME/stellar-agent/counterparty/<profile>/`) on Linux, and `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\` on Windows. Each binding is HMAC-protected with the per-profile cache key; entries that fail verification are skipped on read.
+Cache files live under the profile's OS-conventional local data directory:
+
+- macOS: `~/Library/Application Support/Soneso.stellar-agent/counterparty/<profile>/`.
+- Linux: `~/.local/share/stellar-agent/counterparty/<profile>/`, or `$XDG_DATA_HOME/stellar-agent/counterparty/<profile>/`.
+- Windows: `%LOCALAPPDATA%\Soneso\stellar-agent\data\counterparty\<profile>\`.
+
+Cache entries carry an HMAC integrity tag made with the profile's symmetric cache key, stored separately from its policy owner key in the keyring.
+See [key selection and rotation](#stellar-agent-counterparty-rotate-hmac-key-flags) and [listing verification](#stellar-agent-counterparty-list-flags).
 
 Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists only live cached bindings for a profile: home domain plus fetched and expiry timestamps. The command logs a warning for an entry whose HMAC fails verification and skips it. `stellar-agent counterparty refresh <domain>` rewrites the affected entry. `stellar-agent counterparty warm-up` refreshes only the `HOME_DOMAIN` entries of the policy allowlist. Read-only (local cache read).
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -704,7 +718,13 @@ stellar-agent counterparty list --profile default
 
 ### `stellar-agent counterparty refresh <HOME_DOMAIN> [flags]`
 
-Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. Performs a network fetch and a keyring write; signs no transaction. The home domain must be lowercase LDH ASCII, 1 to 255 bytes, with labels of 1 to 63 bytes. IDN and homoglyph domains are rejected to prevent counterparty-binding spoofing.
+Force-fetches `https://<home-domain>/.well-known/stellar.toml`, HMAC-protects the body, and writes it to the cache atomically. After fetch and parse succeed, refresh reads the selected keyring entry and creates a key only if that entry is missing. A later cache-write failure leaves a newly created key stored.
+
+The home domain uses lowercase ASCII letters, digits and hyphens (LDH), with dots separating labels: 1 to 255 bytes overall and 1 to 63 bytes per label. Each label starts and ends with a letter or digit. Unicode domain input is rejected.
+
+`counterparty.writer_locked` refuses before fetching if another refresh holds the lock or the lock file is nonempty.
+Wait for competing refreshes to finish, then retry; never remove a lock file while a refresh is running.
+If refusal persists, stop cache writers and investigate the nonempty lock file before repairing it.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
@@ -717,7 +737,7 @@ stellar-agent counterparty refresh circle.com --profile default
 
 ### `stellar-agent counterparty evict <HOME_DOMAIN> [flags]`
 
-Deletes a single cached binding, leaving other domains untouched. Exits `0` even when the cache file was already absent. Performs a local file removal; signs no transaction.
+Removes the requested domain's mapped cache file locally. Exits `0` when the file is already absent.
 
 | Flag / arg | Meaning | Required | Default |
 |---|---|---|---|
@@ -730,7 +750,7 @@ stellar-agent counterparty evict circle.com --profile alice
 
 ### `stellar-agent counterparty warm-up [flags]`
 
-Refreshes the domain candidates from policy allowlist criteria containing `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` (the `CODE:ISSUER` form) are skipped. Other malformed domain values still fail refresh. Exits `1` if any refresh fails. Performs network fetches and HMAC writes; signs no transaction.
+Refreshes domain names from policy allowlist entries marked `HOME_DOMAIN` and prints a per-domain summary. Stellar strkeys and values containing `:` are skipped. Other malformed domain values fail refresh. Exits `1` if any refresh fails. Each candidate uses the refresh operation described above.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -740,23 +760,21 @@ Refreshes the domain candidates from policy allowlist criteria containing `HOME_
 stellar-agent counterparty warm-up --profile default
 ```
 
-A `HOME_DOMAIN` binding is evidence for one hour from its fetch. An entry
-whose fetch time lies more than five minutes in the future counts as expired.
-Expired entries satisfy neither the `HOME_DOMAIN` kind of
-`counterparty_allowlist` nor `home_domain_resolved`. A policy that relies on
-the `HOME_DOMAIN` kind needs `counterparty warm-up` on a schedule shorter than
-one hour. Warm-up refreshes only the domains named in `counterparty_allowlist`
-criteria that contain `HOME_DOMAIN`. A policy that uses `home_domain_resolved`
-keeps each domain it relies on live with a scheduled
-`stellar-agent counterparty refresh <domain>` per domain.
+The shipped CLI and MCP resolver use a one-hour TTL; library callers supply
+their own TTL. Listing excludes expired entries and fetch times more than
+five minutes ahead of the host clock. Policy evaluation uses the cache entries that were unexpired when its snapshot was built; it does not recheck their expiry during that evaluation.
+
+Schedule `counterparty warm-up` more often than hourly for policies relying
+on `HOME_DOMAIN` allowlist entries. For domains used only by
+`home_domain_resolved`, schedule `stellar-agent counterparty refresh <domain>`
+for each domain more often than hourly.
 
 ### `stellar-agent counterparty rotate-hmac-key [flags]`
 
-Rotates the per-profile counterparty cache HMAC key. After rotation, existing cache files fail verification and must be refreshed. Rotates a keyring secret; signs no transaction. This is the same keyring entry (`counterparty_cache_key_id`) that `stellar-agent profile rotate-counterparty-key <NAME>` rotates (see [profile and governance](profile-and-governance.md)); the two verbs are interchangeable entry points to the same rotation.
+Rotates the key selected by `counterparty_cache_key_id`, the profile's keyring service and account reference for cache authentication.
+`stellar-agent profile rotate-counterparty-key <NAME>` writes the same entry (see [profile and governance](profile-and-governance.md)). A different key invalidates existing tags, so listing skips those files. Refresh affected domains with `counterparty refresh <domain>`; `counterparty warm-up` covers the policy candidates described above.
 
-The cache reads its HMAC key at `counterparty_cache_key_id`. With an explicit
-reference, previously cached entries read as absent until a refresh rewrites
-them.
+Key coordinates are configured in [profiles](../profiles.md#migrate-first).
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -835,7 +853,7 @@ attempt has a null `tx_hash`. A compacted record has empty `attempts` and null
 `next` action and no recovery outcome; the payload's `recovery` field reports
 recovery results.
 
-What legacy reconciliation of an ordinary testnet exposure changes:
+What ordinary testnet reconciliation changes:
 
 - `SUCCESS` reports inclusion. The receipt records the report while conservative accounting continues.
 - `FAILED` reports failure and releases no possible spending.
@@ -865,32 +883,25 @@ For an authenticated classic attempt, `chain_status` uses the recovery result.
 An included decision supplies `SUCCESS` or `FAILED`; proven non-inclusion
 supplies `NOT_FOUND`. Without validated cached evidence it shows `UNKNOWN`.
 This path sends no additional transaction lookup. A wallet-owned record without a managed attempt also reports `UNKNOWN` until checked recovery; only an unrecorded hash keeps the primary lookup. Only a checked recovery decision settles
-the chain outcome. The decision runs once this host's clock is at least six
-seconds past the envelope's maxTime. It needs the oracle the enablement binds
-and identical answers from the primary endpoint and the oracle. It also takes
+the chain outcome. The first automatic evidence run becomes eligible at `(maxTime + 6) * 1000` milliseconds when `maxTime` is neither zero nor `u64::MAX` and the result fits in `u64`.
+Otherwise it becomes eligible at `send_by_ms`, the authorization's latest permitted send time.
+Status or reconciliation before another command collects the evidence; reaching the eligible time alone does not start a run.
+Recovery needs the oracle endpoint recorded by profile enablement.
+Inclusion requires matching status, ledger, close time, transaction hash,
+envelope and result from both endpoints. Non-inclusion requires each endpoint
+to meet the sequence or history coverage bounds. It also takes
 the profile's audit writer.
 
-A testnet target whose retained operation or compacted tombstone opened with
-`mainnet-equivalent` protections follows the same no-primary rule from its
-cached results. The stored provenance decides, not the profile's current
-setting. Its paired recovery does not run in this release: an attempt without
-a checked decision reports `chain_status: UNKNOWN` and `NeedsEvidence` with
-its stored reason, and a committed decision shows `Included` or
-`NeverApplicable` as stored. A selected tombstone without a checked decision
-reports `UNKNOWN` with no `recovery` object. Every protected target sends no
-primary lookup. A tombstone with stored standard provenance and any other
-testnet hash keep the primary lookup.
+A testnet operation opened with [mainnet-equivalent protections](../profiles.md#provision-a-protected-testnet-profile) uses cached recovery results, even if the profile later switches to standard testnet.
+This also applies after compaction replaces the full operation with a smaller retained record.
+Paired recovery does not run for these testnet records.
+Without a checked decision, an attempt reports `UNKNOWN` and `NeedsEvidence`; a compacted record reports `UNKNOWN` without `recovery`.
+Stored decisions report `Included` or `NeverApplicable`.
+A compacted record opened on standard testnet, or another ordinary testnet hash, keeps the primary lookup.
 
-The legacy pass keeps a testnet hold pending without asking the primary when
-its exposure is protected or ambiguous. A hold is protected when an operation
-whose attempt exposed its transaction and names its envelope opened protected.
-An unlinked hold or receipt is ordinary only when nothing shows protection:
-the profile's current requirements and its stored profile file are standard,
-the window holds no operation record, tombstone or approval with protected
-provenance and no authorization record without an operation link, and the
-hold carries no witness anchor. A hash-only status of an ambiguous hold still
-reports the primary's answer as display data; that answer settles nothing. A
-timed hold still ends at its accounting horizon.
+Ordinary reconciliation leaves a testnet hold pending when stored records, profile settings, or attached oracle evidence indicate protection or cannot rule it out.
+A hash-only status lookup can still display the primary's answer for an ambiguous hold; that answer does not settle it.
+A timed hold still ends at its accounting horizon.
 
 The selectors resolve before settlement readiness, so an unknown or
 mismatched selector and a selection without an exposed hash refuse or answer
@@ -915,18 +926,39 @@ an enablement record the verb runs no recovery stage, so `--retry-recovery`
 has no effect. A testnet profile accepts `--retry-recovery`, and it has no
 effect there either: the verb runs its recovery stage only on mainnet.
 
-A managed attempt also returns `recovery`: each attempt's typed `result`
-(`Included`, `NeverApplicable` or `NeedsEvidence`), `reason`, `class`,
-`earliest_retry_ms`, `next_action` and spent `reservations`, plus any
-`refusal` code. A detached wallet-owned mainnet subject without a retained
-operation reports its typed status under `recovery.subject`. Ordinary status replays a stop without requests until its
-retry time. `--retry-recovery` starts one new bounded run for a stopped
-attempt, also early or after `RetriesExhausted`, whose `next_action` is
-`RetryRecovery`. The run takes reservation one, so at most 15 automatic runs
-follow. It continues a saved ledger scan only after a request budget,
-deadline or interruption stop. It refuses a live lease, an earlier clock and
-unusable metadata with the `recovery.retry_refused` refusal code. It reads
-evidence only and never resubmits.
+The `recovery` object contains `attempts`, `refusal` and, when present, a
+detached `subject`. It is absent only when `attempts` is empty and neither a
+subject nor a refusal exists.
+Each `attempts` entry identifies an attempt with `operation_id`, `attempt_index`
+and `tx_hash`. Its settlement and scheduling fields are `settlement_commit_id`,
+`last_reason`, `class`, `earliest_retry_ms`, spent `reservations` and `next_unread`,
+with absent optional values serialized as null.
+The `result` discriminator and its fields share the entry's level.
+`Included` carries `status` and `ledger`. `NeverApplicable` carries `proof`.
+`NeedsEvidence` means recovery cannot decide yet: `reason` and `missing` explain the gap, and `next_action` advises how to proceed.
+`RetriesExhausted` means automatic runs have stopped; inspect `last_reason`, resolve its cause, then use `--retry-recovery` if eligible.
+`refusal` is null or an object containing `code` and `state_unavailable`.
+
+A detached `subject` identifies a wallet-owned mainnet transaction without a
+retained operation through `tx_hash`, its flattened result and `sequence_released`.
+Its optional `settlement_commit_id`, `class` and `earliest_retry_ms` fields are
+omitted when absent.
+
+Ordinary status retains an automatic stop until its retry time without
+repeating that attempt's evidence requests. Changed configuration can reopen
+an explicit stop before exhaustion only when it differs from a saved scan's configuration. See
+[recovery scheduling](../maintainers/security-internals.md#operation-records)
+for subsequent runs.
+`--retry-recovery` starts one new bounded evidence run for an eligible stopped
+attempt, including early or after exhaustion. The displayed `next_action` is advice, not the eligibility test.
+Stored recovery metadata must be readable, no other evidence run may hold the attempt, and the clock must reach its recorded stop time or, without one, its start time.
+A stopped `ClockRegression` state is ineligible.
+The requested run uses the first of a fresh allowance of 16 evidence runs, leaving at most 15 automatic runs.
+It continues a saved ledger scan only after a request budget, deadline or
+interruption stop. It refuses a live lease, unusable metadata or a clock before
+the stored stop time (or run start when no stop is stored) with `recovery.retry_refused`.
+If the preceding check for releasable reservations lacks evidence, `recovery.needs_evidence` takes precedence over the retry result.
+It reads evidence only and never resubmits.
 
 On mainnet, status for a terminal classic transaction also frees its native
 hold once both endpoints report a latest ledger that closed strictly after the
@@ -973,7 +1005,7 @@ under a new `--business-id`. A rebuilt transaction that no longer matches the
 stored intent, such as a claimable balance whose amount changed, refuses with
 `simulation.divergence` before any signature.
 
-A reported failure or missing transaction alone does not release possible spending. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+A reported failure or missing transaction alone does not release possible spending. See [accounting horizons](../concepts.md#accounting-horizons) for timed exposure's formula and expiry rules.
 
 A reported success time does not backdate accounting. Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries remain reserved after every endpoint report, including success, until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 An untimed operator clear releases the window capacity of unlinked untimed entries; every operator clear keeps `total_budget` debits charged. Classified bound signed-intent window legs retain their ledger-witness horizon after clear. Intents without an authenticated purpose or execution bound count indefinitely.
@@ -1014,18 +1046,9 @@ No step of the verb sends the transaction again.
 
 Accounting audit delivery holds the writer's exclusive lock while verifying history, checking the decision identifier, appending and acknowledging. V1 payment simulations can reconcile reservations and deliver owed accounting events.
 
-For an ordinary testnet target the verb acquires the profile's audit writer
-only to deliver an unacknowledged accounting event. On mainnet the recovery
-decision and the receipt repair take it as well, and for a protected testnet
-target the receipt repair does. While the MCP server holds that writer, the
-verb still reconciles and reports. An owed event stays owed and the refusal is
-logged at WARN. On mainnet no recovery decision runs then: an attempt without
-a checked decision answers `chain_status: UNKNOWN`,
-`record.reservation_open: true` and
-`recovery.refusal.code: audit.chain_key_unavailable`. Stop the server and run
-the verb again to deliver the event and settle the submission. See
-[Audit pre-flight](../mcp.md#audit-pre-flight-fail-closed) for when the server
-holds the writer.
+If the MCP server holds the audit writer, stop it and run status again to deliver owed events and settle the submission.
+With settlement enabled, writer contention appears as `recovery.refusal.code: audit.chain_key_unavailable`.
+See [status writer acquisition](../maintainers/security-internals.md#what-audit-verify-checks) for when status needs the writer and how unavailable recovery affects its answer.
 
 Exits 0 when the lookup completes, whatever the chain reported; exits 1 when the
 profile, the record, or the endpoint could not be reached.

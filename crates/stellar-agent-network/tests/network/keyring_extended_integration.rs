@@ -335,9 +335,8 @@ async fn no_storage_access_maps_to_keyring_platform_error() {
         .await
         .expect("handle construction must succeed");
 
-    // Arm the NoStorageAccess error — the next get_password call during
-    // sign_tx_payload will return this error, which map_keyring_operation_error maps
-    // to KeyringPlatformError.
+    // Inject NoStorageAccess into the signing read to check its
+    // KeyringPlatformError classification.
     let entry =
         keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).expect("mock entry");
     let cred: &mock::Cred = entry
@@ -383,7 +382,7 @@ async fn bad_encoding_maps_to_keyring_platform_error_via_mock() {
         .await
         .expect("handle construction must succeed");
 
-    // Arm BadEncoding — next get_password returns non-UTF-8 bytes.
+    // Inject BadEncoding into the signing read to check its safe classification.
     let entry =
         keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).expect("mock entry");
     let cred: &mock::Cred = entry
@@ -413,11 +412,8 @@ async fn bad_encoding_maps_to_keyring_platform_error_via_mock() {
 
 // ─── rotate_keyring_secret_32 ────────────────────────────────────────────────
 
-/// Rotating twice replaces the prior secret with a new 32-byte value.
-///
-/// The second rotation must produce a different base64-encoded secret, proving
-/// the function generates fresh CSPRNG bytes each time rather than re-using the
-/// previous value.
+/// Checks that two rotations store different values and the second decodes
+/// to 32 bytes.
 #[test]
 #[serial]
 fn rotate_keyring_secret_32_second_rotation_changes_secret() {
@@ -438,14 +434,12 @@ fn rotate_keyring_secret_32_second_rotation_changes_secret() {
         .get_password()
         .expect("read after second rotation");
 
-    // The two CSPRNG-derived secrets are astronomically unlikely to collide.
-    // If they do, the CSPRNG is broken — which is a real bug, not a test flaw.
     assert_ne!(
         first, second,
         "second rotation must produce a different secret from the first"
     );
 
-    // Both must decode as valid 32-byte base64url-no-pad secrets.
+    // Check the second value's base64url encoding and decoded length.
     use base64::Engine as _;
     let dec1 = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(second.as_bytes())
@@ -455,22 +449,15 @@ fn rotate_keyring_secret_32_second_rotation_changes_secret() {
 
 // ─── redact_keyring_coord short-value branch ─────────────────────────────────
 
-/// `redact_keyring_coord` for a value ≤10 chars returns the value unchanged.
-///
-/// The function's contract: strings longer than 10 characters get the
-/// first-5…last-5 truncation; strings of 10 or fewer characters are returned
-/// as-is. This test triggers the `else` branch of that length check.
-///
-/// The function is private (`fn redact_keyring_coord`); we exercise it
-/// indirectly by constructing a `KeyringSignHandle` with a short service name
-/// and observing the tracing event, which calls `redact_keyring_coord` on the
-/// service field.
+/// Checks that the handle-construction event preserves a short service name.
+/// `redact_keyring_coord` preserves values of at most ten Unicode characters;
+/// longer values retain their first and last five characters.
 #[tokio::test]
 #[serial]
 async fn signer_from_keyring_with_short_service_name_logs_unredacted() {
     keyring_mock::install().expect("mock store init");
 
-    // Service name ≤10 chars: "short-svc" (9 chars) — must appear unredacted.
+    // Nine characters place this service name below the truncation boundary.
     let short_service = "short-svc";
     let seed = [0xA0u8; 32];
     let entry_ref = KeyringEntryRef::new(short_service, "default");

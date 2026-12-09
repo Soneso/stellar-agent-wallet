@@ -1,36 +1,31 @@
-//! Stellar RPC network client, account query, transaction assembly, and
-//! hardware-signing adapter for the Stellar agent wallet.
+//! Stellar RPC access, account queries, transaction assembly, signing, and
+//! submission for the Stellar agent wallet.
 //!
-//! # What this crate does
+//! Uses `stellar-rpc-client` for JSON-RPC transport and `stellar-baselib` for
+//! classic-operation XDR.
 //!
-//! Provides a typed wrapper around `stellar-rpc-client` (`StellarRpcClient`),
-//! the account-view projection (`AccountView`, `fetch_account`), transaction
-//! assembly (`ClassicOpBuilder`, `builder::Asset`), SEP-29 memo-required
-//! enforcement (`sep29`), hardware-signer preparation (`SigningKey`), Friendbot
-//! funding (`fund_with_friendbot`), the submission primitive
-//! (`submit_transaction_and_wait`), and the idempotent submit wrapper
-//! ([`idempotent_submit::submit_transaction_idempotent`]).
+//! # API catalog
 //!
-//! # Primary consumers
+//! - [`StellarRpcClient`] provides typed RPC access; [`AccountView`],
+//!   [`fetch_account`], and [`read_balances`] provide account and balance queries.
+//! - [`ClassicOpBuilder`] and [`builder::Asset`] support transaction assembly;
+//!   [`sep29`] checks whether a destination requires a memo.
+//! - The [`Signer`] implementations are [`SoftwareSigningKey`],
+//!   [`HardwareSigningKey`] for Ledger devices, and [`KeyringSignHandle`] for
+//!   keyring-backed signing. [`SigningKey`] aliases [`SoftwareSigningKey`].
+//! - [`fund_with_friendbot`] funds accounts through Friendbot.
+//! - [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`],
+//!   and [`submit_authorized_transaction_and_wait`] submit transactions and
+//!   wait for confirmation.
+//! - [`idempotent_submit::submit_transaction_idempotent`] provides
+//!   receipt-backed idempotent submission.
 //!
-//! - `stellar-agent-cli`: CLI binary; invokes `read_balances` for the
-//!   `balances` command and `submit_transaction_and_wait` for write commands.
-//! - `stellar-agent-mcp` — MCP server binary.
+//! # Responsibility boundaries
 //!
-//! # Non-goals
-//!
-//! - This crate does not implement policy evaluation; that lives in
-//!   `stellar-agent-core`.
-//! - This crate does not speak to the Horizon REST API. All account and
-//!   submission traffic goes through Stellar RPC (`getLedgerEntries`,
-//!   `sendTransaction`, `getTransaction`).
-//! - Smart-account signing flows remain in `stellar-agent-core::smart_account`.
-//!
-//! # Related crates
-//!
-//! - `stellar-agent-core` — typed errors, amounts, envelopes.
-//! - `stellar-rpc-client` — underlying JSON-RPC transport.
-//! - `stellar-baselib` — classic-operation XDR builders.
+//! - Policy evaluation belongs to `stellar-agent-core`.
+//! - Account queries and transaction submission use Stellar RPC.
+//! - Smart-account signing orchestration and auth-entry assembly belong to
+//!   `stellar-agent-smart-account`; this crate supplies signer primitives.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]

@@ -1,4 +1,4 @@
-//! Mock-RPC integration tests for the `accounts create` command pipeline.
+//! Mock library tests for account creation and Friendbot funding.
 //!
 //! Uses `wiremock` to serve deterministic JSON-RPC and HTTP responses without a
 //! live Stellar network.
@@ -7,19 +7,17 @@
 //!
 //! - `ClassicOpBuilder::create_account` produces a decodable `TransactionEnvelope`
 //!   with the correct operation type (XDR round-trip).
-//! - Friendbot mode: wiremock 200 response — asserts `FriendbotResult.tx_hash` is populated.
+//! - Friendbot funding checks the response hash and one GET request.
 //! - Friendbot mainnet rejection: passphrase check returns `FriendbotMainnetForbidden`;
 //!   wiremock sees zero requests.
 //! - Sponsored mode: `ClassicOpBuilder::create_account` plus `attach_signature`
-//!   plus `submit_transaction_and_wait` mock pipeline — asserts `SubmissionResult`
-//!   is returned on mock SUCCESS response.
+//!   plus `submit_transaction_and_wait` checks ledger 201 and a nonempty hash
+//!   from the mock SUCCESS response.
 //!
 //! # JSON-RPC request-ID echoing
 //!
-//! `stellar-rpc-client` uses `jsonrpsee-http-client` which sends JSON-RPC 2.0
-//! requests with incrementing numeric IDs and validates that the response `id`
-//! matches the request `id`. The shared test-support `EchoIdResponder` keeps
-//! mocked responses aligned with those generated IDs.
+//! The shared test-support `EchoIdResponder` copies each request ID into
+//! its response so the RPC client can match them.
 
 #![allow(
     clippy::unwrap_used,
@@ -61,8 +59,8 @@ const NEW_ACCOUNT: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMW
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
-/// Mounts a `getLedgerEntries` mock on `mock_server` that reports `address` as
-/// present — satisfies `fund_with_friendbot`'s post-funding verification poll.
+/// Mounts a mock matching any `POST /` on `mock_server` that reports `address`
+/// as present for `fund_with_friendbot_allowing_loopback`'s post-funding verification poll.
 async fn mount_account_present(mock_server: &MockServer, address: &str) {
     use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
 
@@ -101,7 +99,6 @@ fn create_account_op_xdr_round_trip() {
     let envelope = TransactionEnvelope::from_xdr_base64(&xdr, Limits::none())
         .expect("must decode as a valid TransactionEnvelope");
 
-    // Verify the operation body is CreateAccount.
     match &envelope {
         TransactionEnvelope::Tx(v1) => {
             let ops = &v1.tx.operations;
@@ -115,7 +112,7 @@ fn create_account_op_xdr_round_trip() {
     }
 }
 
-/// `create_account` with an invalid destination returns an `AddressInvalid` error.
+/// `create_account` rejects an invalid destination.
 #[test]
 fn create_account_invalid_destination_returns_error() {
     let sponsor = account_id_for_seed(SPONSOR_SEED);
@@ -125,13 +122,13 @@ fn create_account_invalid_destination_returns_error() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Friendbot mode — wiremock happy path
+// Friendbot funding with a mock response
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Friendbot mode with a mocked 200 response.
 ///
 /// Asserts that `FriendbotResult.tx_hash` matches the mocked hash and the
-/// wiremock server saw exactly one GET request.
+/// wiremock server receives exactly one GET request.
 #[tokio::test]
 async fn friendbot_mode_happy_path() {
     let mock_server = MockServer::start().await;
@@ -166,18 +163,16 @@ async fn friendbot_mode_happy_path() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Friendbot mainnet rejection — zero HTTP requests issued
+// Friendbot mainnet rejection before HTTP requests
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Friendbot mainnet passphrase is rejected before any HTTP call.
 ///
-/// Asserts `FriendbotMainnetForbidden` and that the wiremock server saw
+/// Asserts `FriendbotMainnetForbidden` and that the wiremock server receives
 /// zero requests.
 #[tokio::test]
 async fn friendbot_mainnet_rejected_zero_http_requests() {
     let mock_server = MockServer::start().await;
-
-    // No mock registered: any request would cause an unexpected-request error.
 
     let result = fund_with_friendbot(
         &mock_server.uri(),
@@ -197,7 +192,6 @@ async fn friendbot_mainnet_rejected_zero_http_requests() {
         "expected FriendbotMainnetForbidden, got: {result:?}"
     );
 
-    // Verify wiremock received zero requests.
     mock_server.verify().await;
     assert!(
         mock_server
@@ -210,7 +204,7 @@ async fn friendbot_mainnet_rejected_zero_http_requests() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Sponsored mode — build + sign + submit mock pipeline
+// Sponsored creation with mock submission
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Sponsored mode: `ClassicOpBuilder::create_account` → sign →
@@ -219,13 +213,11 @@ async fn friendbot_mainnet_rejected_zero_http_requests() {
 /// responses.
 ///
 /// The sponsor account sequence number is set statically (201) so the build
-/// step needs no sequence lookup. A full end-to-end test including
-/// `fetch_account` is in the `#[ignore]`-gated live testnet suite.
+/// step needs no sequence lookup.
 #[tokio::test]
 async fn sponsored_create_account_mock_pipeline() {
     let mock_server = MockServer::start().await;
 
-    // Build and sign the CreateAccount transaction offline (no RPC needed).
     let sponsor = account_id_for_seed(SPONSOR_SEED);
     let mut builder = ClassicOpBuilder::new(&sponsor, 201, TESTNET_PASSPHRASE, 100);
     builder
@@ -240,7 +232,7 @@ async fn sponsored_create_account_mock_pipeline() {
         .await
         .expect("attach_signature must succeed");
 
-    // Mock 1: getNetwork — the endpoint identity probe that precedes the send.
+    // The endpoint identity probe precedes submission.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "getNetwork"})))
@@ -248,7 +240,7 @@ async fn sponsored_create_account_mock_pipeline() {
         .mount(&mock_server)
         .await;
 
-    // Mock 2: getLedgerEntries — the signer set of the transaction's source.
+    // The source account's signer set authorizes the sponsor's signature.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "getLedgerEntries"})))
@@ -256,9 +248,7 @@ async fn sponsored_create_account_mock_pipeline() {
         .mount(&mock_server)
         .await;
 
-    // Mock 3: sendTransaction — `hash` field per soroban-client schema. The
-    // responder answers with the hash of the transaction it was handed, the
-    // way a real endpoint does.
+    // The responder fills `hash` from the submitted transaction.
     let send_result = json!({
         "hash": "",
         "status": "PENDING",
@@ -276,7 +266,6 @@ async fn sponsored_create_account_mock_pipeline() {
         .mount(&mock_server)
         .await;
 
-    // Mock 4: getTransaction SUCCESS (minimal fields matching soroban-client schema).
     let get_result = json!({
         "status": "SUCCESS",
         "txHash": "",

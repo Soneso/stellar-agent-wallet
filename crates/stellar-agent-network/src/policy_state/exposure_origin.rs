@@ -18,15 +18,17 @@ use super::store::{ChainScope, PersistedWindowStore, WireFile, collect_pending};
 /// opened under. It grants no signing, submission or release authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExposureOrigin {
-    /// The opening requirements are established: the stored provenance of
-    /// the operation whose attempt exposed the transaction and names the
-    /// envelope, mainnet for an unlinked mainnet exposure, or standard
-    /// testnet for an unlinked testnet exposure without protection evidence.
+    /// Linked operation provenance establishes the opening requirements
+    /// when its exposed attempt names the envelope and matches the chain.
+    /// Unlinked mainnet exposure is protected. Unlinked testnet exposure is
+    /// standard only without protection evidence.
     Established(ProtectionRequirements),
     /// An unlinked testnet exposure whose profile, stored profile file,
-    /// window or witness anchor shows protection, or a linked one whose
-    /// stored provenance is invalid or names another chain: its opening
-    /// setting is unknown, so it is neither settled nor cleared.
+    /// window or witness anchor shows protection.
+    /// Invalid linked provenance or a different chain also leaves the opening
+    /// setting unknown, preventing legacy settlement and new operator clears.
+    /// With `--acknowledge`, receipt clear can finish a clear already recorded
+    /// for the envelope in authenticated audit history, subject to untimed-exposure acknowledgements.
     Ambiguous,
 }
 
@@ -73,11 +75,12 @@ impl PersistedWindowStore {
     ///    `envelope_hash` gives its stored provenance; one outside the
     ///    window's chain or invalid is ambiguous.
     /// 2. Otherwise a mainnet exposure is protected.
-    /// 3. Otherwise a testnet exposure is ordinary only when the profile's
-    ///    current requirements and its stored profile file are standard, the
-    ///    image retains no operation record, tombstone or approval with
-    ///    protected provenance, no authorization record without an operation
-    ///    link, and the exposure carries no witness anchor (`anchored`).
+    /// 3. Otherwise testnet exposure requires the absence of protection evidence
+    ///    to be ordinary. Current requirements must be standard, and stored
+    ///    profile evidence must show no protection; an unreadable file is conservative.
+    ///    No retained operation, tombstone or approval may have protected or
+    ///    invalid provenance. No authorization may lack an operation link. The exposure must
+    ///    also carry no witness anchor (`anchored`).
     /// 4. Every other exposure is ambiguous.
     pub(super) fn classify_exposure(
         &self,

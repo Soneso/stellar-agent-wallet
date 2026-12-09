@@ -1,13 +1,10 @@
 //! Tests for the `fetch_data_entry` XDR decoder.
 //!
-//! `fetch_data_entry` decodes RPC responses via `LedgerEntryData::from_xdr_base64`
-//! (the entry-data-only union variant).  The Stellar RPC `getLedgerEntries`
-//! returns `LedgerEntryData` XDR, not the full `LedgerEntry` wrapper that
-//! includes last-modified-ledger and ledger-entry-hash metadata.
-//!
-//! These tests use wiremock to verify the decoder works correctly against
-//! canned RPC responses. The upstream decoding pattern is consistent with
-//! `rs-stellar-rpc-client`.
+//! Mock RPC responses supply base64 `LedgerEntryData` XDR in the `xdr` field.
+//! A full `LedgerEntry` holds `lastModifiedLedgerSeq`, `data` (the
+//! `LedgerEntryData` union), and `ext`.
+//! These tests exercise data-value decoding, rejection of an Account variant,
+//! and an absent entry.
 
 #![allow(
     clippy::unwrap_used,
@@ -34,20 +31,11 @@ const TEST_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDN
 
 use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
 
-/// Builds a `LedgerEntryData::Account` XDR-base64 for type-mismatch testing.
-///
-/// Returns a valid `LedgerEntryData` but of the wrong variant (Account instead of Data).
+/// Fixed Account entry data for the test that expects a Data entry.
 const FUNDED_ACCOUNT_ENTRY_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Regression test: happy path — LedgerEntryData::Data returned correctly
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies that `fetch_data_entry` returns the correct value from a
 /// `LedgerEntryData::Data` RPC response.
-///
-/// The decoder uses `LedgerEntryData::from_xdr_base64` to match the actual
-/// Stellar RPC wire format returned by `getLedgerEntries`.
 #[tokio::test]
 async fn fetch_data_entry_decodes_ledger_entry_data_correctly() {
     let mock_server = MockServer::start().await;
@@ -82,20 +70,13 @@ async fn fetch_data_entry_decodes_ledger_entry_data_correctly() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Regression test: type-mismatch path — wrong entry type returns error
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Verifies that `fetch_data_entry` returns `XdrCodecFailed` when the RPC
 /// response contains the wrong `LedgerEntryData` variant (Account instead of Data).
-///
-/// This covers the `other =>` arm of the match in `fetch_data_entry`.
 #[tokio::test]
 async fn fetch_data_entry_wrong_entry_type_returns_xdr_error() {
     let mock_server = MockServer::start().await;
 
     let key_xdr = data_ledger_key_xdr(TEST_ACCOUNT, "config.memo_required");
-    // Return an Account entry XDR (wrong type) for the data key.
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(EchoIdResponder::new(json!({
@@ -128,11 +109,7 @@ async fn fetch_data_entry_wrong_entry_type_returns_xdr_error() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Not-found path: empty entries returns None
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// When the RPC returns `entries: null` or empty, `fetch_data_entry` returns `None`.
+/// An RPC response with `entries: null` produces `None`.
 #[tokio::test]
 async fn fetch_data_entry_returns_none_when_entry_absent() {
     let mock_server = MockServer::start().await;

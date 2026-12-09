@@ -1,4 +1,4 @@
-//! Real recorder refusals shared by command and tool adapter tests.
+//! Total-usage fixtures and recorder refusal and binding helpers for adapter tests.
 #![allow(clippy::unwrap_used, clippy::panic, reason = "fixture assertions")]
 
 use super::*;

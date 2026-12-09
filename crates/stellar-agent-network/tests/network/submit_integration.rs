@@ -1,23 +1,12 @@
 //! Integration tests for `submit_transaction_and_wait`.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.  All mocks
-//! share one server endpoint disambiguated by JSON-RPC method via
-//! `body_partial_json`.
+//! Uses `wiremock` to serve deterministic JSON-RPC responses.
+//! Mocks share one endpoint and match method names with `body_partial_json`.
 //!
-//! # Coverage
-//!
-//! (a) Full success path: sendTransaction→PENDING → getTransaction→SUCCESS.
-//! (b) On-chain FAILED path: getTransaction→FAILED with result XDR; asserts
-//!     the typed WalletError variant and its stable error code.
-//! (c) Timeout path: getTransaction always returns NOT_FOUND; TxTimeout error.
-//! (d) Unexpected getTransaction status → RpcUnreachable.
-//! (e) Transient poll error (JsonRpc) treated as NOT_FOUND, not fatal.
-//! (f) Mainnet URL guard fires for known SDF mainnet hostnames.
-//! (g) map_send_error variants: TransactionSubmissionFailed, Xdr, generic.
-//! (h) map_operation_result: SrcNoTrust, NoDestination, OpBadAuth, OpNoAccount.
-//! (i) map_failed_result: TxSuccess arm, TxFailed empty ops, catch-all other.
-//! (j) inner_result_code_name: all 18 InnerTransactionResultResult discriminants.
-//! (k) bytes_to_hex: empty and known-value round-trip.
+//! Tests cover immediate and subsequent-poll success, typed FAILED errors,
+//! unexpected and transient poll responses, send refusal and endpoint guards.
+//! They also check hash redaction and signer attribution.
+//! `submit_result_mapping.rs` owns full inner-result-code coverage.
 
 #![allow(
     clippy::unwrap_used,
@@ -944,7 +933,7 @@ async fn transient_poll_error_falls_through_to_not_found_then_success() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A client URL containing "mainnet.stellar" is rejected even with a testnet
-/// passphrase (URL-heuristic defence-in-depth guard).
+/// passphrase (URL-heuristic defense-in-depth guard).
 ///
 /// Uses `is_mainnet_url`-triggering patterns from the production code.
 #[tokio::test]
@@ -1062,14 +1051,11 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
 // (j) inner_result_code_name: via RPC-driven getTransaction FAILED path
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A fee-bump outer envelope submitted via mock RPC that returns FAILED with
-/// `TxFeeBumpInnerFailed(TxBadAuth)` XDR produces
-/// `SubmissionError::FeeBumpInnerRejected` with `inner_result_code="TxBadAuth"`.
+/// An ordinary Payment receives a mocked FAILED result shaped as
+/// `TxFeeBumpInnerFailed(TxBadAuth)`.
+/// The returned `FeeBumpInnerRejected` carries `TxBadAuth` and a redacted inner hash.
 ///
-/// The remaining inner_result_code_name variants are constructable XDR
-/// discriminants; TxBadAuth is representative of the mapping contract.
-/// The full 18-variant exhaustion is covered in the crate-internal unit tests
-/// (`src/submit.rs#[cfg(test)]`).
+/// `submit_result_mapping.rs` covers every inner-result-code variant.
 #[tokio::test]
 async fn get_failed_fee_bump_inner_rejected_carries_inner_result_code() {
     use stellar_xdr::{
@@ -1457,9 +1443,9 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
 // SubmissionResult serde round-trip
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `SubmissionSignerKind` serialises to snake_case JSON and round-trips via
+/// `SubmissionSignerKind` serializes to snake_case JSON and round-trips via
 /// `serde_json`.  `SubmissionResult` is `#[non_exhaustive]` so it cannot be
-/// constructed outside the crate; we test `SubmissionSignerKind` serialisation
+/// constructed outside the crate; we test `SubmissionSignerKind` serialization
 /// directly via the Option<SubmissionSignerKind> round-trip.
 #[test]
 fn submission_signer_kind_serde_round_trip_all_variants() {

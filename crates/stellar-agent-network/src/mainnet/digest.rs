@@ -44,13 +44,15 @@
 //! ```text
 //! SHA256("stellar-agent-authz-bindings:v1"
 //!     || opt(endpoint) || signer || policy || enablement
-//!     || opt(witness) || opt(reservation) || authority || audit)
+//!     || opt(witness) || opt(reservation) || authority || audit || restriction_suffix)
 //! ```
 //!
-//! over the proofs' 32-byte fact digests in that fixed order, where
-//! `opt(x)` is `0x00` for an absent proof or `0x01 || x`. The authority is
-//! the approval witness's fact digest under an approval and the policy
-//! authority digest under a policy authority.
+//! The inputs are the proofs' 32-byte fact digests in that order.
+//! `opt(x)` is `0x00` for an absent proof or `0x01 || x` for a present proof.
+//! `restriction_suffix` is empty for an absent restriction or `0x01` followed
+//! by its 32-byte fact digest for a present restriction.
+//! The authority is the approval witness's fact digest under an approval
+//! and the policy authority digest under a policy authority.
 //!
 //! # Policy authority digest
 //!
@@ -144,12 +146,8 @@ pub struct BindingFacts {
     pub restriction: Option<[u8; 32]>,
 }
 
-/// The aggregate digest over the proofs' fact digests, in the fixed order
-/// endpoint, signer, policy, enablement, witness, reservation, authority,
-/// audit, then restriction.
-///
-/// A present restriction appends `0x01` and its digest; an absent one
-/// appends nothing, so every unrestricted digest keeps its earlier bytes.
+/// Aggregates the proofs' fact digests using the module's
+/// [bindings layout](self#bindings-digest), where an absent restriction appends no bytes.
 #[must_use]
 pub(crate) fn bindings_digest(facts: &BindingFacts) -> [u8; 32] {
     let mut hasher = Sha256::new();
@@ -290,8 +288,7 @@ mod tests {
         );
     }
 
-    /// The bindings digest follows the fixed order and marks every optional
-    /// proof.
+    /// Pins the unrestricted bindings layout, including optional proof markers.
     #[test]
     fn bindings_digest_follows_the_layout() {
         let facts = BindingFacts {

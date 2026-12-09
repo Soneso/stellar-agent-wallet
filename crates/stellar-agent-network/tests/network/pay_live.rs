@@ -1,6 +1,6 @@
-//! Live testnet integration test for the pay command.
+//! Manually run live testnet library payment test.
 //!
-//! Gated with `#[ignore]` — run manually with:
+//! Gated with `#[ignore]`. Run manually with:
 //!
 //! ```text
 //! cargo test -p stellar-agent-network --test network pay_live:: -- --ignored
@@ -10,20 +10,20 @@
 //!
 //! Set the following environment variables before running:
 //!
-//! - `STELLAR_AGENT_TEST_SECRET_ENV` — the name of an env var holding the
+//! - `STELLAR_AGENT_TEST_SECRET_ENV`: the name of an env var holding the
 //!   S-strkey for the source account (e.g. `SOURCE_SECRET`).
-//! - `SOURCE_SECRET` (or whatever `STELLAR_AGENT_TEST_SECRET_ENV` names) —
+//! - `SOURCE_SECRET` (or whatever `STELLAR_AGENT_TEST_SECRET_ENV` names):
 //!   the S-strkey for a funded testnet source account.
-//! - `STELLAR_AGENT_TEST_SOURCE` — the G-strkey of the source account.
-//! - `STELLAR_AGENT_TEST_DEST` — the G-strkey of the destination account.
+//! - `STELLAR_AGENT_TEST_SOURCE`: the G-strkey of the source account.
+//! - `STELLAR_AGENT_TEST_DEST`: the G-strkey of the destination account.
 //!
 //! Both accounts must exist on testnet. The source must have at least 1.01 XLM
 //! (to cover the payment + reserve + fee).
 //!
 //! # What it verifies
 //!
-//! A human-initiated `stellar-agent pay` round-trip confirmed by the testnet
-//! RPC `getTransaction` returning `"SUCCESS"`.
+//! The test builds and signs a 1,000-stroop native payment through library
+//! APIs, submits it, and checks a 64-character hash and positive ledger.
 
 #![allow(
     clippy::unwrap_used,
@@ -61,14 +61,9 @@ async fn live_payment_round_trip() {
         std::env::var(&secret_var).unwrap_or_else(|_| panic!("{secret_var} env var must be set")),
     );
 
-    // Parse the S-strkey.
-    // stellar_strkey::ed25519::PrivateKey is Copy and has no Drop/Zeroize.
-    // We must explicitly zeroize the original local after copying the bytes.
     let mut private_key =
         stellar_strkey::ed25519::PrivateKey::from_string(&s_strkey).expect("valid S-strkey");
     let seed: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
-    // Explicitly zeroize the original local; PrivateKey is Copy with no
-    // Drop/Zeroize, so two copies exist until this point.
     zeroize::Zeroize::zeroize(&mut private_key.0);
     drop(s_strkey); // Release the heap String holding the S-strkey.
     let signer = SoftwareSigningKey::new_from_zeroizing(seed);
@@ -95,7 +90,6 @@ async fn live_payment_round_trip() {
         .await
         .expect("sign must succeed");
 
-    // Submit and wait.
     let result = submit_transaction_and_wait(
         &client,
         &signed_xdr,

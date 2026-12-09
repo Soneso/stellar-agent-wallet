@@ -1,20 +1,9 @@
-//! Integration tests for `fund_with_friendbot` using a wiremock HTTP server.
+//! Friendbot integration tests using local wiremock servers.
 //!
-//! Tests use `wiremock` to mock the Friendbot HTTP endpoint, providing CI-
-//! deterministic coverage of both the happy path (successful funding) and the
-//! mainnet structural rejection without live network access.
-//!
-//! Friendbot uses a plain HTTP GET with a query parameter — no JSON-RPC
-//! request-ID echoing is needed (unlike the Stellar RPC tests). A straight
-//! `Mock::given(method("GET"))` is sufficient.
-//!
-//! # Coverage
-//!
-//! - Happy path: wiremock returns `200 { "hash": "abc...", "_links": {} }`.
-//!   Asserts `FriendbotResult.tx_hash == "abc..."` and `.account_id` echoes.
-//! - Structural mainnet rejection: passing the mainnet passphrase returns
-//!   `Err(WalletError::Network(NetworkError::FriendbotMainnetForbidden))` and
-//!   wiremock sees zero requests (HTTP layer never reached).
+//! The faucet request is HTTP GET; successful funding also needs a
+//! `getLedgerEntries` POST response with the request ID echoed by `EchoIdResponder`.
+//! Success cases use `fund_with_friendbot_allowing_loopback`; mainnet and
+//! URL-policy refusal cases use `fund_with_friendbot`.
 
 #![allow(
     clippy::unwrap_used,
@@ -31,20 +20,16 @@ use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-/// Stellar mainnet passphrase — used to trigger the structural rejection path.
-///
-/// Duplicated here from the network crate's private constant so the test is
-/// self-contained and does not require exposing the constant publicly.
+/// Stellar mainnet passphrase for structural rejection tests.
 const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 
 /// Stellar testnet passphrase.
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 
-/// A valid-looking testnet G-strkey for use in tests.
+/// Valid G-strkey used as the funding target.
 const TEST_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
-/// Mounts a `getLedgerEntries` mock on `mock_server` that reports `address` as
-/// present — satisfies `fund_with_friendbot`'s post-funding verification poll.
+/// Mounts an account-present RPC response for `address`.
 async fn mount_account_present(mock_server: &MockServer, address: &str) {
     use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
 
@@ -64,14 +49,7 @@ async fn mount_account_present(mock_server: &MockServer, address: &str) {
         .await;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Happy path: Friendbot returns 200 with a hash
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Happy path: wiremock returns 200 with a `hash` field.
-///
-/// Asserts that `FriendbotResult.tx_hash` matches the mocked hash and that
-/// `FriendbotResult.account_id` echoes the requested account ID.
+/// Successful funding returns the mocked hash, requested account, and faucet URL.
 #[tokio::test]
 async fn fund_with_friendbot_happy_path() {
     let mock_server = MockServer::start().await;
@@ -115,31 +93,19 @@ async fn fund_with_friendbot_happy_path() {
         "friendbot_url_used must record the endpoint called"
     );
 
-    // Verify the mock received exactly one GET request.
     mock_server.verify().await;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Mainnet structural rejection — zero HTTP requests issued
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Structural mainnet rejection.
-///
-/// Passes the mainnet passphrase and asserts:
-/// 1. The call returns `Err(WalletError::Network(NetworkError::FriendbotMainnetForbidden))`.
-/// 2. The wiremock server received zero requests — the HTTP layer is never reached.
+/// Mainnet returns `FriendbotMainnetForbidden` before any HTTP request.
 #[tokio::test]
 async fn fund_with_friendbot_mainnet_rejected_no_http_issued() {
     let mock_server = MockServer::start().await;
 
-    // Mount a catch-all that would match any GET — if any request reaches
-    // the mock, the test will detect it via received_requests().
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "hash": "should_never_be_reached",
             "_links": {}
         })))
-        // expect(0) means the mock asserts zero invocations at verify() time.
         .expect(0)
         .mount(&mock_server)
         .await;
@@ -152,7 +118,6 @@ async fn fund_with_friendbot_mainnet_rejected_no_http_issued() {
     )
     .await;
 
-    // Assert the structural rejection error variant.
     assert!(
         matches!(
             result,
@@ -163,10 +128,8 @@ async fn fund_with_friendbot_mainnet_rejected_no_http_issued() {
         "expected FriendbotMainnetForbidden, got: {result:?}"
     );
 
-    // Verify that the mock received zero requests.
     mock_server.verify().await;
 
-    // Double-check via received_requests() as an explicit count assertion.
     let requests = mock_server
         .received_requests()
         .await
@@ -179,11 +142,7 @@ async fn fund_with_friendbot_mainnet_rejected_no_http_issued() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Friendbot returns non-200 status
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Friendbot returns 429 (rate-limited) — surfaced as `RpcUnreachable`.
+/// An HTTP 429 response produces an error in the Network category.
 #[tokio::test]
 async fn fund_with_friendbot_non_200_mapped_to_rpc_unreachable() {
     let mock_server = MockServer::start().await;
@@ -212,14 +171,7 @@ async fn fund_with_friendbot_non_200_mapped_to_rpc_unreachable() {
     mock_server.verify().await;
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Friendbot returns 200 but missing hash field
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Friendbot returns 200 but without a `hash` field — surfaced as `RpcUnreachable`.
-///
-/// A Friendbot mirror that returns `{}` on success should not cause the wallet
-/// to report success without a transaction hash.
+/// An HTTP 200 response without `hash` produces an error in the Network category.
 #[tokio::test]
 async fn fund_with_friendbot_missing_hash_field_returns_error() {
     let mock_server = MockServer::start().await;
@@ -227,7 +179,6 @@ async fn fund_with_friendbot_missing_hash_field_returns_error() {
     Mock::given(method("GET"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "_links": {}
-            // intentionally omit "hash"
         })))
         .expect(1)
         .mount(&mock_server)
@@ -249,10 +200,6 @@ async fn fund_with_friendbot_missing_hash_field_returns_error() {
 
     mock_server.verify().await;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Friendbot returns 200 with a hash of the wrong shape
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// A `hash` that is not exactly 64 hex characters is refused with the fixed
 /// reason, before any funding poll, so a mirror's text never reaches the

@@ -32,21 +32,7 @@ use crate::submit::MAINNET_PASSPHRASE;
 // Friendbot URL allow-list
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Allowed Friendbot host names.
-///
-/// Only HTTPS requests to these hosts are accepted by [`validate_friendbot_url`]
-/// and [`fund_with_friendbot`]. The list is a `const` array of
-/// `&'static str` so it can be compared statically without heap allocation.
-///
-/// Entries: the SDF testnet Friendbot and the SDF futurenet Friendbot.
-/// Per-profile host customization is deferred to a future release.
-///
-/// # Security note
-///
-/// [`fund_with_friendbot`] and the MCP tool refuse every URL outside this list.
-/// Only the CLI `friendbot --friendbot-url-unchecked` command calls
-/// [`fund_with_friendbot_unchecked_development`] to skip the host check in
-/// development or tests.
+/// Production Friendbot host names used by [`validate_friendbot_url`].
 const ALLOWED_FRIENDBOT_HOSTS: &[&str] =
     &["friendbot.stellar.org", "friendbot-futurenet.stellar.org"];
 
@@ -79,20 +65,21 @@ pub enum FriendbotUrlError {
 
 /// Validates a Friendbot endpoint URL against the production allow-list.
 ///
-/// Accepts only URLs with:
-/// 1. No embedded credentials (userinfo).
-/// 2. HTTPS scheme.
-/// 3. A host name present in the Friendbot host allow-list.
+/// Requires HTTPS, no embedded credentials (userinfo), and a host matching
+/// `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, ignoring ASCII case.
+/// [`fund_with_friendbot`] enforces this policy in every build configuration;
+/// the MCP `stellar_friendbot` tool also validates its resolved URL.
 ///
-/// This check runs inside [`fund_with_friendbot`] and at the MCP
-/// `stellar_friendbot` tool boundary. Only the CLI
-/// `friendbot --friendbot-url-unchecked` command calls
-/// [`fund_with_friendbot_unchecked_development`] to bypass it for development
-/// or tests.
+/// [`fund_with_friendbot_unchecked_development`] skips this validation.
+/// The hidden `friendbot::fund_with_friendbot_allowing_loopback` entry is available
+/// in this crate's unit tests or with `test-loopback` enabled.
+/// Integration tests and downstream crates require that feature.
+/// It also accepts `localhost` and `127.0.0.1` over HTTP or HTTPS,
+/// while still rejecting userinfo.
 ///
 /// # Errors
 ///
-/// - [`FriendbotUrlError::InvalidUrl`] when the URL cannot be parsed.
+/// - [`FriendbotUrlError::InvalidUrl`] when the URL cannot be parsed or has no host.
 /// - [`FriendbotUrlError::CredentialsInUrl`] when the URL contains userinfo.
 /// - [`FriendbotUrlError::NonHttps`] when the scheme is not `https`.
 /// - [`FriendbotUrlError::HostNotAllowed`] when the host is not in
@@ -115,14 +102,10 @@ pub fn validate_friendbot_url(url: &str) -> Result<(), FriendbotUrlError> {
 /// Keeps the `friendbot::redact_url_userinfo` path stable.
 pub use crate::redact::redact_url_userinfo;
 
-/// Returns the default Friendbot URL for the given CAIP-2 chain, or `None`
-/// if the chain has no known Friendbot endpoint.
+/// Returns `https://friendbot.stellar.org` for testnet and `None` for all
+/// other CAIP-2 variants, including mainnet.
 ///
-/// The MCP tool uses this when `friendbot_url` is not supplied by the caller.
-/// The returned URL is always in the Friendbot host allow-list — callers do not
-/// need additional validation for the default path.  The unit test
-/// `default_friendbot_urls_are_all_in_allowlist` mechanically asserts this
-/// by-construction invariant for every chain variant that returns `Some`.
+/// The default URL passes [`validate_friendbot_url`].
 ///
 /// # Examples
 ///
@@ -211,14 +194,13 @@ pub struct FriendbotResult {
     /// separately track the URL.
     pub friendbot_url_used: String,
 
-    /// Milliseconds elapsed between the Friendbot HTTP response and the
-    /// funded account first becoming visible on the queried RPC endpoint.
+    /// Elapsed verification milliseconds for results returned by funding calls,
+    /// including poll waits and account reads until a read succeeds.
     ///
-    /// [`fund_with_friendbot`] does not return `Ok` until the funded account
-    /// is RPC-queryable, so this field is present precisely because
-    /// verification succeeded; it exists to give operators and log consumers
-    /// visibility into the RPC's propagation lag on a per-call basis, rather
-    /// than only when it is slow enough to be noticed some other way.
+    /// Timing starts after RPC client construction and excludes the Friendbot
+    /// request, response parsing, and hash validation.
+    /// The value saturates at `u64::MAX`; it measures neither a balance change
+    /// nor transaction finality.
     funding_confirmed_after_ms: u64,
 }
 
@@ -288,15 +270,11 @@ fn reports_already_funded(body: &str) -> bool {
     body.contains("already funded") || body.contains("createaccountalreadyexist")
 }
 
-/// Upper bound on the number of `fetch_account` polls after a successful
-/// Friendbot HTTP response, before [`fund_with_friendbot`] gives up and
-/// reports [`NetworkError::FriendbotFundingNotConfirmed`].
+/// Maximum number of account reads during funding verification.
 const FUNDING_VERIFICATION_MAX_POLLS: u32 = 10;
 
-/// Fixed delay schedule before each verification poll after the first, which
-/// runs immediately following the Friendbot HTTP response. The 9 delays sum to
-/// 29.5 seconds of sleep across the 10 polls in
-/// [`FUNDING_VERIFICATION_MAX_POLLS`]; RPC request durations are additional.
+/// Delays before verification polls two through ten; the first has no delay.
+/// The nine waits total 29.5 seconds, excluding account read durations.
 const FUNDING_VERIFICATION_BACKOFF: [Duration; 9] = [
     Duration::from_millis(500),
     Duration::from_secs(1),
@@ -312,22 +290,14 @@ const FUNDING_VERIFICATION_BACKOFF: [Duration; 9] = [
 /// Length in hexadecimal characters of a 32-byte Stellar transaction hash.
 const TX_HASH_HEX_LEN: usize = 64;
 
-/// Polls `fetch_account` against `rpc_url` until `account_id` is queryable,
-/// bounded by [`FUNDING_VERIFICATION_MAX_POLLS`] / [`FUNDING_VERIFICATION_BACKOFF`].
-///
-/// Returns the elapsed time on success. This is a read-side wait only — it
-/// never rebuilds or resubmits anything, so it carries none of the
-/// re-signing implications a submit-side retry would.
+/// Reads `account_id` from `rpc_url` using [`fetch_account`], bounded by
+/// `FUNDING_VERIFICATION_MAX_POLLS` and `FUNDING_VERIFICATION_BACKOFF`.
+/// Returns the verification duration described by `funding_confirmed_after_ms`
+/// in [`FriendbotResult`].
 ///
 /// # Errors
 ///
-/// Returns [`WalletError::Network`] wrapping
-/// [`NetworkError::FriendbotFundingNotConfirmed`] if the account was simply
-/// absent for the whole verification window; the last poll's own error when
-/// the window exhausts on anything other than account absence (e.g. a
-/// persistently unreachable or misconfigured RPC — propagation lag and a
-/// broken RPC are different operator problems and must read differently); or
-/// a client-construction error if `rpc_url` cannot be parsed.
+/// See the verification errors in [`fund_with_friendbot`].
 async fn verify_funding_landed(rpc_url: &str, account_id: &str) -> Result<Duration, WalletError> {
     verify_funding_landed_with(
         rpc_url,
@@ -547,22 +517,22 @@ async fn fund_with_friendbot_inner(
     send_friendbot_request(friendbot_url, account_id, rpc_url).await
 }
 
-/// Funds a non-mainnet account via an allow-listed Stellar Friendbot endpoint,
-/// and verifies the funding landed before returning.
+/// Requests Friendbot funding and waits until the account is readable on `rpc_url`.
 ///
-/// Mainnet is rejected structurally before any URL check or network call when
-/// `network_passphrase` matches the Stellar mainnet passphrase. Next,
-/// `friendbot_url` is validated against the Friendbot host allow-list via
-/// [`validate_friendbot_url`] in every build configuration, refusing unlisted
-/// URLs with zero requests. Next, `account_id` is parsed as a G-strkey.
+/// The checks run in order: mainnet passphrase refusal, [`validate_friendbot_url`],
+/// then G-strkey validation of `account_id`, all before network requests.
 ///
 /// Makes a single async HTTP GET to `friendbot_url` via `reqwest`. The request
 /// keeps the URL's path and its query pairs other than `addr`, drops its
-/// fragment, and ends with one `addr={account_id}` pair. Then it polls `rpc_url` via `fetch_account` until the funded
-/// account is queryable (see `verify_funding_landed`). This verification is a
-/// read-side wait only: it never resubmits or rebuilds anything. For an
-/// existing account the first poll succeeds, so the check confirms only that
-/// the account exists.
+/// fragment, and ends with one `addr={account_id}` pair.
+/// A successful response must contain a string `hash` of exactly 64 ASCII
+/// hexadecimal characters before account verification begins.
+/// A successful account read confirms existence on the queried RPC;
+/// it does not establish a balance increase or the funding transaction's finality.
+/// Serialized [`FriendbotResult`] includes `funding_confirmed_after_ms`: elapsed
+/// milliseconds from after RPC client construction through the successful account
+/// read, including poll waits, saturated at `u64::MAX`.
+/// This field is private in Rust.
 ///
 /// # Errors
 ///
@@ -583,10 +553,12 @@ async fn fund_with_friendbot_inner(
 ///   status.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
 ///   the Friendbot response cannot be parsed, lacks a string `hash` field, or
-///   has a `hash` that is not exactly 64 hex characters.
-/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`]
-///   if the funded account never becomes queryable on `rpc_url` within the
-///   verification window.
+///   has an invalid hash shape as described above.
+/// - RPC client-construction errors return before verification polling.
+///   Verification retries every failed account read, up to ten polls.
+///   If the final read returns [`NetworkError::AccountNotFound`], the call returns
+///   [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`].
+///   Any other final read error returns unchanged, including RPC and decoding errors.
 ///
 /// # Panics
 ///
@@ -623,30 +595,16 @@ pub async fn fund_with_friendbot(
     .await
 }
 
-/// Funds a non-mainnet account via a caller-supplied Friendbot URL without
-/// checking the Friendbot host allow-list.
+/// Requests funding with the shared [`fund_with_friendbot`] contract while
+/// skipping [`validate_friendbot_url`].
 ///
-/// Only the CLI `friendbot --friendbot-url-unchecked` path calls this entry
-/// for development or test endpoints. It still refuses the Stellar mainnet
-/// passphrase before any network call and refuses an invalid `account_id`
-/// before any request leaves the host.
+/// The CLI selects this entry for `friendbot --friendbot-url-unchecked`.
 ///
 /// # Errors
 ///
-/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotMainnetForbidden`]
-///   if `network_passphrase` matches the Stellar mainnet passphrase.
-/// - [`WalletError::Validation`] wrapping [`ValidationError::AddressInvalid`]
-///   if `account_id` is not a valid G-strkey.
-/// - [`WalletError::Network`] wrapping
-///   [`NetworkError::FriendbotAccountAlreadyFunded`] if Friendbot answers
-///   HTTP 400 with `already funded` or `createAccountAlreadyExist` in the
-///   first 64 KiB of the body, compared without regard to ASCII case.
-/// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] on
-///   transport failure, any other non-success status, or a malformed response
-///   or hash.
-/// - [`WalletError::Network`] wrapping [`NetworkError::FriendbotFundingNotConfirmed`]
-///   if the funded account never becomes queryable on `rpc_url` within the
-///   verification window.
+/// See [`fund_with_friendbot`] for shared failures.
+/// URL policy validation is skipped; URL parsing still follows mainnet
+/// refusal and account validation, before any request.
 ///
 /// # Panics
 ///

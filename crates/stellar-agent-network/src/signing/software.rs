@@ -26,21 +26,18 @@ use crate::signing::{
 ///
 /// # Secret-material policy
 ///
-/// Boxed homes expose their bytes through `expose_secret_for_signing` to
-/// `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key_sync`
-/// (called by `Signer::public_key`) only.
+/// Boxed homes build temporary keys for signing and public-key derivation.
 /// Locked homes use their in-page key directly.
 ///
-/// This type deliberately does not implement `Debug`, `Display`, `Clone`, or
-/// `Serialize` — the type system prevents the inner bytes from leaking through
-/// log formatting or JSON serialisation.
+/// This type implements neither `Debug`, `Display`, `Clone`, nor `Serialize`.
+/// Callers cannot format, clone, or serialize it through those traits.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use stellar_agent_network::SoftwareSigningKey;
 ///
-/// // In production code the 32 bytes come from the decrypted keyring.
+/// // Fixture seed for constructing a boxed signing key.
 /// let raw = zeroize::Zeroizing::new([0u8; 32]);
 /// let key = SoftwareSigningKey::new_from_zeroizing(raw);
 /// drop(key); // inner bytes zeroed by SecretBox::drop
@@ -235,15 +232,10 @@ impl Signer for SoftwareSigningKey {
     /// Software ed25519 signers cannot produce WebAuthn assertions; passkey
     /// signing requires a dedicated `PasskeySignHandle`.
     ///
-    /// Always returns [`AuthError::SignerKindMismatch`] with
-    /// `signer_kind = "software"`. The `_auth_digest` and `_credential_id`
-    /// parameters are unused; the underscore prefix silences the unused-variable
-    /// lint without requiring `#[allow]`.
-    ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKindMismatch`] —
-    ///   always, on every call.
+    /// Always returns [`WalletError::Auth`] wrapping
+    /// [`AuthError::SignerKindMismatch`] with `signer_kind = "software"`.
     async fn sign_webauthn_assertion(
         &self,
         _auth_digest: &SmartAccountAuthDigest,
@@ -424,26 +416,9 @@ mod tests {
         assert_eq!(key.expose_secret_for_signing(), &[0xff_u8; 32]);
     }
 
-    /// Verifies that secret bytes are accessible before drop and match the
-    /// input — the positive-case assertion for the zeroize-on-drop contract.
+    /// Checks that bytes remain accessible and match the input before drop.
     ///
-    /// `secrecy::SecretBox` guarantees that the heap-allocated byte array is
-    /// zeroed when `drop` fires, via `zeroize::Zeroize::zeroize`, and
-    /// `LockedSeed::drop` zeroizes before unlocking. A classical "read the
-    /// freed pointer" volatile-read smoke check would require `unsafe code`,
-    /// which the workspace forbids (`#![forbid(unsafe_code)]`). The test asserts
-    /// item 2 below. It relies on the cleanup guarantees in items 1 and 3 without
-    /// asserting them:
-    ///
-    /// 1. `SoftwareSigningKey` delegates cleanup to its seed home fields
-    ///    (`SecretBox` and `LockedSeed`), each of which zeroizes on drop.
-    /// 2. After construction from non-zero bytes, the secret bytes are
-    ///    accessible before drop and match the input.
-    /// 3. A `Zeroizing<[u8; 32]>` wrapper was used to construct the key,
-    ///    meaning the stack copy was cleared when it went out of scope.
-    ///
-    /// The zeroise-on-heap guarantee is verified by inspecting the `secrecy`
-    /// and `zeroize` crate source.
+    /// See [`SoftwareSigningKey::new_from_zeroizing`] for the custody contract.
     #[test]
     fn secret_accessible_before_drop() {
         // Verify that the key can be constructed and the bytes are accessible

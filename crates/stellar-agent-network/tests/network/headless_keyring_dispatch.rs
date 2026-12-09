@@ -50,11 +50,8 @@ impl Drop for EnvGuard {
     }
 }
 
-/// `init_platform_keyring_store` dispatches to the headless store — not the
-/// platform store — when `STELLAR_AGENT_KEYRING_BACKEND` is set, proven by a
-/// real write+read round trip against the SAME `KeyringEntryRef` coordinate
-/// every existing enroll/rotate/sign call site uses (`keyring_core::Entry::new`
-/// unchanged).
+/// With no store registered, selecting `headless-env` initializes a sandboxed
+/// file-backed store. A write/read round trip and file marker check the dispatch.
 #[test]
 #[serial]
 fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
@@ -82,9 +79,7 @@ fn init_platform_keyring_store_dispatches_to_headless_env_backend() {
     entry.set_password("dispatch-test-value").expect("set");
     assert_eq!(entry.get_password().expect("get"), "dispatch-test-value");
 
-    // The write landed in the headless store's file, not any platform
-    // credential store — proof the dispatch actually happened rather than
-    // the platform store coincidentally being registered already.
+    // The backend marker in the file identifies the selected headless store.
     let on_disk =
         std::fs::read_to_string(dir.path().join("headless-keyring").join("store.keyring"))
             .expect("headless keyring file must exist on disk");

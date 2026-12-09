@@ -68,11 +68,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// A submission ledger comfortably inside the mocked retention window.
 const SUBMISSION_LEDGER: u32 = 1_000;
 
-/// The `now_ms` every test passes.
-///
-/// Taken from the real clock because the store prunes records older than its
-/// one-week retention ceiling on every write, against the same clock: a
-/// timestamp far from the present would be pruned before a pass could see it.
+/// Wall-clock time keeps ordinary-history fixtures within the store's retention interval.
 fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
@@ -2095,7 +2091,7 @@ async fn time_bound_fresh_answer_records_success_and_retains_failure() {
     }
 }
 
-/// An unavailable chain clock closes the time arm while sequence settlement remains usable.
+/// An unavailable ledger observation still permits the account read without releasing capacity.
 /// The six-second outer deadline bounds the two-second ledger observation.
 #[tokio::test]
 #[serial]
