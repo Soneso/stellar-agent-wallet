@@ -4198,7 +4198,7 @@ pub enum SubmissionError {
     /// The receipt status alone does not establish that the envelope was
     /// transmitted: a `Failed` receipt records a `FAILED` answer of
     /// `getTransaction`, a checked recovery decision, or an attempt that was
-    /// never sent. The outcome is non-retryable and is categorised under
+    /// never sent. The outcome is non-retryable and is categorized under
     /// [`ErrorCategory::Submission`] — never [`ErrorCategory::Network`] — so a
     /// cached replay is not mistaken for a transient connectivity failure.
     ///
@@ -6335,7 +6335,7 @@ mod tests {
         let wallet_err = WalletError::Submission(SubmissionError::SequenceNumberStale);
         assert_eq!(wallet_err.category(), ErrorCategory::Submission);
 
-        // A cached failed receipt is categorised as Submission (non-network),
+        // A cached failed receipt is categorized as Submission (non-network),
         // never Network, and preserves the recorded wire code in its field.
         let on_chain = WalletError::Submission(SubmissionError::OnChainFailed {
             code: "ledger.insufficient_balance".to_owned(),

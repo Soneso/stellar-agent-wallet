@@ -1107,7 +1107,7 @@ oracle that cannot answer still refuses the clear. Outside the resume above, a r
 `cleared_by_operator` is refused with `submission.not_clearable`. A receipt
 that records `success`, `failed` or `reorged` keeps that record through the
 reconciliation. When the endpoint now reports `SUCCESS` for a receipt that
-records another answer, or `NOT_FOUND` below its retention floor, the clear
+records another outcome, or `NOT_FOUND` below its retention floor, the clear
 row's `evidence` records that answer: `submission.reported_success` or
 `submission.retention_expired`.
 

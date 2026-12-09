@@ -255,12 +255,12 @@ async fn cached_failed_receipt_returned_without_rpc_call() {
 
     let err = result.expect_err("cached Failed receipt must produce Err");
     // A cached Failed receipt is a recorded, non-retryable outcome: it must be
-    // categorised as Submission (NOT Network/retryable) and preserve the wire
+    // categorized as Submission (NOT Network/retryable) and preserve the wire
     // code the receipt recorded.
     assert_eq!(
         err.category(),
         ErrorCategory::Submission,
-        "cached on-chain failure must be Submission, not a retryable Network error; got code={}",
+        "cached Failed receipt must be Submission, not a retryable Network error; got code={}",
         err.code()
     );
     assert_eq!(err.code(), "submission.on_chain_failed");
