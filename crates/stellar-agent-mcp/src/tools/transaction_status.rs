@@ -436,6 +436,51 @@ mod tests {
     const HASH: &str = "abababababababababababababababababababababababababababababababab";
 
     #[test]
+    fn receipt_errors_omit_paths_from_mcp_results() {
+        use stellar_agent_core::profile::receipt::ReceiptStoreError;
+        use stellar_agent_network::submission_flow::StatusFailure;
+        use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+
+        let path = std::path::PathBuf::from("/private-wallet-marker/receipts/private-profile.json");
+        for (error, expected) in [
+            (
+                ReceiptStoreError::Io {
+                    path: path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "private-source-marker",
+                    ),
+                },
+                "the submission receipt store could not be read: receipt store I/O error: PermissionDenied",
+            ),
+            (
+                ReceiptStoreError::Json {
+                    path: path.clone(),
+                    detail: "is not valid JSON (line 1, column 2)".to_owned(),
+                },
+                "the submission receipt store could not be read: receipt store JSON error: the store is not valid JSON (line 1, column 2)",
+            ),
+        ] {
+            let result = super::status_error_result(StatusFailure::ReceiptStoreRead(error));
+            assert_eq!(result.is_error, Some(true));
+            let serialized = serde_json::to_string(&result).expect("tool result");
+            let value: serde_json::Value =
+                serde_json::from_str(&result.content[0].as_text().expect("text").text)
+                    .expect("envelope");
+            assert_eq!(value["error"]["code"], "submission.record_unavailable");
+            assert_eq!(value["error"]["message"], expected);
+            for marker in [
+                "private-wallet-marker",
+                "private-profile.json",
+                "private-source-marker",
+            ] {
+                assert_no_marker_in_text(&serialized, marker);
+                assert_no_marker_in_text(&value.to_string(), marker);
+            }
+        }
+    }
+
+    #[test]
     fn status_progress_refusal_contract() {
         use stellar_agent_network::policy_state::WindowStoreError;
         use stellar_agent_network::submission_flow::StatusFailure;

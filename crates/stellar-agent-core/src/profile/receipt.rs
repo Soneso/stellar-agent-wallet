@@ -940,7 +940,7 @@ pub enum BeginSubmissionOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiptStoreError {
     /// The receipt directory could not be created or written.
-    #[error("receipt store I/O error at '{path}': {source}")]
+    #[error("receipt store I/O error: {:?}", .source.kind())]
     Io {
         /// The file system path that triggered the error.
         path: PathBuf,
@@ -950,7 +950,7 @@ pub enum ReceiptStoreError {
     },
 
     /// The JSON serialisation or deserialisation step failed.
-    #[error("receipt store JSON error at '{path}': the store {detail}")]
+    #[error("receipt store JSON error: the store {detail}")]
     Json {
         /// The file system path involved.
         path: PathBuf,
@@ -3372,12 +3372,53 @@ mod tests {
         let error = read_map(&file).unwrap_err();
         stellar_agent_test_support::rejected_value::assert_no_marker(&error, "credmarker7");
         assert!(std::error::Error::source(&error).is_none());
+        let display = error.to_string();
+        for marker in [dir.path().to_str().unwrap(), "receipts.json"] {
+            stellar_agent_test_support::rejected_value::assert_no_marker_in_text(&display, marker);
+        }
         assert!(
             error
                 .to_string()
                 .contains("the store has a missing field or a field of the wrong type or value"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn io_error_display_reports_kind_without_paths() {
+        use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+
+        let path = PathBuf::from("/private-wallet-marker/receipts/private-profile.json.lock");
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::NotFound,
+            io::ErrorKind::Other,
+        ] {
+            let source_marker = format!("private-source-{kind:?}");
+            let error = ReceiptStoreError::Io {
+                path: path.clone(),
+                source: io::Error::new(kind, source_marker.clone()),
+            };
+            let display = error.to_string();
+            assert_eq!(display, format!("receipt store I/O error: {kind:?}"));
+            for marker in [
+                "private-wallet-marker",
+                "private-profile.json.lock",
+                &source_marker,
+            ] {
+                assert_no_marker_in_text(&display, marker);
+            }
+            let ReceiptStoreError::Io {
+                path: stored_path,
+                source,
+            } = error
+            else {
+                panic!("expected a typed I/O error");
+            };
+            assert_eq!(stored_path, path);
+            assert_eq!(source.kind(), kind);
+            assert_eq!(source.to_string(), source_marker);
+        }
     }
 
     #[cfg(unix)]

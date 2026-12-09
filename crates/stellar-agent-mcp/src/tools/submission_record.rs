@@ -1661,6 +1661,30 @@ mod tests {
                     "submission.record_unavailable"
                 };
                 assert_eq!(error.code(), code, "{defect}");
+                if defect == "receipts" {
+                    let result = submission_error_result(&error, "");
+                    assert_eq!(result.is_error, Some(true));
+                    let serialized = serde_json::to_string(&result).unwrap();
+                    let envelope: serde_json::Value =
+                        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+                    assert_eq!(envelope["error"]["code"], "submission.record_unavailable");
+                    assert_eq!(
+                        envelope["error"]["message"],
+                        "the submission could not be durably recorded, so nothing was sent: the submission receipt store could not be opened: receipt store JSON error: the store is not valid JSON (line 1, column 1)"
+                    );
+                    let directory =
+                        stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+                    for marker in [
+                        directory.to_str().unwrap(),
+                        "operator.json",
+                        "invalid receipt state",
+                    ] {
+                        stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                            &serialized,
+                            marker,
+                        );
+                    }
+                }
                 assert_eq!(
                     std::fs::read(f.server.window_store.path()).ok(),
                     window_before

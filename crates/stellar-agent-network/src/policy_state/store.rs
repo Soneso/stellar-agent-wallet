@@ -18947,62 +18947,88 @@ mod tests {
     /// and the window file stays as it was. A readable receipt that records
     /// a network answer keeps it on the same path, and the endpoint's success
     /// is reported as unrecorded.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn an_unreadable_receipt_store_is_reported_on_the_chain_answer_path() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
+    fn an_unreadable_receipt_store_is_reported_on_the_chain_answer_path() {
         let dir = TempDir::new().unwrap();
-        let (profile, store, receipts, res) =
-            untimed_failed_hold(dir.path(), "chain-unreadable", &"7f".repeat(32));
-        let server = retention_floor_endpoint("SUCCESS", || {}).await;
-        let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
-        let receipt_file = receipts.file_path().unwrap();
-        let readable = fs::read(&receipt_file).unwrap();
-        fs::write(&receipt_file, UNREADABLE_RECEIPTS).unwrap();
-        let window = fs::read(store.path()).unwrap();
-        let now = now_ms().unwrap();
-
-        let report = store
-            .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
-            .await
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
             .unwrap();
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            runtime.block_on(async {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                keyring_mock::install().unwrap();
+                let (profile, store, receipts, res) =
+                    untimed_failed_hold(dir.path(), "chain-unreadable", &"7f".repeat(32));
+                let server = retention_floor_endpoint("SUCCESS", || {}).await;
+                let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
+                let receipt_file = receipts.file_path().unwrap();
+                let readable = fs::read(&receipt_file).unwrap();
+                fs::write(&receipt_file, UNREADABLE_RECEIPTS).unwrap();
+                let window = fs::read(store.path()).unwrap();
+                let now = now_ms().unwrap();
 
-        assert_eq!(report.receipt_write_failed, 1, "{report:?}");
-        assert_eq!(report.kept_pending, 0, "{report:?}");
-        let error = report.receipt_write_error.as_deref().unwrap();
-        let read_error = receipts.get(&res.id).unwrap_err().to_string();
-        assert_eq!(error, read_error, "the report carries the read error");
-        assert!(report.unrecorded.is_empty(), "{report:?}");
-        assert_eq!(
-            fs::read(store.path()).unwrap(),
-            window,
-            "the window is unchanged"
-        );
+                let report = store
+                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .await
+                    .unwrap();
 
-        fs::write(&receipt_file, &readable).unwrap();
-        let report = store
-            .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
-            .await
-            .unwrap();
+                assert_eq!(report.receipt_write_failed, 1, "{report:?}");
+                assert_eq!(report.kept_pending, 0, "{report:?}");
+                let error = report.receipt_write_error.as_deref().unwrap();
+                let read_error = receipts.get(&res.id).unwrap_err().to_string();
+                assert_eq!(error, read_error, "the report carries the read error");
+                for marker in [
+                    dir.path().to_str().unwrap(),
+                    receipt_file.file_name().unwrap().to_str().unwrap(),
+                ] {
+                    stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                        error, marker,
+                    );
+                }
+                assert!(report.unrecorded.is_empty(), "{report:?}");
+                assert_eq!(
+                    fs::read(store.path()).unwrap(),
+                    window,
+                    "the window is unchanged"
+                );
 
-        assert_eq!(report.receipt_write_failed, 0, "{report:?}");
-        assert_eq!(report.confirmed, 1, "{report:?}");
-        assert_eq!(
-            report.unrecorded,
-            vec![UnrecordedAnswer {
-                envelope_hash: res.id.clone(),
-                recorded: failed_on_chain(),
-                answer: ReportedAnswer::Success,
-            }]
+                fs::write(&receipt_file, &readable).unwrap();
+                let report = store
+                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .await
+                    .unwrap();
+
+                assert_eq!(report.receipt_write_failed, 0, "{report:?}");
+                assert_eq!(report.confirmed, 1, "{report:?}");
+                assert_eq!(
+                    report.unrecorded,
+                    vec![UnrecordedAnswer {
+                        envelope_hash: res.id.clone(),
+                        recorded: failed_on_chain(),
+                        answer: ReportedAnswer::Success,
+                    }]
+                );
+                assert_eq!(
+                    receipts.get(&res.id).unwrap().unwrap().status,
+                    failed_on_chain()
+                );
+                assert_eq!(store.pending_reservations(&profile).unwrap(), vec![res]);
+            });
+        });
+        assert!(
+            logs.contains(
+                "window reconcile: the receipt store could not be read; the reservation stands"
+            ),
+            "{logs}"
         );
-        assert_eq!(
-            receipts.get(&res.id).unwrap().unwrap().status,
-            failed_on_chain()
-        );
-        assert_eq!(store.pending_reservations(&profile).unwrap(), vec![res]);
+        for marker in [dir.path().to_str().unwrap(), "chain-unreadable.json"] {
+            stellar_agent_test_support::rejected_value::assert_no_marker_in_text(&logs, marker);
+        }
     }
 
     /// A receipt store that becomes unreadable after the endpoint's
@@ -19011,72 +19037,96 @@ mod tests {
     /// file stays as it was. A readable receipt that records a network answer
     /// keeps it on the same path, and the retention answer is reported as
     /// unrecorded.
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn an_unreadable_receipt_store_is_reported_on_the_retention_branch() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        keyring_mock::install().unwrap();
+    fn an_unreadable_receipt_store_is_reported_on_the_retention_branch() {
         let dir = TempDir::new().unwrap();
-        let (profile, store, receipts, res) =
-            untimed_failed_hold(dir.path(), "retention-unreadable", &"7e".repeat(32));
-        let receipt_file = receipts.file_path().unwrap();
-        let readable = fs::read(&receipt_file).unwrap();
-        let corrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let server = retention_floor_endpoint("NOT_FOUND", {
-            let corrupt = std::sync::Arc::clone(&corrupt);
-            let receipt_file = receipt_file.clone();
-            move || {
-                if corrupt.load(std::sync::atomic::Ordering::SeqCst) {
-                    fs::write(&receipt_file, UNREADABLE_RECEIPTS).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let logs = stellar_agent_test_support::log_capture::with_captured_trace_logs(|| {
+            runtime.block_on(async {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                keyring_mock::install().unwrap();
+                let (profile, store, receipts, res) =
+                    untimed_failed_hold(dir.path(), "retention-unreadable", &"7e".repeat(32));
+                let receipt_file = receipts.file_path().unwrap();
+                let readable = fs::read(&receipt_file).unwrap();
+                let corrupt = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+                let server = retention_floor_endpoint("NOT_FOUND", {
+                    let corrupt = std::sync::Arc::clone(&corrupt);
+                    let receipt_file = receipt_file.clone();
+                    move || {
+                        if corrupt.load(std::sync::atomic::Ordering::SeqCst) {
+                            fs::write(&receipt_file, UNREADABLE_RECEIPTS).unwrap();
+                        }
+                    }
+                })
+                .await;
+                let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
+                let window = fs::read(store.path()).unwrap();
+                let now = now_ms().unwrap();
+
+                let report = store
+                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .await
+                    .unwrap();
+
+                assert_eq!(report.receipt_write_failed, 1, "{report:?}");
+                assert_eq!(report.kept_pending, 0, "{report:?}");
+                assert_eq!(report.retention_expired, 0, "{report:?}");
+                let error = report.receipt_write_error.as_deref().unwrap();
+                let read_error = receipts.get(&res.id).unwrap_err().to_string();
+                assert_eq!(error, read_error, "the report carries the read error");
+                for marker in [
+                    dir.path().to_str().unwrap(),
+                    receipt_file.file_name().unwrap().to_str().unwrap(),
+                ] {
+                    stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                        error, marker,
+                    );
                 }
-            }
-        })
-        .await;
-        let client = crate::client::StellarRpcClient::new(&server.uri()).unwrap();
-        let window = fs::read(store.path()).unwrap();
-        let now = now_ms().unwrap();
+                assert_eq!(
+                    fs::read(store.path()).unwrap(),
+                    window,
+                    "the window is unchanged"
+                );
 
-        let report = store
-            .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
-            .await
-            .unwrap();
+                corrupt.store(false, std::sync::atomic::Ordering::SeqCst);
+                fs::write(&receipt_file, &readable).unwrap();
+                let report = store
+                    .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
+                    .await
+                    .unwrap();
 
-        assert_eq!(report.receipt_write_failed, 1, "{report:?}");
-        assert_eq!(report.kept_pending, 0, "{report:?}");
-        assert_eq!(report.retention_expired, 0, "{report:?}");
-        let error = report.receipt_write_error.as_deref().unwrap();
-        let read_error = receipts.get(&res.id).unwrap_err().to_string();
-        assert_eq!(error, read_error, "the report carries the read error");
-        assert_eq!(
-            fs::read(store.path()).unwrap(),
-            window,
-            "the window is unchanged"
+                assert_eq!(report.receipt_write_failed, 0, "{report:?}");
+                assert_eq!(report.retention_expired, 1, "{report:?}");
+                assert_eq!(
+                    report.unrecorded,
+                    vec![UnrecordedAnswer {
+                        envelope_hash: res.id.clone(),
+                        recorded: failed_on_chain(),
+                        answer: ReportedAnswer::RetentionExpired,
+                    }]
+                );
+                assert_eq!(
+                    receipts.get(&res.id).unwrap().unwrap().status,
+                    failed_on_chain()
+                );
+                assert_eq!(fs::read(store.path()).unwrap(), window);
+            });
+        });
+        assert!(
+            logs.contains("window reconcile: receipt read failed; orphan status unknown"),
+            "{logs}"
         );
-
-        corrupt.store(false, std::sync::atomic::Ordering::SeqCst);
-        fs::write(&receipt_file, &readable).unwrap();
-        let report = store
-            .reconcile_one(&profile, &client, None, Some(&receipts), &res.id, now)
-            .await
-            .unwrap();
-
-        assert_eq!(report.receipt_write_failed, 0, "{report:?}");
-        assert_eq!(report.retention_expired, 1, "{report:?}");
-        assert_eq!(
-            report.unrecorded,
-            vec![UnrecordedAnswer {
-                envelope_hash: res.id.clone(),
-                recorded: failed_on_chain(),
-                answer: ReportedAnswer::RetentionExpired,
-            }]
-        );
-        assert_eq!(
-            receipts.get(&res.id).unwrap().unwrap().status,
-            failed_on_chain()
-        );
-        assert_eq!(fs::read(store.path()).unwrap(), window);
+        for marker in [dir.path().to_str().unwrap(), "retention-unreadable.json"] {
+            stellar_agent_test_support::rejected_value::assert_no_marker_in_text(&logs, marker);
+        }
     }
 
     /// Reconciliation judges accounting expiry on the caller's clock while
