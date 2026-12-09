@@ -235,18 +235,19 @@ scanner = [
 ]
 
 # Module forms the checker does not resolve: an out-of-line mod inside an
-# inline module block. Each row names the file Rust loads and its class.
+# inline module block, named by its module path from the file root. Each row
+# names the file Rust loads and its class.
 module_form = [
-  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", line = 1811, target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1268, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
-  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", line = 1270, target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
-  {file = "crates/stellar-agent-mpp/src/store.rs", line = 1801, target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 7978, target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 7979, target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 7980, target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 7981, target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", line = 7984, target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
-  {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", line = 325, target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/commands/approve/run.rs", module = "tests::durable::publication", target = "crates/stellar-agent-cli/src/commands/approve/run/tests/durable/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", module = "tests::committed", target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/committed.rs", class = "test"},
+  {file = "crates/stellar-agent-cli/src/common/mainnet_confirm.rs", module = "tests::publication", target = "crates/stellar-agent-cli/src/common/mainnet_confirm/tests/publication.rs", class = "test"},
+  {file = "crates/stellar-agent-mpp/src/store.rs", module = "tests::generation", target = "crates/stellar-agent-mpp/src/store/tests/generation.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", module = "tests::ephemeral", target = "crates/stellar-agent-network/src/policy_state/operations/tests/ephemeral.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", module = "tests::progress", target = "crates/stellar-agent-network/src/policy_state/operations/tests/progress.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", module = "tests::projection", target = "crates/stellar-agent-network/src/policy_state/operations/tests/projection.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", module = "tests::provenance", target = "crates/stellar-agent-network/src/policy_state/operations/tests/provenance.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/policy_state/operations.rs", module = "tests::preparation_tests", target = "crates/stellar-agent-network/src/policy_state/operations/tests/preparation_tests.rs", class = "test"},
+  {file = "crates/stellar-agent-network/src/submission_flow/recovery.rs", module = "tests::progress", target = "crates/stellar-agent-network/src/submission_flow/recovery/tests/progress.rs", class = "test"},
 ]
 
 # Donor rows. Spans are at the baseline commit; deletes is the last deleting change in merge order.

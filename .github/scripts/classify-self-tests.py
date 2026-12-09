@@ -24,7 +24,8 @@ GROUPS = {
                   "crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md",
                   "crates/stellar-agent-sep7/src/lib.rs", "crates/stellar-agent-sep5/src/lib.rs",
                   "crates/stellar-agent-windows-identity/src/lib.rs",
-                  "crates/stellar-agent-test-support/src/lib.rs"),
+                  "crates/stellar-agent-test-support/src/lib.rs",
+                  "crates/stellar-agent-mpp/src/lib.rs", "crates/stellar-agent-x402/src/lib.rs"),
 }
 DEPLOY_INPUTS = ("scripts/deploy/**", ".github/workflows/ci.yml",
                  ".github/scripts/classify-self-tests.py", ".github/scripts/changed_paths.py")

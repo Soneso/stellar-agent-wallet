@@ -260,9 +260,11 @@ separate `llvm-cov-target` subtree.
 
 Start local verification with `bash .github/scripts/preflight.sh` and run the
 issue-specific acceptance commands. `bash .github/scripts/preflight.sh --full`
-runs the complete local registry, including coverage.
+runs the complete local registry, including coverage, except the two doctest rows.
 `bash .github/scripts/preflight.sh --quick` runs ten workspace checks without
 resolving a merge base or selecting changed paths.
+`--no-suites` keeps every other selected gate, runs the doctests in place of the
+test suites, and skips the Friendbot unit tests and coverage; CI runs the suites.
 
 CI classifies changes as documentation-only, no Rust input, or full.
 The `ci-result` check validates the required results for each class.
@@ -377,11 +379,11 @@ It also declares `crates/stellar-agent-mcp/src/tools/transaction_status.rs` and
 `crates/stellar-agent-approval-remote/Cargo.toml` as maintenance documentation inputs. The
 `preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
 `skills/**`, the smart-account vendor reference, and the sep7, sep5,
-windows-identity, and test-support `src/lib.rs` files. Both rename endpoints
-count. Outside `--quick`, local preflight retains its self-tests and runs the full registry with
-`--full`.
-Local coverage, `cargo machete`, and `cargo deny check` are optional
-reproductions. See the build-gate dimension of the
+windows-identity, test-support, mpp, and x402 `src/lib.rs` files. Both rename endpoints
+count. Outside `--quick`, local preflight retains its self-tests and runs the full registry, except
+the two doctest rows, with `--full`.
+Local coverage and `cargo deny check` are optional reproductions; preflight
+runs `cargo machete` for every Rust change. See the build-gate dimension of the
 [review checklist](review-checklist.md#8-build-gates).
 
 CI also checks the skill archive.
@@ -414,13 +416,20 @@ bash .github/scripts/preflight.sh
   default is `upstream/next`, or `origin/next` when `upstream/next` is missing
   or an ancestor of `origin/next`, or `next` when neither exists.
 - `--full` runs every gate in the registry, with workspace Cargo commands.
-  It includes coverage and its floor check.
+  It includes coverage and its floor check, and leaves out the `doctest` and
+  `feature-on:doctest` rows unless you pass `--no-suites`.
 - `--quick` runs exactly `docs-style`, `install-surface`, `docs-reads`,
   `changelog`, `feature-discipline`, `fmt`, `clippy`, `rustdoc`,
   `feature-on:clippy`, and `feature-on:doc`, in registry order.
   It keeps workspace commands, ignores changed paths and package narrowing,
   and resolves no merge base. It cannot combine with `--full` or `--base`.
   `--quick --list` prints those ten rows and runs nothing.
+- `--no-suites` selects `doctest` and `feature-on:doctest` in place of `test`
+  and `feature-on:test`, and neither when no selected package has a library
+  target. It never selects
+  `test-support-friendbot`, `coverage`, `coverage-floors`,
+  `coverage:feature-on`, or `coverage-floors:feature-on`. Every other gate runs
+  as without the option. It combines with every other option.
 - `--list` prints the selected gates, one `<id><TAB><command>` line each in
   registry order, and runs nothing.
 
@@ -465,7 +474,8 @@ matches:
   Archive comparison is selected only by `--full`, which also validates source.
 - A file under `crates/`, `tests/`, or `examples/`, or a root `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `Cross.toml`, or
-  `deny.toml`, selects the Rust gates.
+  `deny.toml`, selects the Rust gates, `machete` included, as CI runs its
+  `machete` job for every change with Rust inputs.
 - A file under `interop/` adds no gate of its own, since the interop
   harnesses run under `--full`.
 
@@ -486,6 +496,12 @@ except `default` and `mainnet-write`. Clippy, rustdoc, and tests pass
 Tests use the offline features that at least one selected package declares:
 `test-helpers`, `test-hooks`, `test-loopback`, and `verifier-registry`, in that
 order.
+The doctest rows list only the selected packages with a library target: a
+`[lib]` table, or a `src/lib.rs` when the package does not set `autolib = false`.
+They take the offline features, and `mainnet-write` for `feature-on:doctest`,
+from those packages alone. A selection without a library target, such as
+`stellar-agent-cli` alone, selects no doctest row. Workspace commands keep
+`--workspace`, which skips packages without a library as CI does.
 
 A Rust path outside every member selects workspace commands. This includes
 root manifests, the lockfile, the toolchain, paths under `tests/`, and deleted
@@ -522,7 +538,8 @@ prerequisite, a base without a merge base, an unreadable workspace manifest,
 or, without `--full` or `--quick`, an install surface check that Python cannot load.
 
 The registry, in run order, with what selects each gate. `--full` selects every
-gate except `shellcheck-changed`, which needs a changed shell script.
+gate except `shellcheck-changed`, which needs a changed shell script, and the
+two doctest rows, which need `--no-suites`.
 `--quick` selects only the ten rows listed above, independently of these triggers.
 
 1. `docs-style`, `install-surface`, `gate-tool-versions`, and `docs-reads`: every run except `--quick`.
@@ -630,24 +647,28 @@ gate except `shellcheck-changed`, which needs a changed shell script.
 10. `vendored-tree-check`: a change under `crates/stellar-agent-smart-account/`
     or `contracts/`, or to `rebuild-vendored-wasm.sh`.
 11. `publish-check` and `baseline-gate`: `--full` only.
-12. `fmt`, `clippy`, `rustdoc`, and `test`: a Rust change. `proof-matrix`: a
+12. `fmt`, `clippy`, `rustdoc`, and `test`: a Rust change. `doctest`: in
+    place of `test` with `--no-suites`. `proof-matrix`: a
     change under a crate's `src/` or `tests/`, or to `proof-matrix.toml` or
     `check-proof-matrix.py`.
 13. `feature-on:clippy`, `feature-on:doc`, `feature-on:test`, and
-    `feature-on:network`: a Rust change. `feature-on:network` checks the
+    `feature-on:network`: a Rust change. `feature-on:doctest`: in place of
+    `feature-on:test` with `--no-suites`. `feature-on:network` checks the
     forwarding of the network crate without the CLI or MCP feature
     unification. `proof-matrix:feature-on`: the changes that select
     `proof-matrix`.
 14. `release-shape`: `--full` only. It needs libudev on Linux; see
     [Feature discipline and release markers](#feature-discipline-and-release-markers).
 15. `test-support-friendbot`: a Rust change whose test packages include
-    `stellar-agent-test-support`, or that selects the workspace command.
+    `stellar-agent-test-support`, or that selects the workspace command,
+    without `--no-suites`.
 16. `production-surface`: a change to `check-production-surface.py`, or a Rust
     change whose planned packages include `stellar-agent-core` or
     `stellar-agent-smart-account`, including workspace selections. It needs Cargo
     and libudev on Linux and runs in full mode.
-17. `machete`, `deny`, `coverage`, `coverage-floors`, `coverage:feature-on`,
-    and `coverage-floors:feature-on`: `--full` only. Each floor check
+17. `machete`: a Rust change. `deny`, `coverage`, `coverage-floors`,
+    `coverage:feature-on`, and `coverage-floors:feature-on`: `--full` only,
+    and the four coverage rows never with `--no-suites`. Each floor check
     requires its own successful measurement in the current run.
 18. `inbox-js` and `mainnet-presence-js`: a change under
     `crates/stellar-agent-approval-ui/src/web/` or
@@ -666,8 +687,10 @@ The preflight does not carry these CI checks: the `windows-storage`,
 `windows-libraries`, `windows-console`, and
 `platform-keyring` jobs, the `stellar-agent-test-support` feature matrix of the
 `test-extra` job, the setup steps, the disk reports of the coverage jobs, and the virtual environment of the workflow checks.
-The nextest shards and separate doctest invocations run in CI. Both local test
-rows run unsharded Cargo commands, which include doctests and need no nextest.
+The nextest shards run in CI. Both local test rows run unsharded Cargo
+commands, which include doctests and need no nextest. The `doctest` and
+`feature-on:doctest` rows mirror the separate doctest steps of CI and run only
+with `--no-suites`.
 Both coverage rows run instrumented nextest and need `cargo-nextest`; without
 it they are unavailable and neither floor runs.
 It also omits the integration changelog guard of `changelog.yml`, which
@@ -690,9 +713,9 @@ Package-scoped tests use the offline features the selected packages declare.
 
 ### Full suite
 
-`bash .github/scripts/preflight.sh --full` runs the complete local registry.
-The commands below reproduce its workspace Rust checks individually.
-Coverage, machete, and deny remain optional local reproductions.
+`bash .github/scripts/preflight.sh --full` runs the complete local registry
+except the two doctest rows. The commands below reproduce its workspace Rust checks individually.
+Coverage and deny remain optional local reproductions.
 
 #### Format
 
@@ -771,7 +794,8 @@ The CI profile disables fail-fast and retries. The job timeout is the only
 timeout. The empty `test-groups` table retains the comment explaining how tests
 that share a file path or port join a group with `max-threads = 1`.
 The local preflight's test rows run the unsharded Cargo commands above and need
-no nextest; its coverage rows need it.
+no nextest; its coverage rows need it. With `--no-suites`, it runs only the
+doctests of those commands.
 
 #### Coverage
 
@@ -2614,11 +2638,19 @@ spacing or delimiter. A `use` item that imports `include`, `include_str`, or
 carrying `path` makes its `mod` item
 unresolved in any attribute order. A file that a production target names
 stays production when a test target names it too. A `module_form` row in
-`consolidation-donors.toml` declares an unresolved form by file and line, with
-its target file and its class, `test` or `production`. Each row is checked
-before any row classifies a file, and a second row for the same file and line
-fails. An attribute name written as a raw identifier, such as `r#path`,
-counts as its plain spelling.
+`consolidation-donors.toml` declares an unresolved form with its target file
+and its class, `test` or `production`. It names the form by `file` and `line`.
+For a plain `mod` item, one without a `path` or `cfg_attr` path attribute whose
+enclosing blocks are all inline modules, it may use `file` and `module`
+instead, so the row survives line shifts. The module path joins the inline
+module names from the file root and the declared name with `::`, such as
+`tests::durable::publication`. A row holds exactly one of `line` and `module`
+and matches exactly one unresolved form. Two forms of one module path need
+`line` rows. A `line` row refuses two forms on one line; plain `mod` items
+there can use `module` rows, and other forms need separate lines. Each unresolved
+form needs a row, two rows for one form both fail, and each row is checked
+before any row classifies a file. An attribute name written as a raw
+identifier, such as `r#path`, counts as its plain spelling.
 
 The
 `feature-discipline` CI job runs `check-consolidation.py event` on a
