@@ -2587,6 +2587,89 @@ mod tests {
 
     include!("submission_destination_tests.rs");
 
+    #[test]
+    fn receipt_store_refusal_keeps_code_without_paths() {
+        use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+
+        let path = std::path::PathBuf::from("/private-wallet-marker/receipts/private-profile.json");
+        for (error, expected) in [
+            (
+                ReceiptStoreError::Io {
+                    path: path.clone(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "private-source-marker",
+                    ),
+                },
+                "the submission could not be durably recorded, so nothing was sent: the submission receipt could not be written: receipt store I/O error: PermissionDenied",
+            ),
+            (
+                ReceiptStoreError::Json {
+                    path: path.clone(),
+                    detail: "is not valid JSON (line 1, column 2)".to_owned(),
+                },
+                "the submission could not be durably recorded, so nothing was sent: the submission receipt could not be written: receipt store JSON error: the store is not valid JSON (line 1, column 2)",
+            ),
+        ] {
+            let refusal = receipt_store_refusal(&error);
+            assert!(matches!(
+                refusal,
+                WalletError::Submission(SubmissionError::RecordUnavailable { .. })
+            ));
+            assert_eq!(refusal.code(), "submission.record_unavailable");
+            assert_eq!(refusal.message(), expected);
+            for marker in [
+                "private-wallet-marker",
+                "private-profile.json",
+                "private-source-marker",
+            ] {
+                assert_no_marker_in_text(&refusal.message(), marker);
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn receipt_failure_logs_omit_paths() {
+        use stellar_agent_test_support::log_capture::WarningCapture;
+        use stellar_agent_test_support::rejected_value::assert_no_marker_in_text;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fixture = DestinationRecorderFixture::new();
+        let recorder = fixture.recorder();
+        let intent = DestinationRecorderFixture::intent(PaymentDestinations::None);
+        recorder.claim_receipt(&intent).unwrap();
+        let path = fixture.receipts.file_path().unwrap();
+        std::fs::write(&path, b"{ invalid receipt contents").unwrap();
+
+        let (capture, _guard) = WarningCapture::capture(None);
+        recorder.retain_exposed_refusal(&intent);
+        recorder.remove_receipt(&intent, ReceiptStore::abandon_pre_submit);
+        recorder.finalize_receipt(&intent, ReceiptStatus::Success, Some(1001));
+
+        let warnings = capture.seen();
+        for message in [
+            "submission record: exposed receipt could not be marked submitted",
+            "submission record: the receipt for an unsent submission could not be removed; its sequence stays held until an operator clears it",
+            "submission record: receipt finalize failed; the receipt still reports pending",
+        ] {
+            let warning = warnings
+                .iter()
+                .find(|fields| fields.get("message").is_some_and(|value| value == message))
+                .expect(message);
+            let fields = serde_json::to_string(warning).unwrap();
+            for marker in [
+                fixture.dir.path().to_str().unwrap(),
+                path.file_name().unwrap().to_str().unwrap(),
+                "invalid receipt contents",
+            ] {
+                assert_no_marker_in_text(&fields, marker);
+            }
+            assert!(warning["error"].starts_with("receipt store JSON error: the store "));
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn linked_precheck_refusal_preserves_intent_mapping() {

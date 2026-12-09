@@ -10937,6 +10937,25 @@ pub(crate) mod tests {
             }
             drop(_ledger_h);
             assert_eq!(handoff_run.code, 1, "{}", handoff_run.envelope);
+            assert_eq!(handoff_run.code(), "submission.record_unavailable");
+            assert_eq!(
+                handoff_run.envelope["error"]["message"],
+                "the submission could not be durably recorded, so nothing was sent: the submission receipt could not be written: receipt store I/O error: PermissionDenied"
+            );
+            let receipts_dir =
+                stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+            let lock_filename = format!("{handoff_name}.json.lock");
+            let serialized = serde_json::to_string(&handoff_run.envelope).unwrap();
+            for marker in [
+                receipts_dir.parent().unwrap().to_str().unwrap(),
+                receipts_dir.to_str().unwrap(),
+                &lock_filename,
+            ] {
+                stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                    &serialized,
+                    marker,
+                );
+            }
             assert_eq!(
                 *calls_h.lock().unwrap(),
                 ["construct", "public_key", "sign_tx_payload"]
