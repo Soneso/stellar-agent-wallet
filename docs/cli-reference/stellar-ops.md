@@ -28,8 +28,7 @@ Only full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`
 can sign and submit on mainnet; separate build, sign, and submit modes cannot.
 [Mainnet setup and policy requirements](index.md#mainnet-write-behavior) apply to every action.
 CLI policy `Allow` signs directly; `RequireApproval` asks the operator to confirm with a passkey.
-Protected profiles (mainnet and protected testnet) refuse environment-variable
-seeds with `validation.mainnet_secret_env_refused` before any keyring read or network request.
+Runtime signing refuses environment-variable seeds on protected profiles with `validation.mainnet_secret_env_refused` before keyring or network access; protected-testnet writes first refuse with `profile.protected_writes_unavailable`.
 On mainnet, `pay`, `claim`, and `accounts create` use the enrolled keyring signer when no signer flag is given.
 Protected-testnet runtime writes are disabled.
 A Ledger signer requires an enrolled identity.
@@ -644,7 +643,7 @@ Funds a testnet or futurenet account via the Stellar Friendbot HTTP endpoint.
 - Network: `mainnet` is refused at dispatch with `network.friendbot_mainnet_forbidden` before any HTTP call.
 - Results: Funding success exits `0`; funding errors exit `1` with the error code in a JSON envelope for `--output json` or a plain-text message for `--output table`. Unless `--friendbot-url-unchecked` is set, the URL must use HTTPS on `friendbot.stellar.org` or `friendbot-futurenet.stellar.org`, without embedded credentials.
   A successful response must contain a 64-digit hexadecimal transaction hash; otherwise the command returns `network.rpc_unreachable`.
-  It then checks that the account is readable through RPC, returning `network.friendbot_funding_not_confirmed` if verification fails.
+  It then polls the account through RPC, returning `network.friendbot_funding_not_confirmed` if the final poll finds no account; other errors propagate unchanged.
   `data.funding_confirmed_after_ms` measures this verification time, excluding the Friendbot request; it does not measure a balance increase or transaction finality.
 - Already funded: On `network.friendbot_account_already_funded`, check the account balance before continuing.
 
@@ -706,7 +705,7 @@ Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service or account name, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
@@ -884,7 +883,7 @@ For an authenticated classic attempt, `chain_status` uses the recovery result.
 An included decision supplies `SUCCESS` or `FAILED`; proven non-inclusion
 supplies `NOT_FOUND`. Without validated cached evidence it shows `UNKNOWN`.
 This path sends no additional transaction lookup. A wallet-owned record without a managed attempt also reports `UNKNOWN` until checked recovery; only an unrecorded hash keeps the primary lookup. Only a checked recovery decision settles
-the chain outcome. The first automatic evidence run becomes eligible six seconds after the transaction's `maxTime` deadline, when that deadline can be converted to milliseconds.
+the chain outcome. The first automatic evidence run becomes eligible at `(maxTime + 6) * 1000` milliseconds when `maxTime` is neither zero nor `u64::MAX` and the result fits in `u64`.
 Otherwise it becomes eligible at `send_by_ms`, the authorization's latest permitted send time.
 Status or reconciliation before another command collects the evidence; reaching the eligible time alone does not start a run.
 Recovery needs the oracle endpoint recorded by profile enablement.

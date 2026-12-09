@@ -3395,7 +3395,7 @@ An envelope record signs its stored envelope without rebuilding.
 A CLI divergence renders `simulation.divergence` with the sentence that the signature was withheld and nothing was sent.
 A published consent of a canonical record completes as a consent to the stored intent, on `approve --id` and at the confirmation.
 A direct MCP commit of a canonical record needs no process nonce, envelope or expiry from the caller.
-It retains the source view and fee during preparation, then finalizes the deadline and obtains one oracle witness over the final bytes.
+The commit fetches a fresh source account with sequence catch-up and reuses that view and the prepared fee through deadline finalization, then obtains one oracle witness over the final bytes.
 Before writing, begin verifies that those bytes match the pending authorization.
 
 The shared staging helpers can open canonical records with the full intent digest
@@ -3778,7 +3778,7 @@ submission outcomes require reconciliation instead.
 The checked-chain `FloorSource::checked_floor`, `CheckedFloor::for_mint`, restriction binding and `invalidate_unconsumed` checks are available in both builds.
 Classic resolution, pending authority, atomic canonical begin and header assembly support checked protected Testnet in both builds, and so do Soroban intent resolution, intent consumption, submission derivation, payload release and the preimage check. The Soroban intent resolver reads the endpoint identity, the payer account and, under a floor rule, the payer's `FloorSource` on the checked chain, and evaluates the policy under the checked chain. Mainnet context construction still requires `mainnet-write`, and public protected Testnet execution remains latched. Message resolution, consumption and receipt validation support the same checked chains; public authorized SEP-10 execution remains a concrete Mainnet path.
 Canonical rebuilds use one checked context for profile, chain passphrase and policy scope.
-MCP retains its prepared source account and fee, adjusts the deadline, then obtains an oracle witness over the final bytes.
+See [canonical MCP commit](#approval-records) for source reads, fees and finalization.
 Before writing, begin compares the digest of the supplied unsigned envelope text with pending authority.
 Authenticated intent inspection and oracle evidence are available in both builds but grant no signing authority alone.
 Toolset commits apply balance floors from the routed commit, its preparation and `stellar_toolset_invoke`, using the same account observation.
@@ -3807,7 +3807,7 @@ Several criteria need state the core crate cannot fetch itself (account reserves
 <a id="checkedfloor-binding"></a>
 
 `CheckedFloor` binds the greatest balance minimum selected by policy to the source account observation, chain, profile, policy, signer, action and native amounts.
-Combining evaluations requires an MCP payment restriction matching the profile, chain, policy-fact digest and original expiry.
+Combining evaluations requires an MCP payment restriction matching the profile, chain, grant fact digest and original expiry.
 Each evaluation must select its first matching rule, finish all required checks, and return `Allow` or `RequireApproval`.
 A single-policy evaluation accepts no restriction facts, even when no floor applies.
 The proof retains the restriction's scope, digest and original expiry.

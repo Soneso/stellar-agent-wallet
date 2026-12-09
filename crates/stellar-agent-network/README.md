@@ -6,7 +6,7 @@ Policy evaluation lives in `stellar-agent-core`. This crate resolves sealed
 authorization and independently checks it at signing and submission. All account
 and submission traffic goes through Stellar RPC.
 
-For mainnet signing restrictions, see [Authorized signing and submission](../../../docs/maintainers/security-internals.md#authorized-signing-and-submission).
+For mainnet signing restrictions, see [Authorized signing and submission](../../docs/maintainers/security-internals.md#authorized-signing-and-submission).
 See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
 and checked-chain authorization interfaces.
 

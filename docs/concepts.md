@@ -351,7 +351,7 @@ A passing floor needs authenticated coverage: the store accounts for every unrel
 The observed balance's ledger number and close time must reach the store's retained minimums; otherwise the check refuses with `account.unread`.
 Retention and reset preserve unreleased obligations.
 Reset releases expired authorizations that were never claimed for signing or exposed, then removes eligible records while preserving coverage.
-When establishing coverage, the store requires a balance observation closing at least 300 seconds after its current clock reading, to cover earlier signed obligations.
+Establishing coverage sets the earliest admissible close time for later balance observations to at least 300 seconds after the store's current clock reading.
 A transaction signed before the marker by a host whose clock later moves
 backward lies outside that guarantee.
 An unreleased legacy claim whose amounts cannot be established continues to
@@ -473,7 +473,7 @@ Signed smart-account intents close only after verified ledger observations show 
 A timelock schedule, which delays a contract call, also needs verified contract state showing it executed or was cancelled.
 Closed intents count through the later of observed expiry plus the queried window and the horizon recorded at admission.
 Equality and operator clear preserve that counting; total-budget charges remain after intent collection.
-Intents with no authenticated purpose or execution deadline, or with an allowance that still permits spending, stay open and count indefinitely.
+Intents without an authenticated purpose or execution deadline stay open and count indefinitely, including calls to `approve`, `increase_allowance` or `approve_for_all` in the host invocation or authorization tree.
 Only cancellation with the original unexposed proof releases a signed intent's charge before exposure.
 The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear.
 Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
