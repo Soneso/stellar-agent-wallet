@@ -3912,14 +3912,7 @@ async fn require_approval_mainnet_results_stay_byte_identical() {
             text.push_str(&format!("=== {name} {call}\n{result}\n"));
         }
     }
-    if text != EXPECTED {
-        let path = std::env::temp_dir().join("require_approval_results.actual.txt");
-        std::fs::write(&path, &text).unwrap();
-        panic!(
-            "the results differ; the actual texts are in {}",
-            path.display()
-        );
-    }
+    assert_eq!(text, EXPECTED, "the approval results differ");
 }
 
 /// The audit rows of `f` whose kind is `kind`.

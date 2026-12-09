@@ -743,19 +743,21 @@ SMOKE_BUILD = (
 # rename(2) through perl that never follows a directory link.
 COPY_HELPER = RELEASE_SCRIPTS / "copy-alias.sh"
 COPY_HELPER_BODY = (
-    "copy_alias() {",
+    "copy_alias() (",
     "local source=$1 destination=$2 temp",
     'if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -f "$destination" ]; }; then',
     'echo "copy_alias: $destination is not a regular file" >&2',
     "return 1",
     "fi",
     'temp=$(mktemp "$(dirname "$destination")/.stellar-agent-mcp.XXXXXX")',
+    'trap \'rm -f -- "$temp"\' EXIT',
+    "trap 'exit 1' HUP INT TERM",
     'if ! cp -p "$source" "$temp" ||',
     "! perl -e 'rename($ARGV[0], $ARGV[1]) or die \"copy_alias: $ARGV[1]: $!\\n\"' \"$temp\" \"$destination\"; then",
     'rm -f -- "$temp"',
     "return 1",
     "fi",
-    "}",
+    ")",
 )
 # The reviewed body of derive-alias.sh, normalized alike: a canonical regular
 # file with one link, an alias that is a regular file or absent, a new mktemp

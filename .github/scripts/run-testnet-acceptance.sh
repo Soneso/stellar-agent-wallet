@@ -87,6 +87,15 @@
 
 set -u -o pipefail
 
+TEMP_PATHS=()
+cleanup_temporary_paths() {
+  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
+    rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+trap cleanup_temporary_paths EXIT
+trap 'exit 1' HUP INT TERM
+
 PACE="${PACE:-30}"
 RETRY_COOLDOWN="${RETRY_COOLDOWN:-60}"
 BROWSER_RETRY_COOLDOWN="${BROWSER_RETRY_COOLDOWN:-90}"
@@ -104,6 +113,7 @@ trust_root=${storage_root%/*}/browser-trust
 prepare_legacy_home() {
   mkdir -p "$storage_root"
   STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
+  TEMP_PATHS+=("$STELLAR_AGENT_HOME")
   touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
   export STELLAR_AGENT_HOME
 }
@@ -550,6 +560,7 @@ run_suite() {
     local trust_dir
     mkdir -p "$trust_root"
     trust_dir=$(mktemp -d "$trust_root/attempt.XXXXXX")
+    TEMP_PATHS+=("$trust_dir")
     if ! prepare_browser_trust "$trust_dir"; then
       LAST_SECONDS=$((SECONDS - start))
       echo "error: the browser trust setup for $crate/$target failed; the suite does not run" >&2
@@ -558,6 +569,7 @@ run_suite() {
     trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$trust_dir")
   fi
   log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX")
+  TEMP_PATHS+=("$log")
   if needs_server_child "$crate" "$target"; then
     cargo test -p stellar-agent-cli -p "$crate" --no-default-features --features "$features" --no-run 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}

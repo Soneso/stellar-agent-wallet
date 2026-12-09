@@ -1985,6 +1985,10 @@ async fn payment_recovery_public_process_retry() {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.arg("--exact")
             .arg("approval_cap_integration::payment_recovery_public_process_retry")
+            // The parent owns scratch files when the child exits without unwinding.
+            .env("TMPDIR", root.path())
+            .env("TMP", root.path())
+            .env("TEMP", root.path())
             .env("PAYMENT_QUEUE_ROOT", root.path())
             .env("PAYMENT_QUEUE_RPC", rpc.uri())
             .env("PAYMENT_QUEUE_TIME", start.to_string())
