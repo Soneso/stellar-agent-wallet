@@ -4248,6 +4248,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic, reason = "a failed match is a failed test")]
     fn the_reservation_keeps_its_epoch_delegation() {
         let intent = refusal_intent();
         for error in [
