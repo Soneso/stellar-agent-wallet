@@ -1828,7 +1828,7 @@ fn reservation_refusal(error: WindowStoreError, intent: &SubmissionIntent) -> Wa
         WindowStoreError::PolicyDenied { reason } => WalletError::PolicyDenied { reason },
         WindowStoreError::DuplicateReservation => already_submitted(intent),
         other => record_unavailable(format!(
-            "the spending-window reservation could not be written: {other:?}"
+            "the spending-window reservation could not be written: {other}"
         )),
     }
 }
@@ -4248,6 +4248,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::panic, reason = "a failed match is a failed test")]
     fn the_reservation_keeps_its_epoch_delegation() {
         let intent = refusal_intent();
         for error in [
@@ -4287,6 +4288,15 @@ mod tests {
         ] {
             assert_eq!(reservation_refusal(error, &intent).code(), code);
         }
+        let WalletError::Submission(SubmissionError::RecordUnavailable { detail }) =
+            reservation_refusal(WindowStoreError::WriterLocked, &intent)
+        else {
+            panic!("expected RecordUnavailable");
+        };
+        assert_eq!(
+            detail,
+            "the spending-window reservation could not be written: policy window-state store writer is locked by another process"
+        );
     }
 
     #[test]

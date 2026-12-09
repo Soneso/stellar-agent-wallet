@@ -1407,8 +1407,8 @@ mod tests {
     /// multibyte diagnostic renders intact.
     #[test]
     fn a_total_overflow_keeps_its_code_and_text() {
-        let detail = "the spending-window reservation could not be written: Invalid { \
-                      detail: \"a total-budget sum overflows\" } profil \u{e9}t\u{e9} \u{20ac}";
+        let detail = "the spending-window reservation could not be written: policy window-state \
+                      store file is invalid: a total-budget sum overflows profil \u{e9}t\u{e9} \u{20ac}";
         let err = WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: detail.to_owned(),
         });

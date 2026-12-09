@@ -1386,6 +1386,7 @@ impl BrowserSessionDriver for OfflineDriver {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_runner_route_refuses_metadata_before_reading_secrets() {
     let tls = generated_tls();
     let leaf = tls.leaf();
@@ -1631,6 +1632,7 @@ fn browser_tls_files_are_private_fresh_and_removed() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_runner_listener_refuses_a_port_collision() {
     let tls = generated_tls();
     let leaf = tls.leaf();
@@ -2871,8 +2873,10 @@ async fn browser_consent_requires_verified_delivery() {
     );
 }
 
-#[test]
-fn browser_owner_rejection_map_names_existing_tests() {
+/// Called from a serial test as well, so it carries no serial_test attribute: a
+/// `#[parallel]` function called there would let other parallel tests run
+/// during the serial test.
+fn check_browser_owner_rejection_map_names_existing_tests() {
     assert_eq!(
         OWNER_REJECTION_MAP
             .iter()
@@ -2942,10 +2946,16 @@ fn browser_owner_rejection_map_names_existing_tests() {
     }
 }
 
+#[test]
+#[serial_test::parallel]
+fn browser_owner_rejection_map_names_existing_tests() {
+    check_browser_owner_rejection_map_names_existing_tests();
+}
+
 #[tokio::test]
 #[serial_test::serial]
 async fn browser_rejections_leave_no_new_authority() {
-    browser_owner_rejection_map_names_existing_tests();
+    check_browser_owner_rejection_map_names_existing_tests();
     // Pin every fixed refusal code and first-false field order across reports.
     macro_rules! check_report {
         ($report:ident, $name:literal, $( $field:ident => $code:literal ),+ $(,)?) => {{
@@ -3418,6 +3428,7 @@ async fn browser_policy_expiry_stops_later_stages() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_driver_and_prebuilt_target_are_mandatory() {
     let root = StateSandbox::new().unwrap();
     let cli = root.path().join(CLI_BINARY);
@@ -3740,6 +3751,7 @@ async fn browser_attempt_evidence_and_cleanup_are_owned() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_nss_import_imports_every_certificate_in_combined_ca_pem() {
     let first = signed_origin_test_leaf("control-first.example.invalid");
     let second = signed_origin_test_leaf("control-second.example.invalid");
@@ -4356,6 +4368,7 @@ async fn browser_teardown_failure_retains_state_and_preserves_primary_failure() 
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_owned_paths_live_under_attempt_root_and_clean_up() {
     let attempt_root = browser::OwnedAttemptRoot::browser().unwrap();
     let chromium_tmp = attempt_root.paths().chromium_tmp_dir();
@@ -4584,6 +4597,7 @@ fn browser_chromium_tmp_keeps_singleton_sockets_below_af_unix_limit() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_state_on_unconfirmed_exit()
  {
     #[derive(Clone, Default)]
@@ -4989,6 +5003,7 @@ async fn browser_staged_launch_and_teardown_propagate_failures_and_preserve_stat
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_cleanup_failure_survives_launch_and_primary_error_conversion() {
     for path in [
         "launch",
@@ -5039,6 +5054,7 @@ fn browser_cleanup_failure_survives_launch_and_primary_error_conversion() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_chromium_connection_keeps_certificate_errors_fatal() {
     assert!(
         !browser::chromium_handler_config().ignore_https_errors,
@@ -5047,6 +5063,7 @@ fn browser_chromium_connection_keeps_certificate_errors_fatal() {
 }
 
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_wait_reports_the_call_site_code() {
     use std::time::Duration;
 
@@ -5100,6 +5117,7 @@ async fn browser_wait_reports_the_call_site_code() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_launch_timeout_terminates_and_reaps_started_process() {
     use std::os::unix::fs::PermissionsExt as _;
     let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
@@ -5149,6 +5167,7 @@ async fn browser_launch_timeout_terminates_and_reaps_started_process() {
 
 #[cfg(unix)]
 #[tokio::test]
+#[serial_test::parallel]
 async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
     use std::os::unix::fs::PermissionsExt as _;
     let attempt = browser::OwnedAttemptRoot::browser().unwrap();
@@ -5248,6 +5267,7 @@ async fn browser_launch_failures_reap_children_and_validate_debug_handoff() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn browser_cleanup_failure_retains_sibling_directories_and_root() {
     // A post-mkdir metadata fault must preserve the primary refusal and expose
     // cleanup failure. If the short directory has disappeared, cleanup can succeed.

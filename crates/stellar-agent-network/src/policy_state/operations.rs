@@ -1907,6 +1907,7 @@ pub(super) fn tombstones(wire: &WireFile) -> &[WireTombstone] {
 
 /// Whether an entry closed at `closed_at_ms`, or still open, belongs to the
 /// selection since `ts_ms`. The boundary is inclusive.
+#[cfg(any(test, feature = "test-helpers"))]
 pub(super) fn retained_since(closed_at_ms: Option<u64>, ts_ms: u64) -> bool {
     closed_at_ms.is_none_or(|closed| closed >= ts_ms)
 }
