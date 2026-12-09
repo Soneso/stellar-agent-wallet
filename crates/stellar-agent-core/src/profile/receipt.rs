@@ -675,7 +675,11 @@ pub struct SubmissionReceipt {
     /// Canonical unsigned envelope digest, when authenticated admission supplied it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsigned_envelope_sha256: Option<String>,
-    /// Signed envelope digest, absent on legacy or nonclassic records.
+    /// Signed envelope digest, lowercase hex. A receipt begun with a 64-hex-character
+    /// key carries that key, lowercased, through later status changes; a checked
+    /// projection carries the digest its decision verified, when it attaches one.
+    /// Receipts recovered from a reservation or accounting expiry, finalized
+    /// without a begin, or legacy have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_envelope_sha256: Option<String>,
     /// Idempotency key: `SHA-256` over the bytes of the submitted base64
@@ -4432,22 +4436,23 @@ mod tests {
     // ── Opaque keys ───────────────────────────────────────────────────────────
 
     /// A key that is not 64 hex characters is stored and retrieved like any
-    /// other key: the store does not interpret keys.
+    /// other key and sets no signed envelope digest.
     #[test]
-    fn fee_bump_key_format_stored_and_retrieved() {
+    fn non_hex_key_stored_and_retrieved() {
         let (_dir, store) = open_temp_store();
-        let inner_tx_hex = TX_HASH_A; // 64 hex chars
-        let feebump_key = format!("feebump-inner:{inner_tx_hex}");
+        let tx_hash = TX_HASH_A; // 64 hex chars
+        let key = format!("opaque:{tx_hash}");
 
         let outcome = store
-            .try_begin(&feebump_key, inner_tx_hex, SOURCE_A, SEQ_A, 0, 300)
+            .try_begin(&key, tx_hash, SOURCE_A, SEQ_A, 0, 300)
             .unwrap();
         assert!(matches!(outcome, BeginOutcome::Winner));
 
-        let r = store.get(&feebump_key).unwrap().unwrap();
-        assert_eq!(r.envelope_hash, feebump_key);
-        assert_eq!(r.tx_hash, inner_tx_hex);
+        let r = store.get(&key).unwrap().unwrap();
+        assert_eq!(r.envelope_hash, key);
+        assert_eq!(r.tx_hash, tx_hash);
         assert_eq!(r.status, ReceiptStatus::Pending);
+        assert!(r.signed_envelope_sha256.is_none());
     }
 
     // ── finalize upsert — submitted=true in minimal receipt ───────────────────

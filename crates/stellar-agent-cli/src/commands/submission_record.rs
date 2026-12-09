@@ -1532,8 +1532,8 @@ mod tests {
     #[test]
     fn a_total_overflow_keeps_its_code_and_text() {
         let err = record_unavailable(
-            "the spending-window reservation could not be written: Invalid { detail: \"a \
-             total-budget sum overflows\" } profil \u{e9}t\u{e9} \u{20ac}",
+            "the spending-window reservation could not be written: policy window-state store file \
+             is invalid: a total-budget sum overflows profil \u{e9}t\u{e9} \u{20ac}",
         );
         let envelope = error_envelope(&err, SIGNED_XDR, "pay");
         let rendered = envelope.error.as_ref().unwrap();

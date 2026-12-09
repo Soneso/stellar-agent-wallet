@@ -1109,6 +1109,7 @@ mod lifecycle_tests {
     use super::*;
 
     #[test]
+    #[serial_test::parallel]
     fn child_wait_timeout_retains_attempt_after_reaping() {
         let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
         let paths = attempt.paths().clone();
@@ -1145,6 +1146,7 @@ mod lifecycle_tests {
     }
 
     #[test]
+    #[serial_test::parallel]
     fn pipe_join_failure_retains_attempt_and_preserves_primary() {
         for failure in ["stdout", "stderr", "drop"] {
             let attempt = browser::OwnedAttemptRoot::temporary().unwrap();

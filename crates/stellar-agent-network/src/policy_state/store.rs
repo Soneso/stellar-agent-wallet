@@ -4568,7 +4568,7 @@ impl PersistedWindowStore {
                     }
                 };
                 let standing = recorded.filter(|recorded| {
-                    keeps_network_answer(reservation, recorded, &ReceiptStatus::Success)
+                    keeps_recorded_outcome(reservation, recorded, &ReceiptStatus::Success)
                 });
                 if standing.is_none()
                     && let Err(error) = finalize_receipt(
@@ -4634,7 +4634,7 @@ impl PersistedWindowStore {
                 match receipts.get(&reservation.id) {
                     Ok(None) => self.mark_operator_required(profile, &reservation.id)?,
                     Ok(Some(receipt))
-                        if keeps_network_answer(
+                        if keeps_recorded_outcome(
                             reservation,
                             &receipt.status,
                             &ReceiptStatus::Ambiguous,
@@ -6953,7 +6953,7 @@ fn audit_refusal(
 /// once that receipt records an outcome (`Success`, `Failed`, `Reorged`):
 /// the recorded outcome stands and the new answer is reported. The
 /// same status written again is no transition and is recorded as usual.
-fn keeps_network_answer(
+fn keeps_recorded_outcome(
     reservation: &SubmissionHold,
     recorded: &ReceiptStatus,
     answer: &ReceiptStatus,

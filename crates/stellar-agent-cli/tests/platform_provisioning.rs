@@ -1335,6 +1335,7 @@ fn platform_secondary_merge_refuses_invalid_or_missing_entries_before_ceremonies
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_secondary_merge_preserves_unrelated_bytes() {
     let inputs = Env::new().inputs().unwrap();
     let absent = "[providers.primary] # keep header\n# keep body\nother = 'unchanged'\n[providers.secondary]\n# second\n[providers.oracle]\n# third\n";
@@ -1597,6 +1598,7 @@ fn platform_child_build_requires_the_matching_marker() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_worker_refuses_cancellation_after_exit() {
     let home = StateSandbox::new().unwrap();
     let pid_path = home.path().join("worker-pid");
@@ -1653,6 +1655,7 @@ fn platform_worker_refuses_cancellation_after_exit() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_worker_sends_sigterm_once_and_waits() {
     let home = StateSandbox::new().unwrap();
     let ready = home.path().join("ready");
@@ -1750,6 +1753,7 @@ async fn platform_readiness_requires_audit_and_live_operational_checks() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_driver_and_prebuilt_route_are_mandatory() {
     use sha2::{Digest, Sha256};
     let root = tempfile::tempdir().unwrap();
@@ -2044,6 +2048,7 @@ async fn platform_readiness_checks_tls_and_one_deadline() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_prebuilt_resolves_relocated_child() {
     use sha2::{Digest, Sha256};
     const CHILD: &str = "OFFLINE_RELOCATED_PLATFORM";
@@ -2760,6 +2765,7 @@ async fn platform_stage_panic_is_primary_failure_and_clean_cleanup_removes_state
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_concurrent_workers_keep_distinct_ownership() {
     let home = StateSandbox::new().unwrap();
     std::thread::scope(|scope| {
@@ -2868,6 +2874,7 @@ fn platform_check_snapshot_covers_files_and_coordinates() {
 }
 
 #[test]
+#[serial_test::parallel]
 fn platform_attempt_runner_resolves_without_caller_cwd() {
     let outside = tempfile::tempdir().unwrap();
     let expected = Path::new(env!("CARGO_MANIFEST_DIR"))
