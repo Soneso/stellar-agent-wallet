@@ -954,8 +954,8 @@ async fn a_second_submission_at_a_pending_sequence_is_refused() {
     );
 }
 
-/// `SHA-256` over the signed envelope XDR, the key the receipt is stored
-/// under.
+/// `SHA-256` over the bytes of the base64 envelope string, the key the
+/// receipt is stored under.
 fn envelope_hash(envelope: &SignedTestEnvelope) -> String {
     stellar_agent_network::envelope_hash_hex(envelope.envelope_xdr())
 }

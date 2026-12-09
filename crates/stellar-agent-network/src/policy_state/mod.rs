@@ -507,9 +507,10 @@ pub enum WindowStoreError {
     ///
     /// Produced by [`PersistedWindowStore::record_pending`], and by
     /// `PersistedWindowStore::consume_authorizations` for an envelope the
-    /// window holds, under the store's lock. The id is the envelope hash of the
-    /// signed bytes, so the window has already counted these bytes: the
-    /// submission that wrote the record settles them. The duplicate is refused
+    /// window holds, under the store's lock. The id is the envelope hash,
+    /// `SHA-256` over the submitted base64 envelope string, so the window has
+    /// already counted that envelope: the submission that wrote the record
+    /// settles it. The duplicate is refused
     /// before another reservation can count that spend. Nothing is written.
     #[error("the spending window already holds a reservation for these signed bytes")]
     DuplicateReservation,

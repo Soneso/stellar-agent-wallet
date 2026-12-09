@@ -3600,7 +3600,7 @@ pub enum EventKind {
         /// The wire code of the accounting disposition the receipt carries
         /// (`"submission.sequence_consumed"`, `"submission.time_bound_passed"`
         /// or `"submission.accounting_expired"`), or, under an untimed hold
-        /// whose receipt keeps its recorded network answer, of the endpoint's
+        /// whose receipt keeps its recorded outcome, of the endpoint's
         /// current answer (`"submission.reported_success"` or
         /// `"submission.retention_expired"`); absent otherwise and in older
         /// rows. Neither establishes a chain outcome.

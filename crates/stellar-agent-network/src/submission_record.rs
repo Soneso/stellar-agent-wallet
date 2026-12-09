@@ -88,9 +88,9 @@
 //!
 //! Two identities address a submission:
 //!
-//! - The envelope hash, `SHA-256` over the signed envelope XDR, keys the
-//!   receipt and the window reservation. It is the identity of these exact
-//!   bytes.
+//! - The envelope hash, `SHA-256` over the bytes of the submitted base64
+//!   envelope string ([`crate::submit::envelope_hash_hex`]), keys the receipt
+//!   and the window reservation. It is the identity of that exact string.
 //! - `(source account, sequence)` is the identity the network enforces: at
 //!   most one transaction per pair can ever apply. A rebuilt envelope for the
 //!   same intent picks a fresh fee from live fee stats and hashes differently,
@@ -173,8 +173,8 @@ pub fn observe_pending_writer_for_test(hook: PendingWriterHook) -> PendingWriter
 pub struct SubmissionIntent {
     /// The network for envelope hashing and validation.
     pub chain_scope: crate::policy_state::ChainScope,
-    /// `SHA-256` over the signed envelope XDR, 64 lowercase hex characters.
-    /// Keys the receipt and the window reservation.
+    /// `SHA-256` over the bytes of the submitted base64 envelope string, 64
+    /// lowercase hex characters. Keys the receipt and the window reservation.
     pub envelope_hash: String,
 
     /// `SHA-256(network_id ‖ tagged transaction)`, 64 lowercase hex

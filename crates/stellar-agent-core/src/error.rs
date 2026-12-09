@@ -4191,22 +4191,25 @@ pub enum SubmissionError {
         reason: AuthMismatchReason,
     },
 
-    /// A transaction that previously failed on-chain, surfaced again from a
-    /// durable submission receipt.
+    /// A durable submission receipt for the same envelope records the
+    /// attempt as `Failed`, and the idempotent submit helper returns that
+    /// recorded outcome without sending.
     ///
-    /// This is a deterministic, non-retryable outcome: the transaction reached
-    /// the ledger and was rejected. It is categorised under
+    /// The receipt status alone does not establish that the envelope was
+    /// transmitted: a `Failed` receipt records a `FAILED` answer of
+    /// `getTransaction`, a checked recovery decision, or an attempt that was
+    /// never sent. The outcome is non-retryable and is categorized under
     /// [`ErrorCategory::Submission`] — never [`ErrorCategory::Network`] — so a
     /// cached replay is not mistaken for a transient connectivity failure.
     ///
     /// # Field semantics
     ///
-    /// `code` carries the original wire `code()` of the failure as recorded at
-    /// submission time (for example `ledger.insufficient_balance`), preserved
-    /// for diagnostics. It is a non-secret stable error code.
-    #[error("transaction previously failed on-chain (code={code})")]
+    /// `code` carries the wire code the receipt recorded (for example
+    /// `ledger.insufficient_balance` or `submission.not_transmitted`),
+    /// preserved for diagnostics. It is a non-secret stable error code.
+    #[error("transaction recorded as failed (code={code})")]
     OnChainFailed {
-        /// The original wire error code recorded when the transaction failed.
+        /// The wire error code the `Failed` receipt recorded.
         code: String,
     },
 
@@ -6332,8 +6335,8 @@ mod tests {
         let wallet_err = WalletError::Submission(SubmissionError::SequenceNumberStale);
         assert_eq!(wallet_err.category(), ErrorCategory::Submission);
 
-        // A cached on-chain failure is categorised as Submission (non-network),
-        // never Network, and preserves the original wire code in its field.
+        // A cached failed receipt is categorized as Submission (non-network),
+        // never Network, and preserves the recorded wire code in its field.
         let on_chain = WalletError::Submission(SubmissionError::OnChainFailed {
             code: "ledger.insufficient_balance".to_owned(),
         });

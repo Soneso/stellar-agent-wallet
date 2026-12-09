@@ -803,7 +803,7 @@ Other receipts omit both fields. Authenticated recovery preserves this display p
 
 Asks the endpoint what became of `<HASH>`. For an ordinary testnet exposure it records a reported
 success on the receipt, unless the receipt of an untimed hold already records
-another network answer. The remaining reporting-only rules in this paragraph apply to ordinary testnet; mainnet and protected testnet targets follow the recovery rule below. A reported success
+another outcome. The remaining reporting-only rules in this paragraph apply to ordinary testnet; mainnet and protected testnet targets follow the recovery rule below. A reported success
 writes no submitted row. A reported failure
 preserves the existing receipt status. So does a missing transaction while the
 endpoint retains the submission's ledger; beyond that retention it marks a
@@ -1107,7 +1107,7 @@ oracle that cannot answer still refuses the clear. Outside the resume above, a r
 `cleared_by_operator` is refused with `submission.not_clearable`. A receipt
 that records `success`, `failed` or `reorged` keeps that record through the
 reconciliation. When the endpoint now reports `SUCCESS` for a receipt that
-records another answer, or `NOT_FOUND` below its retention floor, the clear
+records another outcome, or `NOT_FOUND` below its retention floor, the clear
 row's `evidence` records that answer: `submission.reported_success` or
 `submission.retention_expired`.
 
@@ -1172,7 +1172,7 @@ does, and decides:
 | The receipt disagrees with its reconciliation or with the verified accounting decision | Refused with `submission.record_unavailable`. Run `stellar-agent tx status` again. |
 | For an ordinary testnet exposure, a reconciliation read of the endpoint failed, a ledger-time read failed for a sent submission whose hold or receipt carries a time bound, and the reservation stood | Refused with `network.rpc_unreachable`. Nothing changes. |
 | An authenticated hold without a time bound, whatever its receipt records, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. Pass both acknowledgement flags to clear and record the exposure. |
-| An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records a network answer keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
+| An authenticated hold without a time bound, with both acknowledgement flags | The receipt is cleared and the hold's entries marked cleared, whatever the endpoint or the oracle reported. Unlinked untimed window entries stop counting; bound signed-intent legs stay charged. A receipt that records an outcome keeps it until the clear, and an endpoint answer reconciliation did not record is the row's `evidence`. |
 | Authenticated accounting expiry, identified by its decision identifier. | Accounting expiry leaves the chain outcome unknown. Its audit event uses the authenticated decision identifier. The expiry commits the accounting disposition before the clear, and the clear row records the acknowledgement. |
 | For a protected exposure, a sent `pending`, `ambiguous` or `failed` receipt without a time bound and with no held reservation, without `--acknowledge-unbounded` | Refused with `submission.unbounded_exposure`. |
 | On either network, an otherwise clearable receipt links to an untimed `sent_outcome_unknown` operation, without `--acknowledge-unbounded`, even without a hold | Refused with `submission.unbounded_exposure`, whatever time bound the receipt records. |

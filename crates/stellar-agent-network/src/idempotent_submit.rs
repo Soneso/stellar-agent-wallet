@@ -20,7 +20,9 @@
 //!
 //! Only `TransactionEnvelope::Tx` envelopes are accepted.
 //! `TxV0` and `TxFeeBump` return [`ProtocolError::XdrCodecFailed`]
-//! before receipt creation or RPC.
+//! before receipt creation or RPC. A fee-bump envelope is recorded and sent by
+//! [`crate::submit::submit_transaction_and_wait`] through its submission
+//! recorder.
 //!
 //! # Retention-aware polling
 //!
@@ -146,12 +148,10 @@ pub async fn submit_transaction_idempotent(
 
     // ── Step 2: reject non-V1 envelopes fail-closed ────────────────────────
     //
-    // Only TransactionEnvelope::Tx (V1) is supported; TxV0 is a legacy
-    // format that ClassicOpBuilder never emits. Accepting non-V1 would store
-    // an all-zeros placeholder as the
-    // tx_hash and potentially resubmit on stale-Pending recovery, risking
-    // double apply. Fail-closed before any receipt is written or any RPC call
-    // is made.
+    // Only TransactionEnvelope::Tx (V1) is accepted; TxV0 is a legacy
+    // format that ClassicOpBuilder never emits, and a fee-bump goes through
+    // the submit workflow's recorder instead. The refusal is fail-closed,
+    // before any receipt is written or any RPC call is made.
     if !matches!(envelope, TransactionEnvelope::Tx(_)) {
         let envelope_type = match &envelope {
             TransactionEnvelope::TxV0(_) => "TxV0",
@@ -160,8 +160,7 @@ pub async fn submit_transaction_idempotent(
         };
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
             detail: format!(
-                "submit_transaction_idempotent: only V1 (Tx) envelopes are supported; \
-                 got {envelope_type}. Fee-bump idempotent retry is handled on a separate path."
+                "submit_transaction_idempotent accepts only V1 (Tx) envelopes; got {envelope_type}"
             ),
         }));
     }
@@ -627,9 +626,9 @@ fn receipt_to_result(
             ledger: receipt.ledger.unwrap_or(0),
             signer_kind: None,
         }),
-        // A failed receipt is a deterministic on-chain rejection, not a transport
-        // failure; surface it under the Submission category (preserving the
-        // original wire code) so a cached replay is not mistaken for a retryable
+        // A failed receipt is a recorded outcome, not a transport failure;
+        // surface it under the Submission category (preserving the recorded
+        // wire code) so a cached replay is not mistaken for a retryable
         // network error.
         ReceiptStatus::Failed { code } => {
             Err(WalletError::Submission(SubmissionError::OnChainFailed {
@@ -1943,9 +1942,9 @@ mod tests {
     /// `ProtocolError::XdrCodecFailed` before any receipt is written or any RPC
     /// call is made.
     ///
-    /// Regression lock: the V1 guard must run BEFORE `try_begin`, so a fee-bump
-    /// envelope never gets a Pending entry with a zero tx_hash that could later
-    /// trigger a double-apply via the stale-Pending recovery path.
+    /// The V1 guard runs before `try_begin`, so a rejected envelope leaves no
+    /// Pending entry for stale-Pending recovery to find, and the diagnostic
+    /// states the V1-only limit.
     #[tokio::test]
     async fn fee_bump_envelope_rejected_before_receipt_written() {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
@@ -1990,6 +1989,15 @@ mod tests {
             ),
             "fee-bump envelope must be rejected with XdrCodecFailed containing 'TxFeeBump'; \
              got: {result:?}"
+        );
+        // The diagnostic states the V1-only limit and names the rejected
+        // envelope type, and nothing else.
+        let Err(WalletError::Protocol(ProtocolError::XdrCodecFailed { detail })) = &result else {
+            panic!("checked above: {result:?}");
+        };
+        assert_eq!(
+            detail,
+            "submit_transaction_idempotent accepts only V1 (Tx) envelopes; got TxFeeBump"
         );
 
         // No receipt must have been written to the store.
