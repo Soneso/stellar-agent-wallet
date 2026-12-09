@@ -47,8 +47,11 @@ file-level mod line by its default path, a file-level #[path] module and a
 literal include! relative to the declaring file. Any other form (a cfg_attr
 path, a non-literal include!, a mod line or #[path] inside a block) fails as
 an unresolved module form unless a module_form row declares its target and
-class. A file is a test file when a route reaches it and no production root
-reaches it through routes that are not test-gated.
+class. A row names its form by file and line; a plain mod item, one without
+a path or cfg_attr path attribute whose enclosing blocks are all inline
+modules, it may name by file and module path instead, so the row survives
+line shifts. A file is a test file when a route reaches it and no production
+root reaches it through routes that are not test-gated.
 
 Tree rules: both files exist and hold exactly their known keys with the
 right types; change and landed keys are unique, landed and depends keys are
@@ -62,10 +65,13 @@ no production site keeps an identity that row covered, apart from a retained
 one; retained, ungated and moved rows name known changes, and a retained row
 may name a merged commit SHA instead; a change row's optional
 doctests_removed table maps members of feature-gates.toml to positive
-integers; each module_form row names a found unresolved form by file and
-line, an existing target and a class of test or production, and rows are
-validated, a duplicated key refused, before the lookup that classifies
-files is built.
+integers; each module_form row holds exactly one of line and module, the
+module path being the inline module names from the file root and the
+declared name joined by ::, and matches exactly one found unresolved form,
+a module row only a plain mod item; each unresolved form has exactly one
+row, a form with two rows enters no lookup, the target exists and the class
+is test or production, and rows are validated before the lookup that
+classifies files is built.
 
 Donor rules (B5): donor keys are unique, owner and deletes are known change
 keys, kind is remove or retain, a retain row has reason, retain and
@@ -154,7 +160,7 @@ SPECS = {
               'single': (S, 0), 'retain': (L, 0), 'delegates_to': (S, 0), 'reason': (S, 0),
               'pending_expansion': (S, 0)},
     'scanner': {'suite': (S, 1), 'reads': (L, 1), 'allowlists': (D, 1)},
-    'module_form': {'file': (S, 1), 'line': (I, 1), 'target': (S, 1), 'class': (S, 1)},
+    'module_form': {'file': (S, 1), 'line': (I, 0), 'module': (S, 0), 'target': (S, 1), 'class': (S, 1)},
     'change': {'key': (S, 1), 'change': (S, 1), 'depends': (L, 1), 'doctests_removed': (lambda v: isinstance(v, dict), 0)},
     'gates': {'schema': (I, 1), 'feature': (S, 1), 'crate': (T, 1), 'owner': (T, 0), 'retained': (T, 0),
               'ungated': (T, 0), 'moved': (T, 0)},
@@ -482,7 +488,11 @@ def analyse(text):
                 paths = [p[3][1] for p in marks if p[3][0] == 'path']
                 where = line(next((p[0] for p in marks if p[3][0] == 'cfg_attr'), mod.start(1)))
                 if len(paths) < len(marks) or len(stack) > 1 or len(paths) > 1 or None in paths:
-                    out['forms'].append(('unresolved', None, test, where))
+                    # Unmarked, the item is unresolved only inside a block; when every
+                    # enclosing block is an inline module, its module path names it.
+                    plain = not marks and all(frame[0] == 'mod' for frame in stack[1:])
+                    module = '::'.join([frame[1] for frame in stack[1:]] + [mod[2]]) if plain else None
+                    out['forms'].append(('unresolved', module, test, where))
                 else:
                     out['forms'].append(('path', paths[0], test, where) if paths else ('mod', mod[2], test, where))
         pending, boundary = [], match.end()
@@ -508,27 +518,53 @@ def analyse(text):
     return out
 
 
-def form_rows(tree):
-    """The module_form rows of a tree that pass validation, by (file, line),
-    and the errors of the others; a duplicated key enters no lookup."""
+def form_rows(tree, unresolved):
+    """The module_form rows of a tree that pass validation, by the unresolved
+    form (file, line, module path) each declares, and the errors of the others.
+
+    A row holds exactly one of line and module and matches exactly one of the
+    unresolved forms; a module row matches only a plain mod item, whose module
+    path is set. A form that two rows match enters no lookup."""
     try:
         rows = tomllib.loads(tree.read(DONORS) or '').get('module_form', [])
     except tomllib.TOMLDecodeError:
         return {}, []
     rows = [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else []
-    keys = [(row.get('file'), row.get('line')) for row in rows]
-    lookup, errors = {}, []
-    for row, key in zip(rows, keys):
-        where, bad = f'{DONORS}: module_form {key[0]}:{key[1]}', []
-        if not (S(key[0]) and I(key[1]) and S(row.get('target')) and S(row.get('class'))):
-            bad.append(f'{where}: needs a file, line, target and class')
+    checked, errors = [], []
+    for row in rows:
+        file, by_line = row.get('file'), 'line' in row
+        key = f':{row["line"]}' if by_line else f' module {row["module"]}' if 'module' in row else ''
+        where = f'{DONORS}: module_form {file}{key}'
+        bad, form = [], None
+        if by_line == ('module' in row):
+            bad.append(f'{where}: needs exactly one of line and module')
+        elif not (S(file) and (I(row['line']) if by_line else S(row['module']))
+                  and S(row.get('target')) and S(row.get('class'))):
+            bad.append(f'{where}: needs a file, a line or module, a target and a class')
         else:
-            bad += [f'{where} is declared twice'] * (keys.count(key) > 1)
+            matches = [found for found in unresolved if found[0] == file
+                       and (found[1] == row['line'] if by_line else found[2] == row['module'])]
+            if not matches:
+                bad.append(f'{where} matches no unresolved module form')
+            elif len(matches) > 1 and by_line:
+                bad.append(f'{where} matches {len(matches)} unresolved module forms on one line; '
+                           'put each form on its own line')
+            elif len(matches) > 1:
+                lines = ', '.join(str(found[1]) for found in matches)
+                bad.append(f'{where} matches unresolved module forms at lines {lines}; declare each by line')
+            else:
+                form = matches[0]
             bad += [f'{where}: target {row["target"]} is absent'] * (row['target'] not in tree.blobs)
             bad += [f'{where}: class must be test or production'] * (row['class'] not in ('test', 'production'))
+        checked.append((row, where, form, bad))
+    claimed = [form for _, _, form, _ in checked if form is not None]
+    lookup = {}
+    for row, where, form, bad in checked:
+        if form is not None and claimed.count(form) > 1:
+            bad.append(f'{where}: form {form[0]}:{form[1]} is declared twice')
         errors += bad
         if not bad:
-            lookup[key] = row
+            lookup[form] = row
     return lookup, list(dict.fromkeys(errors))
 
 
@@ -610,8 +646,7 @@ class Tree:
         routes that are not test-gated."""
         if 'routes' in self.cache:
             return self.cache['routes']
-        declared, row_errors = form_rows(self)
-        roots, edges, unresolved = {}, {}, set()
+        roots, edges, unresolved = {}, {}, []
         self.preload([p for p in self.blobs if p.endswith(('.rs', 'Cargo.toml'))])
         def root(path, test):
             roots[path] = roots.get(path, test) and test  # A production target keeps its root production.
@@ -619,7 +654,8 @@ class Tree:
             crate, directory = self.crate_of(path) if path.endswith('.rs') else (None, None)
             parts = path[len(directory) + 1:].split('/') if crate else []
             if crate:  # Every member file's unresolved forms count, reached or not.
-                unresolved |= {(path, line) for kind, _, _, line in self.analysis(path)['forms'] if kind == 'unresolved'}
+                unresolved += [(path, line, module) for kind, module, _, line in self.analysis(path)['forms']
+                               if kind == 'unresolved']
             if parts in (['src', 'lib.rs'], ['src', 'main.rs'], ['build.rs']) or parts[:2] == ['src', 'bin'] \
                     and (len(parts) == 3 or parts[3:] == ['main.rs']):
                 root(path, False)
@@ -631,6 +667,7 @@ class Tree:
                 for entry in manifest.get(kind, []) if kind != 'lib' else [manifest.get('lib', {})]:
                     if 'path' in entry:
                         root(os.path.normpath(f'{directory}/{entry["path"]}'), kind not in ('lib', 'bin'))
+        declared, row_errors = form_rows(self, unresolved)
         queue = [(path, True) for path in roots if path in self.blobs]
         seen = set(queue)
         while queue:
@@ -638,7 +675,7 @@ class Tree:
             here = os.path.dirname(path) if mod_rs else path[:-3]
             for kind, value, test, line in self.analysis(path)['forms']:
                 if kind == 'unresolved':
-                    row = declared.get((path, line))
+                    row = declared.get((path, line, value))
                     found = [(row['target'], row.get('class') == 'test', True)] if row else []
                 elif kind == 'mod':
                     found = [(f'{here}/{value}.rs', test, False), (f'{here}/{value}/mod.rs', test, True)]
@@ -796,11 +833,10 @@ def check_tree(tree, errors, baselines={}):
     errors.extend(free)
     unresolved, declared, row_errors = tree.routes()[1:4]
     errors.extend(row_errors)
-    for path, number in sorted(unresolved - declared.keys()):
-        errors.append(f'{path}:{number}: unresolved module form; declare it with a module_form row')
-    for row in donors.get('module_form', []):
-        if (row['file'], row['line']) not in unresolved:
-            errors.append(f'{DONORS}: module_form {row["file"]}:{row["line"]} matches no unresolved module form')
+    for path, number, module in sorted({form for form in unresolved if form not in declared},
+                                       key=lambda form: (form[0], form[1], form[2] or '')):
+        hint = f' (module = "{module}")' if module else ''
+        errors.append(f'{path}:{number}: unresolved module form; declare it with a module_form row{hint}')
     check_donor_rows(tree, donors, known, landed, base, errors)
     measured = {crate: dict.fromkeys(CLASSES, 0) for crate in tree.members()}
     for site in sites:

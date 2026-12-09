@@ -70,7 +70,7 @@ change before you reply or push.
 ## Getting set up
 
 Install Git, GitHub CLI (`gh`), Bash 3.2 or later, and Python 3.11 or later; run `gh auth login` before forking.
-Each issue names its gate tools from `bash .github/scripts/preflight.sh --list`; `--full` selects the complete registry. [Preflight](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/building.md#preflight) describes Python and PyYAML; the script prints installation hints for missing tools, including `actionlint`, `shellcheck`, and `jq`.
+Each issue names its gate tools from `bash .github/scripts/preflight.sh --list`; `--full` selects the complete registry except the two doctest rows. `--no-suites` runs the doctests in place of the test suites and skips coverage. [Preflight](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/building.md#preflight) describes Python and PyYAML; the script prints installation hints for missing tools, including `actionlint`, `shellcheck`, and `jq`.
 [Prerequisites](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/building.md#prerequisites) describes Rust, `cargo-llvm-cov`, `cargo-machete`, `cargo-deny`, and `cargo-nextest`; the checkout's `rust-toolchain.toml` selects Rust.
 
 ## The bar for changes

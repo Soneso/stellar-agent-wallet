@@ -2,7 +2,7 @@
 # Offline self-test of preflight.sh.
 #
 # Builds a scratch Git repository with one commit on main. It holds copies of
-# the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, four crate
+# the root manifest, lockfile, toolchain, every crates/*/Cargo.toml, eight crate
 # sources, and the cap85-beacon record of the smart-account crate. It also
 # holds .github, scripts/deploy, CHANGELOG.md, CONTRIBUTING.md, the building
 # guide, and the skill.
@@ -11,7 +11,8 @@
 #
 # Planning cases compare the whole --list output with the expected gates. The
 # package cases pin the clippy, rustdoc, and test packages, and check them
-# against the fixture manifests with a TOML reader of their own. Execution
+# against the fixture manifests with a TOML reader of their own; the
+# --no-suites cases pin their doctest commands literally. Execution
 # cases run preflight.sh on a PATH with only the driver's tools and logging shims
 # for python3, bash, cargo, actionlint, and shellcheck, and the scripts that
 # preflight.sh executes by path are logging stubs. Source-mode cases run the
@@ -78,9 +79,11 @@ skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk skill-archive-list-failed shell-exit-sentinels package-skill-script"
 CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
 CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools"
+CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
+CASES+=" no-suites-usage no-suites-featureless drift-doctest"
 
 ALWAYS=(docs-style install-surface gate-tool-versions docs-reads)
-RUST=(fmt clippy rustdoc)
+RUST=(fmt machete clippy rustdoc)
 QUICK=(docs-style install-surface docs-reads changelog feature-discipline fmt clippy rustdoc
   feature-on:clippy feature-on:doc)
 # The scripts that preflight.sh executes by path; an execution case replaces
@@ -161,10 +164,12 @@ fmt	cargo fmt --all -- --check
 clippy	cargo clippy --workspace --all-targets --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
 rustdoc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --no-default-features --features deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 test	cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry
+doctest	cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --doc
 proof-matrix	python3 .github/scripts/check-proof-matrix.py --configuration feature-off --workspace
 feature-on:clippy	cargo clippy --workspace --all-targets --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers -- -D warnings
 feature-on:doc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features mainnet-write,deploy-cli,live-platform-keyring,operator-enroll-browser-acceptance,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-helpers,testnet-integration,verifier-registry,wiremock-helpers
 feature-on:test	cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry
+feature-on:doctest	cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --doc
 feature-on:network	cargo check -p stellar-agent-network --features mainnet-write
 proof-matrix:feature-on	python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace
 release-shape	bash .github/scripts/release/check-host.sh
@@ -194,7 +199,6 @@ ci.yml	feature-on-test	Free disk space	reclaims runner disk space
 ci.yml	feature-on-test	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	feature-on-test-extra	Free disk space	reclaims runner disk space
 ci.yml	feature-on-test-extra	Install libudev (Linux hidapi)	installs Linux system headers on the runner
-ci.yml	feature-on-test-extra	Run the feature-on doctests	the local unsharded Cargo command already runs doctests
 ci.yml	feature-discipline	Fetch the locked graph	CI prepares the cache; local preflight uses cached locked dependencies
 ci.yml	workflow-selftests	Set up the workflow self-tests	installs the hash-pinned PyYAML into a runner virtual environment
 changelog.yml	changelog	Fetch main for changelog protection	CI supplies the remote ancestry
@@ -206,7 +210,6 @@ ci.yml	test	Free disk space	reclaims runner disk space
 ci.yml	test	Install libudev (Linux hidapi)	installs Linux system headers on the runner
 ci.yml	test-extra	Free disk space	reclaims runner disk space
 ci.yml	test-extra	Install libudev (Linux hidapi)	installs Linux system headers on the runner
-ci.yml	test-extra	Run the offline doctests	the local unsharded Cargo command already runs doctests
 ci.yml	test-extra	Check each test-support feature set	the per-feature compile matrix runs in CI only
 ci.yml	mpp-interop	Enable Corepack	activates Corepack on the runner
 ci.yml	sdk-v17-interop	Enable Corepack	activates Corepack on the runner
@@ -267,6 +270,7 @@ build_fixture() {
     crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md \
     crates/stellar-agent-sep7/src/lib.rs crates/stellar-agent-sep5/src/lib.rs \
     crates/stellar-agent-windows-identity/src/lib.rs crates/stellar-agent-test-support/src/lib.rs \
+    crates/stellar-agent-mpp/src/lib.rs crates/stellar-agent-x402/src/lib.rs \
     README.md docs/mcp.md skills/stellar-agent-wallet/references/troubleshooting.md \
     skills/stellar-agent-wallet/references/mcp-tools.md \
     crates/stellar-agent-mcp/src/tools/transaction_status.rs crates/stellar-agent-network/src/clock.rs \
@@ -366,10 +370,11 @@ edit() {
 
 # Runs preflight.sh --list --base main. With --default-base <ref> as the
 # first arguments, it requires that resolve_base picks <ref> and runs --list
-# without --base. Accepts --full next, and requires exit 0, empty stderr, and
-# exactly the gate rows the remaining arguments name (see expected_rows).
+# without --base. Accepts --full, then --no-suites, next, and requires exit 0,
+# empty stderr, and exactly the gate rows the remaining arguments name (see
+# expected_rows).
 expect_list() {
-  local rc=0 flags=(--list --base main) base=main
+  local rc=0 flags=(--list --base main) base=main on_test=feature-on:test
   if [ "${1-}" = --default-base ]; then
     flags=(--list)
     # shellcheck disable=SC2016 # The inner shell expands its own variables.
@@ -381,6 +386,11 @@ expect_list() {
     flags+=(--full)
     shift
   fi
+  if [ "${1-}" = --no-suites ]; then
+    flags+=(--no-suites)
+    on_test=feature-on:doctest
+    shift
+  fi
   local extra=() argument
   case "$CASE_NAME" in
     ci-yml-only | release-workflow | release-rehearsal-workflow | publish-evidence-workflow)
@@ -390,15 +400,16 @@ expect_list() {
     ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py) ;;
   esac
   case "$CASE_NAME" in
-    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed)
+    build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | \
+      no-suites-featureless)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations) ;;
-    unowned-rust-path | deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
+    unowned-rust-path | no-suites-libraries | no-suites-features | no-suites-no-library | deleted-install-surface-doc | welcome-workflow | release-workflow | release-rehearsal-workflow | vendored-wasm-workflow | triage-workflow | triage-review-workflow | triage-sweep-workflow | ci-yml-only | python-check-script | run-evidence-script | proof-matrix-only | shell-check-script | one-crate | sep43-through-mcp | two-owners | target-specific-edge | dev-dependency-edge | optional-dependency-edge | root-manifest | lockfile | wallet-manifest | removed-member | untracked-test-file | crate-sources-select-proof-matrix | staged-rename-record | spaces-and-an-apostrophe | action-script | invariants-helper | release-build-scripts | duplicate-triggers | changed-self-test | rebuild-wasm-script | deleted-shell-script | deleted-self-test | the-preflight-itself)
       extra+=(feature-discipline self-test:test-check-feature-discipline.py consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations)
       ;;
   esac
   for argument in "$@"; do
     if [ "$argument" = clippy ]; then
-      extra+=(feature-on:clippy feature-on:doc feature-on:test feature-on:network)
+      extra+=(feature-on:clippy feature-on:doc "$on_test" feature-on:network)
     fi
   done
   expected_rows "$@" ${extra[@]+"${extra[@]}"} >"$CASE_DIR.unordered"
@@ -519,11 +530,24 @@ PYDECLARED
   else
     on_args=$all_args
   fi
-  PACKAGE_GATES=(fmt "clippy=cargo clippy$operands --all-targets --no-default-features$all_args -- -D warnings"
+  PACKAGE_GATES=(fmt machete "clippy=cargo clippy$operands --all-targets --no-default-features$all_args -- -D warnings"
     "rustdoc=${RUSTDOC_PREFIX}cargo doc --no-deps$operands --no-default-features$all_args" "test=$test_command"
     "feature-on:clippy=cargo clippy$operands --all-targets$on_args -- -D warnings"
     "feature-on:doc=${RUSTDOC_PREFIX}cargo doc --no-deps$operands$on_args" "feature-on:test=$on_test"
     feature-on:network)
+}
+
+# Sets SUITE_FREE_GATES to PACKAGE_GATES without its test and feature-on:test
+# rows.
+suite_free_gates() {
+  local gate
+  SUITE_FREE_GATES=()
+  for gate in "${PACKAGE_GATES[@]}"; do
+    case "$gate" in
+      test=* | feature-on:test=*) ;;
+      *) SUITE_FREE_GATES+=("$gate") ;;
+    esac
+  done
 }
 
 # Prints the .github/scripts/ and scripts/deploy/ paths that
@@ -1833,10 +1857,11 @@ case_target_build_workspace() { build_edge_case; }
 case_target_build_renamed() { build_edge_case; }
 
 # The fixture has no next ref. Quick mode needs neither that ref nor a diff.
+# The arguments are further options of the run.
 expect_quick_list() {
   local rc=0
   expected_rows "${QUICK[@]}" >"$CASE_DIR.expected"
-  "$REAL_BASH" "$SCRIPT_REL" --quick --list >"$CASE_DIR.actual" 2>"$CASE_DIR.stderr" || rc=$?
+  "$REAL_BASH" "$SCRIPT_REL" --quick "$@" --list >"$CASE_DIR.actual" 2>"$CASE_DIR.stderr" || rc=$?
   if [ "$rc" -ne 0 ] || [ -s "$CASE_DIR.stderr" ]; then
     cat "$CASE_DIR.stderr" >&2
     fail "quick list exited $rc"
@@ -2093,25 +2118,144 @@ case_spaces_and_an_apostrophe() {
   assert_clean_calls "$shellcheck_call"
 }
 
+# --full selects every row but the two doctest rows, which --no-suites selects.
 case_full() {
-  local ids
+  local ids=() id original=0 added=0
   start_case
   edit CONTRIBUTING.md
-  read -r -a ids <<<"$(printf '%s\n' "$EXPECTED_REGISTRY" | awk -F '\t' '{ printf "%s ", $1 }')"
-  local original=0 added=0 id
-  for id in "${ids[@]}"; do
+  while IFS=$'\t' read -r id _; do
     case "$id" in
+      doctest | feature-on:doctest) continue ;;
       changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py | consolidation | \
         self-test:test-check-consolidation.py | skill-source | serial-order | self-test:test-check-serial-order.py | \
         self-test:test-check-serial-order.py-mutations | self-test:test-maintenance-docs.py | \
         self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
-  done
+    ids+=("$id")
+  done <<<"$EXPECTED_REGISTRY"
   if [ "$original" -ne 74 ] || [ "$added" -ne 12 ]; then
-    fail "the expected registry requires 86 total rows (74 original plus 12 added)"
+    fail "the expected registry requires 86 rows besides the doctest rows (74 original plus 12 added)"
   fi
   expect_list --full "${ids[@]}"
+}
+
+# --full --no-suites keeps every --full row but the test suites, the
+# Friendbot unit tests, the coverage runs, and their floor checks, and adds
+# both doctest rows.
+case_no_suites_full() {
+  local ids=() id
+  start_case
+  edit CONTRIBUTING.md
+  while IFS=$'\t' read -r id _; do
+    case "$id" in
+      test | feature-on:test | test-support-friendbot | coverage | coverage-floors | coverage:feature-on | \
+        coverage-floors:feature-on) ;;
+      *) ids+=("$id") ;;
+    esac
+  done <<<"$EXPECTED_REGISTRY"
+  [ "${#ids[@]}" -eq 81 ] || fail "the --full --no-suites selection requires 81 rows, not ${#ids[@]}"
+  expect_list --full --no-suites "${ids[@]}"
+}
+
+# A workspace selection runs the workspace doctest commands in place of the
+# test rows and drops the Friendbot unit tests, with --base and with the
+# default base. deny.toml selects no row that carries the base.
+case_no_suites_workspace() {
+  start_case
+  edit deny.toml
+  expect_list --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+  git branch next main
+  expect_list --default-base next --no-suites "${ALWAYS[@]}" "${RUST[@]}" doctest production-surface
+}
+
+# --quick selects no test row, so --no-suites leaves its ten rows unchanged.
+case_no_suites_quick() {
+  start_case
+  edit crates/stellar-agent-sep7/src/lib.rs
+  expect_quick_list --no-suites
+}
+
+# The doctest commands list the library packages of the selection in its
+# order: sep43 and MCP declare [lib] tables, MPP and x402 have an implicit
+# src/lib.rs, and the binary-only CLI stays out. The libraries declare
+# mainnet-write and test-helpers but not test-loopback.
+case_no_suites_libraries() {
+  start_case
+  mkdir -p crates/stellar-agent-sep43/src
+  edit crates/stellar-agent-sep43/src/lib.rs
+  pin_packages "stellar-agent-sep43 stellar-agent-mcp stellar-agent-mpp stellar-agent-x402 stellar-agent-cli" test-helpers,test-loopback \
+    crates/stellar-agent-sep43/src/lib.rs
+  suite_free_gates
+  expect_list --no-suites "${ALWAYS[@]}" "${SUITE_FREE_GATES[@]}" proof-matrix proof-matrix:feature-on \
+    "doctest=cargo test -p stellar-agent-sep43 -p stellar-agent-mcp -p stellar-agent-mpp -p stellar-agent-x402 --no-default-features --features test-helpers --doc" \
+    "feature-on:doctest=cargo test -p stellar-agent-sep43 -p stellar-agent-mcp -p stellar-agent-mpp -p stellar-agent-x402 --features mainnet-write,test-helpers --doc"
+}
+
+# Of the selected packages, sep5 has an implicit src/lib.rs and pool a [lib]
+# table without one; neither declares test-loopback or mainnet-write, which
+# the binary-only CLI declares, so the doctest commands omit both.
+case_no_suites_features() {
+  start_case
+  [ ! -e crates/stellar-agent-pool/src/lib.rs ] || fail "the fixture holds the pool src/lib.rs"
+  edit crates/stellar-agent-sep5/src/lib.rs
+  pin_packages "stellar-agent-sep5 stellar-agent-cli stellar-agent-pool" test-helpers,test-hooks,test-loopback \
+    crates/stellar-agent-sep5/src/lib.rs
+  suite_free_gates
+  expect_list --no-suites "${ALWAYS[@]}" "${SUITE_FREE_GATES[@]}" proof-matrix proof-matrix:feature-on \
+    "doctest=cargo test -p stellar-agent-sep5 -p stellar-agent-pool --no-default-features --features test-helpers,test-hooks --doc" \
+    "feature-on:doctest=cargo test -p stellar-agent-sep5 -p stellar-agent-pool --features test-helpers,test-hooks --doc"
+}
+
+# A library that declares no offline feature and no mainnet-write gets doctest
+# commands without --features.
+case_no_suites_featureless() {
+  start_case
+  mkdir -p crates/probe-owner/src
+  : >crates/probe-owner/src/lib.rs
+  printf '[package]\nname = "probe-owner"\nversion = "0.0.0"\n' >crates/probe-owner/Cargo.toml
+  printf '[workspace]\nmembers = ["crates/probe-owner"]\n' >Cargo.toml
+  git add -A
+  git commit -q -m "featureless library"
+  git branch -f main HEAD
+  edit crates/probe-owner/src/lib.rs
+  pin_packages probe-owner "" crates/probe-owner/src/lib.rs
+  suite_free_gates
+  expect_list --no-suites "${ALWAYS[@]}" "${SUITE_FREE_GATES[@]}" proof-matrix proof-matrix:feature-on \
+    "doctest=cargo test -p probe-owner --no-default-features --doc" \
+    "feature-on:doctest=cargo test -p probe-owner --doc"
+}
+
+# A selection of the binary-only CLI alone selects no doctest row. A
+# src/lib.rs gives the CLI a library target, and autolib = false removes it.
+case_no_suites_no_library() {
+  start_case
+  edit crates/stellar-agent-cli/Cargo.toml
+  pin_packages stellar-agent-cli test-helpers,test-loopback crates/stellar-agent-cli/Cargo.toml
+  suite_free_gates
+  expect_list --no-suites "${ALWAYS[@]}" self-test:test-check-install-surface.py "${SUITE_FREE_GATES[@]}"
+  mkdir -p crates/stellar-agent-cli/src
+  : >crates/stellar-agent-cli/src/lib.rs
+  assert_changed crates/stellar-agent-cli/src/lib.rs
+  expect_list --no-suites "${ALWAYS[@]}" self-test:test-check-install-surface.py "${SUITE_FREE_GATES[@]}" \
+    proof-matrix proof-matrix:feature-on \
+    "doctest=cargo test -p stellar-agent-cli --no-default-features --features test-helpers,test-loopback --doc" \
+    "feature-on:doctest=cargo test -p stellar-agent-cli --features mainnet-write,test-helpers,test-loopback --doc"
+  replace_line crates/stellar-agent-cli/Cargo.toml '[package]' '[package]' 'autolib = false'
+  expect_list --no-suites "${ALWAYS[@]}" self-test:test-check-install-surface.py "${SUITE_FREE_GATES[@]}" \
+    proof-matrix proof-matrix:feature-on
+}
+
+# The usage line names --no-suites.
+case_no_suites_usage() {
+  local rc=0
+  start_case
+  "$REAL_BASH" "$SCRIPT_REL" --suites >"$CASE_DIR.out" 2>&1 || rc=$?
+  if [ "$rc" -ne 2 ] || [ "$(cat "$CASE_DIR.out")" != \
+    "usage: preflight.sh [--base <ref>] [--full | --quick] [--no-suites] [--list] (--quick excludes --base)" ]; then
+    cat "$CASE_DIR.out" >&2
+    fail "an unknown option exited $rc without the usage line"
+  fi
 }
 
 # The vendored REFERENCE.md is Markdown outside the surface scope.
@@ -2630,6 +2774,16 @@ case_drift_removed_step() {
     "drift: ci.yml job fmt: 0 steps run a command, and the registry and the not-carried list name 1"
 }
 
+# Each doctest row names its CI step, so a renamed step fails the check.
+case_drift_doctest() {
+  start_case
+  replace_line .github/workflows/ci.yml "      - name: Run the offline doctests" "      - name: Run the doctests"
+  replace_line .github/workflows/ci.yml "      - name: Run the feature-on doctests" "      - name: Run the feature-on doc tests"
+  expect_drift "$CASE_DIR" \
+    "drift: ci.yml job test-extra: no step 'Run the offline doctests' (registry entry doctest)" \
+    "drift: ci.yml job feature-on-test-extra: no step 'Run the feature-on doctests' (registry entry feature-on:doctest)"
+}
+
 case_drift_renamed_step() {
   start_case
   replace_line .github/workflows/ci.yml "      - name: Check formatting" "      - name: Check the formatting"
@@ -2864,6 +3018,10 @@ MUTATION_CONTROLS+=" production-helper install-helper results-helper production-
 MUTATION_CONTROLS+=" maintenance-selection serial-source-selection serial-normal-selection serial-mutation-selection sentinel-selection sentinel-deleted-marker sentinel-deleted-wasm take-normal-selection take-mutation-selection take-self-selection"
 MUTATION_CONTROLS+=" archive-list-status"
 MUTATION_CONTROLS+=" nextest-probe nextest-hint nextest-requirement"
+MUTATION_CONTROLS+=" no-suites-flag no-suites-doctest no-suites-friendbot no-suites-coverage full-doctests no-suites-library"
+MUTATION_CONTROLS+=" library-table library-implicit library-autolib doctest-features doctest-mainnet-write doctest-narrowing"
+MUTATION_CONTROLS+=" machete-selection doctest-row feature-on-doctest-row"
+MUTATION_CONTROLS+=" feature-on-doctest-narrowing doctest-no-features feature-on-doctest-no-features"
 
 # Prints the existing case that pins mutation control $1, then the message of
 # the assertion that must end the case log on the mutant.
@@ -2875,6 +3033,15 @@ mutation_case() {
     maintenance-selection) echo 'maintenance-inputs maintenance input README.md must select self-test:test-maintenance-docs.py exactly once' ;;
     archive-list-status) echo 'skill-archive-list-failed AssertionError: failed archive listing accepted' ;;
     nextest-probe) echo 'coverage-nextest-unavailable the cargo-nextest probe did not run' ;;
+    no-suites-flag | no-suites-doctest | no-suites-friendbot) echo "no-suites-workspace $differs" ;;
+    no-suites-coverage) echo "no-suites-full $differs" ;;
+    full-doctests) echo "full $differs" ;;
+    no-suites-library | library-autolib) echo "no-suites-no-library $differs" ;;
+    library-table | library-implicit | doctest-features | doctest-mainnet-write) echo "no-suites-features $differs" ;;
+    doctest-narrowing | feature-on-doctest-narrowing) echo "no-suites-libraries $differs" ;;
+    doctest-no-features | feature-on-doctest-no-features) echo "no-suites-featureless $differs" ;;
+    machete-selection) echo "one-crate $differs" ;;
+    doctest-row | feature-on-doctest-row) echo "drift the registry differs from the workflows" ;;
     nextest-hint) echo "nextest-install-hint the hint '' is not the pinned install" ;;
     nextest-requirement) echo 'coverage-nextest-unavailable the coverage row is not unavailable for cargo-nextest' ;;
     serial-source-selection) echo 'serial-inputs maintenance input .github/scripts/check-serial-order.py must select serial-order exactly once' ;;
@@ -2943,6 +3110,49 @@ apply_mutation() {
         '      cargo-llvm-cov | cargo-machete | cargo-deny)' ;;
     nextest-hint)
       replace_line "$file" '    cargo-machete | cargo-deny | cargo-nextest)' '    cargo-machete | cargo-deny)' ;;
+    no-suites-flag)
+      replace_line "$file" '        no_suites=1' '        no_suites=0' ;;
+    no-suites-doctest)
+      replace_line "$file" '          find_gate "${id%test}doctest"' '          find_gate "$id"' ;;
+    no-suites-friendbot)
+      replace_line "$file" '      1:test-support-friendbot) ;;' ;;
+    no-suites-coverage)
+      replace_line "$file" '      1:coverage | 1:coverage-floors | 1:coverage:feature-on | 1:coverage-floors:feature-on) ;;' ;;
+    full-doctests)
+      replace_line "$file" '      0:doctest | 0:feature-on:doctest) ;;' ;;
+    no-suites-library)
+      replace_line "$file" '      LIBRARY_DOCTESTS=0' '      :' ;;
+    library-table)
+      replace_line "$file" '    return "lib" in manifest or (package.get("autolib") is not False' \
+        '    return (package.get("autolib") is not False' ;;
+    library-implicit)
+      replace_line "$file" '                                 and pathlib.Path(member, "src/lib.rs").is_file())' \
+        '                                 and False)' ;;
+    library-autolib)
+      replace_line "$file" '    return "lib" in manifest or (package.get("autolib") is not False' \
+        '    return "lib" in manifest or (True' ;;
+    doctest-features)
+      replace_line "$file" '    doc_features = [feature for feature in offline_features if feature in library_declared]' \
+        '    doc_features = [feature for feature in offline_features if feature in declared]' ;;
+    doctest-mainnet-write)
+      replace_line "$file" '    on_doc_features = (["mainnet-write"] if "mainnet-write" in library_declared else []) + doc_features' \
+        '    on_doc_features = (["mainnet-write"] if "mainnet-write" in declared else []) + doc_features' ;;
+    doctest-narrowing)
+      replace_line "$file" '      REG_CMD[GATE]=$doctest' '      :' ;;
+    feature-on-doctest-narrowing)
+      replace_line "$file" '      REG_CMD[GATE]=$on_doctest' '      :' ;;
+    doctest-no-features)
+      replace_line "$file" '                     + (["--features", ",".join(doc_features)] if doc_features else []) + ["--doc"]))' \
+        '                     + ["--features", ",".join(doc_features)] + ["--doc"]))' ;;
+    feature-on-doctest-no-features)
+      replace_line "$file" '                     + (["--features", ",".join(on_doc_features)] if on_doc_features else []) + ["--doc"]))' \
+        '                     + ["--features", ",".join(on_doc_features)] + ["--doc"]))' ;;
+    machete-selection)
+      replace_line "$file" '      select_gate machete' '      :' ;;
+    doctest-row)
+      replace_line "$file" $'doctest\tcargo test --workspace --no-default-features --features $OFFLINE_FEATURES --doc\tcargo\tci.yml\ttest-extra\tRun the offline doctests' ;;
+    feature-on-doctest-row)
+      replace_line "$file" $'feature-on:doctest\tcargo test --workspace --features mainnet-write,$OFFLINE_FEATURES --doc\tcargo\tci.yml\tfeature-on-test-extra\tRun the feature-on doctests' ;;
     nextest-requirement)
       replace_line "$file" $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov,cargo-nextest\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' \
         $'coverage\tcargo llvm-cov nextest --profile ci --workspace --no-default-features --features $OFFLINE_FEATURES --json --summary-only --output-path cov-feature-off.json\tcargo,cargo-llvm-cov\tcoverage.yml\tcoverage-off\tMeasure offline line coverage' ;;

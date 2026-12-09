@@ -2,15 +2,21 @@
 # Runs the local CI gates that apply to the files a branch changes, then
 # prints one table row per gate for the pull request description.
 #
-# Usage: preflight.sh [--base <ref>] [--full | --quick] [--list]
+# Usage: preflight.sh [--base <ref>] [--full | --quick] [--no-suites] [--list]
 #
 #   --base <ref>  Compares the branch with its merge base with <ref>. The
 #                 default is upstream/next, or origin/next when upstream/next
 #                 is missing or an ancestor of origin/next, or next when
 #                 neither exists.
-#   --full        Selects every gate, with workspace Cargo commands.
+#   --full        Selects every gate, with workspace Cargo commands. The
+#                 doctest rows need --no-suites.
 #   --quick       Selects ten checks with workspace commands, without a diff
 #                 or merge base. Cannot combine with --full or --base.
+#   --no-suites   Selects doctest and feature-on:doctest in place of test
+#                 and feature-on:test, and neither when no selected package
+#                 has a library target. Never selects test-support-friendbot
+#                 or the coverage and floor rows. Combines with every other
+#                 option.
 #   --list        Prints the selected gates as <id><TAB><command>, one per
 #                 line in registry order, and runs nothing.
 #
@@ -31,7 +37,7 @@
 #              crates/stellar-agent-webauthn-bridge/src/web/
 #   rust       crates/, tests/, examples/, and the root files Cargo.toml,
 #              Cargo.lock, rust-toolchain.toml, rustfmt.toml, Cross.toml, and
-#              deny.toml
+#              deny.toml; it selects machete, as CI does for Rust inputs
 #
 # Outside --quick, a docs path outside the surface scope adds no gates beyond
 # the four always gates. Directory scopes also apply to Markdown files. A path under interop/
@@ -50,7 +56,10 @@
 # of the offline features; clippy and rustdoc use every declared feature
 # except mainnet-write. Feature-on rows add mainnet-write only when a
 # selected package declares it. Off rows pass --no-default-features;
-# feature-on rows keep the default features.
+# feature-on rows keep the default features. Doctest rows list only the
+# selected packages with a library target, a [lib] table or a src/lib.rs
+# without autolib = false, and take their features from those packages alone;
+# a selection without such a package selects no doctest row.
 #
 # A selected gate whose tool or Python module is missing is unavailable: its
 # row names the requirement and an install hint, and the later gates still
@@ -84,7 +93,7 @@ die() {
 }
 
 usage() {
-  echo "usage: preflight.sh [--base <ref>] [--full | --quick] [--list] (--quick excludes --base)" >&2
+  echo "usage: preflight.sh [--base <ref>] [--full | --quick] [--no-suites] [--list] (--quick excludes --base)" >&2
   exit 2
 }
 
@@ -188,10 +197,12 @@ fmt	cargo fmt --all -- --check	cargo	ci.yml	fmt	Check formatting
 clippy	cargo clippy --workspace --all-targets --no-default-features --features $FEATURES_EXCEPT_MAINNET_WRITE -- -D warnings	cargo	ci.yml	clippy	Run clippy
 rustdoc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --no-default-features --features $FEATURES_EXCEPT_MAINNET_WRITE	cargo	ci.yml	doc	Build the rustdoc
 test	cargo test --workspace --no-default-features --features $OFFLINE_FEATURES	cargo	ci.yml	test	Run the shard tests
+doctest	cargo test --workspace --no-default-features --features $OFFLINE_FEATURES --doc	cargo	ci.yml	test-extra	Run the offline doctests
 proof-matrix	python3 .github/scripts/check-proof-matrix.py --configuration feature-off --workspace	cargo	ci.yml	test-extra	Check the proof matrix
 feature-on:clippy	cargo clippy --workspace --all-targets --features mainnet-write,$FEATURES_EXCEPT_MAINNET_WRITE -- -D warnings	cargo	ci.yml	feature-on-clippy	Run clippy
 feature-on:doc	RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --features mainnet-write,$FEATURES_EXCEPT_MAINNET_WRITE	cargo	ci.yml	feature-on-doc	Build the rustdoc
 feature-on:test	cargo test --workspace --features mainnet-write,$OFFLINE_FEATURES	cargo	ci.yml	feature-on-test	Run the shard tests
+feature-on:doctest	cargo test --workspace --features mainnet-write,$OFFLINE_FEATURES --doc	cargo	ci.yml	feature-on-test-extra	Run the feature-on doctests
 feature-on:network	cargo check -p stellar-agent-network --features mainnet-write	cargo	ci.yml	feature-on-test-extra	Check network feature forwarding in isolation
 proof-matrix:feature-on	python3 .github/scripts/check-proof-matrix.py --configuration feature-on --workspace	cargo	ci.yml	feature-on-test-extra	Check the proof matrix
 release-shape	bash .github/scripts/release/check-host.sh	cargo,libudev	ci.yml	release-shape	Build and check the release binaries
@@ -212,7 +223,7 @@ EOF
 
 # Loads the id, command, and requirements of each registry record into
 # REG_ID, REG_CMD, and REG_REQ. A per-package run replaces the workspace
-# clippy, rustdoc, and test commands. The planner appends the operands of
+# clippy, rustdoc, test, and doctest commands. The planner appends the operands of
 # the shellcheck-changed command.
 load_registry() {
   local id command requirements records
@@ -563,6 +574,7 @@ select_for_path() {
     crates/* | tests/* | examples/* | Cargo.toml | Cargo.lock | rust-toolchain.toml | \
       rustfmt.toml | Cross.toml | deny.toml)
       select_gate fmt
+      select_gate machete
       select_gate clippy
       select_gate rustdoc
       select_gate test
@@ -616,11 +628,13 @@ PY
   fi
 }
 
-# Replaces clippy, rustdoc, and test commands with per-package commands when
-# every changed Rust path belongs to a workspace member. Selects the production
-# boundary proof and Friendbot tests when their packages or the workspace apply.
+# Replaces clippy, rustdoc, test, and doctest commands with per-package
+# commands when every changed Rust path belongs to a workspace member, and
+# sets LIBRARY_DOCTESTS to 0 when no selected package has a library target.
+# Selects the production boundary proof and Friendbot tests when their
+# packages or the workspace apply.
 plan_rust_gates() {
-  local clippy rustdoc command production_surface test_support on_clippy on_doc on_test
+  local clippy rustdoc command production_surface test_support on_clippy on_doc on_test doctest on_doctest
   # Any planner failure, an unexpected exception included, exits 2.
   python3 - "$OFFLINE_FEATURES" "$VENDORED_CRATE" "$TEST_SUPPORT_CRATE" "$SCRATCH/rust" \
     >"$SCRATCH/plan" <<'PY' || exit 2
@@ -682,11 +696,13 @@ def owner(path):
     return names.get(max(containing, key=len)) if containing else None
 
 
-# The output has eight lines: clippy, rustdoc, and test commands; two
-# fixed-command test flags; then feature-on clippy, rustdoc, and test
-# commands. The flags are 1 when applicable, else 0, ordered as the production
-# boundary proof and test-support Friendbot tests.
-# Empty command lines retain the workspace commands.
+# The output has ten lines: clippy, rustdoc, and test commands; two
+# fixed-command test flags; feature-on clippy, rustdoc, and test commands;
+# then the doctest and feature-on doctest commands. The flags are 1 when
+# applicable, else 0, ordered as the production boundary proof and
+# test-support Friendbot tests. Empty command lines retain the workspace
+# commands; empty doctest lines after a test command mean that no selected
+# package has a library target.
 owners = []
 for path in changed:
     name = owner(path)
@@ -696,6 +712,8 @@ for path in changed:
         print()
         print(1)
         print(1)
+        print()
+        print()
         print()
         print()
         print()
@@ -769,12 +787,42 @@ print(shlex.join(["cargo", "clippy", *packages, "--all-targets", *on_args, "--",
 print('RUSTDOCFLAGS="-D warnings" ' + shlex.join(["cargo", "doc", "--no-deps", *packages, *on_args]))
 on_test = (["mainnet-write"] if "mainnet-write" in declared else []) + features
 print(shlex.join(command + (["--features", ",".join(on_test)] if on_test else [])))
+
+
+# cargo test --doc builds library targets only: a [lib] table, or src/lib.rs
+# unless the package sets autolib = false.
+def has_library(member, manifest):
+    package = manifest.get("package", {})
+    return "lib" in manifest or (package.get("autolib") is not False
+                                 and pathlib.Path(member, "src/lib.rs").is_file())
+
+
+library_names = {names[member] for member, manifest in manifests.items() if has_library(member, manifest)}
+libraries = [package for package in selected if package in library_names]
+if libraries:
+    library_declared = set()
+    for member, manifest in manifests.items():
+        if names[member] in libraries:
+            library_declared.update(manifest.get("features", {}))
+    library_packages = []
+    for package in libraries:
+        library_packages += ["-p", package]
+    doc_features = [feature for feature in offline_features if feature in library_declared]
+    print(shlex.join(["cargo", "test", *library_packages, "--no-default-features"]
+                     + (["--features", ",".join(doc_features)] if doc_features else []) + ["--doc"]))
+    on_doc_features = (["mainnet-write"] if "mainnet-write" in library_declared else []) + doc_features
+    print(shlex.join(["cargo", "test", *library_packages]
+                     + (["--features", ",".join(on_doc_features)] if on_doc_features else []) + ["--doc"]))
+else:
+    print()
+    print()
 PY
   {
     IFS= read -r clippy && IFS= read -r rustdoc &&
       IFS= read -r command && IFS= read -r production_surface &&
       IFS= read -r test_support &&
-      IFS= read -r on_clippy && IFS= read -r on_doc && IFS= read -r on_test
+      IFS= read -r on_clippy && IFS= read -r on_doc && IFS= read -r on_test &&
+      IFS= read -r doctest && IFS= read -r on_doctest
   } <"$SCRATCH/plan"
   if [ -n "$command" ]; then
     find_gate clippy
@@ -789,6 +837,14 @@ PY
     REG_CMD[GATE]=$on_doc
     find_gate feature-on:test
     REG_CMD[GATE]=$on_test
+    if [ -n "$doctest" ]; then
+      find_gate doctest
+      REG_CMD[GATE]=$doctest
+      find_gate feature-on:doctest
+      REG_CMD[GATE]=$on_doctest
+    else
+      LIBRARY_DOCTESTS=0
+    fi
   fi
   if [ "$production_surface" = 1 ]; then
     select_gate production-surface
@@ -826,8 +882,9 @@ PY
 # Sets SELECTED_POSITIONS to the registry positions of the selected gates, in
 # order and each once.
 plan() {
-  local full=$1 quick=$2 path position id
+  local full=$1 quick=$2 no_suites=$3 path position id
   SELECTED=""
+  LIBRARY_DOCTESTS=1
   if [ "$quick" -eq 1 ]; then
     for id in docs-style install-surface docs-reads changelog feature-discipline \
       fmt clippy rustdoc feature-on:clippy feature-on:doc; do
@@ -863,7 +920,33 @@ plan() {
   if [ -s "$SCRATCH/shell" ]; then
     plan_shellcheck_changed
   fi
+  apply_suite_mode "$no_suites"
   SELECTED_POSITIONS=$(printf '%s' "$SELECTED" | sort -n | uniq)
+}
+
+# Applies test suite mode $1 to the positions in SELECTED. With --no-suites
+# (1), test and feature-on:test become their doctest rows, which need a
+# selected library target, and the Friendbot unit tests, the coverage runs,
+# and their floor checks leave the selection. Without it (0), the doctest rows
+# leave the selection, since both test rows already run the doctests.
+apply_suite_mode() {
+  local position id kept=""
+  for position in $SELECTED; do
+    id=${REG_ID[position]}
+    case "$1:$id" in
+      1:test | 1:feature-on:test)
+        if [ "$LIBRARY_DOCTESTS" -eq 1 ]; then
+          find_gate "${id%test}doctest"
+          kept+="$GATE"$'\n'
+        fi
+        ;;
+      1:test-support-friendbot) ;;
+      1:coverage | 1:coverage-floors | 1:coverage:feature-on | 1:coverage-floors:feature-on) ;;
+      0:doctest | 0:feature-on:doctest) ;;
+      *) kept+="$position"$'\n' ;;
+    esac
+  done
+  SELECTED=$kept
 }
 
 # Prints the version that a "tool: <tool>@<version>" line of workflow $1 pins
@@ -1044,7 +1127,7 @@ run_gates() {
 }
 
 main() {
-  local full=0 quick=0 base_given=0 list=0 top tmp_root
+  local full=0 quick=0 no_suites=0 base_given=0 list=0 top tmp_root
   BASE=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -1062,6 +1145,10 @@ main() {
         ;;
       --quick)
         quick=1
+        shift
+        ;;
+      --no-suites)
+        no_suites=1
         shift
         ;;
       --list)
@@ -1088,7 +1175,7 @@ main() {
     collect_changed_set
   fi
   load_registry
-  plan "$full" "$quick"
+  plan "$full" "$quick" "$no_suites"
   if [ "$list" -eq 1 ]; then
     print_list
     PREFLIGHT_DONE=1

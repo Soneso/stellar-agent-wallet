@@ -1129,7 +1129,7 @@ def case_module_form_duplicates(m, tmp):
     fixture.tables['module_form'] = [{**SHARED_FORM, 'class': 'bench'}, SHARED_FORM]
     fixture.data()
     errors = fixture.tree_errors()
-    expect(errors, f'module_form {LIB}:21 is declared twice', 'module-form-duplicates')
+    expect(errors, f'module_form {LIB}:21: form {LIB}:21 is declared twice', 'module-form-duplicates')
     expect(errors, 'class must be test or production', 'module-form-duplicates')
 
 
@@ -1319,9 +1319,137 @@ def case_module_form_lookup(m, tmp):
     fixture.commit(SHARED)
     fixture.tables['module_form'] = [{**SHARED_FORM, 'class': 'bench'}, SHARED_FORM]
     fixture.data()
-    expect(fixture.tree_errors(), f'module_form {LIB}:21 is declared twice', 'module-form-lookup-validated')
+    expect(fixture.tree_errors(), f'module_form {LIB}:21: form {LIB}:21 is declared twice', 'module-form-lookup-validated')
     assert shared_class(m, fixture) == {'crates/a/tests/shared.rs': True}, \
         f'module-form-lookup-validated: a duplicated row reached the lookup: {shared_class(m, fixture)}'
+
+
+# A plain mod item inside an inline module, at lib.rs:23, and the file Rust loads for it.
+HELPERS = '#[cfg(test)]\nmod helpers {\n    mod shared;\n}\n'
+HELPER_TARGET = 'crates/a/src/helpers/shared.rs'
+
+
+def plain_form(**key):
+    """A test-class module_form row for the helpers form, keyed by key."""
+    return {'file': LIB, **key, 'target': HELPER_TARGET, 'class': 'test'}
+
+
+def form_fixture(m, tmp, source, rows, files=None):
+    """A fixture whose lib.rs ends with source, declared by the module_form rows."""
+    fixture = Fixture(m, tmp, SOURCE + source)
+    fixture.tables['module_form'] = rows
+    fixture.commit({HELPER_TARGET: 'pub fn s() {}\n', **(files or {})}, data=True)
+    return fixture
+
+
+@unit('module-form-line-shift')
+def case_module_form_line_shift(m, tmp):
+    fixture = form_fixture(m, tmp, HELPERS, [plain_form(module='helpers::shared')])
+    clean(fixture.tree_errors(), 'module-form-line-shift module')
+    fixture.change({LIB: '// shift\n' + SOURCE + HELPERS})
+    clean(fixture.tree_errors(), 'module-form-line-shift shifted')
+    fixture.tables['module_form'] = [plain_form(line=24)]  # A line row declares a plain mod item too.
+    fixture.commit(data=True)
+    clean(fixture.tree_errors(), 'module-form-line-shift line')
+    fixture.change({LIB: '// shift\n// shift\n' + SOURCE + HELPERS})
+    errors = fixture.tree_errors()
+    expect(errors, f'module_form {LIB}:24 matches no unresolved module form', 'module-form-line-shift line shifted')
+    expect(errors, f'{LIB}:25: unresolved module form; declare it with a module_form row (module = "helpers::shared")',
+           'module-form-line-shift hint')
+
+
+@unit('module-form-no-form')
+def case_module_form_no_form(m, tmp):
+    fixture = form_fixture(m, tmp, HELPERS, [plain_form(module='helpers::shared'), plain_form(module='helpers::absent')])
+    expect(fixture.tree_errors(), f'module_form {LIB} module helpers::absent matches no unresolved module form',
+           'module-form-no-form')
+
+
+@unit('module-form-not-plain')
+def case_module_form_not_plain(m, tmp):
+    """A module row matches neither a #[path] mod item nor a mod item inside a function."""
+    for name, source, module, line in (
+            ('path', '#[cfg(test)]\nmod helpers {\n    #[path = "shared.rs"]\n    mod shared;\n}\n', 'helpers::shared', 24),
+            ('block', '#[cfg(test)]\nfn helper() {\n    mod shared;\n}\n', 'helper::shared', 23)):
+        (tmp / name).mkdir()
+        errors = form_fixture(m, tmp / name, source, [plain_form(module=module)]).tree_errors()
+        case = f'module-form-not-plain {name}'
+        expect(errors, f'module_form {LIB} module {module} matches no unresolved module form', case)
+        expect(errors, f'{LIB}:{line}: unresolved module form; declare it with a module_form row', case)
+
+
+@unit('module-form-two-forms')
+def case_module_form_two_forms(m, tmp):
+    source = '#[cfg(test)]\nmod helpers {\n    #[cfg(unix)]\n    mod shared;\n    #[cfg(not(unix))]\n    mod shared;\n}\n'
+    fixture = form_fixture(m, tmp, source, [plain_form(module='helpers::shared')])
+    expect(fixture.tree_errors(), f'module_form {LIB} module helpers::shared matches unresolved module forms at '
+           'lines 24, 26; declare each by line', 'module-form-two-forms')
+    fixture.tables['module_form'] = [plain_form(line=24), plain_form(line=26)]
+    fixture.commit(data=True)
+    clean(fixture.tree_errors(), 'module-form-two-forms by line')
+
+
+@unit('module-form-twice')
+def case_module_form_twice(m, tmp):
+    """Two rows for one form fail, whichever key each uses, and leave the form undeclared."""
+    for name, rows in (('module', [plain_form(module='helpers::shared'), plain_form(module='helpers::shared')]),
+                       ('module and line', [plain_form(module='helpers::shared'), plain_form(line=23)])):
+        (tmp / name).mkdir()
+        errors = form_fixture(m, tmp / name, HELPERS, rows).tree_errors()
+        case = f'module-form-twice {name}'
+        expect(errors, f'module_form {LIB} module helpers::shared: form {LIB}:23 is declared twice', case)
+        expect(errors, f'{LIB}:23: unresolved module form', case)
+    expect(errors, f'module_form {LIB}:23: form {LIB}:23 is declared twice', 'module-form-twice line')
+
+
+@unit('module-form-keys')
+def case_module_form_keys(m, tmp):
+    fixture = form_fixture(m, tmp, HELPERS, [plain_form(line=23, module='helpers::shared')])
+    expect(fixture.tree_errors(), f'module_form {LIB}:23: needs exactly one of line and module', 'module-form-keys both')
+    fixture.tables['module_form'] = [plain_form()]
+    fixture.commit(data=True)
+    expect(fixture.tree_errors(), f'module_form {LIB}: needs exactly one of line and module', 'module-form-keys neither')
+
+
+@unit('module-form-module-type')
+def case_module_form_module_type(m, tmp):
+    """A module value that is not a string fails the schema, and the row check
+    refuses it too and keeps it out of the lookup."""
+    fixture = form_fixture(m, tmp, HELPERS, [plain_form(module=7)])
+    expect(fixture.tree_errors(), f'{m.DONORS}: module_form 1: module has the wrong type', 'module-form-module-type')
+    with inside(fixture.root):
+        declared, row_errors = m.Tree().routes()[2:4]
+    expect(row_errors, f'module_form {LIB} module 7: needs a file, a line or module, a target and a class',
+           'module-form-module-type rows')
+    assert not declared, f'module-form-module-type lookup: {declared}'
+
+
+@unit('module-form-sibling-tests')
+def case_module_form_sibling_tests(m, tmp):
+    """Two inline modules of one file each declare mod tests, and a module row resolves each."""
+    files = {f'crates/a/src/{name}/tests.rs': FEATURE + '\npub fn s() {}\n' for name in ('one', 'two')}
+    rows = [{'file': LIB, 'module': f'{name}::tests', 'target': f'crates/a/src/{name}/tests.rs', 'class': 'test'}
+            for name in ('one', 'two')]
+    fixture = form_fixture(m, tmp, '#[cfg(test)]\nmod one {\n    mod tests;\n}\n'
+                           '#[cfg(test)]\nmod two {\n    mod tests;\n}\n', rows, files)
+    clean(fixture.tree_errors(), 'module-form-sibling-tests')
+    with inside(fixture.root):
+        found = {s['path']: s['test'] for s in m.Tree().sites()[0] if s['path'] in files}
+    assert found == dict.fromkeys(files, True), f'module-form-sibling-tests classes: {found}'
+
+
+@unit('module-form-line-two-forms')
+def case_module_form_line_two_forms(m, tmp):
+    """A line row refuses two forms on its line; a module row names each."""
+    files = {'crates/a/src/one/a.rs': '', 'crates/a/src/two/b.rs': ''}
+    fixture = form_fixture(m, tmp, '#[cfg(test)]\nmod one { mod a; } mod two { mod b; }\n',
+                           [{**plain_form(line=22), 'target': 'crates/a/src/one/a.rs'}], files)
+    expect(fixture.tree_errors(), f'module_form {LIB}:22 matches 2 unresolved module forms on one line',
+           'module-form-line-two-forms')
+    fixture.tables['module_form'] = [{**plain_form(module='one::a'), 'target': 'crates/a/src/one/a.rs'},
+                                     {**plain_form(module='two::b'), 'target': 'crates/a/src/two/b.rs'}]
+    fixture.commit(data=True)
+    clean(fixture.tree_errors(), 'module-form-line-two-forms by module')
 
 
 @unit('donor-path-target')
@@ -1796,12 +1924,33 @@ MUTATIONS = {
     'every-file': ('unreached-file-forms', "if crate:  # Every member file's unresolved forms count, reached or not.",
                    'if False:', 'unreached-file-forms:'),
     'root-merge': ('root-merge', 'roots[path] = roots.get(path, test) and test', 'roots[path] = test', 'root-merge:'),
-    'duplicate-rows': ('module-form-duplicates', "bad += [f'{where} is declared twice'] * (keys.count(key) > 1)",
-                       'bad += []', 'module-form-duplicates:'),
-    'every-row': ('module-form-duplicates', 'for row, key in zip(rows, keys):',
-                  'for row, key in list({k: (r, k) for r, k in zip(rows, keys)}.values()):', 'module-form-duplicates:'),
-    'lookup-after-validation': ('module-form-lookup-validated', '        if not bad:\n            lookup[key] = row',
-                                '        lookup[key] = row', 'module-form-lookup-validated:'),
+    'duplicate-rows': ('module-form-duplicates', 'if form is not None and claimed.count(form) > 1:',
+                       'if False:', 'module-form-duplicates:'),
+    'every-row': ('module-form-duplicates', 'claimed = [form for _, _, form, _ in checked if form is not None]',
+                  'claimed = [form for _, _, form, bad in checked if form is not None and not bad]',
+                  'module-form-duplicates:'),
+    'lookup-after-validation': ('module-form-lookup-validated', '        if not bad:\n            lookup[form] = row',
+                                '        lookup[form] = row', 'module-form-lookup-validated:'),
+    'module-path': ('module-form-line-shift', "module = '::'.join([frame[1] for frame in stack[1:]] + [mod[2]])",
+                    'module = mod[2]', 'module-form-line-shift module:'),
+    'module-hint': ('module-form-line-shift', "hint = f' (module = \"{module}\")' if module else ''", "hint = ''",
+                    'module-form-line-shift hint:'),
+    'module-plain-marks': ('module-form-not-plain', "plain = not marks and all(", 'plain = all(',
+                           'module-form-not-plain path:'),
+    'module-plain-frames': ('module-form-not-plain', "all(frame[0] == 'mod' for frame in stack[1:])", 'True',
+                            'module-form-not-plain block:'),
+    'row-no-form': ('module-form-no-form', "bad.append(f'{where} matches no unresolved module form')", 'pass',
+                    'module-form-no-form:'),
+    'row-two-forms': ('module-form-two-forms', 'elif len(matches) > 1:', 'elif False:', 'module-form-two-forms:'),
+    'row-line-two-forms': ('module-form-line-two-forms', 'elif len(matches) > 1 and by_line:', 'elif False:',
+                           'module-form-line-two-forms:'),
+    'row-twice': ('module-form-twice', 'if form is not None and claimed.count(form) > 1:', 'if False:',
+                  'module-form-twice module:'),
+    'row-module-type': ('module-form-module-type', "if by_line else S(row['module']))", 'if by_line else True)',
+                        'module-form-module-type rows:'),
+    'row-keys': ('module-form-keys', "if by_line == ('module' in row):", 'if False:', 'module-form-keys both:'),
+    'lookup-module': ('module-form-sibling-tests', 'row = declared.get((path, line, value))',
+                      'row = declared.get((path, line, None))', 'module-form-sibling-tests classes:'),
     'raw-attribute': ('raw-attribute-names', "head = re.compile(r'\\s*(?:r#)?(\\w+)\\s*(\\(|=)?')",
                       "head = re.compile(r'\\s*(\\w+)\\s*(\\(|=)?')", 'raw-attribute-names'),
     'include-space': ('include-space-before-paren', "re.compile(r'include!\\s*\\(\\s*\"[^\"]*\"\\s*\\)')",

@@ -42,7 +42,7 @@ PATHS = {
     "CONTRIBUTING.md": {"docs", "preflight"},
     "crates/stellar-agent-smart-account/vendor/cap85-beacon/v0.1.0/REFERENCE.md": {"rust", "docs", "preflight"},
     **{f"crates/stellar-agent-{crate}/src/lib.rs": {"rust", "preflight"}
-       for crate in ("sep7", "sep5", "windows-identity", "test-support")},
+       for crate in ("sep7", "sep5", "windows-identity", "test-support", "mpp", "x402")},
     **{path: GROUPS for path in (".github/workflows/ci.yml", "Cargo.toml", "deep/nested/Cargo.toml",
                                "Cargo.lock", "deep/nested/Cargo.lock", "rust-toolchain.toml",
                                "Cross.toml", "deny.toml", "scripts/helper", "contracts/code")},
