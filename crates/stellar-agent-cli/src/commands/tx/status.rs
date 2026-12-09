@@ -24,7 +24,7 @@
 //! endpoint answer; accounting expiry applies to every hold.
 //!
 //! - `SUCCESS` is recorded on the receipt as a report, unless the receipt of
-//!   an untimed hold already records another network answer, which it keeps.
+//!   an untimed hold already records another outcome, which it keeps.
 //!   The reservation keeps counting through the transaction's accounting
 //!   horizon. No submitted row is written, and the pending row stays open.
 //! - A reported failure or missing transaction does not release possible
@@ -48,7 +48,7 @@
 //!   `NOT_FOUND` proves nothing, so the reservation stands. A `pending` or
 //!   `ambiguous` receipt is marked ambiguous and keeps any release evidence
 //!   it already carries; `tx receipt clear` resolves it. The receipt of an
-//!   untimed hold keeps a recorded network answer. Any other receipt refuses
+//!   untimed hold keeps a recorded outcome. Any other receipt refuses
 //!   the transition, which the verb logs as a receipt write failure. An
 //!   absent receipt leaves an authenticated hold marked `operator_required`
 //!   unless the hold records a reported success.

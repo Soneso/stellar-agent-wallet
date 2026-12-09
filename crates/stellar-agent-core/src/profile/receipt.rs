@@ -11,26 +11,23 @@
 //!
 //! # Idempotency key (`envelope_hash` field semantics)
 //!
-//! The `envelope_hash` field holds an **opaque idempotency key** whose exact
-//! meaning depends on the submission path:
+//! The `envelope_hash` field holds the submission's idempotency key: `SHA-256`
+//! over the bytes of the base64 envelope string the submission was given
+//! (`stellar_agent_network::submit::envelope_hash_hex`), 64 lowercase hex
+//! characters, for every envelope type. Resubmitting the same string maps to
+//! the same receipt; a re-signed copy of the same transaction, or the same
+//! envelope with different surrounding whitespace, maps to another key. The
+//! store treats the key as opaque.
 //!
-//! - **Classic (V1) path**: `SHA-256(signed TransactionEnvelope XDR)` — a
-//!   signature-sensitive digest over the full `TransactionEnvelope` (including
-//!   signatures).  Using the signed envelope as the key means that an identical
-//!   resubmit (same envelope bytes, same signatures) maps to the same receipt,
-//!   while a re-signed copy of the same unsigned transaction does not collide.
+//! The idempotent submit helper
+//! (`stellar_agent_network::submit_transaction_idempotent`) accepts only V1
+//! envelopes. A fee-bump envelope is recorded and sent by the submit workflow
+//! (`stellar_agent_network::submit::submit_transaction_and_wait` and
+//! `submit_transaction_and_wait_sent_by`) through its submission recorder,
+//! keyed the same way.
 //!
-//! - **Fee-bump path** (`fee_bump_retry::submit_fee_bump_idempotent`):
-//!   `"feebump-inner:" ‖ hex(inner_tx_hash)` — a prefixed inner tx hash.
-//!   The prefix namespaces fee-bump keys away from classic-path keys in the
-//!   same store.  The inner tx hash is the canonical Stellar replay-protection
-//!   identity (`SHA-256(network_id ‖ ENVELOPE_TYPE_TX ‖ inner-tx-body)`).
-//!   This enables retry-with-higher-fee: a second call with a different outer
-//!   fee produces a different outer envelope but the same inner key, so at most
-//!   one receipt is ever recorded per inner tx.
-//!
-//! In both cases `envelope_hash` is distinct from `tx_hash`: the latter holds
-//! the on-chain RPC poll handle.  The two fields serve different purposes and
+//! `envelope_hash` is distinct from `tx_hash`, the canonical transaction hash
+//! `getTransaction` is polled by. The two fields serve different purposes and
 //! MUST NOT be confused.
 //!
 //! # Concurrency model
@@ -158,7 +155,8 @@ pub const RECEIPT_LOCK_BACKOFF: Duration = Duration::from_millis(20);
 /// The wallet's submission recorder produces `Pending`, and on standard
 /// testnet also `Success` after a reported send success; on mainnet a
 /// primary-only success report keeps `Pending` without a final ledger until
-/// checked recovery projects the decision through [`ReceiptStore::replace_checked`].
+/// checked recovery projects the decision through [`ReceiptStore::replace_checked`],
+/// which writes `Success`, `Failed` or `Ambiguous`.
 /// Legacy reconciliation against the chain sets `Success` and `Ambiguous`; a
 /// reported failure records nothing. `pool init` sets `Failed` for a checkpoint
 /// whose bytes never left the wallet. The idempotent submit helper sets `Failed`,
@@ -181,7 +179,12 @@ pub enum ReceiptStatus {
     /// checked recovery decision).
     Success,
 
-    /// Transaction rejected on-chain (`getTransaction` returned FAILED).
+    /// The attempt is recorded as failed.
+    ///
+    /// Three producers write it: a `FAILED` answer of `getTransaction`, a
+    /// checked recovery decision, and `pool init` for an attempt whose bytes
+    /// never left the wallet (`code` `submission.not_transmitted`). The status
+    /// alone does not establish that the envelope was transmitted.
     ///
     /// `code` is the stable wire code from the error path (e.g.
     /// `"ledger.insufficient_balance"`, `"ledger.trustline_missing"`).
@@ -252,12 +255,14 @@ impl ReceiptStatus {
         )
     }
 
-    /// Returns `true` when the status records an outcome the network itself
-    /// reported: `Success` or `Failed`.
+    /// Returns `true` when the status records a settled outcome: `Success` or
+    /// `Failed`.
     ///
-    /// Only a definitive `getTransaction` answer produces one, which is what
-    /// makes these the two statuses [`ReceiptStore::finalize`] accepts for a
-    /// receipt whose outcome is otherwise recorded as unknown.
+    /// These are the two statuses [`ReceiptStore::finalize`] accepts for a
+    /// receipt whose outcome is otherwise recorded as unknown. `Failed` alone
+    /// does not establish that the envelope was transmitted: it records a
+    /// `FAILED` answer of `getTransaction`, a checked recovery decision, or an
+    /// attempt that was never sent (`submission.not_transmitted`).
     #[must_use]
     pub fn is_definitive_outcome(&self) -> bool {
         matches!(self, Self::Success | Self::Failed { .. })
@@ -266,7 +271,7 @@ impl ReceiptStatus {
     /// Returns `true` when an operator may clear a receipt in this status.
     ///
     /// The local half of the rule: a `Pending` receipt and an `Ambiguous` one.
-    /// A receipt the network answered for (`Success`, `Failed`, `Reorged`) is
+    /// A receipt that records an outcome (`Success`, `Failed`, `Reorged`) is
     /// refused, because it needs no acknowledgement, and so is one already
     /// cleared.
     ///
@@ -285,10 +290,11 @@ impl ReceiptStatus {
     /// Returns `true` when an operator may clear a receipt in this status
     /// whose submission holds no authenticated window reservation.
     ///
-    /// The states [`Self::is_operator_clearable`] names and `Failed`. An
-    /// endpoint failure report is unauthenticated, so it settles nothing on
-    /// its own, and a receipt without a hold carries no counted exposure for
-    /// the clear to release.
+    /// The states [`Self::is_operator_clearable`] names and `Failed`. A
+    /// `Failed` status settles nothing on its own: it can record an
+    /// unauthenticated endpoint report or an attempt that was never sent. A
+    /// receipt without a hold carries no counted exposure for the clear to
+    /// release.
     #[must_use]
     pub fn is_operator_clearable_without_hold(&self) -> bool {
         matches!(self, Self::Pending | Self::Ambiguous | Self::Failed { .. })
@@ -298,7 +304,7 @@ impl ReceiptStatus {
     /// whose submission holds an authenticated window reservation with no
     /// execution bound.
     ///
-    /// Every status but `ClearedByOperator` qualifies, a reported `Success`
+    /// Every status but `ClearedByOperator` qualifies, a recorded `Success`
     /// or `Failed` included. Untimed bytes can apply for as long as their
     /// sequence stays unconsumed, so no endpoint report settles their
     /// exposure, and the receipt is unauthenticated and cannot narrow the
@@ -644,16 +650,16 @@ impl ReceiptDestinations {
 ///
 /// # Field semantics
 ///
-/// `envelope_hash` = opaque idempotency key (see module-level doc for both
-/// variants: classic `SHA-256(signed XDR)` and fee-bump
-/// `"feebump-inner:" ‖ hex(inner_tx_hash)`).
-/// `tx_hash` = canonical `SHA-256(network_id ‖ ENVELOPE_TYPE_TX ‖ unsigned-tx-body)` hex
-/// (classic path) OR the OUTER fee-bump tx hash (fee-bump path; used as the
-/// `getTransaction` poll handle — stellar-rpc indexes a fee-bump by both outer
+/// `envelope_hash` = idempotency key, `SHA-256` over the bytes of the
+/// submitted base64 envelope string (see the module-level doc).
+/// `tx_hash` = canonical transaction hash, `SHA-256(network_id ‖ tagged
+/// transaction)` hex: tagged `ENVELOPE_TYPE_TX` for a V1 envelope and
+/// `ENVELOPE_TYPE_TX_FEE_BUMP` for the OUTER transaction of a fee-bump (the
+/// `getTransaction` poll handle; stellar-rpc indexes a fee-bump by both outer
 /// and inner hash, `stellar-rpc db/transaction.go:102-107`).
 /// `max_time` = absolute unix seconds from `TimeBounds.maxTime`
 /// (`TimeBounds` in `Stellar-transaction.x`); `0` means unbounded.
-/// For the fee-bump path this is the INNER tx's `maxTime` (a fee-bump has no
+/// For a fee-bump this is the INNER tx's `maxTime` (a fee-bump has no
 /// `cond` of its own per CAP-15).
 ///
 /// # Re-org tracking
@@ -672,27 +678,21 @@ pub struct SubmissionReceipt {
     /// Signed envelope digest, absent on legacy or nonclassic records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_envelope_sha256: Option<String>,
-    /// Opaque idempotency key rendered as a lowercase ASCII string.
+    /// Idempotency key: `SHA-256` over the bytes of the submitted base64
+    /// envelope string, 64 lowercase hex characters, for every envelope type.
     ///
-    /// The exact value depends on the submission path:
+    /// The same string always maps to the same key; a re-signed envelope or
+    /// a different encoding of the same envelope maps to another one. The
+    /// store does not interpret the key.
     ///
-    /// - **Classic (V1) path**: `SHA-256(signed TransactionEnvelope XDR)` hex
-    ///   (64 lowercase hex chars).  Signature-sensitive; the same signed
-    ///   envelope always maps to the same hash.
-    ///
-    /// - **Fee-bump path** (`fee_bump_retry::submit_fee_bump_idempotent`):
-    ///   `"feebump-inner:" ‖ hex(inner_tx_hash)` (prefix + 64 hex chars).
-    ///   The inner tx hash is the canonical Stellar replay-protection identity
-    ///   (`SHA-256(network_id ‖ ENVELOPE_TYPE_TX ‖ inner-tx-body)`; the same
-    ///   hash regardless of the outer fee or outer signer, enabling
-    ///   retry-with-higher-fee).
-    ///
-    /// Always distinct from `tx_hash` (the on-chain RPC poll handle).
+    /// Always distinct from `tx_hash` (the `getTransaction` poll handle).
     pub envelope_hash: String,
 
     /// Canonical transaction hash (64-character lowercase hex).
     ///
-    /// Derived as `SHA-256(network_id ‖ ENVELOPE_TYPE_TX ‖ unsigned-tx-body)`.
+    /// Derived as `SHA-256(network_id ‖ tagged transaction)`: the transaction
+    /// tagged `ENVELOPE_TYPE_TX` for a V1 envelope, and the outer fee-bump
+    /// transaction tagged `ENVELOPE_TYPE_TX_FEE_BUMP` for a fee-bump envelope.
     /// Used for `getTransaction` polling during stale-Pending recovery.
     pub tx_hash: String,
 
@@ -780,12 +780,18 @@ pub struct SubmissionReceipt {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reorg_pending_at_ledger: Option<u32>,
 
-    /// Whether `sendTransaction` has been called for this receipt.
+    /// Whether the signed envelope may have left the wallet.
     ///
-    /// Set to `false` by `try_begin`; set to `true` by
-    /// `submit_with_retention_poll` immediately before `send_transaction` is
-    /// called.  `abandon_pre_submit` removes the receipt only when this is
-    /// `false`, preventing abandonment of an already-submitted transaction.
+    /// A new `Pending` receipt is written with `false`. A submission path sets
+    /// it to `true` through [`ReceiptStore::mark_submitted`] after recording
+    /// the receipt and before its first `sendTransaction` call. A path that
+    /// learns the envelope may have left the wallet by other means, such as
+    /// an exposed intent or a window record of exposure, sets it as well. A
+    /// receipt the store writes without a pending insert (a checked
+    /// projection, a recovery from a reservation, a finalize upsert) carries
+    /// `true`. `abandon_pre_submit`
+    /// removes the receipt only when this is `false`, preventing abandonment
+    /// of an already-submitted transaction.
     ///
     /// # Safety invariant
     ///
@@ -800,12 +806,11 @@ pub struct SubmissionReceipt {
     /// Absent or unknown receipts (e.g. written by an older binary that predates
     /// this field) deserialise as `true`.  This is the conservative posture:
     /// a receipt whose submission state is unknown is treated as already-sent,
-    /// making it un-abandonable.  `abandon_pre_submit` therefore refuses to
-    /// remove any receipt that was not created by `try_begin` in the current
-    /// process (where `submitted` is explicitly written as `false`).
+    /// making it un-abandonable.  `abandon_pre_submit` therefore removes only
+    /// a receipt whose stored entry records `submitted` as `false`.
     ///
-    /// `false` IS written to disk when `try_begin` creates a fresh Pending
-    /// entry — the `skip_serializing_if` attribute is intentionally absent so
+    /// `false` IS written to disk when a fresh Pending entry is created: the
+    /// `skip_serializing_if` attribute is intentionally absent so
     /// a fresh receipt reloaded after a crash keeps `submitted = false` and
     /// remains a valid abandon candidate until `mark_submitted` flips it.
     #[serde(default = "receipt_submitted_default")]
@@ -974,7 +979,7 @@ pub enum ReceiptStoreError {
     ///
     /// The receipt's recorded outcome may not be replaced by the requested
     /// one: a receipt never returns to `Pending`, and a receipt whose outcome
-    /// is recorded as unknown moves only to a definitive network answer.
+    /// is recorded as unknown moves only to `Success` or `Failed`.
     #[error("receipt status transition from '{from}' to '{to}' is refused")]
     InvalidTransition {
         /// The status the receipt currently holds.
@@ -1213,8 +1218,9 @@ struct Session<'a> {
 /// exposure committed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttemptRef {
-    /// The signed envelope's hash: the bytes of the `envelope_hash` key a
-    /// [`SubmissionReceipt`] carries. One signed envelope names one attempt.
+    /// The bytes of the `envelope_hash` key a [`SubmissionReceipt`] carries:
+    /// `SHA-256` over the submitted base64 envelope string. One envelope
+    /// string names one attempt.
     EnvelopeHash([u8; 32]),
 }
 
@@ -1932,11 +1938,10 @@ impl ReceiptStore {
     /// # Transition rule
     ///
     /// A receipt never returns to `Pending`, and a receipt whose outcome is
-    /// recorded as unknown (`Ambiguous`, `ClearedByOperator`) moves only to a
-    /// status the network itself reported, which is `Success` or `Failed`.
-    /// Only a definitive `getTransaction` answer produces one of those, so an
-    /// unknown outcome is settled by reconciliation against the chain and by
-    /// nothing else. A transition the rule refuses returns
+    /// recorded as unknown (`Ambiguous`, `ClearedByOperator`) moves only to
+    /// `Success` or `Failed` ([`ReceiptStatus::is_definitive_outcome`]). The
+    /// rule checks statuses only; the caller holds the evidence for the
+    /// status it writes. A transition the rule refuses returns
     /// [`ReceiptStoreError::InvalidTransition`] and leaves the receipt as it
     /// stands; writing the status a receipt already holds is accepted and
     /// refreshes its ledger.
@@ -2232,9 +2237,8 @@ impl ReceiptStore {
     /// refuses or cannot finish.
     ///
     /// The accepted states are the ones [`ReceiptStatus::is_operator_clearable`]
-    /// names: any `Pending` receipt, and an `Ambiguous` one. A receipt the
-    /// network has answered for is refused, because it needs no
-    /// acknowledgement.
+    /// names: any `Pending` receipt, and an `Ambiguous` one. A receipt that
+    /// records an outcome is refused, because it needs no acknowledgement.
     ///
     /// An unsent `Pending` receipt is accepted as well as a sent one. A
     /// submission the wallet recorded and then never sent — a process killed
@@ -2277,11 +2281,12 @@ impl ReceiptStore {
     ///
     /// The accepted states are the ones
     /// [`ReceiptStatus::is_operator_clearable_without_hold`] names: the states
-    /// [`Self::clear_by_operator`] accepts and a `Failed` receipt. An endpoint
-    /// failure report is unauthenticated, so the operator's acknowledgement is
-    /// what closes such a receipt. The caller establishes from the
-    /// authenticated window that no reservation is held; this method reads
-    /// the receipt and nothing else.
+    /// [`Self::clear_by_operator`] accepts and a `Failed` receipt. A `Failed`
+    /// status is no authenticated settlement: it can record an unauthenticated
+    /// endpoint report or an attempt that was never sent, so the operator's
+    /// acknowledgement is what closes such a receipt. The caller establishes
+    /// from the authenticated window that no reservation is held; this method
+    /// reads the receipt and nothing else.
     ///
     /// # Errors
     ///
@@ -2424,8 +2429,10 @@ impl ReceiptStore {
 
     /// Marks the receipt for `envelope_hash` as submitted (sets `submitted = true`).
     ///
-    /// Called by `submit_with_retention_poll` and the fee-bump path immediately
-    /// **before** `send_transaction` is called, so that crash-recovery can
+    /// The mark records that the envelope may have left the wallet. A
+    /// submission path sets it after recording the receipt and **before** its
+    /// first `sendTransaction` call, and whenever it learns the envelope may
+    /// have reached the network by other means, so that crash-recovery can
     /// distinguish "Pending but never sent" (safe to abandon) from "Pending and
     /// possibly on the network" (must be polled / cannot be abandoned).
     ///
@@ -2786,11 +2793,11 @@ fn check_transition(from: &ReceiptStatus, to: &ReceiptStatus) -> Result<(), Rece
         match from {
             // A receipt that has not settled yet accepts any recorded outcome.
             ReceiptStatus::Pending => true,
-            // An unknown outcome is settled only by an answer from the chain.
+            // An unknown outcome moves only to a settled outcome.
             ReceiptStatus::Ambiguous | ReceiptStatus::ClearedByOperator => {
                 to.is_definitive_outcome()
             }
-            // A recorded network answer stands; a re-org demotion has its own
+            // A recorded outcome stands; a re-org demotion has its own
             // entry point, which carries the prior ledger this one would drop.
             ReceiptStatus::Success | ReceiptStatus::Failed { .. } | ReceiptStatus::Reorged => false,
         }
@@ -4381,10 +4388,10 @@ mod tests {
         assert_eq!(json, r#"{"state":"reorged"}"#);
     }
 
-    // ── Fee-bump key format ───────────────────────────────────────────────────
+    // ── Opaque keys ───────────────────────────────────────────────────────────
 
-    /// A fee-bump envelope hash key (`"feebump-inner:" prefix) is stored and
-    /// retrieved like any other key — the store is key-agnostic.
+    /// A key that is not 64 hex characters is stored and retrieved like any
+    /// other key: the store does not interpret keys.
     #[test]
     fn fee_bump_key_format_stored_and_retrieved() {
         let (_dir, store) = open_temp_store();

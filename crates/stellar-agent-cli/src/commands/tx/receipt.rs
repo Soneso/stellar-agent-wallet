@@ -12,7 +12,7 @@
 //! endpoint or the oracle reported before or during the clear. The clear row
 //! records possible execution after unlinked untimed window entries stop counting.
 //! It is written before capacity changes. A receipt
-//! that records a network answer keeps it through the reconciliation; an
+//! that records an outcome keeps it through the reconciliation; an
 //! endpoint answer the reconciliation did not record on it, a `SUCCESS` or a
 //! `NOT_FOUND` below the retention floor, is the clear row's `evidence`.
 //!
@@ -566,8 +566,8 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // row's recorded release, reconciles nothing and writes no second
     // submission_receipt_cleared row.
     // An operation target passes its preflight before writer acquisition and
-    // finishes cancellation after the mark. A receipt that records a
-    // network answer is otherwise refused by the local rule below, so for it
+    // finishes cancellation after the mark. A receipt that records an
+    // outcome is otherwise refused by the local rule below, so for it
     // the audit writer is acquired here, under `--acknowledge`, to look for
     // that row; a `pending` or `ambiguous` receipt is looked up once the
     // audit writer is acquired below.
@@ -615,7 +615,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
     // acquisition can drain queued rows or return an audit error. A `failed`
     // receipt without a hold proceeds to the endpoint check. Any other
     // receipt this rule refuses writes no clear row: a completed clear,
-    // or a bounded receipt the network has answered for.
+    // or a bounded receipt that records an outcome.
     if let Some(existing) = &existing
         && !clearable(&existing.status, held.as_ref())
     {
@@ -1024,7 +1024,7 @@ async fn run_clear(args: &ClearArgs) -> i32 {
 ///    row in place and the receipt clearable.
 /// 3. **Mark.** The receipt is marked `cleared_by_operator` under the rule
 ///    `mark` names: under an untimed authenticated hold every state but an
-///    earlier clear, without a hold also a failure report, and otherwise only
+///    earlier clear, without a hold also `Failed`, and otherwise only
 ///    a state the operator may clear. A failed mark leaves the receipt
 ///    clearable.
 ///
@@ -1707,7 +1707,7 @@ enum ClearEvidence {
     /// The accounting disposition the verified window state committed.
     Disposition(ReleaseEvidence),
     /// The endpoint's answer this run's reconciliation did not record, because
-    /// the receipt of an untimed hold keeps its recorded network answer.
+    /// the receipt of an untimed hold keeps its recorded outcome.
     Answer(ReportedAnswer),
 }
 
@@ -1773,9 +1773,9 @@ impl ClearMark {
 /// Whether the operator may clear a receipt in `status` whose authenticated
 /// hold is `held`: any state but an earlier clear under an untimed hold, the
 /// states [`ReceiptStatus::is_operator_clearable`] names under a bounded hold,
-/// and also a failure report without a hold. An endpoint failure report is
-/// unauthenticated, so it settles nothing; without a hold the clear releases
-/// no counted exposure.
+/// and also `Failed` without a hold. A `Failed` status settles nothing on its
+/// own: it can record an unauthenticated endpoint report or an attempt that
+/// was never sent. Without a hold the clear releases no counted exposure.
 fn clearable(status: &ReceiptStatus, held: Option<&SubmissionHold>) -> bool {
     match ClearMark::for_hold(held) {
         ClearMark::UntimedHold => status.is_clearable_with_unbounded_hold(),
@@ -1856,7 +1856,7 @@ fn already_cleared_refusal(status: &ReceiptStatus) -> Envelope<()> {
 /// An untimed held reservation is decided on the operator's acknowledgements
 /// alone once the receipt and its reconciliation agree: a reported success or
 /// failure, an accounting observation, and a missing transaction all leave its
-/// exposure open. A receipt that keeps its recorded network answer carries
+/// exposure open. A receipt that keeps its recorded outcome carries
 /// the endpoint's unrecorded answer into the clear row as `evidence`.
 ///
 /// An orphan's receipt restored under the retention rule is `Ambiguous`
@@ -2894,7 +2894,7 @@ mod tests {
 
     /// An authenticated hold without a time bound needs the second flag on
     /// every network, whatever the receipt records, and the decision carries
-    /// the exposure for the clear row. A receipt that records a network answer
+    /// the exposure for the clear row. A receipt that records an outcome
     /// keeps it when the endpoint now answers otherwise, and that answer is
     /// the clear row's evidence; a receipt store that failed still refuses,
     /// and so does an answer reported against another recorded status. A

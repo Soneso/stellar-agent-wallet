@@ -673,7 +673,8 @@ impl UnsentReservation {
         Self { id }
     }
 
-    /// The reservation id, the envelope hash of the unsent bytes.
+    /// The reservation id: the envelope hash, `SHA-256` over the unsent
+    /// envelope's base64 string.
     pub(crate) fn id(&self) -> &str {
         &self.id
     }
@@ -1107,8 +1108,8 @@ pub struct ReconcileReport {
     pub receipt_write_error: Option<String>,
     /// Reservations whose transaction the endpoint no longer remembers, so
     /// `NOT_FOUND` proves nothing. Their receipts are marked ambiguous without
-    /// release evidence, except a receipt that keeps its recorded network
-    /// answer (see [`Self::unrecorded`]), and the reservations stand until an
+    /// release evidence, except a receipt that keeps its recorded outcome
+    /// (see [`Self::unrecorded`]), and the reservations stand until an
     /// operator resolves them.
     pub retention_expired: usize,
     /// Committed accounting expiries in pass order, each named by its
@@ -1117,8 +1118,8 @@ pub struct ReconcileReport {
     /// event, which the window state keeps until delivery acknowledges it.
     pub settled: Vec<SettledSubmission>,
     /// Endpoint answers the pass did not record, in pass order: the receipt
-    /// of an untimed authenticated hold already records a network answer
-    /// (`success`, `failed` or `reorged`), and that answer stands. Each is
+    /// of an untimed authenticated hold already records an outcome
+    /// (`success`, `failed` or `reorged`), and that outcome stands. Each is
     /// also counted in [`Self::confirmed`] or [`Self::retention_expired`].
     pub unrecorded: Vec<UnrecordedAnswer>,
     /// The first unusable transaction, health or account read. An absent source
@@ -1219,11 +1220,11 @@ impl ReportedAnswer {
 }
 
 /// An endpoint answer a reconciliation pass did not record, because the
-/// receipt of an untimed authenticated hold already records a network answer.
+/// receipt of an untimed authenticated hold already records an outcome.
 ///
 /// Untimed bytes can apply for as long as their sequence stays unconsumed, so
 /// no endpoint report settles their exposure, and the receipt's recorded
-/// answer is not replaced by a later one.
+/// outcome is not replaced by a later answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnrecordedAnswer {
     /// The envelope hash naming the submission record.
@@ -2764,9 +2765,10 @@ impl PersistedWindowStore {
     ///
     /// # One reservation per envelope
     ///
-    /// The reservation id is the envelope hash of the signed bytes. A file
-    /// that already holds a record under that id, pending or confirmed, has
-    /// already counted those bytes, so a second reservation is refused as
+    /// The reservation id is the envelope hash, `SHA-256` over the submitted
+    /// base64 envelope string. A file that already holds a record under that
+    /// id, pending or confirmed, has already counted that envelope, so a
+    /// second reservation is refused as
     /// [`WindowStoreError::DuplicateReservation`] before admission. The
     /// check runs under the lock; a caller asks
     /// [`Self::holds_reservation`] first so that the refusal precedes its
@@ -3539,10 +3541,10 @@ impl PersistedWindowStore {
     /// Whether any record in the file, pending or confirmed, carries
     /// reservation `id`.
     ///
-    /// The reservation id is the envelope hash of the signed bytes, so a
-    /// `true` answer means the window has already counted those bytes. An
-    /// empty `id` matches nothing: confirmed spend recorded without a
-    /// reservation carries an empty id.
+    /// The reservation id is the envelope hash, `SHA-256` over the submitted
+    /// base64 envelope string, so a `true` answer means the window has already
+    /// counted that envelope string. An empty `id` matches nothing: confirmed
+    /// spend recorded without a reservation carries an empty id.
     ///
     /// Verifies the file's HMAC tag and generation, like every other read,
     /// and takes no lock.
@@ -4544,8 +4546,8 @@ impl PersistedWindowStore {
 
     /// Records endpoint success as a report; negative answers retain exposure.
     ///
-    /// The receipt of an untimed hold that records a different network answer
-    /// keeps it, and the success is reported as unrecorded. The window
+    /// The receipt of an untimed hold that records a different outcome keeps
+    /// it, and the success is reported as unrecorded. The window
     /// records the success observation either way.
     fn settle_chain_answer(
         &self,
@@ -6605,7 +6607,7 @@ pub(super) enum Settlement {
     /// The endpoint no longer holds the ledger range the submission was made
     /// in, so it cannot answer; the reservation stands for an operator.
     RetentionExpired,
-    /// The receipt of an untimed hold keeps the network answer it records;
+    /// The receipt of an untimed hold keeps the outcome it records;
     /// the endpoint's `answer` is reported instead of recorded, and the
     /// reservation stands.
     AnswerNotRecorded {
@@ -6948,8 +6950,8 @@ fn audit_refusal(
 ///
 /// An untimed authenticated hold stays the operator's to clear whatever an
 /// endpoint reports, so a pass attempts no status transition on its receipt
-/// once that receipt records a network answer (`Success`, `Failed`,
-/// `Reorged`): the recorded answer stands and the new one is reported. The
+/// once that receipt records an outcome (`Success`, `Failed`, `Reorged`):
+/// the recorded outcome stands and the new answer is reported. The
 /// same status written again is no transition and is recorded as usual.
 fn keeps_network_answer(
     reservation: &SubmissionHold,
@@ -6967,8 +6969,8 @@ fn keeps_network_answer(
 /// Builds the settlement identity of a submission from its receipt, for a
 /// submission that holds no window reservation.
 ///
-/// Only a receipt still awaiting an answer is settled this way: one the chain
-/// has already answered for needs no round trip.
+/// Only a `Pending` receipt with a transaction hash is settled this way: a
+/// terminal receipt needs no round trip.
 fn reservation_from_receipt(
     receipts: &ReceiptStore,
     id: &str,
@@ -18945,7 +18947,7 @@ mod tests {
     /// A receipt store that cannot be read when the pass asks about an
     /// untimed hold is reported as a receipt failure carrying the read error,
     /// and the window file stays as it was. A readable receipt that records
-    /// a network answer keeps it on the same path, and the endpoint's success
+    /// an outcome keeps it on the same path, and the endpoint's success
     /// is reported as unrecorded.
     #[tokio::test]
     #[serial]
@@ -19008,7 +19010,7 @@ mod tests {
     /// A receipt store that becomes unreadable after the endpoint's
     /// `NOT_FOUND`, with the submission ledger below the retention floor, is
     /// reported as a receipt failure carrying the read error, and the window
-    /// file stays as it was. A readable receipt that records a network answer
+    /// file stays as it was. A readable receipt that records an outcome
     /// keeps it on the same path, and the retention answer is reported as
     /// unrecorded.
     #[tokio::test]

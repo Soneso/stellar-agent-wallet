@@ -58,7 +58,7 @@
 //! The lookup changes wallet state: it records a reported success on the
 //! receipt and the reservation, and ends a reservation whose accounting
 //! horizon has passed. A reported failure leaves both as they were. An untimed
-//! reservation's receipt that already records another network answer keeps
+//! reservation's receipt that already records another outcome keeps
 //! it. Both annotations say so, because the pairing is legal but unusual:
 //! `read_only_hint = false` because state changes, and
 //! `ToolValueKind::ReadOnly` because no value moves as a result of the call.
