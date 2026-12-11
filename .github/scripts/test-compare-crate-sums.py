@@ -104,6 +104,10 @@ def case_unexpected_crate_name(pkg, crates, sums):
     return sums
 
 
+def case_non_ascii_sums(pkg, crates, sums):
+    return b"\x80" + sums.encode("ascii")[1:]
+
+
 CASES = [
     ("equal sets", case_equal, VERSION, 0, "3 crate archives match"),
     ("one changed byte", case_changed_byte, VERSION, 1, "hash mismatch: stellar-agent-core"),
@@ -123,6 +127,7 @@ CASES = [
     ("symlinked crate", case_symlink_crate, VERSION, 1, "not a regular file"),
     ("unexpected crate file name", case_unexpected_crate_name, VERSION, 1, "unexpected crate file name"),
     ("version argument with a shell metacharacter", case_equal, "1.2.3;true", 1, "does not match"),
+    ("non-ASCII sums", case_non_ascii_sums, VERSION, 1, "not ASCII"),
 ]
 
 
@@ -138,15 +143,20 @@ def main():
                 (pkg / name).write_bytes(data)
             sums = mutate(pkg, CRATES, sums_text(CRATES))
             sums_path = tmp / "SHA256SUMS"
-            sums_path.write_bytes(sums.encode("ascii"))
+            sums_path.write_bytes(sums if isinstance(sums, bytes) else sums.encode("ascii"))
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), str(sums_path), str(pkg), version],
                 capture_output=True, text=True, check=False,
             )
-            output = result.stdout + result.stderr
-            if result.returncode != want_rc or fragment not in output:
+            stream, other = (result.stdout, result.stderr) if want_rc == 0 else (result.stderr, result.stdout)
+            if (
+                result.returncode != want_rc
+                or fragment not in stream
+                or other
+                or (want_rc != 0 and "Traceback" in stream)
+            ):
                 failures.append(f"{label}: exit {result.returncode} (expected {want_rc}), "
-                                f"expected {fragment!r}: {output.strip()}")
+                                f"expected {fragment!r}: stdout={result.stdout!r}, stderr={result.stderr!r}")
             else:
                 print(f"ok   {label}")
     if failures:
