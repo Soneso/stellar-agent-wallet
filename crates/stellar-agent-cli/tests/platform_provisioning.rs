@@ -404,15 +404,44 @@ impl Adapter for RefusingAdapter {
 #[test]
 #[serial_test::serial]
 fn platform_child_strips_ambient_wallet_environment() {
+    const PRINT_ENV_CHILD: &str = "OFFLINE_PRINT_ENV_CHILD";
+    if std::env::var_os(PRINT_ENV_CHILD).is_some() {
+        use std::io::Write as _;
+        let mut stdout = std::io::stdout().lock();
+        for (key, value) in std::env::vars_os() {
+            let _ = writeln!(
+                stdout,
+                "{}={}",
+                key.to_string_lossy(),
+                value.to_string_lossy()
+            );
+        }
+        let _ = stdout.flush();
+        std::process::exit(0);
+    }
     let _shell = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
         "STELLAR_AGENT_AMBIENT_SHELL_VAR",
         Some(std::ffi::OsStr::new("ambient")),
     );
-    let child = filtered_command("env").output().unwrap();
+    let mut command = filtered_command(std::env::current_exe().unwrap());
+    command
+        .args([
+            "platform_child_strips_ambient_wallet_environment",
+            "--exact",
+            "--nocapture",
+        ])
+        .env(PRINT_ENV_CHILD, "1");
+    let child = command.output().unwrap();
     assert!(child.status.success());
+    let stdout = String::from_utf8(child.stdout).unwrap();
     assert!(
-        !String::from_utf8(child.stdout)
-            .unwrap()
+        stdout
+            .lines()
+            .any(|line| line == "OFFLINE_PRINT_ENV_CHILD=1"),
+        "child mode must emit its environment"
+    );
+    assert!(
+        !stdout
             .lines()
             .any(|line| line.starts_with("STELLAR_AGENT_AMBIENT_SHELL_VAR=")),
         "child command must strip ambient STELLAR_AGENT_* variables"
@@ -1522,6 +1551,7 @@ async fn platform_signed_origin_and_duplicate_seed_refuse_before_effects() {
 }
 
 #[test]
+#[cfg(unix)]
 #[serial_test::serial]
 fn platform_child_build_requires_the_matching_marker() {
     struct Child {
@@ -1598,6 +1628,7 @@ fn platform_child_build_requires_the_matching_marker() {
 }
 
 #[test]
+#[cfg(unix)]
 #[serial_test::parallel]
 fn platform_worker_refuses_cancellation_after_exit() {
     let home = StateSandbox::new().unwrap();
@@ -1655,6 +1686,7 @@ fn platform_worker_refuses_cancellation_after_exit() {
 }
 
 #[test]
+#[cfg(unix)]
 #[serial_test::parallel]
 fn platform_worker_sends_sigterm_once_and_waits() {
     let home = StateSandbox::new().unwrap();
@@ -2125,10 +2157,22 @@ fn assert_clean(bytes: &[u8]) {
 fn scan(root: &Path) {
     for item in std::fs::read_dir(root).unwrap() {
         let item = item.unwrap();
+        let path = item.path();
         if item.file_type().unwrap().is_dir() {
-            scan(&item.path());
+            scan(&path);
+        } else if path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(|name| name.ends_with(".lock"))
+        {
+            assert_eq!(
+                item.metadata().unwrap().len(),
+                0,
+                "lock file carries no secret bytes: {}",
+                path.display()
+            );
         } else {
-            assert_clean(&std::fs::read(item.path()).unwrap());
+            assert_clean(&std::fs::read(&path).unwrap());
         }
     }
 }
@@ -2136,6 +2180,32 @@ fn scan(root: &Path) {
 #[tokio::test]
 #[serial_test::serial]
 async fn platform_attempts_are_owned_redacted_and_truthful() {
+    const HELPER: &str = "OFFLINE_PLATFORM_HELPER";
+    if let Ok(mode) = std::env::var(HELPER) {
+        use std::io::{Read as _, Write as _};
+        match mode.as_str() {
+            "fail-sentinel" => {
+                let _ = std::io::stdout().write_all(b"offline-seed-sentinel\n");
+                let _ = std::io::stderr().write_all(b"offline-url-sentinel\n");
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(1);
+            }
+            "echo-stdin" => {
+                let mut buf = Vec::new();
+                std::io::stdin().read_to_end(&mut buf).unwrap();
+                let mut stdout = std::io::stdout().lock();
+                let _ = stdout.write_all(&buf);
+                let _ = stdout.flush();
+                std::process::exit(0);
+            }
+            "sleep" => {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                std::process::exit(0);
+            }
+            other => panic!("unknown helper mode: {other}"),
+        }
+    }
     const CHILD: &str = "OFFLINE_PLATFORM_REDACTION";
     if std::env::var_os(CHILD).is_none() {
         let output = filtered_command(std::env::current_exe().unwrap())
@@ -2307,8 +2377,18 @@ async fn platform_attempts_are_owned_redacted_and_truthful() {
             ));
         }
     }
-    let mut command = filtered_command("python3");
-    command.args(["-c","import sys; print('offline-seed-sentinel'); print('offline-url-sentinel', file=sys.stderr); sys.exit(1)"]);
+    let helper_command = |mode: &str| {
+        let mut command = filtered_command(std::env::current_exe().unwrap());
+        command
+            .args([
+                "platform_attempts_are_owned_redacted_and_truthful",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(HELPER, mode);
+        command
+    };
+    let mut command = helper_command("fail-sentinel");
     let error = platform::execute_owned(
         &mut command,
         "offline-child",
@@ -2319,11 +2399,7 @@ async fn platform_attempts_are_owned_redacted_and_truthful() {
     .unwrap_err();
     assert_eq!(error.category, "ceremony_failed");
     assert!(!format!("{error:?}").contains("sentinel"));
-    let mut command = filtered_command("python3");
-    command.args([
-        "-c",
-        "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
-    ]);
+    let mut command = helper_command("echo-stdin");
     let echoed = platform::execute_owned(
         &mut command,
         "offline-child",
@@ -2332,10 +2408,12 @@ async fn platform_attempts_are_owned_redacted_and_truthful() {
         Some("offline-stdin-sentinel"),
     )
     .unwrap();
-    assert_eq!(echoed.as_slice(), b"offline-stdin-sentinel");
+    assert_eq!(
+        echoed.as_slice(),
+        b"\nrunning 1 test\noffline-stdin-sentinel"
+    );
     for cancel in [false, true] {
-        let mut command = filtered_command("python3");
-        command.args(["-c", "import time; time.sleep(2)"]);
+        let mut command = helper_command("sleep");
         let error = platform::execute_owned(
             &mut command,
             "offline-child",

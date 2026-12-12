@@ -1555,9 +1555,12 @@ fn both_cli_starts_preserve_recovery_bound_work() {
 #[test]
 #[serial_test::serial]
 fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
-    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    use stellar_agent_core::approval::store::persist_test_seam::{self, PersistCall};
     for integrated in [false, true] {
-        for (step, written) in [(Step::TemporarySynced, false), (Step::Renamed, true)] {
+        for (call, written) in [
+            (PersistCall::Rename, false),
+            (PersistCall::OpenParentDir, true),
+        ] {
             let (fixture, context, envelope) =
                 confirmation_fixture(&format!("insert-failure-{integrated}-{written}"));
             let summary =
@@ -1573,10 +1576,8 @@ fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
                 300_000,
             );
             let path = fixture.store_path();
-            let parent = path.parent().unwrap().to_path_buf();
-            let moved = fixture.home().join("surviving-inbox");
-            let (from, to) = (parent.clone(), moved.clone());
-            persist_test_seam::on_step(&path, step, move || std::fs::rename(from, to).unwrap());
+            persist_test_seam::fail_call(&path, call, std::io::ErrorKind::NotFound);
+            persist_test_seam::fail_reopen_parent(&path, std::io::ErrorKind::NotFound);
             let result = if integrated {
                 start_integrated(
                     &context,
@@ -1598,7 +1599,6 @@ fn cli_insertion_failures_release_store_and_preserve_atomic_image() {
                 )
             };
             assert!(result.is_err(), "insertion failure cannot return success");
-            std::fs::rename(moved, parent).unwrap();
             let reopened = open_store(&path);
             assert!(reopened.is_ok(), "failed insertion releases the inbox lock");
             let store = reopened.unwrap();
@@ -1935,11 +1935,8 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
             .insert(orphan.clone(), orphan.created_at_unix_ms)
             .unwrap();
         let path = fixture.store_path();
-        let parent = path.parent().unwrap().to_path_buf();
-        let moved = parent.with_file_name("failed-cleanup-image");
         let cleanup_attempted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let attempted = cleanup_attempted.clone();
-        let (from, to) = (parent.clone(), moved.clone());
         let profile = context.profile().clone();
         let policy = fixture.current_policy();
         let operation = *handle.id().as_bytes();
@@ -1970,11 +1967,15 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
             }
             drop(inbox);
             if case == "write-error" {
-                let (from, to, attempted) = (from.clone(), to.clone(), attempted.clone());
+                let attempted = attempted.clone();
                 persist_test_seam::on_step(&path, Step::TemporarySynced, move || {
                     attempted.store(true, std::sync::atomic::Ordering::SeqCst);
-                    std::fs::rename(from, to).unwrap();
                 });
+                persist_test_seam::fail_call(
+                    &path,
+                    persist_test_seam::PersistCall::Rename,
+                    std::io::ErrorKind::NotFound,
+                );
             }
         });
         let armed = arm_accounting_fault(COMMIT_FAULT_AFTER_PREPARED);
@@ -2002,7 +2003,6 @@ fn failed_open_cleanup_preserves_protected_work_and_scope() {
         }
         if case == "write-error" {
             assert!(cleanup_attempted.load(std::sync::atomic::Ordering::SeqCst));
-            std::fs::rename(&moved, &parent).unwrap();
         }
         let inbox = pending_store(&fixture);
         assert!(

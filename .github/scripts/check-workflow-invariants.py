@@ -1392,6 +1392,7 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
                                                                                    '-- '
                                                                                    'approval::store::tests::persist '
                                                                                    'approval::toolset_grant::tests::persist '
+                                                                                   'approval::store::recovery:: '
                                                                                    '2>&1 | tee '
                                                                                    'test-results-persist.log\n'
                                                                                    'python3 '
@@ -1402,7 +1403,9 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
                                                                                    '--require-prefix '
                                                                                    'stellar_agent_core=lib=approval::store::tests::persist '
                                                                                    '--require-prefix '
-                                                                                   'stellar_agent_core=lib=approval::toolset_grant::tests::persist\n'},
+                                                                                   'stellar_agent_core=lib=approval::toolset_grant::tests::persist '
+                                                                                   '--require-prefix '
+                                                                                   'stellar_agent_core=lib=approval::store::recovery::\n'},
  'MPP authorization-store regression': {'name': 'MPP authorization-store regression',
                                         'shell': 'bash',
                                         'run': 'set -euo pipefail\n'
@@ -1419,24 +1422,84 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
                                           'python3 .github/scripts/check-test-results.py '
                                           'test-results-smart-account.log --results 1 --expect '
                                           'stellar_agent_smart_account=lib\n'},
+ 'Smart-account submission-records mock regression': {'name': 'Smart-account submission-records mock regression',
+                                                      'shell': 'bash',
+                                                      'run': 'set -euo pipefail\n'
+                                                             'timeout 600 cargo test -p stellar-agent-smart-account '
+                                                             '--no-default-features --test smart_account -- '
+                                                             'submission_records_mock::multicall_chain_mismatch_has_no_side_effects '
+                                                             '2>&1 | tee test-results-smart-account-mock.log\n'
+                                                             'python3 .github/scripts/check-test-results.py '
+                                                             'test-results-smart-account-mock.log --results 1 --expect '
+                                                             'smart_account=test:smart_account --require-prefix '
+                                                             'smart_account=test:smart_account=submission_records_mock::multicall_chain_mismatch_has_no_side_effects\n'},
+ 'Toolset-runtime lock-safe refusal regressions': {'name': 'Toolset-runtime lock-safe refusal regressions',
+                                                   'shell': 'bash',
+                                                   'run': 'set -euo pipefail\n'
+                                                          'timeout 600 cargo test -p stellar-agent-toolsets-runtime '
+                                                          '--no-default-features --features test-helpers --lib -- '
+                                                          'tests::a_lease_refuses_a_changed_protection_scope '
+                                                          'tests::requirements_binding_refuses_before_effects '
+                                                          '2>&1 | tee test-results-toolsets-runtime.log\n'
+                                                          'python3 .github/scripts/check-test-results.py '
+                                                          'test-results-toolsets-runtime.log --results 1 --expect '
+                                                          'stellar_agent_toolsets_runtime=lib --require-prefix '
+                                                          'stellar_agent_toolsets_runtime=lib=tests::a_lease_refuses_a_changed_protection_scope '
+                                                          '--require-prefix '
+                                                          'stellar_agent_toolsets_runtime=lib=tests::requirements_binding_refuses_before_effects\n'},
  'MCP rule-tool suite (audit path end-to-end)': {'name': 'MCP rule-tool suite (audit path end-to-end)',
                                                  'shell': 'bash',
                                                  'run': 'set -euo pipefail\n'
                                                         'timeout 600 cargo test -p stellar-agent-mcp '
                                                         '--no-default-features --lib -- tools::rules:: '
-                                                        'tools::rule_create:: 2>&1 | tee test-results-mcp.log\n'
+                                                        'tools::rule_create:: '
+                                                        'tools::business_entry::tests::classic_failed_reopen_preserves_write_channel '
+                                                        'tools::business_entry::tests::payment_failed_reopen_preserves_write_channel '
+                                                        '2>&1 | tee test-results-mcp.log\n'
                                                         'python3 .github/scripts/check-test-results.py '
                                                         'test-results-mcp.log --results 1 --expect '
                                                         'stellar_agent_mcp=lib --require-prefix '
                                                         'stellar_agent_mcp=lib=tools::rules:: --require-prefix '
-                                                        'stellar_agent_mcp=lib=tools::rule_create::\n'},
+                                                        'stellar_agent_mcp=lib=tools::rule_create:: --require-prefix '
+                                                        'stellar_agent_mcp=lib=tools::business_entry::tests::classic_failed_reopen_preserves_write_channel '
+                                                        '--require-prefix '
+                                                        'stellar_agent_mcp=lib=tools::business_entry::tests::payment_failed_reopen_preserves_write_channel\n'},
  'DPAPI protect failure regression': {'name': 'DPAPI protect failure regression',
                                       'shell': 'bash',
                                       'run': 'set -euo pipefail\n'
                                              'timeout 600 cargo test -p stellar-agent-network --no-default-features '
-                                             '--lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- '
+                                             '--features test-helpers --lib '
+                                             'keyring::tests::dpapi_protect_failure_reaches_wallet_error -- '
                                              '--exact 2>&1 | tee dpapi-regression.log\n'
                                              "grep -q 'test result: ok. 1 passed' dpapi-regression.log\n"},
+ 'Network portable unit regressions (stellar-agent-network)': {
+     'name': 'Network portable unit regressions (stellar-agent-network)',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib -- '
+            'keyring::tests::platform_store_initialization_failure_is_platform_error '
+            'operation_entry::approval_reuse::tests:: counterparty::cache::tests:: '
+            'submission_record::tests::exposed_mark_failure_branches_consume_or_defer_approval '
+            '2>&1 | tee test-results-network-portable-lib.log\n'
+            'python3 .github/scripts/check-test-results.py test-results-network-portable-lib.log --results 1 '
+            '--expect stellar_agent_network=lib '
+            '--require-prefix stellar_agent_network=lib=keyring::tests::platform_store_initialization_failure_is_platform_error '
+            '--require-prefix stellar_agent_network=lib=operation_entry::approval_reuse::tests:: '
+            '--require-prefix stellar_agent_network=lib=counterparty::cache::tests:: '
+            '--require-prefix stellar_agent_network=lib=submission_record::tests::exposed_mark_failure_branches_consume_or_defer_approval\n'},
+ 'Network portable integration regressions (stellar-agent-network)': {
+     'name': 'Network portable integration regressions (stellar-agent-network)',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-network --no-default-features --features test-helpers '
+            '--test network --test network_test_helpers -- '
+            'submission_record_integration::an_untraversable_audit_directory_refuses_as_record_unavailable_before_the_receipt '
+            'builder_cache_account_topup2::read_cache_entry_fresh_file_binding_stale_is_false '
+            '2>&1 | tee test-results-network-portable-int.log\n'
+            'python3 .github/scripts/check-test-results.py test-results-network-portable-int.log --results 2 '
+            '--expect network=test:network --expect network_test_helpers=test:network_test_helpers '
+            '--require-prefix network=test:network=submission_record_integration::an_untraversable_audit_directory_refuses_as_record_unavailable_before_the_receipt '
+            '--require-prefix network_test_helpers=test:network_test_helpers=builder_cache_account_topup2::read_cache_entry_fresh_file_binding_stale_is_false\n'},
  'MCP console-event shutdown tests, feature off': {
      'name': 'MCP console-event shutdown tests, feature off',
      'shell': 'bash',
@@ -1452,6 +1515,40 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
             '-eq 1\n'
             'test "$(grep -c \'^test common::child_process::pseudo_console::tests::.* \\.\\.\\. ok\' '
             'windows-driver-off.log)" -eq 3\n'},
+ 'Portable CLI unit regressions, feature off': {
+     'name': 'Portable CLI unit regressions, feature off',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features '
+            'test-helpers --bin stellar-agent -- '
+            'commands::approve::serve::tests::protected_serve_refusals_precede_presence_state '
+            'commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic '
+            'commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects '
+            'commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched '
+            'commands::profile::policy_authoring::tests::guard_open_does_not_truncate '
+            'commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable '
+            'commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request '
+            '2>&1 | tee windows-cli-bin-off.log\n'
+            "grep -q 'test result: ok. 7 passed' windows-cli-bin-off.log\n"},
+ 'Portable CLI integration regressions, feature off': {
+     'name': 'Portable CLI integration regressions, feature off',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features '
+            'test-helpers --test browser_origin --test cli --test platform_provisioning -- '
+            'tx_receipt_clear_integration::a_failed_clear_append_is_retried_without_a_failure_row '
+            'platform_worker_composes_cleanup_and_offline_evidence '
+            'platform_concurrent_workers_keep_distinct_ownership '
+            'acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping '
+            '2>&1 | tee windows-cli-int-off.log\n'
+            'python3 .github/scripts/check-test-results.py windows-cli-int-off.log --results 3 '
+            '--expect browser_origin=test:browser_origin --expect cli=test:cli '
+            '--expect platform_provisioning=test:platform_provisioning '
+            '--require-prefix browser_origin=test:browser_origin=acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping '
+            '--require-prefix cli=test:cli=tx_receipt_clear_integration::a_failed_clear_append_is_retried_without_a_failure_row '
+            '--require-prefix platform_provisioning=test:platform_provisioning=platform_worker_composes_cleanup_and_offline_evidence '
+            '--require-prefix platform_provisioning=test:platform_provisioning=platform_concurrent_workers_keep_distinct_ownership '
+            '--require-prefix platform_provisioning=test:platform_provisioning=acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping\n'},
  'MCP console-event shutdown tests, feature on': {
      'name': 'MCP console-event shutdown tests, feature on',
      'shell': 'bash',
@@ -1466,7 +1563,22 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
             'test "$(grep -c \'^test common::child_process::windows_tests::.* \\.\\.\\. ok\' windows-driver-on.log)" -eq '
             '1\n'
             'test "$(grep -c \'^test common::child_process::pseudo_console::tests::.* \\.\\.\\. ok\' '
-            'windows-driver-on.log)" -eq 3\n'}}
+            'windows-driver-on.log)" -eq 3\n'},
+ 'Portable CLI and MCP regressions, feature on': {
+     'name': 'Portable CLI and MCP regressions, feature on',
+     'shell': 'bash',
+     'run': 'set -euo pipefail\n'
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers '
+            '--bin stellar-agent -- '
+            'common::mainnet_confirm::tests::canonical_consent_tests::cli_insertion_failures_release_store_and_preserve_atomic_image '
+            'common::mainnet_confirm::tests::canonical_consent_tests::failed_open_cleanup_preserves_protected_work_and_scope '
+            'common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it '
+            '2>&1 | tee windows-cli-bin-on.log\n'
+            "grep -q 'test result: ok. 3 passed' windows-cli-bin-on.log\n"
+            'timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --lib -- '
+            'tools::business_entry::tests::canonical_prepare_crashes_and_races_converge '
+            '2>&1 | tee windows-mcp-lib-on.log\n'
+            "grep -q 'test result: ok. 1 passed' windows-mcp-lib-on.log\n"}}
 EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name': 'Build headless keyring and Windows identity tests '
                                                           '(unbounded compile phase)',
                                                   'shell': 'bash',
@@ -1491,20 +1603,55 @@ EXECUTED_TEST_BUILDS = {'Headless keyring and Windows identity suites': {'name':
  'Smart-account wire-code suite': {'name': 'Build smart-account tests (unbounded compile phase)',
                                    'shell': 'bash',
                                    'run': 'cargo test -p stellar-agent-smart-account --no-default-features --lib '
-                                          '--no-run'},
+                                          '--test smart_account --no-run'},
+ 'Smart-account submission-records mock regression': {'name': 'Build smart-account tests (unbounded compile phase)',
+                                                      'shell': 'bash',
+                                                      'run': 'cargo test -p stellar-agent-smart-account '
+                                                             '--no-default-features --lib --test smart_account '
+                                                             '--no-run'},
+ 'Toolset-runtime lock-safe refusal regressions': {'name': 'Build toolsets-runtime tests (unbounded compile phase)',
+                                                   'shell': 'bash',
+                                                   'run': 'cargo test -p stellar-agent-toolsets-runtime '
+                                                          '--no-default-features --features test-helpers --lib '
+                                                          '--no-run'},
  'MCP rule-tool suite (audit path end-to-end)': {'name': 'Build MCP library tests (unbounded compile phase)',
                                                  'shell': 'bash',
                                                  'run': 'cargo test -p stellar-agent-mcp --no-default-features '
                                                         '--lib --no-run'},
  'DPAPI protect failure regression': {'name': 'Build network tests (unbounded compile phase)',
                                       'shell': 'bash',
-                                      'run': 'cargo test -p stellar-agent-network --no-default-features --lib --no-run'},
+                                      'run': 'cargo test -p stellar-agent-network --no-default-features --features '
+                                             'test-helpers --lib --test network --test network_test_helpers --no-run'},
+ 'Network portable unit regressions (stellar-agent-network)': {
+     'name': 'Build network tests (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib --test network '
+            '--test network_test_helpers --no-run'},
+ 'Network portable integration regressions (stellar-agent-network)': {
+     'name': 'Build network tests (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib --test network '
+            '--test network_test_helpers --no-run'},
  'MCP console-event shutdown tests, feature off': {
      'name': 'MCP binary and console-event tests, feature off (unbounded compile phase)',
      'shell': 'bash',
      'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers '
             '--no-run\n'},
+ 'Portable CLI unit regressions, feature off': {
+     'name': 'MCP binary and console-event tests, feature off (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers '
+            '--no-run\n'},
+ 'Portable CLI integration regressions, feature off': {
+     'name': 'MCP binary and console-event tests, feature off (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers '
+            '--no-run\n'},
  'MCP console-event shutdown tests, feature on': {
+     'name': 'MCP binary and console-event tests, feature on (unbounded compile phase)',
+     'shell': 'bash',
+     'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --no-run\n'},
+ 'Portable CLI and MCP regressions, feature on': {
      'name': 'MCP binary and console-event tests, feature on (unbounded compile phase)',
      'shell': 'bash',
      'run': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --no-run\n'}}
@@ -1517,6 +1664,8 @@ WINDOWS_LANES = {
                         "Headless keyring and Windows identity suites",
                         "Build network tests (unbounded compile phase)",
                         "DPAPI protect failure regression",
+                        "Network portable unit regressions (stellar-agent-network)",
+                        "Network portable integration regressions (stellar-agent-network)",
                         "Build core tests (unbounded compile phase)",
                         "Audit-log regression (stellar-agent-core)",
                         "Approval + toolset-grant store persist regression (stellar-agent-core)",
@@ -1524,16 +1673,22 @@ WINDOWS_LANES = {
                         "MPP authorization-store regression"),
     "windows-libraries": ("Build smart-account tests (unbounded compile phase)",
                           "Smart-account wire-code suite",
+                          "Smart-account submission-records mock regression",
+                          "Build toolsets-runtime tests (unbounded compile phase)",
+                          "Toolset-runtime lock-safe refusal regressions",
                           "Build MCP library tests (unbounded compile phase)",
                           "MCP rule-tool suite (audit path end-to-end)"),
     "windows-console": ("MCP binary and console-event tests, feature off (unbounded compile phase)",
                         "MCP console-event shutdown tests, feature off",
+                        "Portable CLI unit regressions, feature off",
+                        "Portable CLI integration regressions, feature off",
                         "MCP binary and console-event tests, feature on (unbounded compile phase)",
-                        "MCP console-event shutdown tests, feature on"),
+                        "MCP console-event shutdown tests, feature on",
+                        "Portable CLI and MCP regressions, feature on"),
 }
-# The union of the Windows jobs: eight compile steps and eleven timed cargo commands.
-WINDOWS_BUILDS = 8
-WINDOWS_TIMED_COMMANDS = 11
+# The union of the Windows jobs: nine compile steps and nineteen timed cargo commands.
+WINDOWS_BUILDS = 9
+WINDOWS_TIMED_COMMANDS = 19
 WINDOWS_RUNNER = "windows-2025"
 WINDOWS_TIMEOUT = 90
 WINDOWS_ENV = {"CARGO_PROFILE_TEST_DEBUG": "0"}

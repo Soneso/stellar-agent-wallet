@@ -1872,8 +1872,10 @@ mod tests {
             let path = fixture.store_path();
             let break_reopen = || {
                 if missing_parent {
-                    std::fs::rename(path.parent().unwrap(), fixture.home().join("moved-inbox"))
-                        .unwrap();
+                    stellar_agent_core::approval::store::persist_test_seam::fail_reopen_parent(
+                        &path,
+                        std::io::ErrorKind::NotFound,
+                    );
                 } else {
                     std::fs::write(&path, "invalid inbox").unwrap();
                 }
@@ -3059,8 +3061,6 @@ mod tests {
                         .handle
                         .unwrap();
                     let path = server.resolve_approval_dir().unwrap().join("operator.toml");
-                    let parent = path.parent().unwrap().to_path_buf();
-                    let moved = parent.with_file_name("surviving-producer-inbox");
                     let now = server.clock.now_unix_ms().unwrap();
                     let make = || {
                         PendingApproval::new_payment_pending_until(
@@ -3143,17 +3143,18 @@ mod tests {
                                     .unwrap();
                                 if matches!(case, "before-rename" | "after-rename") {
                                     use stellar_agent_core::approval::store::persist_test_seam::{
-                                        self, Step,
+                                        self, PersistCall,
                                     };
-                                    let step = if case == "before-rename" {
-                                        Step::TemporarySynced
+                                    let call = if case == "before-rename" {
+                                        PersistCall::Rename
                                     } else {
-                                        Step::Renamed
+                                        PersistCall::OpenParentDir
                                     };
-                                    let (from, to) = (parent.clone(), moved.clone());
-                                    persist_test_seam::on_step(&path, step, move || {
-                                        std::fs::rename(from, to).unwrap()
-                                    });
+                                    persist_test_seam::fail_call(
+                                        &path,
+                                        call,
+                                        std::io::ErrorKind::NotFound,
+                                    );
                                 }
                                 Ok(entry)
                             },
@@ -3164,7 +3165,6 @@ mod tests {
                             matches!(&result, Err(ProducerError::Durable(error)) if error.to_string().contains("the operation already links another approval")),
                             "cleanup failure preserves the original conflicting-open error"
                         );
-                        std::fs::rename(&moved, &parent).unwrap();
                         let inbox = open_inbox(&path).unwrap();
                         assert_eq!(
                             inbox.get(&loser.approval_nonce).is_some(),

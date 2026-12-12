@@ -7576,15 +7576,11 @@ mod tests {
             let _reset = ResetMark;
             TEST_FAIL_MARK_SUBMITTED.set(true);
             let held_approval_lock = if write_failure {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt as _;
-                    std::fs::set_permissions(
-                        &approvals_dir,
-                        std::fs::Permissions::from_mode(0o500),
-                    )
-                    .unwrap();
-                }
+                stellar_agent_core::approval::store::persist_test_seam::fail_call(
+                    &approval_path,
+                    stellar_agent_core::approval::store::persist_test_seam::PersistCall::CreateTemp,
+                    std::io::ErrorKind::PermissionDenied,
+                );
                 None
             } else {
                 Some(PendingApprovalStore::open(approval_path.clone()).unwrap())
@@ -7595,12 +7591,6 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err.code(), "submission.record_unavailable", "{label}");
             drop(held_approval_lock);
-            #[cfg(unix)]
-            if write_failure {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(&approvals_dir, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-            }
             drop(_reset);
             {
                 let receipt = receipts.get(&intent.envelope_hash).unwrap().unwrap();

@@ -1512,7 +1512,7 @@ fn every_audit_writer_open_registers_the_profile_keyed_pair() {
     for (path, source) in &hits {
         let production = production_half(source);
         assert!(
-            path.ends_with("tools/rules.rs"),
+            std::path::Path::new(path).ends_with("tools/rules.rs"),
             "{path}: unexpected AuditWriterRegistry::get_or_open call site; route profile \
              writers through tools/value_audit.rs and stellar_agent_network::audit_acquisition"
         );

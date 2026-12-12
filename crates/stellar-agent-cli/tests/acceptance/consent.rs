@@ -1111,12 +1111,21 @@ mod lifecycle_tests {
     #[test]
     #[serial_test::parallel]
     fn child_wait_timeout_retains_attempt_after_reaping() {
+        const SLEEP_CHILD: &str = "CONSENT_SLEEP_CHILD";
+        if std::env::var_os(SLEEP_CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(30));
+            return;
+        }
         let attempt = browser::OwnedAttemptRoot::temporary().unwrap();
         let paths = attempt.paths().clone();
-        let mut command = Command::new("sleep");
+        let mut command = Command::new(std::env::current_exe().unwrap());
         browser::apply_minimal_runtime_env(&mut command, Some(&paths.tmp_dir()));
         command
-            .arg("30")
+            .args([
+                "acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping",
+                "--exact",
+            ])
+            .env(SLEEP_CHILD, "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
