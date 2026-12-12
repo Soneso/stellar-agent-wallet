@@ -5707,391 +5707,399 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[test]
     #[serial]
-    async fn protected_provisioning_cycle_keeps_runtime_writes_latched() {
-        use clap::Parser;
-        use stellar_agent_core::approval::{MainnetApprovalAuthority, PendingApprovalStore};
-        use stellar_agent_test_support::env_guard::ScopedEnvVar;
-        async fn public_routes(profile: &Profile, name: &str, nonce: &str) {
-            let sends = stellar_agent_network::client::send_attempts_on_this_thread();
-            let account = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
-            let parsed = crate::Cli::try_parse_from([
-                "stellar-agent",
-                "pay",
-                &account,
-                "1 XLM",
-                "--profile",
-                name,
-                "--source",
-                &account,
-                "--secret-env",
-                "PROVISION_AGENT_SEED",
-            ])
-            .unwrap();
-            let crate::Commands::Pay(args) = parsed.command else {
-                panic!("pay command")
-            };
-            let directory = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
-            let state_root = directory.parent().unwrap();
-            let before = crate::common::test_support::tree(state_root);
-            render::take_rendered_for_test();
-            assert_eq!(crate::commands::pay::run(&args).await, 1);
-            assert_eq!(
-                render::take_rendered_for_test()[0]["error"]["code"],
-                "profile.protected_writes_unavailable"
-            );
-            let parsed = crate::Cli::try_parse_from([
-                "stellar-agent",
-                "approve",
-                "status",
-                nonce,
-                "--profile",
-                name,
-            ])
-            .unwrap();
-            let crate::Commands::Approve(args) = parsed.command else {
-                panic!("approval command")
-            };
-            render::take_rendered_for_test();
-            assert_eq!(crate::commands::approve::dispatch(args).await, 0);
-            assert_eq!(render::take_rendered_for_test()[0]["ok"], true);
+    fn protected_provisioning_cycle_keeps_runtime_writes_latched() {
+        stellar_agent_test_support::on_body_stack(|| async {
+            use clap::Parser;
+            use stellar_agent_core::approval::{MainnetApprovalAuthority, PendingApprovalStore};
+            use stellar_agent_test_support::env_guard::ScopedEnvVar;
+            async fn public_routes(profile: &Profile, name: &str, nonce: &str) {
+                let sends = stellar_agent_network::client::send_attempts_on_this_thread();
+                let account = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+                let parsed = crate::Cli::try_parse_from([
+                    "stellar-agent",
+                    "pay",
+                    &account,
+                    "1 XLM",
+                    "--profile",
+                    name,
+                    "--source",
+                    &account,
+                    "--secret-env",
+                    "PROVISION_AGENT_SEED",
+                ])
+                .unwrap();
+                let crate::Commands::Pay(args) = parsed.command else {
+                    panic!("pay command")
+                };
+                let directory = stellar_agent_core::profile::schema::default_profile_dir().unwrap();
+                let state_root = directory.parent().unwrap();
+                let before = crate::common::test_support::tree(state_root);
+                render::take_rendered_for_test();
+                assert_eq!(crate::commands::pay::run(&args).await, 1);
+                assert_eq!(
+                    render::take_rendered_for_test()[0]["error"]["code"],
+                    "profile.protected_writes_unavailable"
+                );
+                let parsed = crate::Cli::try_parse_from([
+                    "stellar-agent",
+                    "approve",
+                    "status",
+                    nonce,
+                    "--profile",
+                    name,
+                ])
+                .unwrap();
+                let crate::Commands::Approve(args) = parsed.command else {
+                    panic!("approval command")
+                };
+                render::take_rendered_for_test();
+                assert_eq!(crate::commands::approve::dispatch(args).await, 0);
+                assert_eq!(render::take_rendered_for_test()[0]["ok"], true);
 
-            use stellar_agent_mcp::transport::{BoundedTransport, build_selected_server, serve_on};
-            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-            let server = build_selected_server(
-                profile.clone(),
-                ProfileNameSource::Flag,
-                BindingCheck::Enforce,
-            )
-            .unwrap();
-            let (client, server_io) = tokio::io::duplex(64 * 1024);
-            let (server_read, server_write) = tokio::io::split(server_io);
-            let serve = serve_on(server, BoundedTransport::over(server_read, server_write));
-            let client = async {
-                let (read, mut write) = tokio::io::split(client);
-                let mut lines = BufReader::new(read).lines();
-                let mut requests = vec![
-                    serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"provisioning-test","version":"0"}}}),
-                ];
-                for (i, tool) in [
-                    "stellar_pay",
-                    "stellar_x402_create_payment",
-                    "stellar_toolset_invoke",
-                    "stellar_approval_status",
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    requests.push(serde_json::json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":tool,"arguments": if tool == "stellar_approval_status" { serde_json::json!({"approval_id":nonce}) } else { serde_json::json!({}) }}}));
-                }
-                for request in requests {
-                    let mut bytes = serde_json::to_vec(&request).unwrap();
-                    bytes.push(b'\n');
-                    write.write_all(&bytes).await.unwrap();
-                    let response = loop {
-                        let response: serde_json::Value =
-                            serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                use stellar_agent_mcp::transport::{
+                    BoundedTransport, build_selected_server, serve_on,
+                };
+                use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+                let server = build_selected_server(
+                    profile.clone(),
+                    ProfileNameSource::Flag,
+                    BindingCheck::Enforce,
+                )
+                .unwrap();
+                let (client, server_io) = tokio::io::duplex(64 * 1024);
+                let (server_read, server_write) = tokio::io::split(server_io);
+                let serve = serve_on(server, BoundedTransport::over(server_read, server_write));
+                let client = async {
+                    let (read, mut write) = tokio::io::split(client);
+                    let mut lines = BufReader::new(read).lines();
+                    let mut requests = vec![
+                        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"provisioning-test","version":"0"}}}),
+                    ];
+                    for (i, tool) in [
+                        "stellar_pay",
+                        "stellar_x402_create_payment",
+                        "stellar_toolset_invoke",
+                        "stellar_approval_status",
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        requests.push(serde_json::json!({"jsonrpc":"2.0","id":i+2,"method":"tools/call","params":{"name":tool,"arguments": if tool == "stellar_approval_status" { serde_json::json!({"approval_id":nonce}) } else { serde_json::json!({}) }}}));
+                    }
+                    for request in requests {
+                        let mut bytes = serde_json::to_vec(&request).unwrap();
+                        bytes.push(b'\n');
+                        write.write_all(&bytes).await.unwrap();
+                        let response = loop {
+                            let response: serde_json::Value =
+                                serde_json::from_str(&lines.next_line().await.unwrap().unwrap())
+                                    .unwrap();
+                            if response["id"] == request["id"] {
+                                break response;
+                            }
+                        };
+                        if request["id"] == 1 {
+                            assert!(response.get("result").is_some(), "{response}");
+                            write
+                                .write_all(
+                                    b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                                )
+                                .await
                                 .unwrap();
-                        if response["id"] == request["id"] {
-                            break response;
-                        }
-                    };
-                    if request["id"] == 1 {
-                        assert!(response.get("result").is_some(), "{response}");
-                        write
-                            .write_all(
-                                b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
-                            )
-                            .await
-                            .unwrap();
-                    } else {
-                        let envelope: serde_json::Value = serde_json::from_str(
-                            response["result"]["content"][0]["text"].as_str().unwrap(),
-                        )
-                        .unwrap();
-                        if request["params"]["name"] == "stellar_approval_status" {
-                            assert_eq!(envelope["ok"], true, "{envelope}");
                         } else {
-                            assert_eq!(
-                                envelope["error"]["code"], "profile.protected_writes_unavailable",
-                                "{response}"
-                            );
+                            let envelope: serde_json::Value = serde_json::from_str(
+                                response["result"]["content"][0]["text"].as_str().unwrap(),
+                            )
+                            .unwrap();
+                            if request["params"]["name"] == "stellar_approval_status" {
+                                assert_eq!(envelope["ok"], true, "{envelope}");
+                            } else {
+                                assert_eq!(
+                                    envelope["error"]["code"],
+                                    "profile.protected_writes_unavailable",
+                                    "{response}"
+                                );
+                            }
                         }
                     }
-                }
-            };
-            let (served, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                tokio::join!(serve, client)
-            })
-            .await
-            .unwrap();
-            served.unwrap();
-            assert_eq!(crate::common::test_support::tree(state_root), before);
-            assert_eq!(
-                stellar_agent_network::client::send_attempts_on_this_thread(),
-                sends
-            );
-        }
-        async fn command(args: &[&str]) -> serde_json::Value {
-            let parsed = crate::Cli::try_parse_from(
-                std::iter::once("stellar-agent").chain(args.iter().copied()),
-            )
-            .unwrap();
-            let crate::Commands::Profile(args) = parsed.command else {
-                panic!("profile command")
-            };
-            crate::common::render::take_rendered_for_test();
-            let code = crate::commands::profile::run(&args).await;
-            let output = crate::common::render::take_rendered_for_test();
-            assert_eq!(code, 0, "{args:?}: {output:?}");
-            output
-                .first()
-                .map_or(serde_json::Value::Null, |row| row["data"].clone())
-        }
-        for remote in [false, true] {
-            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-            let name = if remote {
-                "cycle-remote"
-            } else {
-                "cycle-local"
-            };
-            let (owner, _, _) = super::super::sign_policy::tests::seed_material([11; 32]);
-            let (signer, _, signer_address) =
-                super::super::sign_policy::tests::seed_material([12; 32]);
-            let signer_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-            let reads = signer_reads.clone();
-            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
-                &format!("stellar-agent-signer-{name}"),
-                &signer_address,
-                Arc::new(move || {
-                    reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                }),
-            )])
-            .unwrap();
-            let _owner = ScopedEnvVar::new("PROVISION_OWNER_SEED", Some(owner.as_ref()));
-            let _signer = ScopedEnvVar::new("PROVISION_AGENT_SEED", Some(signer.as_ref()));
-            let _tty = crate::common::tty::tests::test_tty(false, false);
-            command(&[
-                "profile",
-                "init",
-                "--profile",
-                name,
-                "--protections",
-                "mainnet-equivalent",
-                "--rpc-url",
-                "https://rpc.example.invalid",
-                "--asset",
-                "XLM",
-                "--tolerated-loss",
-                "10",
-                "--typical-payment",
-                "1",
-                "--unlisted-budget",
-                "no",
-            ])
-            .await;
-            let directory = loader::default_profile_dir().unwrap();
-            let mut profile =
-                loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
-            profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
-            stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
-            loader::save_to_dir(name, &profile, &directory).unwrap();
-            command(&["profile", "rotate-audit-key", name]).await;
-            command(&[
-                "profile",
-                "enroll-signer",
-                "--profile",
-                name,
-                "--secret-env",
-                "PROVISION_AGENT_SEED",
-            ])
-            .await;
-            command(&[
-                "profile",
-                "enroll-owner-key",
-                "--profile",
-                name,
-                "--secret-env",
-                "PROVISION_OWNER_SEED",
-            ])
-            .await;
-            command(&[
-                "profile",
-                "bind-signer",
-                "--profile",
-                name,
-                "--owner-secret-env",
-                "PROVISION_OWNER_SEED",
-            ])
-            .await;
-            command(&["profile", "rotate-attestation-key", name]).await;
-            command(&["profile", "rotate-nonce-key", name]).await;
-            let mut profile =
-                loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
-            let exported = crate::commands::approve::credential::tests::enroll_profile(
-                name,
-                &mut profile,
-                remote,
-            )
-            .await;
-            let path = loader::default_policy_dir()
-                .unwrap()
-                .join(format!("{name}.toml"));
-            let mut doc: toml_edit::DocumentMut =
-                std::fs::read_to_string(&path).unwrap().parse().unwrap();
-            let mut entries: toml_edit::DocumentMut = format!(
-                "entries = [{}]",
-                exported["policy_entry_toml"].as_str().unwrap()
-            )
-            .parse()
-            .unwrap();
-            doc["protections"]["approval_credentials"] = entries.remove("entries").unwrap();
-            doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(10000);
-            std::fs::write(&path, doc.to_string()).unwrap();
-            command(&[
-                "profile",
-                "sign-policy",
-                "--profile",
-                name,
-                "--secret-env",
-                "PROVISION_OWNER_SEED",
-            ])
-            .await;
-            command(&["profile", "enable-protections", "--profile", name]).await;
-            command(&[
-                "profile",
-                "sign-policy",
-                "--profile",
-                name,
-                "--secret-env",
-                "PROVISION_OWNER_SEED",
-            ])
-            .await;
-            let authority = MainnetApprovalAuthority::for_profile(name).unwrap();
-            let current = authority.load_current().unwrap();
-            assert_eq!(
-                current.policy().checked_requirements(),
-                Some(profile.protection_requirements())
-            );
-            assert_eq!(
-                command(&["profile", "enable-mainnet", "--profile", name, "--check"]).await["valid"],
-                true
-            );
-            crate::commands::smart_account::common::open_audit_writer(
-                &profile,
-                crate::common::profile_access::ProfileOrigin::Persisted,
-                name,
-            )
-            .unwrap()
-            .0
-            .lock()
-            .unwrap()
-            .initialize_consent_evidence()
-            .unwrap();
-            let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
-            let destination = stellar_strkey::ed25519::PublicKey([2; 32]).to_string();
-            let entry = stellar_agent_core::approval::fixtures::payment_pending(
-                &source,
-                &destination,
-                "XLM",
-                10,
-                None,
-                100,
-                1,
-                stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
-                60_000,
-            );
-            crate::common::approval_fixture::open_record(name, &profile, &entry);
-            let store_path = crate::commands::approve::approval_store_dir()
-                .unwrap()
-                .join(format!("{name}.toml"));
-            PendingApprovalStore::open(store_path.clone())
-                .unwrap()
-                .insert(entry.clone(), entry.created_at_unix_ms)
-                .unwrap();
-            let invoke = || {
-                crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
-                    id: Some(entry.approval_nonce.clone()),
-                    profile: Some(name.into()),
-                    yes: false,
-                    open_by_operator: false,
-                })
-            };
-            if remote {
-                crate::common::mainnet_presence::bound_listener::take();
-                let browser = async {
-                    let address = loop {
-                        if let Some(address) =
-                            crate::common::mainnet_presence::bound_listener::take()
-                        {
-                            break address;
-                        }
-                        tokio::task::yield_now().await;
-                    };
-                    let mut browser = crate::common::remote_consent_fixture::Browser::new(address);
-                    browser.login().await;
-                    browser.consent(&entry.approval_nonce).await;
                 };
-                let (code, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-                    tokio::join!(invoke(), browser)
-                })
-                .await
-                .unwrap();
-                assert_eq!(code, 0);
-            } else {
-                let _driver = crate::common::mainnet_presence::listener_driver::install(5);
-                assert_eq!(invoke().await, 0);
+                let (served, ()) =
+                    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                        tokio::join!(serve, client)
+                    })
+                    .await
+                    .unwrap();
+                served.unwrap();
+                assert_eq!(crate::common::test_support::tree(state_root), before);
+                assert_eq!(
+                    stellar_agent_network::client::send_attempts_on_this_thread(),
+                    sends
+                );
             }
-            let pending = PendingApprovalStore::open(store_path).unwrap();
-            assert_eq!(
-                pending
-                    .get(&entry.approval_nonce)
+            async fn command(args: &[&str]) -> serde_json::Value {
+                let parsed = crate::Cli::try_parse_from(
+                    std::iter::once("stellar-agent").chain(args.iter().copied()),
+                )
+                .unwrap();
+                let crate::Commands::Profile(args) = parsed.command else {
+                    panic!("profile command")
+                };
+                crate::common::render::take_rendered_for_test();
+                let code = crate::commands::profile::run(&args).await;
+                let output = crate::common::render::take_rendered_for_test();
+                assert_eq!(code, 0, "{args:?}: {output:?}");
+                output
+                    .first()
+                    .map_or(serde_json::Value::Null, |row| row["data"].clone())
+            }
+            for remote in [false, true] {
+                let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+                let name = if remote {
+                    "cycle-remote"
+                } else {
+                    "cycle-local"
+                };
+                let (owner, _, _) = super::super::sign_policy::tests::seed_material([11; 32]);
+                let (signer, _, signer_address) =
+                    super::super::sign_policy::tests::seed_material([12; 32]);
+                let signer_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let reads = signer_reads.clone();
+                keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                    &format!("stellar-agent-signer-{name}"),
+                    &signer_address,
+                    Arc::new(move || {
+                        reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }),
+                )])
+                .unwrap();
+                let _owner = ScopedEnvVar::new("PROVISION_OWNER_SEED", Some(owner.as_ref()));
+                let _signer = ScopedEnvVar::new("PROVISION_AGENT_SEED", Some(signer.as_ref()));
+                let _tty = crate::common::tty::tests::test_tty(false, false);
+                command(&[
+                    "profile",
+                    "init",
+                    "--profile",
+                    name,
+                    "--protections",
+                    "mainnet-equivalent",
+                    "--rpc-url",
+                    "https://rpc.example.invalid",
+                    "--asset",
+                    "XLM",
+                    "--tolerated-loss",
+                    "10",
+                    "--typical-payment",
+                    "1",
+                    "--unlisted-budget",
+                    "no",
+                ])
+                .await;
+                let directory = loader::default_profile_dir().unwrap();
+                let mut profile =
+                    loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
+                profile.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::Warn;
+                stellar_agent_core::approval::mainnet_fixtures::set_fixture_oracle(&mut profile);
+                loader::save_to_dir(name, &profile, &directory).unwrap();
+                command(&["profile", "rotate-audit-key", name]).await;
+                command(&[
+                    "profile",
+                    "enroll-signer",
+                    "--profile",
+                    name,
+                    "--secret-env",
+                    "PROVISION_AGENT_SEED",
+                ])
+                .await;
+                command(&[
+                    "profile",
+                    "enroll-owner-key",
+                    "--profile",
+                    name,
+                    "--secret-env",
+                    "PROVISION_OWNER_SEED",
+                ])
+                .await;
+                command(&[
+                    "profile",
+                    "bind-signer",
+                    "--profile",
+                    name,
+                    "--owner-secret-env",
+                    "PROVISION_OWNER_SEED",
+                ])
+                .await;
+                command(&["profile", "rotate-attestation-key", name]).await;
+                command(&["profile", "rotate-nonce-key", name]).await;
+                let mut profile =
+                    loader::load_from_dir_without_overlays(name, &directory, None).unwrap();
+                let exported = crate::commands::approve::credential::tests::enroll_profile(
+                    name,
+                    &mut profile,
+                    remote,
+                )
+                .await;
+                let path = loader::default_policy_dir()
                     .unwrap()
-                    .attestation_version,
-                5
-            );
-            drop(pending);
-            let status = stellar_agent_network::policy_state::ApprovalStatus::new(
-                &PersistedWindowStore::for_profile(name),
-                &profile,
-            )
-            .find_by_nonce(&entry.approval_nonce)
-            .unwrap()
-            .unwrap();
-            assert!(status.record.consent.is_some());
-            render::take_rendered_for_test();
-            assert_eq!(
-                invoke().await,
-                1,
-                "repeat approve refuses an already attested consent"
-            );
-            let repeated = render::take_rendered_for_test();
-            assert_eq!(repeated.len(), 1, "{repeated:?}");
-            assert_eq!(
-                repeated[0]["error"]["code"], "approval.already_attested",
-                "{repeated:?}"
-            );
-            let after_repeat = stellar_agent_network::policy_state::ApprovalStatus::new(
-                &PersistedWindowStore::for_profile(name),
-                &profile,
-            )
-            .find_by_nonce(&entry.approval_nonce)
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                after_repeat.record, status.record,
-                "repeat preserves the same committed consent"
-            );
-            let reads = signer_reads.load(std::sync::atomic::Ordering::SeqCst);
-            public_routes(&profile, name, &entry.approval_nonce).await;
-            assert_eq!(
-                signer_reads.load(std::sync::atomic::Ordering::SeqCst),
-                reads,
-                "public write refusals and status must not load a transaction signer"
-            );
-        }
+                    .join(format!("{name}.toml"));
+                let mut doc: toml_edit::DocumentMut =
+                    std::fs::read_to_string(&path).unwrap().parse().unwrap();
+                let mut entries: toml_edit::DocumentMut = format!(
+                    "entries = [{}]",
+                    exported["policy_entry_toml"].as_str().unwrap()
+                )
+                .parse()
+                .unwrap();
+                doc["protections"]["approval_credentials"] = entries.remove("entries").unwrap();
+                doc["protections"]["classic_max_fee_per_op_stroops"] = toml_edit::value(10000);
+                std::fs::write(&path, doc.to_string()).unwrap();
+                command(&[
+                    "profile",
+                    "sign-policy",
+                    "--profile",
+                    name,
+                    "--secret-env",
+                    "PROVISION_OWNER_SEED",
+                ])
+                .await;
+                command(&["profile", "enable-protections", "--profile", name]).await;
+                command(&[
+                    "profile",
+                    "sign-policy",
+                    "--profile",
+                    name,
+                    "--secret-env",
+                    "PROVISION_OWNER_SEED",
+                ])
+                .await;
+                let authority = MainnetApprovalAuthority::for_profile(name).unwrap();
+                let current = authority.load_current().unwrap();
+                assert_eq!(
+                    current.policy().checked_requirements(),
+                    Some(profile.protection_requirements())
+                );
+                assert_eq!(
+                    command(&["profile", "enable-mainnet", "--profile", name, "--check"]).await["valid"],
+                    true
+                );
+                crate::commands::smart_account::common::open_audit_writer(
+                    &profile,
+                    crate::common::profile_access::ProfileOrigin::Persisted,
+                    name,
+                )
+                .unwrap()
+                .0
+                .lock()
+                .unwrap()
+                .initialize_consent_evidence()
+                .unwrap();
+                let source = stellar_strkey::ed25519::PublicKey([1; 32]).to_string();
+                let destination = stellar_strkey::ed25519::PublicKey([2; 32]).to_string();
+                let entry = stellar_agent_core::approval::fixtures::payment_pending(
+                    &source,
+                    &destination,
+                    "XLM",
+                    10,
+                    None,
+                    100,
+                    1,
+                    stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                    60_000,
+                );
+                crate::common::approval_fixture::open_record(name, &profile, &entry);
+                let store_path = crate::commands::approve::approval_store_dir()
+                    .unwrap()
+                    .join(format!("{name}.toml"));
+                PendingApprovalStore::open(store_path.clone())
+                    .unwrap()
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+                let invoke = || {
+                    crate::commands::approve::run::run(crate::commands::approve::run::RunArgs {
+                        id: Some(entry.approval_nonce.clone()),
+                        profile: Some(name.into()),
+                        yes: false,
+                        open_by_operator: false,
+                    })
+                };
+                if remote {
+                    crate::common::mainnet_presence::bound_listener::take();
+                    let browser = async {
+                        let address = loop {
+                            if let Some(address) =
+                                crate::common::mainnet_presence::bound_listener::take()
+                            {
+                                break address;
+                            }
+                            tokio::task::yield_now().await;
+                        };
+                        let mut browser =
+                            crate::common::remote_consent_fixture::Browser::new(address);
+                        browser.login().await;
+                        browser.consent(&entry.approval_nonce).await;
+                    };
+                    let (code, ()) =
+                        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                            tokio::join!(invoke(), browser)
+                        })
+                        .await
+                        .unwrap();
+                    assert_eq!(code, 0);
+                } else {
+                    let _driver = crate::common::mainnet_presence::listener_driver::install(5);
+                    assert_eq!(invoke().await, 0);
+                }
+                let pending = PendingApprovalStore::open(store_path).unwrap();
+                assert_eq!(
+                    pending
+                        .get(&entry.approval_nonce)
+                        .unwrap()
+                        .attestation_version,
+                    5
+                );
+                drop(pending);
+                let status = stellar_agent_network::policy_state::ApprovalStatus::new(
+                    &PersistedWindowStore::for_profile(name),
+                    &profile,
+                )
+                .find_by_nonce(&entry.approval_nonce)
+                .unwrap()
+                .unwrap();
+                assert!(status.record.consent.is_some());
+                render::take_rendered_for_test();
+                assert_eq!(
+                    invoke().await,
+                    1,
+                    "repeat approve refuses an already attested consent"
+                );
+                let repeated = render::take_rendered_for_test();
+                assert_eq!(repeated.len(), 1, "{repeated:?}");
+                assert_eq!(
+                    repeated[0]["error"]["code"], "approval.already_attested",
+                    "{repeated:?}"
+                );
+                let after_repeat = stellar_agent_network::policy_state::ApprovalStatus::new(
+                    &PersistedWindowStore::for_profile(name),
+                    &profile,
+                )
+                .find_by_nonce(&entry.approval_nonce)
+                .unwrap()
+                .unwrap();
+                assert_eq!(
+                    after_repeat.record, status.record,
+                    "repeat preserves the same committed consent"
+                );
+                let reads = signer_reads.load(std::sync::atomic::Ordering::SeqCst);
+                public_routes(&profile, name, &entry.approval_nonce).await;
+                assert_eq!(
+                    signer_reads.load(std::sync::atomic::Ordering::SeqCst),
+                    reads,
+                    "public write refusals and status must not load a transaction signer"
+                );
+            }
+        });
     }
 
     async fn enable_native_body(fixture: &Fixture, remote: bool) -> serde_json::Value {

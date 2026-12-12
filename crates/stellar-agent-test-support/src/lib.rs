@@ -8,6 +8,9 @@
 //!   (Stellar S-strkeys, BIP-39 mnemonic words, sensitive field values) appears
 //!   in them.
 //! - [`WarningCapture`] records the fields of each warning a test emits.
+//! - [`on_body_stack`] runs an async test body on a thread with
+//!   [`BODY_STACK_SIZE`], the stack the binary gives each command and tool
+//!   body, and a current-thread Tokio runtime with IO and time drivers.
 //! - [`keyring_mock`] — redirect `keyring_core` calls to an in-memory store
 //!   during unit tests, so no OS keychain dialog appears in `cargo test`.
 //! - [`xdr_fixtures`], [`testnet_strkeys`], `verifier_registry`,
@@ -63,6 +66,8 @@
 
 #[cfg(feature = "test-helpers")]
 pub mod auth_tree_rpc;
+#[cfg(feature = "test-helpers")]
+mod body_stack;
 pub mod cli_child;
 pub mod connection_counter;
 #[cfg(feature = "wiremock-helpers")]
@@ -95,6 +100,8 @@ pub mod xdr_fixtures;
 
 mod bip39_english;
 
+#[cfg(feature = "test-helpers")]
+pub use body_stack::{BODY_STACK_SIZE, on_body_stack};
 pub use connection_counter::ConnectionCounter;
 #[cfg(feature = "test-helpers")]
 pub use echo_id_responder::SubmissionEchoResponder;
