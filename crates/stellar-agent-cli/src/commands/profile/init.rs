@@ -2583,6 +2583,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn init_preview_summarizes_the_signed_body() {
+        stellar_agent_test_support::keyring_mock::install().unwrap();
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
