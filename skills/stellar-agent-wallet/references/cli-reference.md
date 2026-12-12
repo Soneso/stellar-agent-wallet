@@ -784,8 +784,8 @@ require `--profile <NAME>`, without a default.
 | `halt <NAME>` | `profile halt default --reason "agent sent unexpected payments"` | State-changing (writes the halt marker and one audit row). Operator-only. See [Profile halt and resume](#profile-halt-and-resume). |
 | `resume <NAME>` | `profile resume default` | State-changing (writes one audit row and removes the halt marker). Operator-only. |
 | `reset-mpp-state <NAME>` | `profile reset-mpp-state default --acknowledge --reason "MPP state recovery"` | State-changing (MPP authorization state). Recovers MPP state after rollback or a generation mismatch. Takes `<NAME>` or `--profile <NAME>`, and requires `--reason <REASON>` and `--acknowledge`. A blank reason refuses with `validation.reason_empty` before anything changes. It keeps the records of a state file that authenticates and closes charges not yet committed; when no snapshot authenticates, it discards every replay marker. The result reports `discarded_generation`, `carried_records`, `carried_generation`, `stale_carry`, and `warnings`. |
-| `sign-policy` | `profile sign-policy --profile default --secret-env WALLET_OWNER_SK` | State-changing (writes the policy file, atomic). Signs `<state_dir>/policies/<profile>.toml` (or `--file`) with the owner seed and writes the `[signature]` table. The authoring guard holds `<policy_path>.authoring.lock` from read through replacement and binds no earlier preview. Lock refusals use `sign_policy.authoring_lock_busy` or `sign_policy.authoring_lock_io`. Older base64 entries refuse with `sign_policy.owner_key_older_form`; enroll the owner public key again. Mismatch errors identify enrolled bytes by fingerprint. Requires the enrolled seed, or `--previous-owner-secret-env VAR` to authorize the new owner with the previous seed. That seed must match the pinned owner, or the enrolled owner when no pin exists. |
-| `policy add-counterparty` | `profile policy add-counterparty --profile <NAME> --recipient <ADDRESS>` | State-changing (writes the policy file, atomic). Adds one G, M, C, or W recipient to every address list of the target payment rules, after a stderr preview. Edits a draft without a seed; a signed policy is signed again after a hidden seed prompt. See [`profile policy add-counterparty`](#profile-policy-add-counterparty). |
+| `sign-policy` | `profile sign-policy --profile default --secret-env WALLET_OWNER_SK` | State-changing (advances an existing policy pin, then writes the policy file atomically). Signs `<state_dir>/policies/<profile>.toml` (or `--file`) with the owner seed and writes the `[signature]` table. The authoring guard holds `<policy_path>.authoring.lock` from read through replacement and binds no earlier preview. Lock refusals use `sign_policy.authoring_lock_busy` or `sign_policy.authoring_lock_io`. Older base64 entries refuse with `sign_policy.owner_key_older_form`; enroll the owner public key again. Mismatch errors identify enrolled bytes by fingerprint. Requires the enrolled seed, or `--previous-owner-secret-env VAR` to authorize the new owner with the previous seed. That seed must match the pinned owner, or the enrolled owner when no pin exists or the pin already names the new owner. A `--file` signature advances the live pin too, so the installed policy refuses until that file replaces it. A pin entry in the keyring recreates a missing window-state directory and lock file. A version 1 body over a present pin refuses with `policy.sequence_rollback`. A replace that fails after the advance refuses with `sign_policy.policy_file_write_failed`; run the same command again with the same seeds. |
+| `policy add-counterparty` | `profile policy add-counterparty --profile <NAME> --recipient <ADDRESS>` | State-changing (writes the policy file, atomic). Adds one G, M, C, or W recipient to every address list of the target payment rules, after a stderr preview. Edits a draft without a seed; a signed policy is signed again after a hidden seed prompt, and an existing pin advances to it. See [`profile policy add-counterparty`](#profile-policy-add-counterparty). |
 
 With an enrolled owner, the profile's `[policy] engine` must match the verified
 signed policy's top-level `engine`. An omitted signed selector means `v1`.
@@ -805,7 +805,7 @@ Set `engine = "noop"` in the profile's `[policy]` table, then restart MCP.
 To switch back, set the signed policy's top-level `engine = "v1"`, run the
 same signing command, set the profile selector to `v1`, and restart MCP.
 Each re-sign assigns a higher sequence from the body and pin.
-Signing writes the policy atomically and never advances the pin.
+Signing advances an existing pin to the signed body, then writes the policy atomically.
 Intermediate mismatches refuse with `policy.engine_selection_unsigned`;
 the message names the engine selection. Selection refusal never advances the pin.
 Both CLI and MCP verify the signature, scope, sequence, pin, and owner rotation.
@@ -1006,7 +1006,8 @@ profile, the pin, and the prepared body; a difference refuses with
 `profile.policy_changed_during_edit` before the prompt. It then prompts
 `Policy owner seed (hidden): ` and repeats those checks before it signs. It
 verifies the rendered text and reloads the profile. Under the policy-state lock
-it compares the pin, rereads the file, and replaces it. The lock order is the
+it compares the pin, rereads the file, advances an existing pin to the signed
+body, and replaces the file. The lock order is the
 authoring lock, then the policy-state lock. Ctrl-C at the prompt can leave echo
 off; `stty sane` restores it. It does not read the owner seed from an
 environment variable.
@@ -1021,9 +1022,19 @@ Output: `profile`, `recipient`, `kind`, `changed`, `signed`, `policy_path`,
 `updated_rules`, `kinds_added`, `split_rules`, `edit_scope`, `ungated_tools`,
 `denied_tools`, `spending_summary`, and `warnings`. A signed change adds
 `owner_address`, `previous_sequence`, `sequence`, and `digest`. Before the
-replace the file is unchanged; after it the change is complete. The pin,
-window counters, keyring, and audit log stay untouched. A stdout failure after
-the replace exits `1` with the change written.
+replace the file is unchanged; after it the change is complete. The signed
+path advances an existing pin, a keyring entry, to the signed body. With a pin
+entry, a window-state directory or lock file missing at the first pin read or
+at the pin read of a recheck around the seed prompt refuses with
+`policy.pin_absent` and creates nothing. When they go missing between such a
+pin read and the body preparation after it, the preparation recreates both,
+reads the same pin, and the command goes on; a later refusal leaves them
+recreated. The publication recreates them when they go missing after the last
+recheck. After a replace that fails past the advance, run
+`profile sign-policy`, then this command again.
+The draft path writes no pin or keyring entry. Window counters and the audit
+log stay untouched. A stdout failure after the replace exits `1` with the change
+written.
 
 The signed result recomputes `spending_summary` at verified authority from
 the previewed body. Configured bounds stay the same. A configured
@@ -1129,13 +1140,9 @@ See [the policy schema and minimum](profiles-and-keys.md#mainnet-policy-body) fo
 required signed fields and rules. After enablement, complete and sign the
 policy, restart the MCP server, and then run `--check`.
 
-Signing leaves the pin at its sequence. The first CLI value verb or MCP
-server start on the new body moves the pin to it, and `--check` never moves
-it. A check before that move reports `valid: true` and the `pin` check at the
-old sequence. It also reports `total_budget_usage: null`, with that check
-`not_evaluated` and code `policy.total_epoch_stale`. A CLI value verb moves
-the pin and runs. An MCP server started before the signing refuses mainnet
-commits with `network.mainnet_write_forbidden` and the detail
+Signing moves an existing pin to the signed body, and `--check` never moves
+it. An MCP server started before the signing refuses mainnet commits with
+`network.mainnet_write_forbidden` and the detail
 `enablement or policy changed, restart the server`.
 
 Binding failures name `mainnet_table`, `profile`, `source`, `default`, `on_disk`,
@@ -1166,8 +1173,10 @@ On a bound policy (one whose `[protections]` or `[mainnet]` table carries
 and changes only the policy's nonce digest. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
-could not rewrite the policy. In a build without `mainnet-write`, the `next`
-list adds that writes require such a build.
+could not rewrite the policy. For a mainnet profile in a build without
+`mainnet-write`, the `next` list adds that writes require such a build. For a
+protected testnet profile, the `next` list adds that runtime writes stay latched
+with `profile.protected_writes_unavailable`, in both builds.
 
 An installation that holds a nonce but no pin refuses every mainnet write,
 and the ceremony refuses it with `policy.pin_absent`, with and without
@@ -1213,8 +1222,15 @@ was read, the restrictions are `not_evaluated`, except a failed
 fails with `profile.mainnet_enablement_invalid` and the name of the binding
 that does not match, such as `on_disk_host`, `merged_oracle_host`, or
 `nonce_digest`. The `pin`
-check passes with the pinned sequence, or with `absent (first use)` when no
-pin or window-state lock file exists and no enablement nonce exists.
+check passes with the pinned sequence, or with `absent (first use)` when
+neither a pin entry nor an enablement nonce exists. A pin entry without its
+policy-state lock file or window-state directory fails with
+`policy.pin_absent` and names the lock file. `verified_policy` fails with the
+same code while the lock file is missing, so no earlier signed file passes.
+A command that builds the V1 policy engine, such as starting the MCP server,
+restores both: it creates the directory, and its load creates the lock file
+and compares the pin, also when that load then refuses.
+`profile sign-policy` also recreates both before it reads the owner seed.
 An enablement nonce with no pin refuses with `policy.pin_absent`.
 It fails when the pin cannot be read or
 the comparison refuses, with `policy.sequence_rollback`,
@@ -1244,28 +1260,34 @@ stellar-agent profile sign-policy --profile operator --secret-env WALLET_OWNER_S
 ```
 
 V2 signing assigns `max(pin, body) + 1`, returning `sequence` and
-`previous_sequence`. Signing does not advance the pin. The first CLI value
-verb or MCP server start on the new body advances it;
+`previous_sequence`. Under the exclusive state lock, signing advances an
+existing pin to the signed body, then replaces the file, so a restored
+earlier file refuses with `policy.sequence_rollback`. Without a pin, the
+first CLI value verb or MCP server start on the body establishes it;
 `profile enable-mainnet --check` does not.
-It creates no window-state directory or lock file. V1 warns about mainnet v2
-requirements and pin rollback. A protected testnet profile requires a
+The pin is a keyring entry: when it exists, signing recreates a missing
+window-state directory and lock file. Without it, signing creates no
+window-state directory; in an existing one it can create the lock file. V1
+warns about mainnet v2 requirements, and over a present pin refuses with
+`policy.sequence_rollback` without writing. A protected testnet profile requires a
 `[protections]` or `[mainnet]` table with `chain = "stellar:testnet"`, and a
 mainnet profile accepts an absent `chain` or `chain = "stellar:mainnet"`.
 Signing checks this rule before reading the owner seed and refuses a mismatch
 with `policy.protections_chain_mismatch`.
 Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain.
 A refusal names the policy file and
-leaves it unwritten. Pin and lock errors retain their `policy.*` codes. Signing
-does not check owner continuity: `policy.pin_absent`,
-`policy.owner_rotation_required`, and `policy.owner_rotation_invalid` are
-refusals of the verified load that follows.
+leaves it unwritten. Pin and lock errors retain their `policy.*` codes. With a pin
+present, signing refuses `policy.owner_rotation_required` and
+`policy.owner_rotation_invalid` before it writes; the verified load that
+follows applies the same rules and also refuses `policy.pin_absent`.
 
 To change the owner of a profile with a policy pin, follow
 [Rotate the policy owner](profiles-and-keys.md#rotate-the-policy-owner).
-An owner change advances the pin only through the verified load of a policy
-that carries the previous owner's statement.
+An owner change advances the pin only with a policy that carries the
+previous owner's statement, at signing or at a verified load.
 `--previous-owner-secret-env` supplies the previous seed, which must match the
-pinned owner, or the enrolled owner when no pin exists.
+pinned owner, or the enrolled owner when no pin exists or the pin already names
+the new owner.
 
 ### `profile enroll-signer --repair-identity`
 
@@ -1490,7 +1512,7 @@ With `--open-by-operator`, a signed-origin policy on either protected chain refu
 | `--profile <NAME>` | Profile whose attestation key + pending-approval store to use (resolves `--profile` → env → `default`) |
 | `--yes` | Non-interactive auto-approve on a standard testnet profile; the summary is still printed. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. Both refuse before store access. |
 
-On a protected profile the command prints the summary and reads no terminal input. It opens the local passkey page, or, on mainnet, prints the signed-origin approval link to stderr when policy configures that origin. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
+On a protected profile the command prints the summary and reads no terminal input. When the verified policy configures `approval_origin`, it prints the signed-origin approval link to stderr, on mainnet and protected testnet alike. Otherwise it opens the local passkey page. On a standard-testnet profile it interactively prompts `Approve? [y/N]:`; anything other than `y`/`yes` denies. Exits `1` when the nonce is unknown, expired, already attested, created by a different local user, denied, or on I/O error. On a protected profile, a payment, claim, trustline, or x402 approval without an authenticated durable record refuses with `approval.not_found`. A revoked, spent, or expired durable record refuses with `approval.revoked`, `approval.consumed`, or `approval.expired`. For payment-style approvals the response returns `approval_attestation` (the HMAC blob the agent must pass as the `approval_attestation` argument to the matching `*_commit` tool); omitted for kinds whose gate reads recorded consent directly (toolset first-invoke grants, trustline clawback opt-ins).
 
 The `approval_attested` row is written before the approval is persisted. `audit` is `"written"`, or `"queued"` when a running MCP server or `approve serve` inbox holds the audit writer. That process appends the queued row to the log before any process loads a signing key for the approved action. The command exits `1` and persists nothing beside a process that does not drain the outbox (`audit.writer_locked`) and on any other audit failure.
 

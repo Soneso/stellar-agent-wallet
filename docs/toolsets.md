@@ -386,7 +386,11 @@ The pending approval cap counts 4,096 distinct nonces across all retained
 payloads and recovery bindings. Pending, attested, rejected, consumed and expired
 payloads count. A payload and its binding count once. A binding without a
 payload still counts until its retention ends. A new consent at the cap refuses
-with `approval.store_error`.
+with an internal error. Its message starts with `approval.store_error` for a
+direct `stellar_pay` or a mainnet toolset payment. It starts with
+`toolset.gated_approval_create` for a toolset payment off mainnet. A
+first-invoke gate at the cap refuses with an internal error whose message starts
+`toolset.enforcement_error: toolset.io_error: approval_store_insert:`.
 Run `stellar-agent approve gc --profile <profile>` to collect expired payloads;
 add `--include-consumed` to also collect consumed payloads before expiry.
 Consumed tombstones require independent durable consumption evidence.

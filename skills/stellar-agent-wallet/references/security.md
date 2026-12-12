@@ -378,7 +378,7 @@ On standard testnet the operator confirms at the terminal, and the command recor
 HMAC-SHA256 attestation. On protected profiles consent also needs a fresh WebAuthn
 assertion, with user presence and user verification, from an approval
 credential in the owner-signed policy; terminal input and the HMAC key alone
-record no protected consent. The local browser obtains the signed assertion; mainnet also supports a signed approval origin. The attestation:
+record no protected consent. The local browser obtains the signed assertion. Mainnet and protected testnet profiles also support a signed approval origin. The attestation:
 
 - Is keyed by the profile's attestation key, which lives only in the keyring.
 - Binds the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.

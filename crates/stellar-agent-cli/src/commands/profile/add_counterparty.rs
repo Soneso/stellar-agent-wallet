@@ -14,7 +14,8 @@
 //! the prepared body are unchanged. It prompts for the owner seed on the
 //! terminal and repeats those checks before it signs. It verifies the
 //! rendered text and reloads the profile. Under the policy-state lock it
-//! compares the pin, re-reads the file, and replaces it once.
+//! compares the pin, re-reads the file, advances an existing pin to the
+//! signed body, and replaces the file once.
 //! The lock order is the authoring lock, then the policy-state lock.
 //! Without a terminal it refuses; `profile sign-policy` with `--secret-env`
 //! covers unattended signing.
@@ -63,12 +64,15 @@ use stellar_agent_core::wallet::MlockRequired;
 use toml_edit::DocumentMut;
 use zeroize::Zeroizing;
 
-use stellar_agent_core::policy::v1::verified::acquire_state_lock;
+use stellar_agent_core::policy::v1::verified::{
+    OwnerKeySource, PolicyLoad, acquire_publication_lock, advance_pin_to_signed,
+};
 
 use super::policy_authoring::{acquire, pin_read_failure, read_pin_checked};
 use super::sign_policy::{
     OwnerReadError, OwnerSignError, PreparedPolicy, atomic_write_string, engine_profile_name,
     prepare_policy, read_owner_pubkey, render_with_signature, sign_with_seed_text, to_hex,
+    write_failure,
 };
 use crate::common::profile_access::{
     injected_profile_load, profile_access_envelope, reconcile_loaded_profile,
@@ -600,9 +604,13 @@ where
             Ok(rendered) => rendered,
             Err((code, message)) => return refuse(code, message, shown),
         };
-        if let Err(refusal) =
-            recheck.publish(&load_profile, &mut read_policy, write_policy, &rendered)
-        {
+        if let Err(refusal) = recheck.publish(
+            &load_profile,
+            &mut read_policy,
+            write_policy,
+            &rendered,
+            &enrolled,
+        ) {
             return render_refusal(refusal, shown);
         }
         drop(guard);
@@ -896,32 +904,30 @@ impl Recheck<'_> {
         Ok(())
     }
 
-    /// Replaces the policy file with `rendered` after a last check of the
-    /// profile, the pin, and the file bytes.
+    /// Replaces the policy file with `rendered`, which `owner` signed, after a
+    /// last check of the profile, the pin, and the file bytes, and advances a
+    /// present pin to it first.
     ///
-    /// The pin comparison, the file check, and the replacement run under the
-    /// policy-state lock, which every pin writer takes. The authoring guard is
-    /// already held, so the lock order is the authoring lock, then the
-    /// policy-state lock. Without a window-state directory no pin exists, and
-    /// no lock is taken.
+    /// The pin comparison, the file check, the pin advance, and the
+    /// replacement run under the policy-state lock, which every pin writer
+    /// takes. The authoring guard is already held, so the lock order is the
+    /// authoring lock, then the policy-state lock. A pin entry in the
+    /// keyring recreates a missing window-state directory and lock file, so
+    /// a directory moved away after the first pin read reads the same pin.
+    /// Without a pin entry or a directory, no lock is taken.
     fn publish(
         &self,
         load_profile: &impl Fn(&str) -> Result<Profile, loader::ProfileLoadError>,
         read_policy: &mut impl FnMut(&Path) -> io::Result<String>,
         write_policy: impl FnOnce(&Path, &str) -> io::Result<()>,
         rendered: &str,
+        owner: &[u8; 32],
     ) -> Result<(), Envelope<()>> {
         let start = self.start;
         recheck_profile(load_profile, self.args, start)?;
         let window = start.window_path.as_path();
-        let lock = if window.parent().is_some_and(Path::exists) {
-            Some(
-                acquire_state_lock(window, &start.profile)
-                    .map_err(|e| raw_refusal(pin_read_failure(&start.profile_name, e)))?,
-            )
-        } else {
-            None
-        };
+        let lock = acquire_publication_lock(window, &start.profile)
+            .map_err(|e| raw_refusal(pin_read_failure(&start.profile_name, e)))?;
         let state = match &lock {
             Some(lock) => {
                 pin::read(lock, &PinScope::for_profile(window, &start.profile)).map_err(|e| {
@@ -935,11 +941,31 @@ impl Recheck<'_> {
         }
         reread(read_policy, &start.policy_path, &start.raw).map_err(raw_refusal)?;
         let path = start.policy_path.as_path();
-        write_policy(path, rendered).map_err(|e| {
-            Envelope::<()>::err_raw(
-                "sign_policy.policy_file_write_failed",
-                format!("could not write policy file {}: {e}", path.display()),
+        let pin_advanced = match &lock {
+            Some(lock) => advance_pin_to_signed(
+                lock,
+                &PolicyLoad {
+                    path,
+                    profile: &start.profile,
+                    profile_name: &start.engine_name,
+                    owner_pubkey: owner,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: window,
+                },
+                &state,
+                rendered,
             )
+            .map_err(|e| raw_refusal(pin_read_failure(&start.profile_name, e)))?,
+            None => false,
+        };
+        write_policy(path, rendered).map_err(|e| {
+            raw_refusal(write_failure(
+                path,
+                &e,
+                pin_advanced,
+                "Once the file can be written, run `stellar-agent profile sign-policy`, which \
+                 signs the installed body at the next sequence, then this command again.",
+            ))
         })?;
         drop(lock);
         Ok(())
@@ -2696,6 +2722,110 @@ mod tests {
         assert_eq!(fixture.contents(), before);
     }
 
+    /// A signed edit advances the pin to the signed body before the
+    /// replacement, so the earlier signed file, restored by another process,
+    /// refuses as a rollback.
+    #[tokio::test]
+    #[serial]
+    async fn a_signed_edit_advances_the_pin_and_the_earlier_file_refuses() {
+        use stellar_agent_core::policy::v1::{
+            PolicyStateStore,
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        };
+        let fixture = Fixture::signed(&body());
+        fixture.pin(1, fixture.digest(), owner_public());
+        let earlier = fixture.contents();
+        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        outcome.succeeded();
+        let read = || {
+            stellar_agent_core::policy::v1::verified::read_pin_without_creating(
+                &fixture.window,
+                &fixture.profile,
+            )
+            .unwrap()
+        };
+        let PinState::Present(pin) = read() else {
+            panic!("missing pin");
+        };
+        assert_eq!(pin.sequence(), 2);
+        assert_eq!(
+            to_hex(&pin.digest()),
+            outcome.data()["digest"].as_str().unwrap()
+        );
+        std::fs::write(&fixture.path, earlier).unwrap();
+        let load = PolicyLoad {
+            path: &fixture.path,
+            profile: &fixture.profile,
+            profile_name: NAME,
+            owner_pubkey: &owner_public(),
+            owner_source: OwnerKeySource::Keyring,
+            window_path: &fixture.window,
+        };
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            assert!(
+                matches!(
+                    load_verified_policy(&load, PolicyStateStore::new(), mode),
+                    Err(PolicyError::SequenceRollback)
+                ),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(read(), PinState::Present(pin));
+    }
+
+    /// The pin lives in the keyring, so a window-state directory moved away
+    /// while the owner signs does not hide it from the publication. The edit
+    /// advances the pin, and once the directory and the earlier signed file
+    /// are restored, every load refuses.
+    #[tokio::test]
+    #[serial]
+    async fn a_signed_edit_with_the_state_directory_moved_still_advances_the_pin() {
+        use stellar_agent_core::policy::v1::{
+            PolicyStateStore,
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        };
+        let fixture = Fixture::signed(&body());
+        fixture.pin(1, fixture.digest(), owner_public());
+        let earlier = fixture.contents();
+        let state = fixture.window.parent().unwrap().to_path_buf();
+        let moved = state.with_file_name("moved-policy-state");
+        let mut seams = Seams::new(&fixture);
+        let (from, to) = (state.clone(), moved.clone());
+        seams.before_sign = Box::new(move || std::fs::rename(from, to).unwrap());
+        let outcome = drive(&args(&account(7)), seams).await;
+        outcome.succeeded();
+        let PinState::Present(pin) =
+            stellar_agent_core::policy::v1::verified::read_pin_without_creating(
+                &fixture.window,
+                &fixture.profile,
+            )
+            .unwrap()
+        else {
+            panic!("missing pin");
+        };
+        assert_eq!(pin.sequence(), 2);
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::rename(&moved, &state).unwrap();
+        std::fs::write(&fixture.path, earlier).unwrap();
+        let load = PolicyLoad {
+            path: &fixture.path,
+            profile: &fixture.profile,
+            profile_name: NAME,
+            owner_pubkey: &owner_public(),
+            owner_source: OwnerKeySource::Keyring,
+            window_path: &fixture.window,
+        };
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            assert!(
+                matches!(
+                    load_verified_policy(&load, PolicyStateStore::new(), mode),
+                    Err(PolicyError::SequenceRollback)
+                ),
+                "{mode:?}"
+            );
+        }
+    }
+
     /// The replacement runs under the policy-state lock, so no pin writer
     /// changes the pin between the last comparison and the replacement.
     #[tokio::test]
@@ -3029,6 +3159,80 @@ mod tests {
         outcome.refused("sign_policy.policy_file_write_failed");
         assert_eq!(fixture.contents(), before);
         assert!(acquire(&fixture.path).is_ok());
+    }
+
+    /// With a pin, a write that fails after the pin advanced leaves the pin
+    /// on the signed edit over the earlier file: every load refuses, and so
+    /// does the same edit again. The steps the refusal names complete it:
+    /// `profile sign-policy` signs the installed body at the next sequence,
+    /// and the edit then lists the recipient at the one after.
+    #[tokio::test]
+    #[serial]
+    async fn a_failed_write_with_a_pin_completes_through_the_named_steps() {
+        use super::super::sign_policy::tests::sign_with_seed;
+        use stellar_agent_core::policy::v1::{
+            PolicyStateStore,
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        };
+        let fixture = Fixture::signed(&body());
+        fixture.pin(1, fixture.digest(), owner_public());
+        let before = fixture.contents();
+        let pinned = || match read_pin_without_creating(&fixture.window, &fixture.profile).unwrap()
+        {
+            PinState::Present(pin) => pin.sequence(),
+            PinState::Absent => panic!("missing pin"),
+        };
+        let load = |mode| {
+            load_verified_policy(
+                &PolicyLoad {
+                    path: &fixture.path,
+                    profile: &fixture.profile,
+                    profile_name: NAME,
+                    owner_pubkey: &owner_public(),
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &fixture.window,
+                },
+                PolicyStateStore::new(),
+                mode,
+            )
+        };
+
+        let mut seams = Seams::new(&fixture);
+        seams.write_policy = Box::new(|_, _| Err(io::Error::other("disk full")));
+        let outcome = drive(&args(&account(7)), seams).await;
+        outcome.refused("sign_policy.policy_file_write_failed");
+        assert!(
+            outcome.message().contains(
+                "every load refuses the earlier file until the policy is signed again. Once the \
+                 file can be written, run `stellar-agent profile sign-policy`, which signs the \
+                 installed body at the next sequence, then this command again."
+            ),
+            "{}",
+            outcome.message()
+        );
+        assert_eq!(fixture.contents(), before);
+        assert_eq!(pinned(), 2);
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            assert!(
+                matches!(load(mode), Err(PolicyError::SequenceRollback)),
+                "{mode:?}"
+            );
+        }
+        drive(&args(&account(7)), Seams::new(&fixture).write_panics())
+            .await
+            .refused("policy.sequence_rollback");
+
+        let (status, signed) = sign_with_seed(&fixture.profile, &fixture.path, OWNER, false).await;
+        assert_eq!(status, 0, "{signed}");
+        assert_eq!(signed["data"]["sequence"], 3);
+        assert_eq!(pinned(), 3);
+        let outcome = drive(&args(&account(7)), Seams::new(&fixture)).await;
+        outcome.succeeded();
+        assert_eq!(pinned(), 4);
+        assert!(fixture.contents().contains(&account(7)));
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            assert_eq!(load(mode).unwrap().sequence(), 4, "{mode:?}");
+        }
     }
 
     #[tokio::test]

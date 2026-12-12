@@ -23,10 +23,14 @@
 //! coordinate. The guard is the lock of the window-state keyring entry, shared
 //! by every store handle and pin operation over that entry. Each operation
 //! checks that the guard was acquired for that scope's entry and never takes
-//! the lock itself. The crate-internal `write` runs only inside the verified
-//! advance, under the same guard as the read and comparison. The store's
-//! authorization transitions read the pin under the guard they already hold.
-//! A reader that writes nothing reads through
+//! the lock itself. The crate-internal `write` has three production callers
+//! in `policy::v1::verified`, each under the exclusive guard of its own read
+//! and comparison: `load_verified_policy` in `PinMode::Advance`,
+//! `pin_provisioning_policy`, and `advance_pin_to_signed`, which
+//! `publish_signed_policy` (`profile sign-policy`) and a signed `profile
+//! policy add-counterparty` call before they replace the policy file. The
+//! store's authorization transitions read the pin under the guard they
+//! already hold. A reader that writes nothing reads through
 //! [`read_shared`](crate::policy::pin::read_shared) under a
 //! [`WindowStoreReadLock`](crate::policy::state_lock::WindowStoreReadLock),
 //! which other readers hold at the same time and every writer excludes.
@@ -315,7 +319,8 @@ pub fn entry_present(window_key: &KeyringEntryRef) -> Result<bool, PinError> {
 
 /// Writes `pin` as the pin of `scope` under `lock`, replacing any value.
 ///
-/// The verified advance in `policy::v1::verified` is its only production caller.
+/// Its only production callers are in `policy::v1::verified`: the advancing
+/// verified load, `pin_provisioning_policy`, and `advance_pin_to_signed`.
 ///
 /// # Errors
 ///
@@ -344,7 +349,8 @@ pub(crate) fn write(
 }
 
 /// Test fixtures only. Production code advances the pin through
-/// `load_verified_policy` with `PinMode::Advance`.
+/// `load_verified_policy` with `PinMode::Advance` and through
+/// `publish_signed_policy`.
 ///
 /// # Errors
 ///

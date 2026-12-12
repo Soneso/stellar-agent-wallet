@@ -22,8 +22,11 @@
 //! it refuses a key outside the policy schema
 //! (`sign_policy.canonicalization_failed`, naming the key's location and the
 //! accepted keys).
-//! It reads the installation's policy pin, without creating any state file,
-//! and assigns a version 2 body the next sequence. Before signing, it runs the
+//! It reads the installation's policy pin and assigns a version 2 body the
+//! next sequence. Without a pin entry in the keyring, the read creates no
+//! state file. With one, a missing window-state directory and lock file are
+//! created before the seed is read, also when the signing then refuses, so a
+//! moved directory cannot hide the pin. Before signing, it runs the
 //! loader's body checks for the engine's profile name and refuses a body the
 //! loader would refuse (`sign_policy.policy_body_invalid`, with the loader's
 //! detail). Both builds apply the minimum to a protected version 2 body with
@@ -44,6 +47,17 @@
 //! an unreadable or malformed pin entry, and `policy.state_lock_busy` or
 //! `policy.state_lock_io` for the state lock.
 //!
+//! # Publication
+//!
+//! Under the exclusive policy-state lock, the command advances an existing
+//! policy pin to the signed sequence and digest, then replaces the file
+//! atomically. A restored earlier file then refuses every load, and every
+//! authorization minted under the earlier sequence refuses at its claim and
+//! its consumption. A `--file` signature advances the pin too. Without a pin
+//! nothing is pinned; the first verified load establishes it. A pin advance
+//! refuses a rollback, a fork, or an owner change without a valid rotation
+//! statement, and writes no file.
+//!
 //! # Owner-key cross-check
 //!
 //! Before writing, the derived public key is compared against the owner public
@@ -57,7 +71,10 @@
 //! With `--previous-owner-secret-env`, the seed in `--secret-env` is the new
 //! owner's. The previous seed must derive to the owner the installation's
 //! policy pin names, or to the enrolled owner when no pin exists, because a
-//! verified load checks the statement against the pin. That seed signs the
+//! verified load checks the statement against the pin. When the pin already
+//! names the new owner while another owner stays enrolled, as after a
+//! rotation whose file replacement failed, the previous seed must derive to
+//! the enrolled owner, so the same command completes it. That seed signs the
 //! `[owner_rotation]` statement for the new owner, and the new seed then
 //! signs the policy including the table. Both seeds go through the same
 //! mlock-protected ceremony.
@@ -101,6 +118,9 @@ use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::policy::v1::canonical::canonical_bytes;
 use stellar_agent_core::policy::v1::signature::{digest, sign};
+use stellar_agent_core::policy::v1::verified::{
+    OwnerKeySource, PolicyLoad, PublishError, publish_signed_policy,
+};
 use stellar_agent_core::policy::v1::{validate_policy_keys, validate_unsigned_policy};
 use stellar_agent_core::profile::loader;
 use stellar_agent_core::profile::owner_key::{OwnerKeyDecodeError, owner_key_fingerprint};
@@ -147,7 +167,8 @@ pub(crate) struct SignPolicyArgs {
     /// Defaults to the engine's expected location
     /// `<state_dir>/policies/<profile>.toml`.  Use this to sign a policy file
     /// at a non-default path while authoring; the engine only loads the default
-    /// location.
+    /// location. The signature still advances an existing pin, so the
+    /// installed policy refuses until this file replaces it.
     #[arg(long, value_name = "PATH")]
     pub(crate) file: Option<PathBuf>,
 }
@@ -309,12 +330,14 @@ where
         }
     };
 
+    let window_path =
+        stellar_agent_core::profile::schema::default_policy_window_state_path_for(&profile_name);
     let prepared = match prepare_policy(
         &raw,
         &profile,
         &engine_profile_name,
         &policy_path,
-        &stellar_agent_core::profile::schema::default_policy_window_state_path_for(&profile_name),
+        &window_path,
     ) {
         Ok(prepared) => prepared,
         Err((code, detail)) => {
@@ -341,7 +364,8 @@ where
             .as_deref()
             .map(|var_name| PreviousOwner {
                 var_name,
-                expected: prepared.pinned_owner.unwrap_or(enrolled_pubkey),
+                pinned: prepared.pinned_owner,
+                enrolled: enrolled_pubkey,
             }),
     )
     .await
@@ -391,15 +415,18 @@ where
             let derived_address = stellar_strkey::ed25519::PublicKey(derived)
                 .to_string()
                 .to_string();
-            let expected_identity = if prepared.pinned_owner.is_some() {
+            let from_pin = prepared.pinned_owner == Some(expected);
+            let expected_identity = if from_pin {
                 stellar_strkey::ed25519::PublicKey(expected)
                     .to_string()
                     .to_string()
             } else {
                 format!("fingerprint {}", owner_key_fingerprint(&expected))
             };
-            let source = if prepared.pinned_owner.is_some() {
+            let source = if from_pin {
                 "the owner the installation's policy pin names"
+            } else if prepared.pinned_owner.is_some() {
+                "the enrolled owner, as the policy pin already names the new owner"
             } else {
                 "the enrolled owner, as no policy pin exists"
             };
@@ -435,14 +462,16 @@ where
                 return 1;
             }
         };
-    if let Err(e) = atomic_write_string(&policy_path, &rendered) {
-        render::render_json(&Envelope::<()>::err_raw(
-            "sign_policy.policy_file_write_failed",
-            format!(
-                "could not write signed policy file {}: {e}",
-                policy_path.display()
-            ),
-        ));
+    let load = PolicyLoad {
+        path: &policy_path,
+        profile: &profile,
+        profile_name: &engine_profile_name,
+        owner_pubkey: &derived_pubkey,
+        owner_source: OwnerKeySource::Keyring,
+        window_path: &window_path,
+    };
+    if let Err((code, detail)) = publish(&load, &rendered) {
+        render::render_json(&Envelope::<()>::err_raw(code, detail));
         return 1;
     }
 
@@ -461,6 +490,62 @@ where
         warnings: prepared.warnings,
     }));
     0
+}
+
+/// Publishes the signed policy `rendered` at `load.path` with
+/// [`publish_signed_policy`]: the installation's pin advances to it under the
+/// policy-state lock, then the file is replaced atomically.
+///
+/// # Errors
+///
+/// The wire code and a message naming the policy file: the policy code of a
+/// lock, pin, or advance refusal, which writes nothing, or
+/// `sign_policy.policy_file_write_failed`.
+fn publish(load: &PolicyLoad<'_>, rendered: &str) -> Result<(), (&'static str, String)> {
+    publish_signed_policy(load, rendered, atomic_write_string)
+        .map(|_| ())
+        .map_err(|error| match error {
+            PublishError::Policy(e) => (
+                e.wire_code(),
+                format!(
+                    "the installation's policy pin cannot advance to the signed policy file {} \
+                     ({e}). No file was written.",
+                    load.path.display()
+                ),
+            ),
+            PublishError::Write {
+                error,
+                pin_advanced,
+            } => write_failure(load.path, &error, pin_advanced, SIGN_POLICY_RECOVERY),
+        })
+}
+
+/// The recovery a failed `sign-policy` replacement names: the same command,
+/// with the same seeds.
+const SIGN_POLICY_RECOVERY: &str =
+    "Once the file can be written, run this command again with all owner seeds it took.";
+
+/// The refusal of a signed policy file that could not be written.
+/// `pin_advanced` tells whether the pin already names the signed body; the
+/// refusal then names `recovery`, the command sequence that signs it again.
+pub(super) fn write_failure(
+    path: &std::path::Path,
+    error: &std::io::Error,
+    pin_advanced: bool,
+    recovery: &str,
+) -> (&'static str, String) {
+    let mut detail = format!(
+        "could not write signed policy file {}: {error}",
+        path.display()
+    );
+    if pin_advanced {
+        detail.push_str(
+            "; the policy pin names the signed body, so every load refuses the earlier file \
+             until the policy is signed again. ",
+        );
+        detail.push_str(recovery);
+    }
+    ("sign_policy.policy_file_write_failed", detail)
 }
 
 /// Why a version 2 body cannot take a signing sequence.
@@ -528,8 +613,10 @@ pub(super) struct PreparedPolicy {
 /// The `[signature]` table is not checked: signing
 /// replaces it whole.
 ///
-/// The pin is read without creating the window-state directory or its lock
-/// file, and never written: an absent lock file reads as no pin.
+/// The pin is never written here. A present lock file is read without
+/// creating anything. Without it, a pin entry in the keyring recreates the
+/// window-state directory and lock file so that the pin is read, as the
+/// publication does; without either, no pin exists.
 ///
 /// # Errors
 ///
@@ -562,7 +649,7 @@ pub(super) fn prepare_policy(
     use stellar_agent_core::policy::{
         PolicyError,
         pin::PinState,
-        v1::{mainnet_minimum, verified::read_pin_without_creating},
+        v1::{mainnet_minimum, verified::read_pin_for_publication},
     };
     let path = policy_path.display();
     let not_canonical = |e: PolicyError| {
@@ -598,7 +685,7 @@ pub(super) fn prepare_policy(
         )
     })?;
 
-    let pin = match read_pin_without_creating(window_path, profile) {
+    let pin = match read_pin_for_publication(window_path, profile) {
         Ok(PinState::Absent) => None,
         Ok(PinState::Present(pin)) => Some(pin),
         Err(e) => {
@@ -642,10 +729,16 @@ pub(super) fn prepare_policy(
                 .warnings
                 .push("Mainnet writes require a v2 policy body with [mainnet].".into());
         }
-        if pin.is_some() {
-            result
-                .warnings
-                .push("The next load refuses this v1 body with policy.sequence_rollback.".into());
+        if let Some(pinned) = pin {
+            return Err((
+                PolicyError::SequenceRollback.wire_code(),
+                format!(
+                    "policy file {path} is a version 1 body, which carries no sequence, and the \
+                     installation's policy pin is at sequence {pinned}. Its signature cannot \
+                     advance the pin, so an earlier signed file could be restored. Set \
+                     `version = 2`, then sign again. No file was written."
+                ),
+            ));
         }
     }
     canonical_bytes(&result.raw).map_err(not_canonical)?;
@@ -801,7 +894,7 @@ pub(super) enum OwnerSignError {
     PreviousMismatch {
         /// The public key the previous seed derives to.
         derived: [u8; 32],
-        /// The pin's owner, or the enrolled owner when no pin exists.
+        /// The previous owner `PreviousOwner::expected` names.
         expected: [u8; 32],
     },
 }
@@ -831,14 +924,36 @@ impl From<OwnerSeedError> for OwnerSignError {
 struct PreviousOwner<'a> {
     /// Environment variable holding the previous owner's seed.
     var_name: &'a str,
-    /// The pin's owner, or the enrolled owner when no pin exists.
-    expected: [u8; 32],
+    /// The owner the installation's pin names, when a pin exists.
+    pinned: Option<[u8; 32]>,
+    /// The enrolled owner.
+    enrolled: [u8; 32],
+}
+
+impl PreviousOwner<'_> {
+    /// The owner a rotation statement to `new_owner` names: the pin's owner,
+    /// or the enrolled owner when no pin exists.
+    ///
+    /// A pin that already names `new_owner` while another owner stays
+    /// enrolled comes from a rotation whose pin advanced and whose file
+    /// replacement failed. The statement then names the enrolled owner, as
+    /// that rotation's did, so the same command completes it. The new owner
+    /// is the pinned owner and signs the policy; the statement adds no
+    /// authority, and a load with the pinned owner does not check it.
+    fn expected(&self, new_owner: &[u8; 32]) -> [u8; 32] {
+        match self.pinned {
+            Some(pinned) if pinned == *new_owner && pinned != self.enrolled => self.enrolled,
+            Some(pinned) => pinned,
+            None => self.enrolled,
+        }
+    }
 }
 
 /// Signs a policy with the seed in `var_name`.
 ///
 /// Without `previous`, that seed must derive to `enrolled_pubkey`. With it,
-/// the previous seed must derive to `previous.expected`; it signs the
+/// the previous seed must derive to the owner
+/// `PreviousOwner::expected` names for the new owner; it signs the
 /// `[owner_rotation]` statement for the new owner first, and the new seed
 /// then signs the policy including that table. Both seeds run through
 /// [`with_owner_seed`].
@@ -867,10 +982,11 @@ async fn sign_policy_with_owner_seeds(
                         ttl_seconds,
                         async |previous_key| {
                             let previous_owner = previous_key.verifying_key().to_bytes();
-                            if previous_owner != previous.expected {
+                            let expected = previous.expected(&derived);
+                            if previous_owner != expected {
                                 return Err(OwnerSignError::PreviousMismatch {
                                     derived: previous_owner,
-                                    expected: previous.expected,
+                                    expected,
                                 });
                             }
                             stellar_agent_core::policy::v1::signature::build_owner_rotation(
@@ -971,7 +1087,7 @@ pub(crate) fn atomic_write_string(path: &std::path::Path, contents: &str) -> std
     tmp.write_all(contents.as_bytes())?;
     tmp.as_file().sync_all()?;
     #[cfg(test)]
-    tests::observe_replace(path);
+    tests::observe_replace(path)?;
     tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
@@ -1043,9 +1159,15 @@ pub(super) mod tests {
     thread_local! {
         static WATCH_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static REPLACE_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static FAIL_REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    pub(super) fn observe_replace(path: &std::path::Path) {
+    /// Runs before a replacement renames its temporary file into place. When
+    /// a test set `FAIL_REPLACE`, the replacement fails once instead.
+    pub(super) fn observe_replace(path: &std::path::Path) -> std::io::Result<()> {
+        if FAIL_REPLACE.take() {
+            return Err(std::io::Error::other("injected replace failure"));
+        }
         if WATCH_REPLACE.get() {
             REPLACE_SEEN.set(true);
             assert_eq!(
@@ -1055,6 +1177,7 @@ pub(super) mod tests {
                 Some("sign_policy.authoring_lock_busy")
             );
         }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1388,16 +1511,23 @@ pub(super) mod tests {
                 assert_eq!(std::fs::read(&path).unwrap(), unsigned);
             }
             let _secret = EnvGuard::set(var.clone(), &secret);
+            render::take_rendered_for_test();
             assert_eq!(
                 run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await,
                 0
             );
+            let signed = render::take_rendered_for_test().remove(0)["data"].clone();
+            let pin_signed = stellar_agent_core::policy::v1::verified::read_pin_without_creating(
+                &window, &profile,
+            )
+            .unwrap();
+            let stellar_agent_core::policy::pin::PinState::Present(advanced) = &pin_signed else {
+                panic!("missing pin");
+            };
+            assert_eq!(advanced.sequence(), signed["sequence"].as_i64().unwrap());
             assert_eq!(
-                stellar_agent_core::policy::v1::verified::read_pin_without_creating(
-                    &window, &profile
-                )
-                .unwrap(),
-                pin_before
+                to_hex(&advanced.digest()),
+                signed["digest"].as_str().unwrap()
             );
             let error =
                 build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME)
@@ -1418,7 +1548,7 @@ pub(super) mod tests {
                     &window, &profile
                 )
                 .unwrap(),
-                pin_before
+                pin_signed
             );
             profile.policy.engine = kind;
             build_v1_policy_engine("pay", &kind, &profile, PROFILE_NAME).unwrap();
@@ -1436,6 +1566,905 @@ pub(super) mod tests {
             };
             assert!(pin.sequence() > before.sequence());
         }
+    }
+
+    /// A re-sign advances the installation's pin to the new sequence and
+    /// digest. Another process that restores the earlier signed file then
+    /// gets a refusal from every load: the CLI engine, an MCP start, and a
+    /// verified load in either pin mode. The pin stays at the re-sign.
+    #[tokio::test]
+    #[serial]
+    async fn a_resign_advances_the_pin_and_a_restored_older_policy_refuses() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{
+            PolicyError,
+            pin::PinState,
+            v1::{
+                PolicyStateStore,
+                verified::{
+                    OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
+                    read_pin_without_creating,
+                },
+            },
+        };
+        use stellar_agent_mcp::server::WalletServer;
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x61; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("RESIGN_PIN");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            assert_eq!(
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await,
+                0
+            );
+            render::take_rendered_for_test().remove(0)["data"].clone()
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), to_hex(&pin.digest())),
+            PinState::Absent => panic!("missing pin"),
+        };
+        sign().await;
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        assert_eq!(pinned().0, 2);
+        let earlier = std::fs::read(&path).unwrap();
+
+        let resigned = sign().await;
+        assert_eq!(resigned["sequence"], 3);
+        let digest = resigned["digest"].as_str().unwrap().to_owned();
+        assert_eq!(pinned(), (3, digest.clone()));
+
+        std::fs::write(&path, &earlier).unwrap();
+        let error = build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME)
+            .err()
+            .unwrap();
+        assert_eq!(error.code(), "policy.engine_unavailable");
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        let error = WalletServer::new_with_policy_dir_for_test(profile.clone(), &directory)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            let refusal = load_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &profile,
+                    profile_name: PROFILE_NAME,
+                    owner_pubkey: &public,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+                mode,
+            )
+            .err();
+            assert!(
+                matches!(refusal, Some(PolicyError::SequenceRollback)),
+                "{mode:?}"
+            );
+        }
+        assert_eq!(pinned(), (3, digest));
+    }
+
+    /// The pin lives in the keyring, so a process that moves the window-state
+    /// directory away during a re-sign does not hide it. The re-sign advances
+    /// the pin, and once that process restores the directory and the earlier
+    /// signed file, every load refuses.
+    #[tokio::test]
+    #[serial]
+    async fn a_resign_with_the_state_directory_moved_still_advances_the_pin() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{
+            PolicyError,
+            pin::PinState,
+            v1::{
+                PolicyStateStore,
+                verified::{
+                    OwnerKeySource, PinMode, PolicyLoad, load_verified_policy,
+                    read_pin_without_creating,
+                },
+            },
+        };
+        use stellar_agent_mcp::server::WalletServer;
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x62; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("MOVED_STATE");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        let state = window.parent().unwrap().to_path_buf();
+        let moved = state.with_file_name("moved-policy-state");
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            let output = render::take_rendered_for_test().remove(0);
+            assert_eq!(status, 0, "{output}");
+            output["data"].clone()
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), to_hex(&pin.digest())),
+            PinState::Absent => panic!("missing pin"),
+        };
+        sign().await;
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        assert_eq!(pinned().0, 2);
+        let earlier = std::fs::read(&path).unwrap();
+
+        std::fs::rename(&state, &moved).unwrap();
+        let resigned = sign().await;
+        assert_eq!(resigned["sequence"], 3);
+        let digest = resigned["digest"].as_str().unwrap().to_owned();
+        assert_eq!(pinned(), (3, digest.clone()));
+
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::rename(&moved, &state).unwrap();
+        std::fs::write(&path, &earlier).unwrap();
+        let error = build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        let error = WalletServer::new_with_policy_dir_for_test(profile.clone(), &directory)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            let refusal = load_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &profile,
+                    profile_name: PROFILE_NAME,
+                    owner_pubkey: &public,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+                mode,
+            )
+            .err();
+            assert!(
+                matches!(refusal, Some(PolicyError::SequenceRollback)),
+                "{mode:?}: {refusal:?}"
+            );
+        }
+        assert_eq!(pinned(), (3, digest));
+    }
+
+    /// Asserts that every load of the installed policy at `path` refuses as a
+    /// rollback: the CLI engine, an MCP start in `directory`, and a verified
+    /// load in either pin mode under `owner`.
+    fn assert_every_load_refuses(
+        profile: &Profile,
+        path: &std::path::Path,
+        directory: &std::path::Path,
+        owner: &[u8; 32],
+    ) {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::v1::{
+            PolicyStateStore,
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        };
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        let error = build_v1_policy_engine("pay", &profile.policy.engine, profile, PROFILE_NAME)
+            .err()
+            .unwrap();
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        let error = stellar_agent_mcp::server::WalletServer::new_with_policy_dir_for_test(
+            profile.clone(),
+            directory,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error.to_string().contains("policy.sequence_rollback"),
+            "{error}"
+        );
+        for mode in [PinMode::CompareOnly, PinMode::Advance] {
+            let refusal = load_verified_policy(
+                &PolicyLoad {
+                    path,
+                    profile,
+                    profile_name: PROFILE_NAME,
+                    owner_pubkey: owner,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+                mode,
+            )
+            .err();
+            assert!(
+                matches!(refusal, Some(PolicyError::SequenceRollback)),
+                "{mode:?}: {refusal:?}"
+            );
+        }
+    }
+
+    /// A process that moves the window-state directory away after
+    /// `prepare_policy` read the pin and before the publication, here while
+    /// the seed is read, does not hide the pin: the publication reads the
+    /// keyring entry, recreates the directory and its lock file, and advances
+    /// the pin. Once the directory and the earlier file are restored, every
+    /// load refuses.
+    #[tokio::test]
+    #[serial]
+    async fn a_resign_with_the_state_directory_moved_before_the_publication_advances_the_pin() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{pin::PinState, v1::verified::read_pin_without_creating};
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x66; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("MOVED_AT_SEED");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        let state = window.parent().unwrap().to_path_buf();
+        let moved = state.with_file_name("moved-policy-state");
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            let output = render::take_rendered_for_test().remove(0);
+            assert_eq!(status, 0, "{output}");
+            output["data"].clone()
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), to_hex(&pin.digest())),
+            PinState::Absent => panic!("missing pin"),
+        };
+        sign().await;
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        assert_eq!(pinned().0, 2);
+        let earlier = std::fs::read(&path).unwrap();
+
+        let (from, to) = (state.clone(), moved.clone());
+        ON_SEED_READ.set(Some(Box::new(move || std::fs::rename(from, to).unwrap())));
+        let resigned = sign().await;
+        assert!(ON_SEED_READ.take().is_none(), "the seed was read");
+        assert!(moved.exists(), "the directory moved during the signing");
+        assert_eq!(resigned["sequence"], 3);
+        let digest = resigned["digest"].as_str().unwrap().to_owned();
+        assert_eq!(pinned(), (3, digest.clone()));
+
+        std::fs::remove_dir_all(&state).unwrap();
+        std::fs::rename(&moved, &state).unwrap();
+        std::fs::write(&path, &earlier).unwrap();
+        assert_every_load_refuses(&profile, &path, &directory, &public);
+        assert_eq!(pinned(), (3, digest));
+    }
+
+    /// A pin that another signer moves after `prepare_policy` assigned
+    /// sequence 3 and before the publication, here while the seed is read,
+    /// refuses the publication: past the assigned sequence with
+    /// `policy.sequence_rollback`, to it with another body with
+    /// `policy.sequence_fork`. No file is written and the moved pin stays.
+    #[tokio::test]
+    #[serial]
+    async fn a_pin_moved_while_the_seed_is_read_refuses_the_publication() {
+        use stellar_agent_core::policy::{
+            pin::{self, Pin, PinScope, PinState},
+            state_lock::WindowStoreLock,
+            v1::verified::read_pin_without_creating,
+        };
+        for (moved_to, code) in [(5, "policy.sequence_rollback"), (3, "policy.sequence_fork")] {
+            keyring_mock::install().unwrap();
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let (secret, public, _) = seed_material([0x68; 32]);
+            enroll_owner_pubkey(PROFILE_NAME, &public);
+            let var = unique_var("PIN_AT_SEED");
+            let _secret = EnvGuard::set(var.clone(), &secret);
+            let profile = profile_for(PROFILE_NAME);
+            let directory = default_policy_dir().unwrap();
+            std::fs::create_dir_all(&directory).unwrap();
+            let path = directory.join(format!("{PROFILE_NAME}.toml"));
+            let window = stellar_agent_core::profile::schema::default_policy_window_state_path_for(
+                PROFILE_NAME,
+            );
+            std::fs::write(
+                &path,
+                policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+            )
+            .unwrap();
+            let sign = async || {
+                render::take_rendered_for_test();
+                let status =
+                    run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(()))
+                        .await;
+                (status, render::take_rendered_for_test().remove(0))
+            };
+            let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+                PinState::Present(pin) => (pin.sequence(), pin.digest()),
+                PinState::Absent => panic!("missing pin"),
+            };
+            assert_eq!(sign().await.0, 0);
+            crate::commands::policy_engine::build_v1_policy_engine(
+                "pay",
+                &profile.policy.engine,
+                &profile,
+                PROFILE_NAME,
+            )
+            .unwrap();
+            assert_eq!(pinned().0, 2);
+            let installed = std::fs::read(&path).unwrap();
+
+            let (writer_profile, writer_window) = (profile.clone(), window.clone());
+            ON_SEED_READ.set(Some(Box::new(move || {
+                let lock = WindowStoreLock::acquire_for(
+                    &writer_window,
+                    &writer_profile.policy_window_state_key_id,
+                )
+                .unwrap();
+                pin::write_for_test(
+                    &lock,
+                    &PinScope::for_profile(&writer_window, &writer_profile),
+                    &Pin::new(moved_to, [3; 32], public).unwrap(),
+                )
+                .unwrap();
+            })));
+            let (status, output) = sign().await;
+            assert!(ON_SEED_READ.take().is_none(), "{code}: the seed was read");
+            assert_eq!(status, 1, "{code}: {output}");
+            assert_eq!(output["error"]["code"], code, "{output}");
+            let message = output["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains(&path.display().to_string())
+                    && message.contains("No file was written."),
+                "{message}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), installed, "{code}");
+            assert_eq!(pinned(), (moved_to, [3; 32]), "{code}");
+        }
+    }
+
+    /// A reader that holds the policy-state lock across a re-sign lets the
+    /// pin read before the seed proceed and refuses the publication, which
+    /// takes the lock exclusively, with `policy.state_lock_busy`. No file is
+    /// written and the pin stays; once the reader releases, a re-sign
+    /// publishes.
+    #[tokio::test]
+    #[serial]
+    async fn a_reader_holding_the_state_lock_refuses_the_publication() {
+        use stellar_agent_core::policy::{
+            pin::PinState, state_lock::WindowStoreReadLock, v1::verified::read_pin_without_creating,
+        };
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x69; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("READER_LOCK");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            (status, render::take_rendered_for_test().remove(0))
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), pin.digest()),
+            PinState::Absent => panic!("missing pin"),
+        };
+        assert_eq!(sign().await.0, 0);
+        crate::commands::policy_engine::build_v1_policy_engine(
+            "pay",
+            &profile.policy.engine,
+            &profile,
+            PROFILE_NAME,
+        )
+        .unwrap();
+        let before = pinned();
+        assert_eq!(before.0, 2);
+        let installed = std::fs::read(&path).unwrap();
+
+        let reader = WindowStoreReadLock::acquire_for_with_retry(
+            &window,
+            &profile.policy_window_state_key_id,
+        )
+        .unwrap();
+        ON_SEED_READ.set(Some(Box::new(|| ())));
+        let (status, output) = sign().await;
+        assert!(ON_SEED_READ.take().is_none(), "the seed was read");
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"], "policy.state_lock_busy",
+            "{output}"
+        );
+        assert!(
+            output["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("No file was written."),
+            "{output}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), installed);
+        assert_eq!(pinned(), before);
+
+        drop(reader);
+        let (status, output) = sign().await;
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output["data"]["sequence"], 3);
+        assert_eq!(pinned().0, 3);
+    }
+
+    /// A writer that holds the policy-state lock across a re-sign refuses
+    /// the pin read before the seed with `policy.state_lock_busy`. The seed
+    /// is not read, no file is written, and the pin stays; once the writer
+    /// releases, a re-sign publishes.
+    #[tokio::test]
+    #[serial]
+    async fn a_writer_holding_the_state_lock_refuses_the_pin_read() {
+        use stellar_agent_core::policy::{
+            pin::PinState, state_lock::WindowStoreLock, v1::verified::read_pin_without_creating,
+        };
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x6a; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("WRITER_LOCK");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            (status, render::take_rendered_for_test().remove(0))
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), pin.digest()),
+            PinState::Absent => panic!("missing pin"),
+        };
+        assert_eq!(sign().await.0, 0);
+        crate::commands::policy_engine::build_v1_policy_engine(
+            "pay",
+            &profile.policy.engine,
+            &profile,
+            PROFILE_NAME,
+        )
+        .unwrap();
+        let before = pinned();
+        assert_eq!(before.0, 2);
+        let installed = std::fs::read(&path).unwrap();
+
+        let writer =
+            WindowStoreLock::acquire_for(&window, &profile.policy_window_state_key_id).unwrap();
+        let (status, output) = {
+            let _trap = SecretTrapGuard::arm();
+            sign().await
+        };
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"], "policy.state_lock_busy",
+            "{output}"
+        );
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!(
+                "could not read the installation's policy pin for policy file {} (",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(message.ends_with("No file was written."), "{message}");
+        assert_eq!(std::fs::read(&path).unwrap(), installed);
+        drop(writer);
+        assert_eq!(pinned(), before);
+
+        let (status, output) = sign().await;
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output["data"]["sequence"], 3);
+        assert_eq!(pinned().0, 3);
+    }
+
+    /// A plain re-sign whose replacement fails after the pin advanced leaves
+    /// the pin on the signed body over the earlier file, so every load
+    /// refuses. The refusal names the recovery, the same command again,
+    /// which signs the next sequence and loads.
+    #[tokio::test]
+    #[serial]
+    async fn a_resign_whose_replacement_failed_completes_when_run_again() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{pin::PinState, v1::verified::read_pin_without_creating};
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x67; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("RESIGN_REPLACE");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async || {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            (status, render::take_rendered_for_test().remove(0))
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => pin.sequence(),
+            PinState::Absent => panic!("missing pin"),
+        };
+        assert_eq!(sign().await.0, 0);
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        assert_eq!(pinned(), 2);
+        let installed = std::fs::read_to_string(&path).unwrap();
+
+        tests::FAIL_REPLACE.set(true);
+        let (status, output) = sign().await;
+        tests::FAIL_REPLACE.set(false);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"],
+            "sign_policy.policy_file_write_failed"
+        );
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("every load refuses the earlier file")
+                && message.contains("run this command again"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(pinned(), 3);
+        assert_every_load_refuses(&profile, &path, &directory, &public);
+
+        let (status, output) = sign().await;
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output["data"]["sequence"], 4);
+        assert_eq!(output["data"]["previous_sequence"], 3);
+        assert_eq!(pinned(), 4);
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+    }
+
+    /// A `--file` signature of a copy outside the installed path advances
+    /// the installation's pin, so the installed policy refuses every load
+    /// until the signed file is installed; then it loads.
+    #[tokio::test]
+    #[serial]
+    async fn a_file_signature_elsewhere_refuses_the_installed_policy_until_installed() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{pin::PinState, v1::verified::read_pin_without_creating};
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x68; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("FILE_ELSEWHERE");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let installed = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &installed,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        let sign = async |path: &std::path::Path| {
+            render::take_rendered_for_test();
+            let status =
+                run_with_dependencies(&args(path, &var), |_| Ok(profile.clone()), || Ok(())).await;
+            let output = render::take_rendered_for_test().remove(0);
+            assert_eq!(status, 0, "{output}");
+            output["data"].clone()
+        };
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), to_hex(&pin.digest())),
+            PinState::Absent => panic!("missing pin"),
+        };
+        sign(&installed).await;
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        assert_eq!(pinned().0, 2);
+        let before = std::fs::read_to_string(&installed).unwrap();
+
+        let elsewhere = home.path().join("review-copy.toml");
+        std::fs::write(&elsewhere, &before).unwrap();
+        let signed = sign(&elsewhere).await;
+        assert_eq!(signed["sequence"], 3);
+        assert_eq!(pinned(), (3, signed["digest"].as_str().unwrap().to_owned()));
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), before);
+        assert_every_load_refuses(&profile, &installed, &directory, &public);
+
+        std::fs::copy(&elsewhere, &installed).unwrap();
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        stellar_agent_mcp::server::WalletServer::new_with_policy_dir_for_test(
+            profile.clone(),
+            &directory,
+        )
+        .unwrap();
+        assert_eq!(pinned().0, 3);
+    }
+
+    /// An owner rotation whose file replacement fails after the pin advanced
+    /// leaves a pin that names the new owner over the earlier file, so every
+    /// load refuses. The refusal names the recovery: the same command again.
+    /// That retry signs the next sequence, and the documented enrollment of
+    /// the new owner then loads it.
+    #[tokio::test]
+    #[serial]
+    async fn a_rotation_whose_replacement_failed_completes_when_run_again() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{
+            PolicyError,
+            pin::PinState,
+            v1::{
+                PolicyStateStore,
+                verified::{
+                    OwnerKeySource, PinMode, PolicyLoad, check_owner_enrollment,
+                    load_verified_policy, read_pin_without_creating,
+                },
+            },
+        };
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (previous_secret, previous_public, _) = seed_material([0x64; 32]);
+        let (new_secret, new_public, _) = seed_material([0x65; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &previous_public);
+        let previous_var = unique_var("ROTATION_PREVIOUS");
+        let new_var = unique_var("ROTATION_NEW");
+        let _previous = EnvGuard::set(previous_var.clone(), &previous_secret);
+        let _new = EnvGuard::set(new_var.clone(), &new_secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        render::take_rendered_for_test();
+        assert_eq!(
+            run_with_dependencies(
+                &args(&path, &previous_var),
+                |_| Ok(profile.clone()),
+                || { Ok(()) }
+            )
+            .await,
+            0
+        );
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        let installed = std::fs::read_to_string(&path).unwrap();
+        let pinned = || match read_pin_without_creating(&window, &profile).unwrap() {
+            PinState::Present(pin) => (pin.sequence(), pin.owner()),
+            PinState::Absent => panic!("missing pin"),
+        };
+        assert_eq!(pinned(), (2, previous_public));
+        let load = |owner: &[u8; 32]| {
+            load_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &profile,
+                    profile_name: PROFILE_NAME,
+                    owner_pubkey: owner,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+                PinMode::CompareOnly,
+            )
+        };
+
+        let mut rotation = args(&path, &new_var);
+        rotation.previous_owner_secret_env = Some(previous_var.clone());
+        tests::FAIL_REPLACE.set(true);
+        render::take_rendered_for_test();
+        let status = run_with_dependencies(&rotation, |_| Ok(profile.clone()), || Ok(())).await;
+        tests::FAIL_REPLACE.set(false);
+        let output = render::take_rendered_for_test().remove(0);
+        assert_eq!(status, 1, "{output}");
+        assert_eq!(
+            output["error"]["code"],
+            "sign_policy.policy_file_write_failed"
+        );
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(message.contains("run this command again"), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(pinned(), (3, new_public));
+        assert!(
+            matches!(load(&previous_public), Err(PolicyError::SequenceRollback)),
+            "the earlier file refuses"
+        );
+
+        render::take_rendered_for_test();
+        let status = run_with_dependencies(&rotation, |_| Ok(profile.clone()), || Ok(())).await;
+        let output = render::take_rendered_for_test().remove(0);
+        assert_eq!(status, 0, "{output}");
+        assert_eq!(output["data"]["sequence"], 4);
+        assert_eq!(pinned(), (4, new_public));
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("[owner_rotation]")
+        );
+
+        // The documented next step enrolls the new owner, which the pin names.
+        let PinState::Present(pin) = read_pin_without_creating(&window, &profile).unwrap() else {
+            panic!("missing pin");
+        };
+        check_owner_enrollment(
+            &PolicyLoad {
+                path: &path,
+                profile: &profile,
+                profile_name: PROFILE_NAME,
+                owner_pubkey: &new_public,
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &window,
+            },
+            &pin,
+        )
+        .unwrap();
+        enroll_owner_pubkey(PROFILE_NAME, &new_public);
+        assert_eq!(load(&new_public).unwrap().sequence(), 4);
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+    }
+
+    /// A version 1 body carries no sequence, so its signature cannot advance
+    /// a present pin, and a restored earlier version 2 file would still load.
+    /// Signing it refuses before the seed is read and writes neither the file
+    /// nor the pin.
+    #[tokio::test]
+    #[serial]
+    async fn a_v1_signature_over_a_present_pin_refuses_without_writing() {
+        use crate::commands::policy_engine::build_v1_policy_engine;
+        use stellar_agent_core::policy::{pin::PinState, v1::verified::read_pin_without_creating};
+        keyring_mock::install().unwrap();
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        assert!(
+            home.path()
+                .join(stellar_agent_test_support::sandbox::MARKER)
+                .is_file(),
+            "owned wallet root is marked before the home guard"
+        );
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let (secret, public, _) = seed_material([0x63; 32]);
+        enroll_owner_pubkey(PROFILE_NAME, &public);
+        let var = unique_var("V1_OVER_PIN");
+        let _secret = EnvGuard::set(var.clone(), &secret);
+        let profile = profile_for(PROFILE_NAME);
+        let directory = default_policy_dir().unwrap();
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{PROFILE_NAME}.toml"));
+        let window =
+            stellar_agent_core::profile::schema::default_policy_window_state_path_for(PROFILE_NAME);
+        std::fs::write(
+            &path,
+            policy_body(PROFILE_NAME).replace("version = 1", "version = 2\nsequence = 1"),
+        )
+        .unwrap();
+        render::take_rendered_for_test();
+        assert_eq!(
+            run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await,
+            0
+        );
+        build_v1_policy_engine("pay", &profile.policy.engine, &profile, PROFILE_NAME).unwrap();
+        let pin = read_pin_without_creating(&window, &profile).unwrap();
+        assert!(matches!(&pin, PinState::Present(pin) if pin.sequence() == 2));
+
+        let v1 = policy_body(PROFILE_NAME);
+        std::fs::write(&path, &v1).unwrap();
+        render::take_rendered_for_test();
+        let status = {
+            let _trap = SecretTrapGuard::arm();
+            run_with_dependencies(&args(&path, &var), |_| Ok(profile.clone()), || Ok(())).await
+        };
+        assert_eq!(status, 1);
+        let output = render::take_rendered_for_test().remove(0);
+        assert_eq!(
+            output["error"]["code"], "policy.sequence_rollback",
+            "{output}"
+        );
+        let message = output["error"]["message"].as_str().unwrap();
+        assert!(message.contains("version = 2"), "{message}");
+        assert!(message.ends_with("No file was written."), "{message}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), v1);
+        assert_eq!(read_pin_without_creating(&window, &profile).unwrap(), pin);
     }
 
     /// Owner-key absence keeps the outward not-enrolled contract.
@@ -2234,7 +3263,7 @@ pub(super) mod tests {
 
     #[test]
     #[serial]
-    fn v1_warning_and_pin_rollback_warning() {
+    fn v1_warning_without_a_pin_and_rollback_refusal_with_a_pin() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -2269,13 +3298,12 @@ pub(super) mod tests {
         )
         .unwrap();
         drop(lock);
-        let prepared = prepare_policy(&raw, &profile, "operator", &policy, &window).unwrap();
-        assert!(
-            prepared
-                .warnings
-                .iter()
-                .any(|w| w.contains("policy.sequence_rollback"))
-        );
+        let (code, message) = prepare_policy(&raw, &profile, "operator", &policy, &window)
+            .err()
+            .unwrap();
+        assert_eq!(code, "policy.sequence_rollback");
+        assert!(message.contains("policy pin is at sequence 1"), "{message}");
+        assert!(message.ends_with("No file was written."), "{message}");
     }
 
     /// A mainnet body whose `approval_credentials` list is missing, empty or
@@ -2832,6 +3860,10 @@ pub(super) mod tests {
     }
     thread_local! {
         static SECRET_TRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// Runs once at the next seed read: after `prepare_policy` read the
+        /// pin and before the publication.
+        static ON_SEED_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) async fn with_owner_seed<T, E: From<OwnerSeedError>>(
@@ -2845,6 +3877,9 @@ pub(super) mod tests {
             !SECRET_TRAP.get(),
             "secret reader entered before nonce refusal: {var_name}"
         );
+        if let Some(action) = ON_SEED_READ.take() {
+            action();
+        }
         super::super::owner_seed::with_owner_seed(
             var_name,
             wallet_label,
@@ -2859,7 +3894,18 @@ pub(super) mod tests {
         path: &std::path::Path,
         previous: bool,
     ) -> (i32, serde_json::Value) {
-        let (secret, _, _) = seed_material([11; 32]);
+        sign_with_seed(profile, path, [11; 32], previous).await
+    }
+
+    /// Runs `profile sign-policy --file path` for `profile` with the owner
+    /// seed `seed`, and with it as the previous owner's seed when `previous`.
+    pub(in crate::commands::profile) async fn sign_with_seed(
+        profile: &Profile,
+        path: &std::path::Path,
+        seed: [u8; 32],
+        previous: bool,
+    ) -> (i32, serde_json::Value) {
+        let (secret, _, _) = seed_material(seed);
         let var = unique_var("PROVISIONING");
         let _secret = EnvGuard::set(var.clone(), &secret);
         let previous_var = unique_var("PROVISIONING_PREVIOUS");
@@ -2952,7 +3998,7 @@ pub(super) mod tests {
     #[tokio::test]
     #[serial]
     async fn binding_free_signing_matrix() {
-        use stellar_agent_core::policy::v1::verified::read_pin_without_creating;
+        use stellar_agent_core::policy::{pin::PinState, v1::verified::read_pin_without_creating};
         for present_pin in [false, true] {
             for nonce in ["absent", "present", "unreadable"] {
                 keyring_mock::install().unwrap();
@@ -2993,6 +4039,19 @@ pub(super) mod tests {
                     }
                     load_signed_policy(&path, "operator", &owner, &profile.network_passphrase)
                         .unwrap();
+                    let after = read_pin_without_creating(&window, &profile).unwrap();
+                    if present_pin {
+                        let PinState::Present(pin) = after else {
+                            panic!("missing pin");
+                        };
+                        assert_eq!(pin.sequence(), 11);
+                        assert_eq!(
+                            to_hex(&pin.digest()),
+                            output["data"]["digest"].as_str().unwrap()
+                        );
+                    } else {
+                        assert_eq!(after, before);
+                    }
                 } else {
                     assert_eq!(status, 1);
                     assert_eq!(after, body);
@@ -3014,11 +4073,11 @@ pub(super) mod tests {
                             "profile.mainnet_enablement_invalid: nonce"
                         );
                     }
+                    assert_eq!(
+                        read_pin_without_creating(&window, &profile).unwrap(),
+                        before
+                    );
                 }
-                assert_eq!(
-                    read_pin_without_creating(&window, &profile).unwrap(),
-                    before
-                );
             }
         }
     }

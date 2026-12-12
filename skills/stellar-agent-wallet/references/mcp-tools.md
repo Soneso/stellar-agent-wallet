@@ -356,8 +356,8 @@ operational readiness check (`getHealth` healthy and latest ledger closed within
 60 seconds of the host clock; `network.endpoint_not_ready` on endpoint failure,
 `wallet.clock_error` on clock failure). Commits probe primary identity before
 operation lookup, run entry readiness and source sequence catch-up on one shared
-30-second entry deadline after lookup (so retained replays need no readiness),
-and run a late readiness check before signing, with post-mint oracle observation
+30-second entry deadline after lookup (so retained replays need no readiness).
+Mainnet commits also run a late readiness check before signing, with post-mint oracle observation
 bounded to the earlier of two seconds and half remaining authority. A matched `balance_floor` also adds an observed
 operating account read with retained reservations to the preparation and commit
 of `stellar_pay`, `stellar_claim`, `stellar_trustline`, and

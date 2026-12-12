@@ -1521,3 +1521,197 @@ fn second_message_mint_refuses_reuse() {
         .count();
     assert_eq!(holders, 1, "one authorization holds the nonce");
 }
+
+/// An approval revoked after its classic authorization was minted stops
+/// that authorization at the signing claim: the claim refuses with
+/// `ApprovalRevoked`, the signer is never asked, and the record stays open.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_revoked_approval_at_the_classic_claim_never_reaches_the_signer() {
+    let f = ResolverFixture::new();
+    let server = f.server().await;
+    let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+    let client = context.primary_client().unwrap();
+    let witness = f.approval(&f.envelope, f.now, 600_000);
+    let authority = f.approval_authority(&witness);
+    let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+        .await
+        .unwrap();
+    revoke_record(&f, &witness);
+    let signer =
+        crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+    let result = crate::signing::envelope_signing::authorized_signature(
+        &f.envelope,
+        &signer,
+        context.network_passphrase(),
+        MainnetConsumer::CliPay,
+        &auth,
+    )
+    .await;
+    assert_eq!(signer.sign_calls(), 0, "no signature after the revocation");
+    assert!(
+        matches!(
+            result,
+            Err(crate::mainnet::refusal::AuthorizedPathError::Refused(
+                P::ApprovalRevoked
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(f.wire()["authorizations"][0]["state"], "open");
+}
+
+/// A policy re-sign at the next sequence, with the credentials unchanged,
+/// refuses every authorization minted under the earlier sequence. A classic
+/// authorization under policy or approval authority refuses at the signing
+/// claim, never reaches the signer, and stays open. A message authorization
+/// refuses at its consumption and is not used.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn an_authorization_minted_before_a_resign_is_refused_at_the_claim() {
+    for approval in [false, true] {
+        let f = ResolverFixture::new();
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let witness = approval.then(|| f.approval(&f.envelope, f.now, 600_000));
+        let authority = match &witness {
+            Some(witness) => f.approval_authority(witness),
+            None => MainnetAuthority::from_decision(&f.captured_decision(), None).unwrap(),
+        };
+        let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+            .await
+            .unwrap();
+        assert_eq!(f.resign(), f.policy.sequence() + 1);
+        let signer =
+            crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+        let result = crate::signing::envelope_signing::authorized_signature(
+            &f.envelope,
+            &signer,
+            context.network_passphrase(),
+            MainnetConsumer::CliPay,
+            &auth,
+        )
+        .await;
+        assert_eq!(signer.sign_calls(), 0, "approval {approval}");
+        assert!(
+            matches!(
+                result,
+                Err(crate::mainnet::refusal::AuthorizedPathError::Refused(
+                    P::PolicyPinMismatch
+                ))
+            ),
+            "approval {approval}: {result:?}"
+        );
+        assert_eq!(
+            f.wire()["authorizations"][0]["state"],
+            "open",
+            "approval {approval}"
+        );
+    }
+    // A classic authorization claimed and signed before the re-sign refuses
+    // at its transaction consumption, writes nothing, and stays claimed.
+    {
+        use super::super::{
+            AuthorizationDomain, RecomputedFacts,
+            digest::{content_digest, entries_digest},
+        };
+        use crate::policy_state::{
+            ConsumptionBinding, DomainBinding, SubmissionBinding, WindowStoreError,
+        };
+        let f = ResolverFixture::new();
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let witness = f.approval(&f.envelope, f.now, 600_000);
+        let authority = f.approval_authority(&witness);
+        let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+            .await
+            .unwrap();
+        let signer =
+            crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+        crate::signing::envelope_signing::authorized_signature(
+            &f.envelope,
+            &signer,
+            context.network_passphrase(),
+            MainnetConsumer::CliPay,
+            &auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(signer.sign_calls(), 1, "signed under the earlier sequence");
+        let claimed = f.wire()["authorizations"][0]["state"].clone();
+        assert_ne!(claimed, "open");
+        assert_eq!(f.resign(), f.policy.sequence() + 1);
+        let DomainBinding::Transaction {
+            tx_hash,
+            source,
+            sequence,
+            max_time,
+            ..
+        } = &auth.payload.binding
+        else {
+            unreachable!()
+        };
+        let facts = RecomputedFacts {
+            content_digest: content_digest(AuthorizationDomain::Transaction, tx_hash),
+            entries_digest: entries_digest(auth.entries()),
+            audit: auth.header.audit.fresh_facts().unwrap(),
+        };
+        let before = f.wire();
+        let consumed = f.window.consume_authorization(
+            &f.profile,
+            auth.id(),
+            &auth.consume_expect(&facts),
+            &ConsumptionBinding::Transaction(SubmissionBinding {
+                destinations: Default::default(),
+                chain_scope: Some(crate::policy_state::ChainScope::for_chain(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                )),
+                fee_bump: None,
+                envelope_hash: stellar_agent_core::approval::subject::approval_subject_classic(
+                    &f.envelope,
+                ),
+                tx_hash: *tx_hash,
+                source: source.clone(),
+                sequence: *sequence,
+                max_time: max_time.unwrap(),
+                pending_since_ms: f.now,
+                submission_ledger: 100,
+                submission_anchor: None,
+            }),
+        );
+        assert!(
+            matches!(
+                consumed,
+                Err(WindowStoreError::AuthorizationRefused {
+                    precondition: P::PolicyPinMismatch
+                })
+            ),
+            "{consumed:?}"
+        );
+        assert_eq!(f.wire(), before, "a refused consumption writes nothing");
+        assert_eq!(f.wire()["authorizations"][0]["state"], claimed);
+    }
+    let f = x402_fixture();
+    let parts = x402_parts(&f, 1);
+    let witness = f.x402_approval(&parts.root, Some(MESSAGE_HOME_DOMAIN), f.now);
+    let identity = f.link(witness.nonce()).map(|link| link.operation_id);
+    let auth = message_under(&f, &parts, &witness, identity).unwrap();
+    let id = serde_json::to_value(auth.id()).unwrap();
+    assert_eq!(f.resign(), f.policy.sequence() + 1);
+    assert!(matches!(
+        consume_message_sign(&f.context, auth, &f.window),
+        Err(MainnetAuthorizationError::Refused(P::PolicyPinMismatch))
+    ));
+    let record = f.wire()["authorizations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(record["state"], "invalidated");
+}

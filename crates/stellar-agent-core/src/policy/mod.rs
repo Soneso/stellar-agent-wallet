@@ -1324,7 +1324,11 @@ pub enum PolicyError {
     /// Equal sequences name different bodies or owners.
     #[error("policy.sequence_fork")]
     SequenceFork,
-    /// An enabled installation has no policy pin.
+    /// An enabled installation has no policy pin, or a compare-only load
+    /// finds a pin entry in the keyring without its policy-state lock file.
+    /// That pin exists: a [`v1::verified::PinMode::Advance`] load in an
+    /// existing window-state directory recreates the lock file and compares
+    /// the pin.
     #[error("policy.pin_absent")]
     PinAbsent,
     /// A new owner has no statement from the pinned owner.

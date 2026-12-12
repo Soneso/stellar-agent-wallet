@@ -687,7 +687,7 @@ Set `engine = "noop"` in the profile's `[policy]` table, then restart MCP.
 To switch back, set the signed policy's top-level `engine = "v1"`, run the
 same signing command, set the profile selector to `v1`, and restart MCP.
 Each re-sign assigns a higher sequence from the body and pin.
-Signing writes the policy atomically and never advances the pin.
+Signing advances an existing pin to the signed body, then writes the policy atomically.
 Intermediate mismatches refuse with `policy.engine_selection_unsigned`;
 the message names the engine selection. Selection refusal never advances the pin.
 Both CLI and MCP verify the signature, scope, sequence, pin, and owner rotation.
@@ -957,8 +957,8 @@ stellar-agent profile sign-policy --profile operator --secret-env NEW_OWNER_SEED
 stellar-agent profile enroll-owner-key --profile operator --secret-env NEW_OWNER_SEED --force
 ```
 
-The next verified load, at MCP startup or a mainnet write, advances the pin to
-the new owner and refuses with `auth.enrolled_identity_unusable`
+Signing advances the pin to the new owner. The next verified load, at MCP
+startup or a mainnet write, refuses with `auth.enrolled_identity_unusable`
 (`owner_mismatch`) until the signer is bound to that owner. Then run
 `stellar-agent profile bind-signer --profile operator --owner-secret-env NEW_OWNER_SEED`
 and restart the MCP server.
@@ -967,6 +967,11 @@ Supply each variable through the secret-entry procedure and unset both afterward
 If signing uses `--file`, install that file at `policies/operator.toml` before
 running enrollment. The previous seed must match the pinned owner, or the
 enrolled owner when no pin exists.
+If signing refuses with `sign_policy.policy_file_write_failed` after the pin
+advanced, every load refuses the earlier file. Once the file can be written,
+run the same `sign-policy` command again with both seeds: the pin then names
+the new owner, so the previous seed must match the enrolled owner. Then
+continue with enrollment.
 Enrollment checks the installed policy whenever an enablement nonce or a
 policy pin exists at the profile's window-state entry, or an enablement nonce
 exists at its default entry, whatever chain the profile file names. A pin
@@ -976,7 +981,8 @@ statement.
 The `[owner_rotation]` table names `previous_owner` and `new_owner` as G-strkeys
 and carries a hex `sig` from the previous owner.
 It binds the scope, sequence, and every rule; the new owner's signature covers
-that table too. The next verified load advances the pin to the new owner.
+that table too. Signing advances an existing pin to the new owner; without a
+pin, the next verified load records it.
 A later load of the same policy succeeds without another rotation.
 
 Enrolling the pinned owner's own key needs no statement, so
@@ -1196,7 +1202,7 @@ reason = "review"
 | Policy-body element | Meaning |
 |---|---|
 | `version`, `scope`, `sequence`, `[[rules]]` | `version = 2`, profile-specific scope, a positive sequence, and explicit rules. This policy is separate from the profile document. |
-| Sequence allocation | Signing assigns `max(pin, body) + 1`. Signing does not advance the pin. The first CLI value verb or MCP server start on the new body advances it; `profile enable-mainnet --check` does not. |
+| Sequence allocation | Signing assigns `max(pin, body) + 1` and advances an existing pin to the signed body under the policy-state lock. Without a pin, the first CLI value verb or MCP server start on the body establishes it; `profile enable-mainnet --check` does not. |
 | Pin comparison | A pin refuses v1 or a lower sequence. Equal sequence with another digest or owner is a fork. |
 | `[mainnet].chain` | Optional on mainnet, where an absent key or `"stellar:mainnet"` passes and any other value refuses with `policy.protections_chain_mismatch`. Protected testnet refuses an absent protections table or an absent `chain` key. A supplied `chain` must match the actual profile chain. Mainnet permits an absent table chain. Part of the signed canonical bytes when present. |
 | `[mainnet].profile` | Dedicated profile name. |
@@ -1372,8 +1378,8 @@ Both MCP names need matching rules. Missing matches deny with
 `policy.deny.no_matching_rule`. A matching rule grants no admission to an
 excluded operation.
 
-Signing assigns `max(pin, body) + 1` without advancing the pin. A verified
-load can advance it. A pin refuses v1 or a lower sequence with
+Signing assigns `max(pin, body) + 1` and advances an existing pin to the signed
+body. A verified load establishes an absent pin. A pin refuses v1 or a lower sequence with
 `policy.sequence_rollback`. Equal sequence with another digest or owner
 refuses with `policy.sequence_fork`. The maximum sequence is `i64::MAX`;
 signing at that maximum refuses with `sign_policy.sequence_exhausted`.

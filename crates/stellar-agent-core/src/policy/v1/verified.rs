@@ -38,10 +38,11 @@ pub enum PinMode {
     /// Compare freshness without changing the pin or creating any file.
     ///
     /// An existing lock is held shared across the pin read and the
-    /// comparison. An absent lock file or window-state directory reads as an
-    /// absent pin. A pin left behind after its lock file was removed is
-    /// therefore not compared until a load in [`PinMode::Advance`] recreates
-    /// the lock.
+    /// comparison. Without the lock file or the window-state directory, a pin
+    /// entry in the keyring refuses the load with [`PolicyError::PinAbsent`],
+    /// so a removed lock file cannot hide the pin; without an entry the pin
+    /// is absent. A load in [`PinMode::Advance`] recreates a missing lock
+    /// file in an existing directory.
     CompareOnly,
 }
 
@@ -78,7 +79,9 @@ pub struct PolicyInspection {
     /// `None` when the file could not be read or verified.
     pub document: Option<DocumentMut>,
     /// The pin the freshness comparison read, or `None` when the load stopped
-    /// before it. An absent lock file reads as [`PinState::Absent`].
+    /// before it. An absent lock file reads as [`PinState::Absent`]; with a
+    /// pin entry in the keyring, `verified` then refuses with
+    /// [`PolicyError::PinAbsent`].
     pub pin: Option<PinState>,
     /// The outcome of the compare-only verified load.
     pub verified: Result<VerifiedPolicy, PolicyError>,
@@ -345,6 +348,180 @@ pub fn pin_provisioning_policy(
     Ok(())
 }
 
+/// Advances the pin `state`, read under the exclusive `lock`, to `signed`,
+/// a policy text that `load.owner_pubkey` signed, before the caller replaces
+/// the policy file with it under the same lock. A re-sign thereby refuses
+/// every load of the earlier file and every authorization minted under it.
+///
+/// Returns whether the pin advanced. An absent pin stays absent: a verified
+/// load or provisioning establishes the first pin. A v1 text carries no
+/// sequence, so over a present pin it refuses as a rollback: it could not
+/// advance the pin past the earlier file. A present pin advances by the
+/// rules of a verified load: a lower sequence refuses as a rollback, the
+/// pinned sequence with another digest or owner
+/// as a fork, and a new owner needs the pinned owner's rotation statement.
+/// The body checks of a load are not repeated.
+///
+/// # Errors
+/// The signature, sequence, rollback, fork, and rotation errors of
+/// [`load_verified_policy`], and an unwritable pin.
+pub fn advance_pin_to_signed(
+    lock: &WindowStoreLock,
+    load: &PolicyLoad<'_>,
+    state: &PinState,
+    signed: &str,
+) -> Result<bool, PolicyError> {
+    let PinState::Present(_) = state else {
+        return Ok(false);
+    };
+    let document = load_signed_policy_text(
+        signed,
+        load.profile_name,
+        load.owner_pubkey,
+        &load.profile.network_passphrase,
+    )?;
+    if document.version != 2 {
+        return Err(PolicyError::SequenceRollback);
+    }
+    let doc = signed
+        .parse::<DocumentMut>()
+        .map_err(|e| PolicyError::toml_syntax(signed, &e))?;
+    let sequence = sequence(&doc)?;
+    let digest = crate::mainnet::verified_policy::policy_digest(&canonical_bytes(signed)?);
+    if !advances(
+        state,
+        sequence,
+        digest,
+        *load.owner_pubkey,
+        signed,
+        load.profile,
+    )? {
+        return Ok(false);
+    }
+    let pin = Pin::new(sequence, digest, *load.owner_pubkey).map_err(PolicyError::from)?;
+    pin::write(
+        lock,
+        &PinScope::for_profile(load.window_path, load.profile),
+        &pin,
+    )
+    .map_err(PolicyError::from)?;
+    Ok(true)
+}
+
+/// Why [`publish_signed_policy`] did not complete.
+#[derive(Debug)]
+pub enum PublishError {
+    /// The state lock, the pin read, or the pin advance refused. Nothing was
+    /// written.
+    Policy(PolicyError),
+    /// The policy file could not be replaced. `pin_advanced` tells whether
+    /// the pin already names the signed text, so that every load refuses the
+    /// earlier file.
+    Write {
+        /// The replacement's error.
+        error: std::io::Error,
+        /// Whether the pin advanced before the replacement.
+        pin_advanced: bool,
+    },
+}
+
+/// Takes the exclusive policy-state lock that a publication of a signed
+/// policy holds across its pin read, pin advance, and file replacement.
+///
+/// The keyring entry decides whether a pin exists, not the window-state
+/// directory. With a pin entry, the directory and the lock file are created
+/// when absent, so a directory moved away cannot hide the pin. Without one,
+/// the lock is taken when the directory exists, and `None` is returned
+/// otherwise: no pin exists, and no directory is created.
+///
+/// # Errors
+/// [`PolicyError::PinUnusable`] for an unreadable pin entry, and the lock
+/// errors of [`acquire_state_lock`], including a directory that cannot be
+/// created.
+pub fn acquire_publication_lock(
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<Option<WindowStoreLock>, PolicyError> {
+    let directory = window_path
+        .parent()
+        .filter(|directory| !directory.as_os_str().is_empty());
+    if pin::entry_present(&profile.policy_window_state_key_id).map_err(PolicyError::from)? {
+        if let Some(directory) = directory {
+            std::fs::create_dir_all(directory)
+                .map_err(|error| PolicyError::StateLockIo { kind: error.kind() })?;
+        }
+    } else if !directory.is_some_and(Path::exists) {
+        return Ok(None);
+    }
+    acquire_state_lock(window_path, profile).map(Some)
+}
+
+/// Reads the pin a publication of a signed policy will advance, before the
+/// owner signs. A present lock file is read under the shared lock and
+/// nothing is created. Without the lock file, a pin entry in the keyring is
+/// read under [`acquire_publication_lock`], which recreates the directory
+/// and the lock file. Without either, the pin is absent and nothing is
+/// created.
+///
+/// # Errors
+/// The errors of [`read_pin_without_creating`] and
+/// [`acquire_publication_lock`].
+pub fn read_pin_for_publication(
+    window_path: &Path,
+    profile: &Profile,
+) -> Result<PinState, PolicyError> {
+    let state = read_pin_without_creating(window_path, profile)?;
+    if state != PinState::Absent
+        || !pin::entry_present(&profile.policy_window_state_key_id).map_err(PolicyError::from)?
+    {
+        return Ok(state);
+    }
+    match acquire_publication_lock(window_path, profile)? {
+        Some(lock) => pin::read(&lock, &PinScope::for_profile(window_path, profile))
+            .map_err(PolicyError::from),
+        None => Ok(PinState::Absent),
+    }
+}
+
+/// Publishes `signed`, a policy text that `load.owner_pubkey` signed, at
+/// `load.path`: under the exclusive policy-state lock it advances the pin
+/// with [`advance_pin_to_signed`], then calls `replace` to write the file.
+/// Every pin writer takes that lock, so no load compares the pin between
+/// the advance and the replacement. The pin advances first, so a failed
+/// replacement leaves a pin that refuses the earlier file.
+///
+/// [`acquire_publication_lock`] takes the lock: a pin entry in the keyring
+/// recreates a missing window-state directory and lock file. Without a pin
+/// entry or a directory, the replacement runs without the lock.
+///
+/// Returns whether the pin advanced.
+///
+/// # Errors
+/// [`PublishError::Policy`] for the lock, pin, and advance errors, with no
+/// file written; [`PublishError::Write`] when `replace` fails.
+pub fn publish_signed_policy(
+    load: &PolicyLoad<'_>,
+    signed: &str,
+    replace: impl FnOnce(&Path, &str) -> std::io::Result<()>,
+) -> Result<bool, PublishError> {
+    let lock =
+        acquire_publication_lock(load.window_path, load.profile).map_err(PublishError::Policy)?;
+    let pin_advanced = match &lock {
+        Some(lock) => {
+            let state = pin::read(lock, &PinScope::for_profile(load.window_path, load.profile))
+                .map_err(|e| PublishError::Policy(e.into()))?;
+            advance_pin_to_signed(lock, load, &state, signed).map_err(PublishError::Policy)?
+        }
+        None => false,
+    };
+    replace(load.path, signed).map_err(|error| PublishError::Write {
+        error,
+        pin_advanced,
+    })?;
+    drop(lock);
+    Ok(pin_advanced)
+}
+
 /// Acquires the policy-state lock, retrying contention as
 /// [`WindowStoreLock::acquire_for_with_retry`] does. The lock file is created
 /// when absent; its directory must exist.
@@ -404,6 +581,37 @@ pub fn with_pin_without_creating<T>(
     .map_err(state_lock_error)?
     {
         Some(lock) => compare_under(&lock, window_path, profile, compare),
+        None => Ok(compare(PinState::Absent)),
+    }
+}
+
+/// Runs `compare` on the pin a compare-only load decides from, creating no
+/// file. An existing lock file is held shared across the read and the
+/// comparison. Without the lock file or its directory, the keyring pin entry
+/// decides, as it decides for a publication: with an entry the load refuses,
+/// because the pin it cannot read under the lock may refuse the file; without
+/// one the pin is absent.
+///
+/// # Errors
+/// [`PolicyError::PinAbsent`] for a pin entry without its lock file, and the
+/// errors of [`with_pin_without_creating`] and [`pin::entry_present`].
+fn with_pin_for_comparison<T>(
+    window_path: &Path,
+    profile: &Profile,
+    compare: impl FnOnce(PinState) -> T,
+) -> Result<T, PolicyError> {
+    match WindowStoreReadLock::acquire_existing_for_with_retry(
+        window_path,
+        &profile.policy_window_state_key_id,
+    )
+    .map_err(state_lock_error)?
+    {
+        Some(lock) => compare_under(&lock, window_path, profile, compare),
+        None if pin::entry_present(&profile.policy_window_state_key_id)
+            .map_err(PolicyError::from)? =>
+        {
+            Err(PolicyError::PinAbsent)
+        }
         None => Ok(compare(PinState::Absent)),
     }
 }
@@ -619,7 +827,9 @@ fn into_verified(
 /// Refuses invalid signatures or bodies, a test owner-key source for a
 /// protected v2 policy with a protections table, rollback, forks, lock failures, and an unusable
 /// pin. Owner changes require a valid rotation statement; an enabled
-/// installation also requires a present pin.
+/// installation also requires a present pin. [`PolicyError::PinAbsent`]
+/// also refuses a [`PinMode::CompareOnly`] load when the keyring holds a pin
+/// entry and the policy-state lock file is missing; that load creates no file.
 pub fn load_verified_policy(
     load: &PolicyLoad<'_>,
     window_state: PolicyStateStore,
@@ -665,7 +875,7 @@ pub fn load_verified_policy(
             }
         }
         PinMode::CompareOnly => {
-            with_pin_without_creating(load.window_path, load.profile, |state| {
+            with_pin_for_comparison(load.window_path, load.profile, |state| {
                 compare(&state)?;
                 check_engine_selection(load, &signed.doc)
             })??;
@@ -785,18 +995,23 @@ pub fn inspect_verified_policy(
     };
     let mut pin = None;
     let verified = check_body(load, &signed).and_then(|body| {
-        let (state, checked) =
-            with_pin_without_creating(load.window_path, load.profile, |state| {
-                let checked = advances(
-                    &state,
-                    body.sequence,
-                    body.digest,
-                    *load.owner_pubkey,
-                    &signed.raw,
-                    load.profile,
-                );
-                (state, checked)
-            })?;
+        let compared = with_pin_for_comparison(load.window_path, load.profile, |state| {
+            let checked = advances(
+                &state,
+                body.sequence,
+                body.digest,
+                *load.owner_pubkey,
+                &signed.raw,
+                load.profile,
+            );
+            (state, checked)
+        });
+        // Only a pin entry without its lock file refuses as absent here; the
+        // comparison's own refusals are inside the pair.
+        let (state, checked) = match compared {
+            Err(PolicyError::PinAbsent) => (PinState::Absent, Err(PolicyError::PinAbsent)),
+            compared => compared?,
+        };
         pin = Some(state);
         checked?;
         check_engine_selection(load, &signed.doc)?;
@@ -935,6 +1150,16 @@ mod tests {
             key: &SigningKey,
             mode: PinMode,
         ) -> Result<VerifiedPolicy, PolicyError> {
+            self.load_in(&self.dir.path().join("state.window"), raw, key, mode)
+        }
+        /// [`Fixture::load`] against the window-state store at `window`.
+        fn load_in(
+            &self,
+            window: &Path,
+            raw: &str,
+            key: &SigningKey,
+            mode: PinMode,
+        ) -> Result<VerifiedPolicy, PolicyError> {
             let canonical = canonical_bytes(raw).unwrap();
             let signed = format!(
                 "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
@@ -950,7 +1175,7 @@ mod tests {
                     profile_name: "operator",
                     owner_pubkey: &key.verifying_key().to_bytes(),
                     owner_source: OwnerKeySource::Keyring,
-                    window_path: &self.dir.path().join("state.window"),
+                    window_path: window,
                 },
                 PolicyStateStore::new(),
                 mode,
@@ -963,6 +1188,122 @@ mod tests {
             self.load(&self.body(1), &self.old, PinMode::Advance)
                 .unwrap();
         }
+    }
+
+    /// A version 1 text carries no sequence, so its publication over a
+    /// present pin refuses as a rollback before the file is replaced, and the
+    /// pin keeps its sequence.
+    #[test]
+    #[serial]
+    fn publishing_a_v1_text_over_a_present_pin_refuses_without_writing() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let fixture = Fixture::new();
+        fixture.seed_pin();
+        let before = fixture.pin();
+        let raw = fixture
+            .body(2)
+            .replace("version = 2", "version = 1")
+            .replace("sequence = 2\n", "");
+        let canonical = canonical_bytes(&raw).unwrap();
+        let signed = format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(fixture.old.verifying_key().to_bytes()),
+            crate::hex::encode(&sign(&digest(&canonical), &fixture.old))
+        );
+        let path = fixture.dir.path().join("policy.toml");
+        let result = publish_signed_policy(
+            &PolicyLoad {
+                path: &path,
+                profile: &fixture.profile,
+                profile_name: "operator",
+                owner_pubkey: &fixture.old.verifying_key().to_bytes(),
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &fixture.dir.path().join("state.window"),
+            },
+            &signed,
+            |_, _| {
+                Err(std::io::Error::other(
+                    "a refused publication replaces no file",
+                ))
+            },
+        );
+        assert!(
+            matches!(
+                result,
+                Err(PublishError::Policy(PolicyError::SequenceRollback))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(fixture.pin(), before);
+    }
+
+    /// With the lock file removed, or the window-state directory moved away,
+    /// the keyring pin entry still decides a compare-only load and an
+    /// inspection: both refuse with `PinAbsent`, the earlier file as well as
+    /// the pinned one, and neither creates the lock file or the directory.
+    /// Once an advancing load recreates the lock file, the earlier file
+    /// refuses as a rollback and the pinned file loads.
+    #[test]
+    #[serial]
+    fn a_compare_only_load_without_the_lock_file_refuses_with_a_pin_entry() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let f = Fixture::new();
+        let state = f.dir.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let window = state.join("policy.window");
+        let lock_file = crate::policy::state_lock::window_lock_path(
+            &window,
+            &f.profile.policy_window_state_key_id,
+        );
+        f.load_in(&window, &f.body(1), &f.old, PinMode::Advance)
+            .unwrap();
+        f.load_in(&window, &f.body(2), &f.old, PinMode::Advance)
+            .unwrap();
+        let path = f.dir.path().join("policy.toml");
+        let owner = f.old.verifying_key().to_bytes();
+        let inspect = || {
+            inspect_verified_policy(
+                &PolicyLoad {
+                    path: &path,
+                    profile: &f.profile,
+                    profile_name: "operator",
+                    owner_pubkey: &owner,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: &window,
+                },
+                PolicyStateStore::new(),
+            )
+        };
+        let moved = f.dir.path().join("moved");
+        for directory_moved in [false, true] {
+            if directory_moved {
+                std::fs::rename(&state, &moved).unwrap();
+            } else {
+                std::fs::remove_file(&lock_file).unwrap();
+            }
+            for sequence in [1, 2] {
+                let load = f.load_in(&window, &f.body(sequence), &f.old, PinMode::CompareOnly);
+                assert!(
+                    matches!(load, Err(PolicyError::PinAbsent)),
+                    "directory moved {directory_moved}, sequence {sequence}: {load:?}"
+                );
+                let inspection = inspect();
+                assert_eq!(inspection.pin, Some(PinState::Absent));
+                assert!(matches!(inspection.verified, Err(PolicyError::PinAbsent)));
+            }
+            assert!(!lock_file.exists());
+            assert_eq!(state.exists(), !directory_moved);
+        }
+        std::fs::rename(&moved, &state).unwrap();
+        f.load_in(&window, &f.body(2), &f.old, PinMode::Advance)
+            .unwrap();
+        assert!(lock_file.exists());
+        let earlier = f.load_in(&window, &f.body(1), &f.old, PinMode::CompareOnly);
+        assert!(matches!(earlier, Err(PolicyError::SequenceRollback)));
+        let current = f.load_in(&window, &f.body(2), &f.old, PinMode::CompareOnly);
+        assert_eq!(current.unwrap().sequence(), 2);
     }
 
     /// While a reader holds the policy-state lock, a compare-only load and an

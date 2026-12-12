@@ -3455,6 +3455,146 @@ async fn x402_public_signature_margin_matrix() {
     }
 }
 
+/// Both tools count protected headroom from the highest ledger the payment
+/// observed before the `getLatestLedger` read: the simulation ledger (100 in
+/// the double) or the later readiness ledger. After the simulation the readiness
+/// reads report `readiness` and every `getLatestLedger` read reports `read`,
+/// which trails both. Each refused window leaves 6 ledgers after that floor,
+/// so the pre-mint check refuses before the seed is read. A window one
+/// ledger longer signs, with the post-sign read still trailing.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_lagging_headroom_read_counts_from_the_simulation_and_readiness_ledgers() {
+    for authenticated in [false, true] {
+        // (readiness, read, maxTimeoutSeconds, signs)
+        for (readiness, read, timeout_secs, signs) in [
+            // Readiness 3 ahead of the simulation; window 9 leaves 6 after 103.
+            (103_u32, 99_u32, 45_u32, false),
+            // Readiness 1 behind the simulation; window 6 leaves 6 after 100.
+            (99, 98, 30, false),
+            // Window 7 leaves 7 after 100 before mint and after signing.
+            (99, 98, 35, true),
+        ] {
+            let case = format!(
+                "auth={authenticated} readiness={readiness} read={read} timeout={timeout_secs}s"
+            );
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let control = Arc::clone(&run.control);
+            let simulated = Arc::new(AtomicBool::new(false));
+            run.control.on_request(move |method| match method {
+                "simulateTransaction" => simulated.store(true, Ordering::SeqCst),
+                "getHealth" | "getLedgers" if simulated.load(Ordering::SeqCst) => control
+                    .latest_ledger_override
+                    .store(readiness, Ordering::SeqCst),
+                "getLatestLedger" if simulated.load(Ordering::SeqCst) => {
+                    control.latest_ledger_override.store(read, Ordering::SeqCst);
+                }
+                _ => {}
+            });
+            let mut req = run.f.requirements();
+            req.max_timeout_seconds = timeout_secs;
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let result = call_muxed(&run, authenticated, args).await;
+            if signs {
+                assert_eq!(result["ok"], true, "{case}: {result}");
+                assert!(result["data"]["paymentSignature"].is_string(), "{case}");
+                assert_eq!(
+                    run.control.count("getLatestLedger"),
+                    2,
+                    "{case}: one read before mint, one after signing"
+                );
+            } else {
+                assert_eq!(result["ok"], false, "{case}: {result}");
+                assert_eq!(
+                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    "{case}: {result}"
+                );
+                assert_eq!(
+                    run.control.count("getLatestLedger"),
+                    1,
+                    "{case}: refused at the pre-mint read"
+                );
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0, "{case}");
+                assert!(records(&run.f, "soroban").is_empty(), "{case}");
+            }
+        }
+    }
+}
+
+/// Both tools count protected headroom from the library's entry readiness
+/// ledger when it leads every later report. Before the simulation the readiness reads
+/// report `entry` and every other read reports 100; the simulation reports
+/// 100, the later readiness reads `later`, and every `getLatestLedger` read
+/// `read`. A window of 10 leaves 6 ledgers after 104, so the pre-mint check
+/// refuses before the seed is read; a window of 11 signs.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
+    for authenticated in [false, true] {
+        // (entry, later, read, maxTimeoutSeconds, signs)
+        for (entry, later, read, timeout_secs, signs) in [
+            (104_u32, 101_u32, 99_u32, 50_u32, false),
+            (104, 101, 99, 55, true),
+        ] {
+            let case = format!(
+                "auth={authenticated} entry={entry} later={later} read={read} timeout={timeout_secs}s"
+            );
+            let run = Run::build(|raw| authenticated_policy(&raw)).await;
+            let control = Arc::clone(&run.control);
+            let simulated = Arc::new(AtomicBool::new(false));
+            run.control.on_request(move |method| {
+                let after = simulated.load(Ordering::SeqCst);
+                let ledger = match method {
+                    "simulateTransaction" => {
+                        simulated.store(true, Ordering::SeqCst);
+                        if after { later } else { 100 }
+                    }
+                    "getHealth" | "getLedgers" if after => later,
+                    "getHealth" | "getLedgers" => entry,
+                    "getLatestLedger" if after => read,
+                    _ if after => later,
+                    _ => 100,
+                };
+                control
+                    .latest_ledger_override
+                    .store(ledger, Ordering::SeqCst);
+            });
+            let mut req = run.f.requirements();
+            req.max_timeout_seconds = timeout_secs;
+            let mut args = run.args(HOME, None);
+            args.payment_required = serde_json::to_string(&req).unwrap();
+            let result = call_muxed(&run, authenticated, args).await;
+            if signs {
+                assert_eq!(result["ok"], true, "{case}: {result}");
+                assert!(result["data"]["paymentSignature"].is_string(), "{case}");
+                assert_eq!(
+                    run.control.count("getLatestLedger"),
+                    2,
+                    "{case}: one read before mint, one after signing"
+                );
+            } else {
+                assert_eq!(result["ok"], false, "{case}: {result}");
+                assert_eq!(
+                    result["error"]["code"], "network.mainnet_authorization_refused",
+                    "{case}: {result}"
+                );
+                assert_eq!(
+                    run.control.count("getLatestLedger"),
+                    1,
+                    "{case}: refused at the pre-mint read"
+                );
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0, "{case}");
+                assert!(records(&run.f, "soroban").is_empty(), "{case}");
+            }
+        }
+    }
+}
+
 /// Rule 5 x402 matrix: both tools persist the exact authorization-capped
 /// `AttemptRequest.send_by_ms` (unchanged across storage reopen), forbid signed
 /// transmission when crossing `send_by_ms` between signing/recording and signed

@@ -296,8 +296,9 @@ pub fn provision_or_load(
 /// Loads the certificate at `cert_path` and the key at `key_path`, whose
 /// leaf certificate's SubjectPublicKeyInfo must hash to `pin`.
 ///
-/// Never generates a certificate. The leaf is the first `CERTIFICATE` block
-/// of the certificate file; the whole file is served as the chain. The key
+/// Never generates a certificate. The pin check and the signed-origin
+/// listener read the certificate file with one parse: the listener serves its
+/// certificates as the chain, and the leaf is the first of them. The key
 /// file must pass the same permission check as a generated key. The
 /// fingerprint is the SHA-256 of the leaf's whole DER, as
 /// [`provision_or_load`] reports it.
@@ -327,10 +328,7 @@ pub fn load_pinned(
 /// Returns the configured field refusal or private-key permission refusal.
 fn load_configured(cert_path: &Path, key_path: &Path) -> Result<ProvisionedTls, TlsProvisionError> {
     let cert_pem = read_configured(cert_path, TlsFileField::CertPath)?;
-    let cert_text = std::str::from_utf8(&cert_pem)
-        .map_err(|_| file_problem(TlsFileField::CertPath, TlsFileProblem::NoCertificate))?;
-    let leaf = pem_decode_first_block(cert_text)
-        .ok_or_else(|| file_problem(TlsFileField::CertPath, TlsFileProblem::NoCertificate))?;
+    let leaf = served_leaf(&cert_pem)?;
     leaf_spki(&leaf).ok_or_else(|| {
         file_problem(TlsFileField::CertPath, TlsFileProblem::MalformedCertificate)
     })?;
@@ -352,10 +350,7 @@ fn load_configured(cert_path: &Path, key_path: &Path) -> Result<ProvisionedTls, 
 
 /// Checks the actual served leaf against the startup pin.
 pub(crate) fn verify_pin(tls: &ProvisionedTls, pin: &[u8; 32]) -> Result<(), TlsProvisionError> {
-    let leaf = std::str::from_utf8(&tls.cert_pem)
-        .ok()
-        .and_then(pem_decode_first_block)
-        .ok_or_else(|| file_problem(TlsFileField::CertPath, TlsFileProblem::NoCertificate))?;
+    let leaf = served_leaf(&tls.cert_pem)?;
     let spki = leaf_spki(&leaf).ok_or_else(|| {
         file_problem(TlsFileField::CertPath, TlsFileProblem::MalformedCertificate)
     })?;
@@ -419,9 +414,7 @@ pub(crate) fn signed_server_config(
 ) -> Result<axum_server::tls_rustls::RustlsConfig, TlsProvisionError> {
     use rustls_pki_types::pem::PemObject as _;
     let invalid = || file_problem(TlsFileField::KeyPath, TlsFileProblem::InvalidPair);
-    let chain = rustls_pki_types::CertificateDer::pem_slice_iter(&tls.cert_pem)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| invalid())?;
+    let chain = served_chain(&tls.cert_pem).map_err(|_| invalid())?;
     let mut keys = rustls_pki_types::PrivateKeyDer::pem_slice_iter(&tls.key_pem)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|_| invalid())?;
@@ -444,6 +437,31 @@ pub(crate) fn signed_server_config(
     Ok(axum_server::tls_rustls::RustlsConfig::from_config(
         std::sync::Arc::new(config),
     ))
+}
+
+/// The certificates of the PEM file `cert_pem` in file order: the chain a
+/// signed-origin listener serves. A section starts only at a line that begins
+/// with `-----BEGIN `.
+fn served_chain(
+    cert_pem: &[u8],
+) -> Result<Vec<rustls_pki_types::CertificateDer<'static>>, rustls_pki_types::pem::Error> {
+    use rustls_pki_types::pem::PemObject as _;
+    rustls_pki_types::CertificateDer::pem_slice_iter(cert_pem).collect()
+}
+
+/// The first certificate of [`served_chain`], the leaf the listener presents.
+///
+/// # Errors
+/// Names `cert_path` with `MalformedCertificate` for a file the chain parse
+/// refuses, and with `NoCertificate` for a file without a certificate.
+fn served_leaf(
+    cert_pem: &[u8],
+) -> Result<rustls_pki_types::CertificateDer<'static>, TlsProvisionError> {
+    served_chain(cert_pem)
+        .map_err(|_| file_problem(TlsFileField::CertPath, TlsFileProblem::MalformedCertificate))?
+        .into_iter()
+        .next()
+        .ok_or_else(|| file_problem(TlsFileField::CertPath, TlsFileProblem::NoCertificate))
 }
 
 /// The bytes of the configured file at `path`, refusing with `field`.
@@ -1040,6 +1058,38 @@ mod tests {
                 load_pinned(&cert_path, &key_path, &signed.pin),
                 Err(TlsProvisionError::CertPinMismatch)
             ));
+        }
+
+        /// The pin check reads the leaf the listener presents. In a file of
+        /// one prefix byte, the pinned certificate, then another
+        /// certificate, the server's chain starts with the other
+        /// certificate, so the signed pin refuses with that certificate's
+        /// key, and the other certificate's own pin loads, fingerprints it,
+        /// and builds the server.
+        #[test]
+        fn signed_origin_pin_names_the_leaf_the_listener_presents() {
+            let signed = pinned_leaf(HOST, &rcgen::PKCS_ECDSA_P256_SHA256);
+            let other = pinned_leaf(HOST, &rcgen::PKCS_ECDSA_P256_SHA256);
+            assert_ne!(signed.pin, other.pin);
+            let dir = tempfile::TempDir::new().unwrap();
+            for prefix in [" ", "#"] {
+                let crafted = format!("{prefix}{}{}", signed.cert_pem, other.cert_pem);
+                let (cert_path, key_path) = write_pair(dir.path(), &crafted, &other.key_pem);
+                assert!(
+                    matches!(
+                        load_pinned(&cert_path, &key_path, &signed.pin),
+                        Err(TlsProvisionError::CertPinMismatch)
+                    ),
+                    "prefix {prefix:?}"
+                );
+                let tls = load_pinned(&cert_path, &key_path, &other.pin).unwrap();
+                assert_eq!(
+                    tls.fingerprint_sha256_hex,
+                    hex_sha256(&der_of(&other.cert_pem)),
+                    "prefix {prefix:?}"
+                );
+                assert!(signed_server_config(&tls).is_ok(), "prefix {prefix:?}");
+            }
         }
 
         /// Each missing, unreadable or certificate-less file names its field

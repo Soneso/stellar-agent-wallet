@@ -6156,10 +6156,9 @@ mod tests {
         assert_eq!(get(&fixture.nonce_ref()), nonce);
     }
 
-    fn assert_enabled_bindings(fixture: &Fixture, enabled: &serde_json::Value) -> PinState {
+    fn assert_enabled_bindings(fixture: &Fixture, enabled: &serde_json::Value) {
         assert_eq!(enabled["policy_needs_signature"], true);
-        let pin = fixture.pin();
-        assert!(matches!(&pin, PinState::Present(pin) if pin.sequence() == 8));
+        assert!(matches!(fixture.pin(), PinState::Present(pin) if pin.sequence() == 8));
         let rewritten = std::fs::read_to_string(fixture.path()).unwrap();
         let body = rewritten.parse::<toml_edit::DocumentMut>().unwrap();
         assert_eq!(body["mainnet"]["profile"].as_str(), Some("operator"));
@@ -6173,7 +6172,19 @@ mod tests {
             body["mainnet"]["installation_nonce_sha256"].as_str(),
             enabled["installation_nonce_sha256"].as_str()
         );
-        pin
+    }
+
+    /// Asserts that the pin names the body the signing result `signed`
+    /// reports.
+    fn assert_pin_names(fixture: &Fixture, signed: &serde_json::Value) {
+        let PinState::Present(pin) = fixture.pin() else {
+            panic!("missing pin");
+        };
+        assert_eq!(pin.sequence(), signed["data"]["sequence"].as_i64().unwrap());
+        assert_eq!(
+            stellar_agent_core::hex::encode(&pin.digest()),
+            signed["data"]["digest"].as_str().unwrap()
+        );
     }
 
     #[tokio::test]
@@ -6184,12 +6195,12 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (fixture, _home) = cycle_fixture();
         let enabled = enable_native_body(&fixture, false).await;
-        let pin = assert_enabled_bindings(&fixture, &enabled);
+        assert_enabled_bindings(&fixture, &enabled);
         let (status, signed) = sign_bound_body(&fixture).await;
         assert_eq!(status, 0, "{signed}");
         assert_eq!(signed["data"]["sequence"], 9);
         assert_eq!(signed["data"]["previous_sequence"], 8);
-        assert_eq!(fixture.pin(), pin);
+        assert_pin_names(&fixture, &signed);
     }
 
     #[tokio::test]
@@ -6233,7 +6244,7 @@ mod tests {
         let state = native_state(&mut fixture);
         assert_eq!(exit_code(&state), 0);
         assert_eq!(state.unwrap()["state"], "enabled");
-        assert!(matches!(fixture.pin(), PinState::Present(pin) if pin.sequence() == 8));
+        assert_pin_names(&fixture, &signed);
         assert!(get(&fixture.nonce_ref()).is_some());
     }
 
@@ -6286,7 +6297,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (mut fixture, _home) = cycle_fixture();
         let enabled = enable_native_body(&fixture, true).await;
-        let pin = assert_enabled_bindings(&fixture, &enabled);
+        assert_enabled_bindings(&fixture, &enabled);
         let snapshot = persisted(&fixture);
         let nonce = get(&fixture.nonce_ref());
         assert!(nonce.is_some());
@@ -6306,7 +6317,8 @@ mod tests {
         assert_eq!(status, 0, "{signed}");
         assert_eq!(signed["data"]["sequence"], 9);
         assert_eq!(signed["data"]["previous_sequence"], 8);
-        assert_eq!(fixture.pin(), pin);
+        assert_pin_names(&fixture, &signed);
+        let pin = fixture.pin();
         let snapshot = persisted(&fixture);
         let checked = check_native_body(&mut fixture);
         assert_eq!(exit_code(&checked), 0, "{checked:?}");
