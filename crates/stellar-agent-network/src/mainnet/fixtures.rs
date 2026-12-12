@@ -1828,6 +1828,49 @@ impl ResolverFixture {
         )
     }
 
+    /// Signs the fixture's policy body again at the next sequence with the
+    /// same owner and publishes it where the approval authority reads it, as
+    /// `profile sign-policy` does: the pin advances to it under the
+    /// policy-state lock before the file is replaced. Returns the new
+    /// sequence.
+    pub(crate) fn resign(&self) -> i64 {
+        use stellar_agent_core::policy::v1::{
+            canonical, signature,
+            verified::{OwnerKeySource, PolicyLoad, publish_signed_policy},
+        };
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+        let mut doc = std::fs::read_to_string(self.policy_path())
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        doc.remove("signature");
+        let sequence = doc["sequence"].as_integer().unwrap() + 1;
+        doc["sequence"] = toml_edit::value(sequence);
+        let raw = doc.to_string();
+        let canonical = canonical::canonical_bytes(&raw).unwrap();
+        let signature = signature::sign(&signature::digest(&canonical), &owner);
+        let signed = format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()),
+            stellar_agent_core::hex::encode(&signature)
+        );
+        let advanced = publish_signed_policy(
+            &PolicyLoad {
+                path: &self.policy_path(),
+                profile: &self.profile,
+                profile_name: "operator",
+                owner_pubkey: &owner.verifying_key().to_bytes(),
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &self.window_path(),
+            },
+            &signed,
+            |path, text| std::fs::write(path, text),
+        )
+        .unwrap();
+        assert!(advanced, "the re-sign advances the pin");
+        sequence
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     pub(crate) fn context_with_routes(
         &self,

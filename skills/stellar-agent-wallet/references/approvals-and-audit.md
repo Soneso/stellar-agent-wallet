@@ -575,7 +575,8 @@ A SEP-43 transaction tool counts another source's operations only when that sour
 A legacy envelope-only claim names the balance by ID, so its asset and amount
 read `not part of the signed claim transaction`.
 Every value renders control characters as visible escapes such as `\u{1b}`.
-A legacy request whose stored digest is not the digest of its stored envelope, a canonical request whose stored intent digest or challenge envelope fails validation, a request whose envelope does not decode, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
+A canonical request whose stored intent or challenge envelope does not match its approval record is refused with `approval.wrong_kind` and renders no page.
+A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
 Trustline summaries show the holder account, asset code, issuer, limit,
 fee, and sequence number.
 The CLI names the action `trustline change (ChangeTrust)`.

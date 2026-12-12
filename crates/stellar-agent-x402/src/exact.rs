@@ -19,7 +19,9 @@
 //!    oracle simulates the same unsigned envelope and the answers are compared;
 //!    later shared operational readiness on the payment's client; ledger
 //!    consistency; on protected/mainnet paths, a pre-mint `getLatestLedger`
-//!    headroom check (`>= 6` ledgers) and observation-time send-by check
+//!    headroom check (`>= 6` ledgers, counted from the highest of the read,
+//!    both readiness ledgers, and the simulation ledger) and observation-time
+//!    send-by check
 //!    (`send_by_ms > now_ms`), then uncancelled resolver mint guarded
 //!    immediately before post-resolver budget and send-by checks
 //! 6. Recheck original preparation deadline and `send_by_ms` after persistence
@@ -27,7 +29,9 @@
 //!    through SEP-43
 //! 7. Post-sign phase bounded by `min(phase_start + submit_timeout, send_by)`:
 //!    on protected/mainnet paths, one post-sign `getLatestLedger` headroom
-//!    check before `before_transmit`; wall-clock send-by recheck; caller's
+//!    check, counted from the highest of the read, both readiness ledgers,
+//!    and the simulation ledger, before `before_transmit`; wall-clock send-by
+//!    recheck; caller's
 //!    `before_transmit`, intent consumption, and exposure
 //! 8. Bounded re-simulation with signed auth (mandatory footprint refresh),
 //!    rechecking the unchanged wall-clock `send_by_ms` immediately before the
@@ -537,7 +541,9 @@ impl<'a> X402MainnetProofs<'a> {
     /// Preparation work intersects `identity_deadline` with a shared 30-second
     /// [`PreSendBudget`]. Before mint and again after signing (immediately
     /// before `before_transmit`), a single [`StellarRpcClient::latest_ledger_within`]
-    /// check requires at least six ledgers of headroom. Before mint, six
+    /// check requires at least six ledgers of headroom after the highest of
+    /// that read, both readiness ledgers, and the first simulation's ledger.
+    /// Before mint, six
     /// ledgers yields `send_by_ms == observed_at_ms` and refuses with
     /// [`X402Error::Deadline`] without minting or holding reservations.
     /// `resolve_soroban_intent` is checked before and after without cancelling
@@ -1204,9 +1210,10 @@ async fn create_payment_inner(
     };
     let muxed_contract = admission.is_some();
 
-    operational_check(client, prep_deadline)
+    let entry_health_ledger = operational_check(client, prep_deadline)
         .await
-        .map_err(X402Error::Readiness)?;
+        .map_err(X402Error::Readiness)?
+        .latest_ledger;
 
     // ── Step 3: Build SAC transfer InvokeHostFunction ─────────────────────────
     // SEP-41: transfer(from: Address, to: Address, amount: i128)
@@ -1373,21 +1380,16 @@ async fn create_payment_inner(
         signature_expiration_ledger,
     )?;
 
-    // Pre-mint headroom and observation-time send-by bound.
-    let headroom_ledger = if protected {
-        read_headroom_ledger(client, prep_deadline).await?
-    } else {
-        health_ledger
+    // Pre-mint headroom and observation-time send-by bound. The post-sign
+    // check counts from the same ledgers.
+    let ledgers = PaymentLedgers {
+        entry_health: entry_health_ledger,
+        health: health_ledger,
+        simulation: simulation_ledger,
+        expiration: signature_expiration_ledger,
     };
-    let observed_at_ms = stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
-    let ledger_send_by_ms = compute_send_by_ms(
-        signature_expiration_ledger,
-        headroom_ledger,
-        observed_at_ms,
-        protected,
-        None,
-    )?;
-    check_send_by_not_elapsed(ledger_send_by_ms, observed_at_ms, observed_at_ms)?;
+    let (ledger_send_by_ms, observed_at_ms) =
+        pre_mint_send_by(client, prep_deadline, protected, ledgers).await?;
     if Instant::now() >= prep_deadline {
         return Err(X402Error::Deadline);
     }
@@ -1670,8 +1672,7 @@ async fn create_payment_inner(
     // `getLatestLedger` immediately before `before_transmit`, intent
     // consumption, and exposure. Refusal takes the unexposed invalidation path.
     if protected {
-        let post_sign_ledger = read_headroom_ledger(client, signed_phase_deadline).await?;
-        check_headroom_ledgers(signature_expiration_ledger, post_sign_ledger, true)?;
+        check_post_sign_headroom(client, signed_phase_deadline, ledgers).await?;
     }
 
     let pre_transmit_now_ms =
@@ -1918,6 +1919,102 @@ async fn read_headroom_ledger(
             }
         }
     }
+}
+
+/// The ledgers that [`create_payment_inner`] observes before it mints: its
+/// own two readiness reports and its first simulation.
+///
+/// A readiness check that a caller runs before the payment, such as the MCP
+/// authenticated tool's gate before SEP-10, is not part of it. The oracle's
+/// ledger from the witness is not part of it either.
+#[derive(Debug, Clone, Copy)]
+struct PaymentLedgers {
+    /// The latest ledger of the entry readiness report of
+    /// [`create_payment_inner`], before the simulation.
+    entry_health: u32,
+    /// The latest ledger of the later readiness report of
+    /// [`create_payment_inner`], after the simulation.
+    health: u32,
+    /// The first simulation's latest ledger.
+    simulation: u32,
+    /// The signature expiration ledger computed from `simulation`.
+    expiration: u32,
+}
+
+impl PaymentLedgers {
+    /// The highest ledger the payment observed before its headroom reads:
+    /// the entry readiness ledger, the later readiness ledger, or the first
+    /// simulation's ledger.
+    fn observed(self) -> u32 {
+        self.entry_health.max(self.health).max(self.simulation)
+    }
+}
+
+/// The ledger a protected headroom check compares with the expiration
+/// ledger: the highest of one bounded `getLatestLedger` read, both readiness
+/// ledgers of [`PaymentLedgers`], and the first simulation's ledger. A read
+/// from a backend behind any of them thus adds no headroom the payment
+/// already used.
+///
+/// # Errors
+/// The errors of [`read_headroom_ledger`].
+async fn protected_headroom_ledger(
+    client: &StellarRpcClient,
+    deadline: Instant,
+    ledgers: PaymentLedgers,
+) -> Result<u32, X402Error> {
+    Ok(read_headroom_ledger(client, deadline)
+        .await?
+        .max(ledgers.observed()))
+}
+
+/// The pre-mint headroom check and the observation-time send-by bound.
+///
+/// A protected payment compares the expiration ledger with
+/// [`protected_headroom_ledger`]; a standard testnet payment with the health
+/// ledger. Returns the ledger send-by bound and the observation time, both
+/// in Unix milliseconds.
+///
+/// # Errors
+/// [`X402Error::Margin`] or [`X402Error::Deadline`] when the headroom or the
+/// send-by bound is too short, and the read and clock errors.
+async fn pre_mint_send_by(
+    client: &StellarRpcClient,
+    deadline: Instant,
+    protected: bool,
+    ledgers: PaymentLedgers,
+) -> Result<(u64, u64), X402Error> {
+    let headroom_ledger = if protected {
+        protected_headroom_ledger(client, deadline, ledgers).await?
+    } else {
+        ledgers.health
+    };
+    let observed_at_ms = stellar_agent_network::clock::now_ms().map_err(X402Error::Readiness)?;
+    let ledger_send_by_ms = compute_send_by_ms(
+        ledgers.expiration,
+        headroom_ledger,
+        observed_at_ms,
+        protected,
+        None,
+    )?;
+    check_send_by_not_elapsed(ledger_send_by_ms, observed_at_ms, observed_at_ms)?;
+    Ok((ledger_send_by_ms, observed_at_ms))
+}
+
+/// The protected post-sign headroom check: at least
+/// [`PROTECTED_HEADROOM_LEDGERS`] ledgers separate the expiration ledger of
+/// `ledgers`, the ledgers the pre-mint check used, from
+/// [`protected_headroom_ledger`].
+///
+/// # Errors
+/// [`X402Error::Margin`] for too little headroom, and the read errors.
+async fn check_post_sign_headroom(
+    client: &StellarRpcClient,
+    deadline: Instant,
+    ledgers: PaymentLedgers,
+) -> Result<(), X402Error> {
+    let ledger = protected_headroom_ledger(client, deadline, ledgers).await?;
+    check_headroom_ledgers(ledgers.expiration, ledger, true).map(|_| ())
 }
 
 /// Checks ledger headroom between `expiration_ledger` and `latest_ledger`
@@ -2930,6 +3027,136 @@ mod tests {
     }
 
     // ── Headroom, send-by, and signed-phase deadline math ────────────────────
+
+    /// A Stellar RPC endpoint whose `getLatestLedger` reports `ledger`.
+    async fn latest_ledger_server(ledger: u32) -> wiremock::MockServer {
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(move |request: &Request| {
+                let body: serde_json::Value = request.body_json().unwrap();
+                assert_eq!(body["method"], "getLatestLedger");
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": {"id": "0".repeat(64), "protocolVersion": 29, "sequence": ledger},
+                }))
+            })
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// Before mint, a `getLatestLedger` read two ledgers behind the
+    /// simulation counts as the simulation ledger. A maximum of 30 seconds
+    /// gives 6 ledgers after the simulation, which the protected rule
+    /// refuses; one more ledger passes. Either readiness ledger or a read
+    /// ahead of the simulation counts.
+    #[tokio::test]
+    async fn a_lagging_headroom_read_adds_no_headroom_before_mint() {
+        let simulation = 1000;
+        let expiration = compute_signature_expiration_ledger(simulation, 30).unwrap();
+        assert_eq!(expiration, simulation + 6);
+        let ledgers = |entry_health, health, expiration| PaymentLedgers {
+            entry_health,
+            health,
+            simulation,
+            expiration,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let lagging = latest_ledger_server(simulation - 2).await;
+        let client = StellarRpcClient::new(&lagging.uri()).unwrap();
+        for health in [simulation - 1, simulation] {
+            let result = pre_mint_send_by(
+                &client,
+                deadline,
+                true,
+                ledgers(simulation - 1, health, expiration),
+            )
+            .await;
+            assert!(matches!(result, Err(X402Error::Deadline)), "{result:?}");
+            let result = pre_mint_send_by(
+                &client,
+                deadline,
+                true,
+                ledgers(simulation - 1, health, expiration + 1),
+            )
+            .await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+        for (entry_health, health) in [(simulation, simulation + 1), (simulation + 1, simulation)] {
+            let result = pre_mint_send_by(
+                &client,
+                deadline,
+                true,
+                ledgers(entry_health, health, expiration + 1),
+            )
+            .await;
+            assert!(matches!(result, Err(X402Error::Deadline)), "{result:?}");
+        }
+        let leading = latest_ledger_server(simulation + 1).await;
+        let client = StellarRpcClient::new(&leading.uri()).unwrap();
+        let result = pre_mint_send_by(
+            &client,
+            deadline,
+            true,
+            ledgers(simulation, simulation, expiration + 1),
+        )
+        .await;
+        assert!(matches!(result, Err(X402Error::Deadline)), "{result:?}");
+    }
+
+    /// After signing, a `getLatestLedger` read two ledgers behind the
+    /// simulation counts as the simulation ledger, so 5 ledgers after the
+    /// simulation refuse and 6 pass. Either readiness ledger or a read ahead
+    /// of the simulation counts.
+    #[tokio::test]
+    async fn a_lagging_headroom_read_adds_no_headroom_after_signing() {
+        let simulation = 1000;
+        let ledgers = |entry_health, health, expiration| PaymentLedgers {
+            entry_health,
+            health,
+            simulation,
+            expiration,
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let lagging = latest_ledger_server(simulation - 2).await;
+        let client = StellarRpcClient::new(&lagging.uri()).unwrap();
+        for health in [simulation - 1, simulation] {
+            let result = check_post_sign_headroom(
+                &client,
+                deadline,
+                ledgers(simulation - 1, health, simulation + 5),
+            )
+            .await;
+            assert!(matches!(result, Err(X402Error::Margin)), "{result:?}");
+            let result = check_post_sign_headroom(
+                &client,
+                deadline,
+                ledgers(simulation - 1, health, simulation + 6),
+            )
+            .await;
+            assert!(result.is_ok(), "{result:?}");
+        }
+        for (entry_health, health) in [(simulation, simulation + 1), (simulation + 1, simulation)] {
+            let result = check_post_sign_headroom(
+                &client,
+                deadline,
+                ledgers(entry_health, health, simulation + 6),
+            )
+            .await;
+            assert!(matches!(result, Err(X402Error::Margin)), "{result:?}");
+        }
+        let leading = latest_ledger_server(simulation + 1).await;
+        let client = StellarRpcClient::new(&leading.uri()).unwrap();
+        let result = check_post_sign_headroom(
+            &client,
+            deadline,
+            ledgers(simulation, simulation, simulation + 6),
+        )
+        .await;
+        assert!(matches!(result, Err(X402Error::Margin)), "{result:?}");
+    }
 
     #[test]
     fn protected_headroom_and_send_by_boundaries() {

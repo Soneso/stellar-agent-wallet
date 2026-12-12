@@ -813,10 +813,11 @@ operation lookup, and the source-account read with sequence catch-up (including
 the requested trustline on `stellar_trustline_commit`) shares that same
 30-second entry deadline on both supplied-envelope and canonical routes; only
 other ancillary reads are outside that entry budget. Immediately before signing,
-classic commits enforce a fresh operational readiness check and pass that
+mainnet classic commits enforce a fresh operational readiness check and pass that
 checked report to post-mint submission observation, whose optional oracle read
 is bounded to the earlier of two seconds and half the remaining authority
-lifetime. On testnet and mainnet, a matched balance-floor rule gets its own
+lifetime. On standard testnet, the entry readiness check after operation lookup
+is the last readiness check, and no submission observation runs. On testnet and mainnet, a matched balance-floor rule gets its own
 deadline for readiness and its observed operating-account read with retained
 reservations.
 Off mainnet, direct pay, claim, trustline, and create-account commits select floors
@@ -1656,6 +1657,7 @@ refusals before loading the signer:
 | `profile.non_overlayable_field` | Message signing requires `mcp_signer_default` from the profile file. Unset `STELLAR_AGENT_MCP_SIGNER_DEFAULT`. |
 | `profile.key_scope_conflict` | The signer entry or its enrolled-identity entry is out of scope, shared with a sibling, or collides with another entry of this profile, or the signer account is the signer account of a profile with mainnet protections in the same data root (`mainnet_signer_identity`). |
 | `profile.key_scope_conflict` | A sibling, selected document, or profiles directory cannot be read for the scope check, or a sibling declares an invalid `protections` value. |
+| `auth.enrolled_identity_unusable` | The signer identity record is missing, does not parse, or is bound to another profile or chain. On a protected profile, the record must also bind the established owner with a valid owner signature. A keyring failure while reading the record returns its keyring code instead. |
 | `audit.chain_key_unavailable` | The audit writer cannot be acquired before signing. The error identifies the recovery. |
 
 After the mainnet refusal, the tool's own rule decides the call; a policy
@@ -1763,7 +1765,10 @@ Both payment tools run in this order:
 2. The `payment_required` input is decoded and validated in full. An invalid
    field answers its own `x402.*` code, such as `x402.invalid_recipient_address`
    or `x402.invalid_payment_required` for a `maxTimeoutSeconds` of zero. This
-   step consumes no spending window.
+   step consumes no spending window. For a W payee, the tool then builds the
+   primary RPC client and starts the early 30-second readiness deadline. It
+   checks endpoint identity (`getNetwork`) and protocol 30 or later before
+   step 3.
 3. The dispatch gate checks `chain_id` and the policy. A `chain_id` mismatch
    is a JSON-RPC invalid-params error, which invalid requirements never reach.
    Audit pre-flight runs, then the cross-check rule prepares the oracle client
@@ -1771,8 +1776,9 @@ Both payment tools run in this order:
    and the signer is loaded.
 4. One primary RPC client is built lazily from the profile's `rpc_url` (with
    the primary credential the profile names) and reused across the entire
-   payment. Under the fixed 30-second pre-send budget (never
-   `submit_timeout_seconds` or `maxTimeoutSeconds`), the tool checks primary
+   payment. Under the early 30-second readiness deadline, started at the first
+   primary request (never `submit_timeout_seconds` or `maxTimeoutSeconds`), the
+   tool checks primary
    endpoint identity (`getNetwork`), W-payee protocol eligibility (requiring
    protocol 30 or later, returning `x402.muxed_contract_protocol_unsupported`
    for supported protocols below 30), and shared operational readiness
@@ -1939,8 +1945,10 @@ both approval arguments:
    mainnet endpoint identity, runs shared operational readiness, unsigned
    simulation, the oracle height/witness check, later shared operational
    readiness, and a pre-mint `getLatestLedger` headroom check. Protected/mainnet
-   payments require at least 6 ledgers of headroom (5 ledgers refuses with
-   `Margin` -> `network.mainnet_authorization_refused`; 6 ledgers yields
+   payments require at least 6 ledgers of headroom, counted from the highest
+   of that read, both readiness ledgers, and the unsigned simulation's ledger (5
+   ledgers refuses with `Margin` -> `network.mainnet_authorization_refused`; 6
+   ledgers yields
    `send_by_ms == observed_at_ms` and refuses before mint with zero
    authorization or hold; 7 ledgers proceeds when wall-clock permits).
 9. The preparation budget is checked before and after `resolve_soroban_intent`
@@ -1951,8 +1959,10 @@ both approval arguments:
    original preparation deadline and `send_by_ms` are rechecked after the
    persistence and pre-sign callbacks return (immediately before signing), and
    the payer signs the one authorization entry.
-10. A post-sign `getLatestLedger` headroom check and wall-clock `send_by_ms`
-    check run before `before_transmit` (unexposed cleanup on refusal). The
+10. A post-sign `getLatestLedger` headroom check, counted from the highest of
+    that read, both readiness ledgers, and the unsigned simulation's ledger, and
+    a wall-clock `send_by_ms` check run before `before_transmit` (unexposed
+    cleanup on refusal). The
     `x402_payment_authorized` audit row is then written and anchored.
 11. The payment intent is consumed, exposure is committed, and the bounded
     signed re-simulation (first transmission of signed bytes) runs under the

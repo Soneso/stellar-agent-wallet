@@ -711,10 +711,10 @@ policy owner's seed to bind the enrolled signer to this profile and owner.
 Then run `profile enable-mainnet --profile <NAME>` to bind this installation.
 Complete the [v2 policy body](profiles.md#mainnet-policy-body), including rules
 for each prepare and commit name. Run `profile sign-policy`, restart the MCP
-server, and then run `profile enable-mainnet --check`. Signing leaves the
-installation pin at the old sequence until a CLI value verb or the server
-start moves it. A check before that reports `total_budget_usage: null` with
-`policy.total_epoch_stale`.
+server, and then run `profile enable-mainnet --check`. Signing advances the
+installation pin to the signed sequence and digest before it writes the file,
+so the check reads total-budget use under the signed body right away. A
+restored earlier policy file then refuses with `policy.sequence_rollback`.
 [The command reference](cli-reference/profile-and-governance.md#profile-enable-mainnet)
 owns ceremony flags and recovery.
 

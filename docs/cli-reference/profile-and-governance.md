@@ -409,7 +409,7 @@ Set `engine = "noop"` in the profile's `[policy]` table, then restart MCP.
 To switch back, set the signed policy's top-level `engine = "v1"`, run the
 same signing command, set the profile selector to `v1`, and restart MCP.
 Each re-sign assigns a higher sequence from the body and pin.
-Signing writes the policy atomically and never advances the pin.
+Signing advances an existing pin to the signed body, then writes the policy atomically.
 Intermediate mismatches refuse with `policy.engine_selection_unsigned`;
 the message names the engine selection. Selection refusal never advances the pin.
 Both CLI and MCP verify the signature, scope, sequence, pin, and owner rotation.
@@ -433,14 +433,15 @@ the enrolled owner public key.
 This command computes the same canonical BLAKE3 digest and signs it with
 the owner seed. It writes `owner_id`, the owner G-strkey, and `sig`, the
 hex signature, into `[signature]`.
-It writes the policy file and makes no network calls.
+It writes the policy file and, when a pin exists, the keyring pin entry,
+which it advances first. It makes no network calls.
 The owner seed comes from a named environment variable and stays in
 zeroizing memory. It is never printed, logged, or written to disk.
 
 - `--secret-env <VAR>` (required): name of the environment variable holding the owner `S...` strkey.
-- `--previous-owner-secret-env <VAR>`: authorize rotation with the previous seed through the shared owner-seed ceremony, which keeps the seed and its signing key in one memory-locked page when the lock succeeds. `--secret-env` supplies the new owner seed. The previous seed must match the pinned owner, or the enrolled owner when no pin exists.
+- `--previous-owner-secret-env <VAR>`: authorize rotation with the previous seed through the shared owner-seed ceremony, which keeps the seed and its signing key in one memory-locked page when the lock succeeds. `--secret-env` supplies the new owner seed. The previous seed must match the pinned owner, or the enrolled owner when no pin exists. When the pin already names the new owner, as after a rotation whose file replacement failed, the previous seed must match the enrolled owner, so the same command completes the rotation.
 - `--profile <NAME>`: profile whose policy file is signed (default: `STELLAR_AGENT_PROFILE`, else `default`). Loading a mainnet profile or a protected testnet profile requires an explicit `--profile <NAME>`.
-- `--file <PATH>`: sign a policy file at a non-default path (default `<state_dir>/policies/<profile>.toml`, the only location the engine loads).
+- `--file <PATH>`: sign a policy file at a non-default path (default `<state_dir>/policies/<profile>.toml`, the only location the engine loads). Signing it still advances an existing pin.
 
 Without the rotation flag, the derived public key must match the enrolled
 owner key. A mismatch refuses with `sign_policy.owner_key_mismatch` before
@@ -485,10 +486,23 @@ A `sig` value that is not 64 bytes of hex is refused without rule indexes.
 
 For v2, signing assigns `sequence = max(pin, body) + 1` and returns
 `sequence` and `previous_sequence`. An unsigned body may omit its sequence;
-signing treats it as zero. Signing reads the pin under the state lock and
-never advances it. It creates no window-state directory or lock file; when
-the lock file is absent, it reads no pin. Loading a verified v2 policy
-advances it.
+signing treats it as zero. Under the exclusive state lock, signing advances
+an existing pin to the signed sequence and digest, then replaces the file. A
+restored earlier file then refuses with `policy.sequence_rollback`. Every
+authorization minted under the earlier sequence refuses at its signing claim
+and its consumption with `policy_pin_mismatch`. A file signed with `--file`
+also advances the pin, so the installed policy refuses until that file
+replaces it. The pin is a keyring entry, and that entry decides whether a pin
+exists. When it exists, the pin read before the seed recreates a missing
+window-state directory and lock file, also for a signing that then refuses.
+The publication recreates them again if they were moved away after that read,
+so a moved directory cannot hide the pin. Without it, signing creates
+no window-state directory and can create the lock file in an existing one; it
+writes no pin, and loading a verified v2 policy establishes it. A
+replacement that fails after the advance refuses with
+`sign_policy.policy_file_write_failed` and leaves a pin that refuses the
+earlier file. Run the same command again with the same seeds once the file can
+be written; a rotation takes the previous owner's seed again.
 
 A `[protections]` or `[mainnet]` table may omit `profile`, `endpoint_host`, `oracle_host`, and
 `installation_nonce_sha256` together only while the installation nonce is absent.
@@ -506,13 +520,17 @@ minimum restrictions retain their checks. This signing admission grants no
 runtime authority. Enablement supplies the bindings; sign again before `--check`.
 
 A v1 policy on mainnet produces a warning that writes require v2 with
-`[mainnet]`. If a pin exists, signing v1 also warns that its next load refuses
-with `policy.sequence_rollback`.
+`[mainnet]`. If a pin exists, signing v1 refuses with
+`policy.sequence_rollback` before the seed is read and writes neither the
+file nor the pin. Its pin read can still create the window-state directory
+and lock file, as described above. A v1
+body carries no sequence, so its signature could not advance the pin, and a
+restored earlier signed file would still load.
 
 To change the owner of a profile with a policy pin, follow
 [Rotate the policy owner](../profiles.md#rotate-the-policy-owner).
-An owner change advances the pin only through the verified load of a policy
-that carries the previous owner's statement.
+An owner change advances the pin only with a policy that carries the
+previous owner's statement, at signing or at a verified load.
 
 Additional refusals:
 
@@ -525,18 +543,29 @@ Additional refusals:
 - `sign_policy.canonicalization_failed` also reports an empty or malformed
   `approval_credentials` list with a fixed detail, such as
   `mainnet.approval_credentials contains an invalid P-256 public key`.
-- `policy.state_lock_busy`: another writer holds the lock through three attempts.
+- `policy.state_lock_busy`: the policy-state lock stays held through three
+  attempts. The pin read before the seed waits for a writer. The publication
+  takes the lock exclusively, so a reader, such as a running load, also holds
+  it off. A refusal at the publication writes no file.
 - `policy.state_lock_io`: the lock file cannot be opened; the detail gives the I/O kind.
-- `policy.pin_unusable`: the installation's policy pin cannot be read or is malformed.
+- `policy.pin_unusable`: the installation's policy pin cannot be read or is
+  malformed, or the advanced pin cannot be written. A pin that cannot be
+  written refuses before the file is replaced, so no file is written.
+- `policy.sequence_rollback` or `policy.sequence_fork` at the publication:
+  the pin moved after the command read it to assign the sequence. Another
+  signer or load advanced it past the assigned sequence, or to that sequence
+  with another body. The message names the policy file and states that no
+  file was written; sign again to take the next sequence.
 - `profile.mainnet_enablement_invalid`: the nonce cannot be read; the detail is `nonce`.
 - `policy.policy_file_parse_failed`: binding fields are partial, or missing while a nonce exists.
 
-Signing does not check owner continuity. The verified load that follows
+With a pin present, signing applies the pin rules before it writes and
+refuses with `policy.owner_rotation_required` when a higher sequence changes
+the pinned owner without a rotation statement, and with
+`policy.owner_rotation_invalid` when the statement names other keys or its
+signature does not verify for this body. The verified load that follows
 refuses a signed policy with `policy.pin_absent` when the installation holds
-an enablement nonce but no pin, with `policy.owner_rotation_required` when a
-higher sequence changes the pinned owner without a rotation statement, and
-with `policy.owner_rotation_invalid` when the statement names other keys or
-its signature does not verify for this body.
+an enablement nonce but no pin, and applies the same owner rules.
 
 After signing an enabled mainnet policy, restart the MCP server. A stale
 startup binding refuses with `network.mainnet_write_forbidden` and
@@ -611,7 +640,7 @@ Then the preview is written and the authoring guard is taken. A held guard refus
 
 The command writes `Policy owner seed (hidden): ` to stderr and reads the seed from the terminal without echo. It does not read the owner seed from an environment variable. A prompt that cannot be written, or a seed that cannot be read, refuses with `profile.policy_owner_prompt_required`. Ctrl-C at the prompt can leave terminal echo off; `stty sane` restores it. Text that is not an S-strkey refuses with `sign_policy.invalid_owner_seed`, and a seed of another owner with `sign_policy.owner_key_mismatch`. The mismatch message names the derived address and the enrolled fingerprint. When memory locking is required, a failed lock refuses with `sign_policy.owner_seed_unlock_failed`.
 
-The prompt can wait for minutes, and a hand edit, a profile save, or a pin advance takes no authoring guard. After the prompt and before signing, the command repeats the checks of the file, the profile, the pin, and the prepared body. The signed body must equal the previewed body, and the rendered text must verify against the enrolled owner. Either failure refuses with `sign_policy.policy_body_invalid`. The command then reloads the profile once more and takes the policy-state lock, which every pin writer takes. Under that lock it compares the pin, reads the file again, and replaces it atomically. The lock order is the authoring lock, then the policy-state lock. A difference refuses with `profile.policy_changed_during_edit`; a write failure refuses with `sign_policy.policy_file_write_failed`.
+The prompt can wait for minutes, and a hand edit, a profile save, or a pin advance takes no authoring guard. After the prompt and before signing, the command repeats the checks of the file, the profile, the pin, and the prepared body. The signed body must equal the previewed body, and the rendered text must verify against the enrolled owner. Either failure refuses with `sign_policy.policy_body_invalid`. The command then reloads the profile once more and takes the policy-state lock, which every pin writer takes. Under that lock it compares the pin, reads the file again, advances an existing pin to the signed body, and replaces the file atomically. The lock order is the authoring lock, then the policy-state lock. A difference refuses with `profile.policy_changed_during_edit`; a write failure refuses with `sign_policy.policy_file_write_failed`.
 
 **Draft path.** An unsigned body carries no authority, so the command reads no keyring entry, pin, or seed, and needs no terminal. The edited draft must pass the loader's unsigned checks for the profile, or it refuses with `sign_policy.policy_body_invalid`. The draft keeps its own sequence and gains no `signature`. Both builds check the protected-policy minimum and the fields under either protections-table spelling when the owner signs the draft. After the preview, the command takes the guard, reads the file and the profile again, and replaces the file. A difference refuses with `profile.policy_changed_during_edit`. Every draft outcome writes `Next: stellar-agent profile sign-policy --profile <NAME> --secret-env <VAR>` to stderr.
 
@@ -619,7 +648,7 @@ The prompt can wait for minutes, and a hand edit, a profile save, or a pin advan
 
 The signed result recomputes `spending_summary` from the same body at verified authority. Its configured policy bounds match the preview. A configured `contract_transfer_fee_cap` changes from `requires_signature` with no effective cap in the preview to `verified` with the configured effective cap in the result.
 
-**Failure boundary.** Before the replace the policy file is unchanged; after it the change is complete, signed on the signed path and unsigned on the draft path. The pin, window counters, keyring, and audit log stay untouched; a verified load advances the pin later. In an existing window-state directory, the signed path can create the policy-state lock file. The lock file `<policy_path>.authoring.lock` remains once opened, and refusals before the guard create none. A stdout failure after the replace exits `1`, and the file then holds the change. The startup advisory does not run before this command.
+**Failure boundary.** Before the replace the policy file is unchanged; after it the change is complete, signed on the signed path and unsigned on the draft path. On the signed path, an existing pin advances to the signed body under the policy-state lock just before the replace. The pin is a keyring entry, so the signed path writes the keyring when a pin exists. With a pin entry, a window-state directory or lock file missing at a pin read refuses with `policy.pin_absent` and creates nothing. The pin is read before step 1 and at each recheck, before and after the owner seed prompt. Each of these pin reads is followed by the preparation of the body, step 4 or the recheck's prepared body. When the directory or the lock file goes missing between a pin read and that preparation, the preparation recreates both, reads the same pin, and the command goes on. A later refusal, such as a missing terminal, leaves them recreated, with the file and the pin unchanged. The publication also recreates them when they go missing after the last recheck, before the advance. Without a pin entry, the signed path creates no directory and can create the lock file in an existing one. A replace that fails after the advance leaves a pin that refuses the earlier file, and the refusal names the recovery: run `profile sign-policy`, which signs the installed body at the next sequence, then this command again. The draft path writes no keyring entry. The window counters and audit log stay untouched on both paths. The lock file `<policy_path>.authoring.lock` remains once opened, and refusals before the guard create none. A stdout failure after the replace exits `1`, and the file then holds the change. The startup advisory does not run before this command.
 
 ### `profile apply-fragment`
 
@@ -747,7 +776,7 @@ total bound and the usage read succeeds. It is `null` when the use is
 unknown, including a failed usage read; the `total_budget_usage` check
 explains the reason in `detail` and includes `code` when available.
 Unknown use comes from a body that is not the pinned authority, such as a
-freshly signed body before the pin moves to it, a pin that
+signed body the pin does not name, a pin that
 changes during the read, an absent pin or lock file, history from a build
 before version 12, a retired digest, or an amount that cannot be summed. Those cases leave `valid` unchanged.
 An authenticated state read that fails is a failed check with its code, such
@@ -759,13 +788,9 @@ See [the policy schema and minimum](../profiles.md#mainnet-policy-body) for
 required signed fields and rules. After enablement, complete and sign the
 policy, restart the MCP server, and then run `--check`.
 
-Signing leaves the pin at its sequence. The first CLI value verb or MCP
-server start on the new body moves the pin to it, and `--check` never moves
-it. A check before that move reports `valid: true` and the `pin` check at the
-old sequence. It also reports `total_budget_usage: null`, with that check
-`not_evaluated` and code `policy.total_epoch_stale`. A CLI value verb moves
-the pin and runs. An MCP server started before the signing refuses mainnet
-commits with `network.mainnet_write_forbidden` and the detail
+Signing moves an existing pin to the signed body, and `--check` never moves
+it. An MCP server started before the signing refuses mainnet commits with
+`network.mainnet_write_forbidden` and the detail
 `enablement or policy changed, restart the server`.
 
 Binding failures name `mainnet_table`, `profile`, `source`, `default`, `on_disk`,
@@ -792,8 +817,10 @@ On a bound policy (one whose `[protections]` or `[mainnet]` table carries
 and changes only the policy's nonce digest. On any other policy, `--rotate`
 binds in full, as the first run does. The old nonce is gone; sign the updated
 policy before using its binding. This recovers a run that stored the nonce but
-could not rewrite the policy. In a build without `mainnet-write`, the `next`
-list adds that writes require such a build.
+could not rewrite the policy. For a mainnet profile in a build without
+`mainnet-write`, the `next` list adds that writes require such a build. For a
+protected testnet profile, the `next` list adds that runtime writes stay latched
+with `profile.protected_writes_unavailable`, in both builds.
 
 An installation that holds a nonce but no pin refuses every mainnet write,
 and the ceremony refuses it with `policy.pin_absent`, with and without
@@ -853,8 +880,13 @@ that does not match, such as `on_disk_host`, `merged_oracle_host`, or
 `nonce_digest`. The `pin`
 check passes with the pinned sequence, or with `absent (first use)` when
 neither a pin entry nor an enablement nonce exists. A pin entry without its
-policy-state lock file fails with `policy.pin_absent` and names the lock file;
-a command that builds the V1 policy engine recreates it.
+policy-state lock file or window-state directory fails with
+`policy.pin_absent` and names the lock file. `verified_policy` fails with the
+same code while the lock file is missing, so no earlier signed file passes.
+A command that builds the V1 policy engine, such as starting the MCP server,
+restores both: it creates the directory, and its load creates the lock file
+and compares the pin, also when that load then refuses.
+`profile sign-policy` also recreates both before it reads the owner seed.
 An enablement nonce with no pin refuses with `policy.pin_absent`.
 It fails when the pin cannot be read or
 the comparison refuses, with `policy.sequence_rollback`,

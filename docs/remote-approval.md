@@ -41,7 +41,13 @@ Every summary value renders control characters as visible escapes such as `\u{1b
 Memos retain their type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
 MPP terms and the network are checked against the authorization fingerprint before display or attestation; the charge commit checks the transport, authority, and target against the prepared request.
 The simulated fee reads `not bound to this approval`.
-A legacy request whose stored digest is not the digest of its stored envelope, a canonical request whose stored intent digest or challenge envelope fails validation, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT` and offers only Reject; an approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
+A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`.
+The local inbox and the standard-testnet listener offer only Reject on it.
+A signed-origin listener shows it without actions.
+An approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
+A canonical request whose stored intent or challenge envelope does not match its approval record renders no page.
+Its detail request and an approve of it answer HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
+When its envelope does not decode, they answer HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
 An approve of an entry of another kind answers HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
 Neither refusal attests anything.
 Each pending approval records who approved it: the local operator, or the operator credential the remote listener verified. The HMAC covers that approver, so an edited or deleted approver invalidates the approval.
@@ -150,13 +156,15 @@ Listener admission and verified presence grant no transaction execution authorit
 `from_profile` validates current profile identity, enabled configuration and RP before TLS preparation; `start_remote_serve` repeats admission.
 Standalone one-shot presence retains its admission snapshots through TLS preparation and startup, including remote and backend bind settings.
 The remote authority must use the default profile directory, including for standard Testnet.
-Protected source profiles must be structurally equal in every parsed field, including wallet, thresholds, fees, MCP, scan, Horizon, pool and remote settings.
+Protected source profiles must be structurally equal in every parsed field, including wallet, thresholds, fees, MCP, scan, session-rule horizon (`session_rule_max_horizon_ledgers`), pool and remote settings.
 Both stored and requested backend addresses are validated; a caller may override the backend without changing the signed public origin.
 `start_remote_serve` rereads the policy and validates the actual public PEM fields after preparation.
 One-shot context, authority, store and presented-entry checks finish before binding.
-One-shot consent on standard Testnet returns `MainnetPresenceUnsupported` before checking the inner protected authority.
+One-shot consent through `start_remote_presence` on standard Testnet refuses with `approval.presence_policy_unavailable`.
+A `start_remote_serve` one-shot without a protected authority returns `MainnetPresenceUnsupported`.
 With signed authority supplied, an absent or disabled remote section refuses consent startup with `approval.remote_authorization_unavailable`.
-The CLI `approve serve --remote` reports `approve.remote_not_configured` for an absent or disabled remote section.
+The CLI `approve serve --remote` refuses an absent or disabled remote section with `internal.unexpected_state`, whose detail starts with `approve.remote_not_configured`.
+A protected profile without a usable signed origin refuses before that check with `approval.mainnet_remote_unsupported`.
 
 Sign `approval_origin` and `approval_cert_spki_sha256` in the policy.
 The pin is SHA-256 over the leaf certificate's SPKI DER.

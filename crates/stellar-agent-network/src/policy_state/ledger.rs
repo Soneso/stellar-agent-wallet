@@ -1380,6 +1380,14 @@ impl MintAuthority {
     }
 }
 
+/// Whether the retained record of the approval `auth` was minted under is
+/// revoked on `wire`. A policy authorization names no approval.
+fn approval_revoked(wire: &WireFile, auth: &WireAuthorization) -> bool {
+    auth.approval_nonce
+        .as_deref()
+        .is_some_and(|nonce| super::approvals::is_revoked(wire, nonce))
+}
+
 /// Compares the authority a transition presents with the one the record was
 /// minted under: an approval by nonce and then expiry, a policy authority by
 /// its digest. Two authorities of different variants never match.
@@ -2868,8 +2876,9 @@ impl PersistedWindowStore {
     /// # Errors
     ///
     /// Refuses a missing, non-open, or stale record, mismatched header facts,
-    /// or a changed policy pin. Store integrity, keyring, lock, and I/O errors
-    /// also refuse the claim. An invalid profile passphrase keeps the store's
+    /// a changed policy pin, or a revoked approval. Store integrity, keyring,
+    /// lock, and I/O errors also refuse the claim. An invalid profile
+    /// passphrase keeps the store's
     /// `ChainMismatch` or `ChainUnverifiable` error.
     pub(crate) fn claim_authorization(
         &self,
@@ -2899,6 +2908,11 @@ impl PersistedWindowStore {
         )?;
         let mut wire = self.retired_successor(&lock, profile, &original)?;
         sweep_expired(&mut wire, now);
+        let revoked = wire
+            .authorizations
+            .iter()
+            .find(|auth| auth.id == id)
+            .is_some_and(|auth| approval_revoked(&wire, auth));
         let auth = wire
             .authorizations
             .iter_mut()
@@ -2934,6 +2948,7 @@ impl PersistedWindowStore {
             &auth.policy_digest,
         )
         .map_err(pin_refusal)?;
+        check(!revoked, P::ApprovalRevoked)?;
         auth.state = AuthorizationState::Claimed;
         auth.claimed_ms = Some(now);
         self.commit_generation(&key, &gen_entry, original, wire)?;
@@ -3018,9 +3033,8 @@ impl PersistedWindowStore {
     /// profile's name and chain must be the record's. Every expectation must equal
     /// the record. The policy pin, read under the same lock, must still equal the
     /// record's policy. The binding must match the domain's consumption and facts.
-    /// The payload release of an x402 submission then refuses while the record
-    /// of its approval is revoked. Message consumption also checks its
-    /// approval's revocation before marking the message used.
+    /// A record of every domain then refuses while the record of its approval
+    /// is revoked.
     /// Both supported chains use this storage transition in either build;
     /// invalid profile passphrases refuse before filesystem and key effects.
     ///
@@ -3107,18 +3121,9 @@ impl PersistedWindowStore {
             pin::compare(&lock, &scope, auth.policy_sequence, &auth.policy_digest)
                 .map_err(pin_refusal)?;
             check_consumption(&wire, auth, binding)?;
-            // Message use and signed-payload release refuse a revoked approval.
+            // Every domain refuses a revoked approval before its use.
             // Any used parent keeps its spend and consent.
-            if matches!(
-                auth.domain,
-                AuthorizationDomain::Message | AuthorizationDomain::X402Submit
-            ) && let Some(nonce) = &auth.approval_nonce
-            {
-                check(
-                    !super::approvals::is_revoked(&wire, nonce),
-                    P::ApprovalRevoked,
-                )?;
-            }
+            check(!approval_revoked(&wire, auth), P::ApprovalRevoked)?;
             let domain = auth.domain;
             apply_consumption(&mut wire, *id, binding, now)?;
             receipts.push(ConsumeReceipt {
@@ -7658,6 +7663,48 @@ pub(crate) mod tests {
         }
     }
 
+    /// Revokes the durable record of the approval `nonce` in `l`.
+    fn revoke_approval(l: &Ledger, nonce: &str) {
+        use super::super::approvals::{ApprovalRecorder, tests::Rows};
+        let id = l
+            .wire()
+            .approvals
+            .unwrap()
+            .records
+            .into_iter()
+            .find(|record| record.nonce == nonce)
+            .unwrap()
+            .id;
+        let mut rows = Rows::default();
+        ApprovalRecorder::new(&l.store, &l.profile, &mut rows, "revoke")
+            .revoke(id)
+            .unwrap();
+    }
+
+    /// A transaction authorization whose approval is revoked after its
+    /// signing claim refuses at the consumption, before its bytes are sent,
+    /// and writes nothing: the record stays claimed.
+    #[test]
+    #[serial(mainnet_clock)]
+    #[serial]
+    fn a_revoked_approval_refuses_the_transaction_consumption() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let l = Ledger::with_approvals();
+        let request = l.approved(tx(1), vec![hold(70)]);
+        let minted = l.mint(&request).unwrap();
+        l.claim(&request, &minted).unwrap();
+        revoke_approval(&l, request.authority.nonce());
+        let before = l.bytes();
+        assert_eq!(
+            refusal(l.consume(&request, &minted, &consumption_of(&request.binding))),
+            MainnetPrecondition::ApprovalRevoked
+        );
+        assert_eq!(l.bytes(), before);
+        assert_eq!(l.record(minted.id).state, AuthorizationState::Claimed);
+    }
+
     /// A payload release refuses while the record of its own approval is
     /// revoked, after the store's earlier refusals, and writes nothing.
     /// Another approval's revoked record does not refuse it.
@@ -7665,26 +7712,10 @@ pub(crate) mod tests {
     #[serial(mainnet_clock)]
     #[serial]
     fn a_release_refuses_its_revoked_approval() {
-        use super::super::approvals::{ApprovalRecorder, tests::Rows};
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         use MainnetPrecondition as P;
-        let revoke = |l: &Ledger, nonce: &str| {
-            let id = l
-                .wire()
-                .approvals
-                .unwrap()
-                .records
-                .into_iter()
-                .find(|record| record.nonce == nonce)
-                .unwrap()
-                .id;
-            let mut rows = Rows::default();
-            ApprovalRecorder::new(&l.store, &l.profile, &mut rows, "revoke")
-                .revoke(id)
-                .unwrap();
-        };
         let release =
             |parent: &MintedRecord, final_envelope_sha256| ConsumptionBinding::PayloadRelease {
                 intent_record: Some(parent.id),
@@ -7696,7 +7727,7 @@ pub(crate) mod tests {
             let l = Ledger::with_approvals();
             let (_, parent, child) = used_intent(&l);
             let minted = l.mint(&child).unwrap();
-            revoke(&l, child.authority.nonce());
+            revoke_approval(&l, child.authority.nonce());
             let before = l.bytes();
             assert_eq!(
                 refusal(l.consume(&child, &minted, &release(&parent, [2; 32]))),
@@ -7714,7 +7745,7 @@ pub(crate) mod tests {
         {
             let l = Ledger::with_approvals();
             let other = l.approved(soroban(9), vec![]);
-            revoke(&l, other.authority.nonce());
+            revoke_approval(&l, other.authority.nonce());
             let (_, parent, child) = used_intent(&l);
             assert_ne!(other.authority.nonce(), child.authority.nonce());
             let minted = l.mint(&child).unwrap();

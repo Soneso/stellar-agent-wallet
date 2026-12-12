@@ -2724,7 +2724,8 @@ async fn soroban_continuation_expiry_refuses_each_boundary() {
 
 /// Revocation at each boundary gives no release or new authority, for both
 /// consumers. An invalidated intent is not consumed. An intent whose
-/// approval is revoked before its consumption is consumed and mints no
+/// approval is revoked before its consumption refuses that consumption,
+/// writes nothing, and keeps its spend counted, so it gives no receipt for a
 /// child. A revoked approval mints no child of the used intent. An
 /// invalidated child releases nothing. A child whose approval is revoked
 /// after its mint releases nothing from a reopened store and stays open. The
@@ -2735,8 +2736,6 @@ async fn soroban_continuation_expiry_refuses_each_boundary() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn soroban_continuation_revocation_refuses_each_boundary() {
-    use stellar_agent_core::policy::v1::criteria::state_store::{PolicyStateStore, WindowLimit};
-
     for consumer in CONSUMERS {
         // Intent consumption of an invalidated intent.
         let p = Payment::new(&label("soroban-revoke-use", consumer), consumer).await;
@@ -2765,77 +2764,43 @@ async fn soroban_continuation_revocation_refuses_each_boundary() {
         assert_eq!(p.record(id)["state"], "invalidated", "{consumer:?}");
         drop(p);
 
-        // The entry's signing authority has been relinquished. Consumption
-        // retains the spend; the revoked approval permits no child.
+        // The entry's signing authority has been relinquished. The revoked
+        // approval refuses the consumption, so no receipt can derive a
+        // child, and the intent's holds keep its spend counted.
         let p = Payment::new(&label("soroban-revoke-approval-use", consumer), consumer).await;
         let signed_intent = p.resolved().await.into_signed();
         let id = signed_intent.id();
-        let payment_key = signed_intent
-            .payload
-            .entries
-            .iter()
-            .find(|entry| matches!(entry.limit(), WindowLimit::Amount { .. }))
-            .unwrap()
-            .key()
-            .clone();
-        let calls_key = signed_intent
-            .payload
-            .entries
-            .iter()
-            .find(|entry| matches!(entry.limit(), WindowLimit::Count { .. }))
-            .unwrap()
-            .key()
-            .clone();
-        let expected_payment = 10;
-        let expected_calls = 1;
         p.revoke_approval();
         assert_eq!(
             p.wire()["approvals"]["records"][0]["state"],
             "revoked",
             "{consumer:?}"
         );
-        let consent = p.wire()["approvals"]["records"][0]["consent"].clone();
-        assert!(consent.is_object(), "{consumer:?}");
-        let assert_retained = |store: &PersistedWindowStore| {
-            let state = PolicyStateStore::new();
-            store
-                .load_into_at(p.f.name(), p.context.profile(), &state, p.now)
-                .unwrap();
-            assert_eq!(
-                state.query_window(&payment_key, p.now).unwrap().0,
-                expected_payment,
-                "{consumer:?}: retained payment amount"
-            );
-            assert_eq!(
-                state.query_window(&calls_key, p.now).unwrap().1,
-                expected_calls,
-                "{consumer:?}: retained call count"
-            );
-            assert_eq!(
-                p.wire()["approvals"]["records"][0]["consent"],
-                consent,
-                "{consumer:?}: the consent stays"
-            );
-        };
         let intent = p.intent_for(&p.root);
-        let receipt = consume_soroban_intent(&p.context, signed_intent, &intent, &p.store)
-            .unwrap_or_else(|error| {
-                panic!("{consumer:?}: the consumption retains the spend, got {error:?}")
-            });
-        assert_retained(&p.store);
-        let reopened = PersistedWindowStore::at_path(p.store.path().to_path_buf());
-        assert_retained(&reopened);
-        let kept = p.retained(id);
-        assert_eq!(kept["intent"]["state"], "used", "{consumer:?}");
         let before = p.bytes();
         assert_eq!(
-            refused(derive_in(&p, receipt, &p.store)),
+            refused(consume_soroban_intent(
+                &p.context,
+                signed_intent,
+                &intent,
+                &p.store
+            )),
             P::ApprovalRevoked,
             "{consumer:?}"
         );
-        assert_eq!(p.bytes(), before, "{consumer:?}: no child");
+        assert_eq!(p.bytes(), before, "{consumer:?}: nothing is consumed");
+        assert_ne!(p.record(id)["state"], "used", "{consumer:?}");
+        assert!(p.reopened_open().contains(&id), "{consumer:?}");
+        let held = serde_json::to_value(id).unwrap();
+        assert!(
+            p.wire()["holds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|hold| hold["authorization_id"] == held && hold["amount"] == "10"),
+            "{consumer:?}: the intent's holds keep its payment counted"
+        );
         assert!(p.children(id).is_empty(), "{consumer:?}");
-        assert_eq!(p.retained(id), kept, "{consumer:?}");
         drop(p);
 
         // Child derivation.
