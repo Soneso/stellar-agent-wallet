@@ -5704,7 +5704,7 @@ pub(crate) mod tests {
             (code, last_rendered(), signers)
         }
 
-        stellar_agent_test_support::on_body_stack(|| async {
+        crate::test_rpc::on_body_stack(|| async {
             let _isolation = zero_config();
             let audit = tempfile::tempdir().unwrap();
             let signer = EnvSigner::new([0x5d; 32], "PAY_MEMO_PARITY_SK");

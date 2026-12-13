@@ -262,116 +262,114 @@ fn release_holder(held: &std::rc::Rc<std::cell::RefCell<Option<HeldWriter>>>) {
 /// another process's server holds it: the verb attests, then refuses before the
 /// signer and consumes nothing, and `approve status` reports the approval
 /// `attested` with a supported, valid verification.
-#[test]
+#[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
-fn every_cli_row_reports_its_approval_without_consuming_it() {
-    stellar_agent_test_support::on_body_stack(|| async {
-        let mut checks = Checks::default();
-        for verb in Verb::ALL {
-            let name = verb.name(0);
-            let mut fixture = verb.spec(name).build().await;
-            let business_id = crate::common::business_entry::fresh_business_id();
-            present(&mut fixture, 1);
-            let (code, refused) = verb.run(&fixture, &business_id).await;
-            checks.eq(verb, "parking run", &json!(code), &json!(1));
-            checks.eq(
-                verb,
-                "parking refusal",
-                &refused["error"]["code"],
-                &json!("approval.presence_invalid"),
-            );
-            let entries = fixture.pending_entries();
-            assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
-            let nonce = entries[0].approval_nonce.clone();
+async fn every_cli_row_reports_its_approval_without_consuming_it() {
+    let mut checks = Checks::default();
+    for verb in Verb::ALL {
+        let name = verb.name(0);
+        let mut fixture = verb.spec(name).build().await;
+        let business_id = crate::common::business_entry::fresh_business_id();
+        present(&mut fixture, 1);
+        let (code, refused) = verb.run(&fixture, &business_id).await;
+        checks.eq(verb, "parking run", &json!(code), &json!(1));
+        checks.eq(
+            verb,
+            "parking refusal",
+            &refused["error"]["code"],
+            &json!("approval.presence_invalid"),
+        );
+        let entries = fixture.pending_entries();
+        assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
+        let nonce = entries[0].approval_nonce.clone();
 
-            let before = data_root();
-            let (code, first) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-            let (_, second) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-            let data = &first["data"];
-            checks.eq(verb, "status exit", &json!(code), &json!(0));
-            checks.eq(verb, "state", &data["state"], &json!("pending"));
-            checks.eq(verb, "kind", &data["kind"], &json!(verb.kind()));
-            checks.eq(
-                verb,
-                "business id",
-                &data["business_id"],
-                &json!(business_id),
-            );
-            checks.eq(
-                verb,
-                "verification",
-                &data["verification"],
-                &json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
-            );
-            checks.eq(verb, "reusable", &data["reusable"], &json!(false));
-            checks.holds(
-                verb,
-                "a second status call answers the same view",
-                without_request_id(first.clone()) == without_request_id(second),
-            );
-            checks.holds(
-                verb,
-                "the status calls change no file",
-                data_root() == before,
-            );
+        let before = data_root();
+        let (code, first) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let (_, second) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        let data = &first["data"];
+        checks.eq(verb, "status exit", &json!(code), &json!(0));
+        checks.eq(verb, "state", &data["state"], &json!("pending"));
+        checks.eq(verb, "kind", &data["kind"], &json!(verb.kind()));
+        checks.eq(
+            verb,
+            "business id",
+            &data["business_id"],
+            &json!(business_id),
+        );
+        checks.eq(
+            verb,
+            "verification",
+            &data["verification"],
+            &json!({"supported": true, "valid": false, "reason": "attestation_invalid"}),
+        );
+        checks.eq(verb, "reusable", &data["reusable"], &json!(false));
+        checks.holds(
+            verb,
+            "a second status call answers the same view",
+            without_request_id(first.clone()) == without_request_id(second),
+        );
+        checks.holds(
+            verb,
+            "the status calls change no file",
+            data_root() == before,
+        );
 
-            present(&mut fixture, 5);
-            let (code, sent) = verb.run(&fixture, &business_id).await;
-            checks.eq(verb, "consuming run", &json!(code), &json!(0));
-            let (_, after) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-            checks.eq(
-                verb,
-                "state after",
-                &after["data"]["state"],
-                &json!("consumed"),
-            );
-            checks.eq(
-                verb,
-                "sent hash",
-                &after["data"]["tx_hash"],
-                &sent["data"]["tx_hash"],
-            );
-            checks.eq(
-                verb,
-                "verification after",
-                &after["data"]["verification"],
-                &json!({"supported": true, "valid": false, "reason": "consumed"}),
-            );
-            drop(fixture);
+        present(&mut fixture, 5);
+        let (code, sent) = verb.run(&fixture, &business_id).await;
+        checks.eq(verb, "consuming run", &json!(code), &json!(0));
+        let (_, after) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        checks.eq(
+            verb,
+            "state after",
+            &after["data"]["state"],
+            &json!("consumed"),
+        );
+        checks.eq(
+            verb,
+            "sent hash",
+            &after["data"]["tx_hash"],
+            &sent["data"]["tx_hash"],
+        );
+        checks.eq(
+            verb,
+            "verification after",
+            &after["data"]["verification"],
+            &json!({"supported": true, "valid": false, "reason": "consumed"}),
+        );
+        drop(fixture);
 
-            let name = verb.name(4);
-            let mut fixture = verb.spec(name).build().await;
-            let held = std::rc::Rc::new(std::cell::RefCell::new(None));
-            present_while_another_process_holds_the_writer(&mut fixture, name, &held);
-            let (code, refused) = verb.run(&fixture, &business_id).await;
-            checks.eq(verb, "attesting run", &json!(code), &json!(1));
-            checks.holds(
-                verb,
-                "the attesting run refuses before the signer",
-                refused["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("audit.writer_locked")),
-            );
-            let entries = fixture.pending_entries();
-            assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
-            let nonce = entries[0].approval_nonce.clone();
-            let (_, valid) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
-            checks.eq(
-                verb,
-                "attested state",
-                &valid["data"]["state"],
-                &json!("attested"),
-            );
-            checks.eq(
-                verb,
-                "attested verification",
-                &valid["data"]["verification"],
-                &json!({"supported": true, "valid": true, "reason": "ok"}),
-            );
-            release_holder(&held);
-        }
-        checks.assert_none();
-    });
+        let name = verb.name(4);
+        let mut fixture = verb.spec(name).build().await;
+        let held = std::rc::Rc::new(std::cell::RefCell::new(None));
+        present_while_another_process_holds_the_writer(&mut fixture, name, &held);
+        let (code, refused) = verb.run(&fixture, &business_id).await;
+        checks.eq(verb, "attesting run", &json!(code), &json!(1));
+        checks.holds(
+            verb,
+            "the attesting run refuses before the signer",
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("audit.writer_locked")),
+        );
+        let entries = fixture.pending_entries();
+        assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.id());
+        let nonce = entries[0].approval_nonce.clone();
+        let (_, valid) = dispatch(&["approve", "status", &nonce, "--profile", name]).await;
+        checks.eq(
+            verb,
+            "attested state",
+            &valid["data"]["state"],
+            &json!("attested"),
+        );
+        checks.eq(
+            verb,
+            "attested verification",
+            &valid["data"]["verification"],
+            &json!({"supported": true, "valid": true, "reason": "ok"}),
+        );
+        release_holder(&held);
+    }
+    checks.assert_none();
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
