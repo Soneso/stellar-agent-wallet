@@ -689,9 +689,9 @@ mod tests {
     fn seed_inaccessible_means_disposed_state_is_set() {
         // Verifies that after dispose, the wallet correctly reports Disposed
         // on every seed() call.  Direct heap-residue scanning requires unsafe
-        // pointer reads (prohibited by #![forbid(unsafe_code)]).  The
-        // authoritative zeroing guarantee is the Zeroizing<T> contract
-        // (zeroize crate, MIRI-verified) + the panic-injection test above.
+        // pointer reads, allowed only in the seed-page allocation module.
+        // LockedSeed zeroizes its fields; HeapSeedPage wipes the allocation
+        // before freeing it. The panic-injection test above checks drop order.
         let seed: [u8; 32] = [0xCDu8; 32];
         let mut w = Wallet::unlock(
             "residue-test".to_owned(),

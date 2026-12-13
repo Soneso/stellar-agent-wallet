@@ -5030,6 +5030,13 @@ for name in ("Headless keyring and Windows identity suites",
         if changed != block:
             CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs",
                           [(CI, block, changed, 1)]))
+block = delivery_step(CI, "Audit-log regression (stellar-agent-core)")
+seed_page_test = "wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset"
+for defect, removed in (
+        ("seed-page filter", f" {seed_page_test}"),
+        ("seed-page prefix", f" --require-prefix stellar_agent_core=lib={seed_page_test}")):
+    CASES.append((f"executed audit-log {defect}", "executed-tests", "result guard differs",
+                  [(CI, block, block.replace(removed, "", 1), 1)]))
 # The grep-guarded Windows steps: each pins errexit beside pipefail, so a
 # failing pipeline stops the step before the later grep or count check.
 for name in ("DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",

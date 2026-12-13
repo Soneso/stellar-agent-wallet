@@ -2,7 +2,8 @@
 //! lookup and DPAPI (`CryptProtectData`/`CryptUnprotectData`) CurrentUser-scope
 //! protect/unprotect.
 //!
-//! `stellar-agent-core` forbids unsafe code. This small Windows-only crate
+//! `stellar-agent-core` allows unsafe only in its seed-page allocation module.
+//! This small Windows-only crate
 //! contains the Win32 FFI these two callers need and exposes safe APIs.
 //!
 //! - [`current_user_sid_string`] reads the current process token's user

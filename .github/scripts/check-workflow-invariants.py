@@ -1375,12 +1375,14 @@ EXECUTED_TEST_STEPS = {'Headless keyring and Windows identity suites': {'name': 
                                                'shell': 'bash',
                                                'run': 'set -euo pipefail\n'
                                                       'timeout 600 cargo test -p stellar-agent-core '
-                                                      '--no-default-features --lib audit_log:: 2>&1 | tee '
+                                                      '--no-default-features --lib -- audit_log:: '
+                                                      'wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset 2>&1 | tee '
                                                       'test-results-audit.log\n'
                                                       'python3 .github/scripts/check-test-results.py '
                                                       'test-results-audit.log --results 1 --expect '
                                                       'stellar_agent_core=lib --require-prefix '
-                                                      'stellar_agent_core=lib=audit_log::\n'},
+                                                      'stellar_agent_core=lib=audit_log:: --require-prefix '
+                                                      'stellar_agent_core=lib=wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset\n'},
  'Approval + toolset-grant store persist regression (stellar-agent-core)': {'name': 'Approval + toolset-grant '
                                                                                     'store persist regression '
                                                                                     '(stellar-agent-core)',

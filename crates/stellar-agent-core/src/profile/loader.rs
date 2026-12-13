@@ -6233,7 +6233,7 @@ account = "a"
     // the file with std::fs and parses with `toml`, never through figment,
     // so no `STELLAR_AGENT_*` overlay can reach it. The dynamic pin (env set,
     // raw read unchanged) lives in the CLI's enroll-signer tests, where env
-    // mutation is permitted; this crate forbids `unsafe_code` outright.
+    // mutation is permitted; core allows unsafe only in seed-page allocation.
 
     /// `pin_signer_account_on_disk` patches exactly one key: every other
     /// stored key survives verbatim, including keys the loader does not
