@@ -88,6 +88,7 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 /// # Errors
 ///
 /// Decode and non-V1 input failures return [`ProtocolError::XdrCodecFailed`].
+/// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
 /// Mainnet guards, endpoint identity and signature checks can refuse before send.
 /// Receipt-store operations can return [`WalletError::Internal`].
 /// Sending can return [`SubmissionError::HashMismatch`]. Newly observed on-chain
@@ -1691,23 +1692,11 @@ fn transport_failure(endpoint: &RpcEndpoint, e: &stellar_rpc_client::Error) -> W
 
 /// Decodes a 64-character ASCII hex string to a 32-byte array.
 fn hex_to_hash32(hex: &str) -> Result<[u8; 32], WalletError> {
-    if hex.len() != 64 || !hex.is_ascii() {
-        return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!(
-                "expected 64-char ASCII hex tx hash, got {} bytes",
-                hex.len()
-            ),
-        }));
-    }
-    let mut out = [0u8; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|e| {
-            WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                detail: format!("invalid hex in tx hash at position {}: {e}", i * 2),
-            })
-        })?;
-    }
-    Ok(out)
+    stellar_agent_core::hex::decode_hex32(hex).map_err(|e| {
+        WalletError::Protocol(ProtocolError::XdrCodecFailed {
+            detail: format!("invalid stored transaction hash: {e}"),
+        })
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1848,9 +1837,14 @@ mod tests {
         let cases: &[(&str, Option<[u8; 32]>)] = &[
             (&lower, Some(original)),
             (&mixed, Some(original)),
+            (&lower.to_ascii_uppercase(), Some(original)),
             ("abcd", None),
+            (&"a".repeat(65), None),
             (&"z".repeat(64), None),
             (&multibyte_64_bytes, None),
+            (&"+a".repeat(32), None),
+            (&"-a".repeat(32), None),
+            (&format!("0x{}", "a".repeat(62)), None),
         ];
 
         for (input, expected) in cases {

@@ -2702,6 +2702,7 @@ pub fn refuse_mainnet_write(network_passphrase: &str, rpc_url: &str) -> Result<(
 }
 
 /// Redacts a transaction hash to first-8-last-8 format for log emission.
+/// Counts Unicode characters and preserves inputs of at most 16 characters.
 ///
 /// Exported so `stellar-agent-cli` can reuse this without maintaining a
 /// duplicate implementation.
@@ -3383,7 +3384,20 @@ mod tests {
         // 'é' is 2 bytes; placing it at byte 7 crosses byte 8.
         let hash = format!("abcdef0{}1234567890abcdef", "é");
         let r = redact_tx_hash(&hash);
-        assert!(r.contains("..."));
+        assert_eq!(r, "abcdef0é...90abcdef");
+    }
+
+    #[test]
+    fn redact_tx_hash_multibyte_suffix_does_not_panic() {
+        // 'é' crosses the byte offset eight bytes from the end.
+        let hash = "0123456789abcdefé1234567";
+        assert_eq!(redact_tx_hash(hash), "01234567...é1234567");
+    }
+
+    #[test]
+    fn redact_tx_hash_short_multibyte_is_unchanged() {
+        let hash = "é".repeat(16);
+        assert_eq!(redact_tx_hash(&hash), hash);
     }
 
     #[test]
