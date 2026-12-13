@@ -1,1 +1,0 @@
-- Validate SEP-7 `pay` memo values (`MEMO_TEXT` 28-byte UTF-8 limit, `MEMO_ID` unsigned ASCII `u64`, and `MEMO_HASH`/`MEMO_RETURN` 32-byte base64 or base64url decoding) before preview construction.

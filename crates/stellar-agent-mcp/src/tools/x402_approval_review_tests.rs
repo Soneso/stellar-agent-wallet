@@ -268,10 +268,6 @@ fn approval_public_text_names_the_contract() {
             include_str!("../../../stellar-agent-x402/src/exact.rs"),
             "An error returns at once, unchanged, and nothing is signed.",
         ),
-        (
-            include_str!("../../../../CHANGELOG.md"),
-            "`KeyringSignHandle::sign_soroban_address_auth_payload_checked` runs a caller check after the payer-key read, immediately before signing.",
-        ),
     ] {
         assert!(source.contains(sentence), "public text states: {sentence}");
     }

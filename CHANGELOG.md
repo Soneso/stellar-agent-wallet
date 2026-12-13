@@ -7,6 +7,709 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2] - 2026-12-13
+
+A testnet profile can be set up with the mainnet protections (`profile init --protections mainnet-equivalent`): an owner-signed policy, a signed installation, and passkey approval. The CLI and the MCP server refuse to sign or submit transactions for such a profile in this release. Mainnet writes keep a receipt unresolved until checked evidence settles its outcome.
+
+Contributions by @badrisatyam1-ctrl (#916, #1088), @Beehtrix (#931, #934, #941, #945, #946, #969, #979, #987, #1000, #1083), @Daronely (#1055), @deosiree (#901), @EslaM-X (#881, #891, #896, #899, #911, #919, #921), @hedigrrr1 (#1054), @iyazici00 (#936, #949, #976, #978, #982, #990, #1005, #1006, #1030, #1033, #1039, #1048, #1053), @jay23606 (#997), @NginxL (#1059), @norman-bodis (#853, #854, #855, #856, #857, #962, #1079) and @rushitha-vallamreddy (#1031).
+
+### Added
+
+- Add protected Testnet browser-origin acceptance with a virtual authenticator for enrollment, signed-origin consent, authenticated delivery and rejection paths. Missing browser, TLS or origin prerequisites fail the run.
+- Add the `stellar_agent_network::audit_acquisition` module as the single owner for keyed audit-writer acquisition and strict audit-row delivery across surfaces.
+- `stellar_agent_core::http_body::read_capped` reads a response body up to a
+  byte limit and refuses a body that would pass it before buffering more than
+  the limit. It borrows a `ChunkSource` whose chunk futures are `Send`.
+  `CappedBodyError` tells an over-the-limit body from a read failure.
+- Add `publish_signed_policy` and its `PublishError` to
+  `stellar_agent_core::policy::v1::verified`. It advances an existing policy
+  pin to a signed policy text under the exclusive policy-state lock, then
+  replaces the policy file. The module also adds `advance_pin_to_signed`,
+  which refuses a version 1 text over a present pin with
+  `PolicyError::SequenceRollback`. `acquire_publication_lock` creates a
+  missing window-state directory only when the keyring holds a pin entry.
+  It creates a missing lock file with a pin entry, and without one when the
+  directory exists. `read_pin_for_publication` creates the directory and the
+  lock file only when the keyring holds a pin entry.
+- Link the approval inspection and contract transfer fee bounds maintainer guides from the documentation index.
+- Document SEP-47 discovery failures and empty results.
+- Document SEP-7 message length and chain depth refusals.
+- Add the module `stellar_agent_network::clock` as the home of the wallet clock `now_ms`. `stellar_agent_network::mainnet::clock` names the same module.
+- Version 2 policies accept the signed installation table under `[protections]`
+  or `[mainnet]` with identical canonical bytes, and refuse a file containing
+  both names.
+- The signed protections table accepts an optional `chain` key. Mainnet
+  profiles accept an absent `chain` or `"stellar:mainnet"`. Protected testnet
+  profiles require the table with `chain = "stellar:testnet"` at signing and
+  verification, and standard testnet profiles refuse the table under either
+  name. Mismatches refuse with `policy.protections_chain_mismatch`.
+- `stellar-agent profile init` generates and writes the unsigned version 2
+  policy of a protected testnet V1 profile, with a `[protections]` table carrying
+  `chain = "stellar:testnet"`. It tells the operator to review and sign the policy.
+- `stellar-agent-core` adds `protections_table_key`, `protections_item`, and
+  `has_protections_table` in `policy::v1::schema`, adds
+  `PolicyError::ProtectionsChainMismatch`, and adds a `chain: Caip2` parameter
+  to `policy::v1::presets::policy_body`.
+- Profile files support a top-level `protections` setting (`"standard"` or
+  `"mainnet-equivalent"`). Mainnet profiles always carry mainnet protections and
+  refuse `protections = "standard"`. Testnet profiles with
+  `protections = "mainnet-equivalent"` use schema version 3, refuse
+  standard-testnet overlays, and load only with `--profile <name>`.
+- `stellar-agent profile init` accepts `--protections <standard|mainnet-equivalent>`,
+  reports the effective `protections` level in its output, and refuses
+  `--network mainnet --protections standard`. `profile show` reports the
+  effective `protections` level, and `profile migrate` treats version 3 profiles
+  as a no-op.
+- Protected testnet profiles refuse every CLI verb that signs or submits, and
+  every MCP tool that is not read-only, with
+  `profile.protected_writes_unavailable` after the halt check, while reads and
+  operator ceremonies stay usable.
+- `stellar-agent-core` adds `ProtectionSetting`, `ProtectionRequirements`,
+  `Profile::protection_requirements`, `read_protections_on_disk`,
+  `check_explicit_selection` (replacing `check_mainnet_selection`),
+  `ValidationError::ProtectedWritesUnavailable`, and the `ProfileLoadError`
+  variants `MainnetRequiresProtections` and `ProtectionsVersionMismatch`.
+- The profile loader recognizes schema versions 2 and 3, and
+  `ProfileLoadError::VersionUnsupported` reports `supported: 3` for any other
+  version. The stored chain and `protections` setting decide the required
+  version separately, refused with `ProtectionsVersionMismatch`.
+  The loader's private `SUPPORTED_VERSION` constant is removed, so
+  `supported` no longer names the only version the loader reads.
+- Document the public constants
+  `stellar_agent_core::policy::v1::schema::{PROTECTIONS_TABLE, LEGACY_PROTECTIONS_TABLE}`.
+  Their supported values are `"protections"` and `"mainnet"`, respectively.
+
+### Changed
+
+- Testnet suites read the second RPC endpoint from the `secondary.url` entry
+  of the provider manifest in `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`. Local runners
+  set that variable. The former standalone variable is no longer read.
+- The acceptance config job refuses the release-signing environment and
+  `APPLE_` secret references.
+- Add protected Testnet acceptance with a real platform keyring, verified signed installation and live audit and endpoint readiness. Missing prerequisites fail the run.
+- Preserve equivalent provider values during profile setup and reject installation state changes during acceptance checks. Cancelled attempts refuse success and retain ownership until their worker exits.
+- Clarify that provider acceptance requires three configured providers with distinct hosts and attested operators, Stellar Testnet identity, and supported protocol versions. Missing prerequisites fail the run.
+- Apply durable authorization minting, claims, consumption and accounting to
+  the profile's actual Stellar chain in both builds. Reject mismatched or
+  unsupported profile passphrases before ledger and pending-write effects,
+  and validate them during inspection and hydration. Storage receipts grant
+  no signing authority; protected-testnet execution remains unavailable.
+- Preserve protected integrity and reset authority checks in either build.
+  Precommit refusals preserve committed state. A persistence failure can leave
+  a prepared image; readers accept only an image matching the committed counter.
+- Release signing and notarization of the macOS binaries start only after the vendored Wasm rebuild of the tagged commit passed.
+- `PaymentRecoveryContext` requires `ProtectionRequirements` derived from the
+  stored profile. Rust callers must supply that field for recovery and binding.
+  Protected contexts require a retained operation on either chain.
+  Durable approval origin uses window version 21, which older readers refuse.
+  Its committed version floor survives compaction, empty sections and reset.
+- `stellar_agent_network::mainnet::audit_readiness::require_platform_keyring` replaces `refuse_headless_keyring_backend` and enforces the platform keyring for protected profiles. `audit_readiness` refuses profiles with standard protections, and `network.mainnet_keyring_backend_unsupported` names a profile with mainnet protections.
+- Share balance and fee-statistics read workflows across CLI and MCP while preserving standalone endpoints, profile credential binding, results, and error channels.
+- Exit with code 1 without panicking when fee-statistics table output cannot be written or flushed.
+- The release and crate publication workflows sign and verify the release bundles with cosign v3.1.6.
+- Add the public requirements-aware `StellarRpcClient::probe_endpoint` API to bind the actual chain and enforce supported protocols on protected profiles. Protected testnet probes enforce the protocol range in both builds. Protected testnet endpoints require HTTPS without userinfo and configured secondary or oracle roles require independent provider attestations. Public mainnet write probes without `mainnet-write` still refuse before any request. MCP probes preserve the caller's absolute deadline. Protected testnet V1 `profile init`, `profile enable-protections` and approval-credential enrollment work in both builds. Protected-testnet runtime signing and submission stay latched with `profile.protected_writes_unavailable`.
+- Refuse unrepresentable durable accounting amounts, counts, and time horizons before publication. Legacy horizon overflow retains recorded exposure and returns a typed accounting error.
+- Refuse overflowing transaction times even without accounting entries. Accounting overflow in total-usage reads returns `policy.window_state_unverifiable`. An overflowing classic exposure `max_time` in an operator clear returns `internal.unexpected_state`.
+- Return `policy.accounting_overflow` for durable accounting overflow in CLI policy-engine hydration, MCP policy-window refresh, and MCP x402 payment admission. Submission recorders return `submission.record_unavailable`; signed-intent recording returns `submission.intent_record_unavailable`; MCP SEP-43 effects admission returns `policy.engine_required`; CLI and MCP MPP accounting return `mpp.state_unavailable`.
+- Count native reservations once per authorization using shared release evidence. Message and X402Submit authorizations contribute no native obligation or unreserved legacy entry.
+- Add a checked-chain parameter defaulting to Mainnet to resolver requests and
+  continuation receipts, preserving existing callers and one-use ownership.
+  Their Testnet specializations are available in both builds. Classic,
+  canonical, Soroban-intent and message resolution, and intent, submit and
+  message consumption, run in the library on both checked chains.
+  Public protected-testnet workflows stay latched.
+- Bind authorized transaction and Soroban signing payload construction to the checked chain (`AuthorizedSorobanAuthPayload<C>`, with `MainnetSorobanAuthPayload` as its mainnet alias) while preserving signing hashes and mainnet compatibility. In library construction, a mismatched Soroban preimage network or stored chain refuses before address, signer, and clock checks; public protected-Testnet execution remains latched.
+- The library provides a checked protected-testnet profile context in both builds.
+  Checked contexts compare stored protection, all endpoint roles, canonical
+  passphrase and credential metadata, and bind oracle enablement to the selected
+  profile. Their oracle clients check protected providers before credential reads or
+  client construction. Mainnet context construction still refuses without `mainnet-write`.
+  Public protected-testnet writes remain unavailable.
+- CI runs the Windows checks as three parallel jobs, advances the mainnet toolset test's clocks instead of waiting, and measures coverage with instrumented nextest and summary reports.
+- Classic transaction resolution and atomic canonical minting now use checked chain identity for Mainnet and protected Stellar Testnet. Testnet library calls are available in both builds; public protected-Testnet execution remains latched, and Mainnet still requires `mainnet-write`.
+
+- Canonical commits reuse the fresh source account and selected fee, clip the deadline before obtaining one witness over the final bytes, and reject bytes that differ from the pending authorization, or a pending authorization resolved for another attempt index, before opening an attempt. Deadline arithmetic rejects unrepresentable milliseconds. Toolset commits recheck grant expiry and candidate timing before nonce consumption. Clock failures after the replay lock, on legacy payment commits, and at the deadline cap of a canonical Mainnet `stellar_pay` preparation return the business error `wallet.clock_error`.
+- Validate and preserve presented deadlines in protected classic MCP envelope
+  rebuilds in both builds. Keep standard rebuild compatibility, actual-chain
+  identity, nonce binding, and the protected-testnet public write latch.
+- Select the trustline envelope commit's signed fee check by effective protection:
+  protected checks follow policy and attestation, and standard checks precede source reads.
+- Return the nonce-expiry business response for claim commit builder failures,
+  matching the other classic commits. Claim preparation keeps its protocol errors.
+- A mainnet approval refuses with `approval.presence_changed` when the pending approval differs from the request the passkey ceremony covered in kind, subject, process UID, creation time, or expiry.
+  The refusal writes no audit row and leaves the approval pending.
+- A mainnet write accepts a queued consent row as delivered only when the audit evidence matches its queue generation, sequence, and digest.
+  Any other reference refuses before signing.
+- Contributor pull requests target the `next` branch, and `preflight.sh` compares against `next` by default.
+- `docs/getting-started.md` and the skill's `references/security.md` warn
+  about address poisoning by small payments from look-alike addresses and
+  advise picking each destination from a trusted record and comparing the
+  whole address.
+- The profiles guide states that RPC, secondary, and oracle requests ignore
+  the proxy environment variables, that Friendbot, SEP-10, SEP-45, anchor, and
+  `stellar.toml` requests honor them, and that SOCKS proxies are not supported.
+- Refuse any `--friendbot-url` outside the Friendbot host allow-list in `stellar-agent accounts create --fund-with-friendbot` with `network.rpc_unreachable`.
+- Validate the Friendbot URL against the host allow-list inside `stellar_agent_network::fund_with_friendbot` before any network request.
+- Add `stellar_agent_network::fund_with_friendbot_unchecked_development` for the CLI `friendbot --friendbot-url-unchecked` escape.
+- Use passkey consent for protected testnet profiles in local approval commands and the browser inbox. Validate protected local listener admission before binding. Keep operator approval status non-consuming.
+- Refuse changed intents and terminal requests before one-shot listener binding. Preserve CLI flag and policy-parse refusal order, authenticate remote requesters before consent admission, and retain protected entry evidence during collection.
+- Refuse revoked browser approvals before writing an attestation audit row, including after keyring and writer waits. `ConsentRecording` implementations must provide the read-only, fail-closed `check_revocation` check.
+- Library callers must pass profile-derived `ProtectionRequirements` as the first argument to `PendingApprovalView::sac_payment`. `ApprovalContext::from_profile` retains its signature and exposes effective requirements through `requirements()`. `ConsentRecording` implementations must provide the read-only, fail-closed `has_protected_origin` probe.
+- `stellar-agent-network` adds versioned `OperationProvenance` on operation
+  records, tombstones, handles, views, `StatusTarget`, and
+  `OperationProjection`, preserving each
+  operation's opening chain and protection requirements across profile setting
+  changes. Legacy mainnet records without explicit provenance normalize in
+  memory to version 0 (`stellar:mainnet`, `mainnet-equivalent`) when
+  authenticated under mainnet scope.
+- Window state format version advances to 20 whenever explicit operation
+  provenance is written, and a committed version-20 floor never decreases
+  across compaction, pruning, reset, or prepared successors. Older wallet
+  binaries refuse newly written version-20 window files with
+  `UnsupportedVersion`; legacy files without explicit provenance keep their
+  existing version selection.
+- `OperationRecorder::new` retains operations for a supplied `BusinessId` on
+  mainnet, protected testnet, and standard testnet under actual chain and
+  passphrase validation. `entry_business_id` now requires a business id for
+  every protected profile, mainnet or protected testnet.
+- `stellar-agent-network` adds process-local `EphemeralOperations` with
+  `OperationRecorder::ephemeral` and `OperationStatus::ephemeral` for
+  standard-testnet operations without a business id through the same session
+  engine. `business_id` on `OpenRequest`, `OperationHandle`, `OperationView`,
+  `OperationProjection`, and `CommittedTransition` is now `Option<BusinessId>`.
+  Public CLI and MCP execution routing remains unchanged in this change.
+- Verify protected approval assertions and attestations against the profile's actual chain and current signed credentials in both builds. Refuse `approve --yes` on protected testnet with `approval.presence_required`. Public protected-testnet execution remains unavailable.
+- Standard testnet MCP commits accept only version 4 attestations and refuse retained protected consent after a profile switches to standard protection.
+- Protected approval inspection reads policy authority from the persisted profile and refuses a caller whose chain or protection requirements differ. Standard callers do not load the policy.
+- Release binaries are built with Rust 1.100.0 instead of 1.99.0; the repository's
+  `rust-toolchain.toml` pins 1.100.0 instead of the floating `stable` channel.
+- Both builds enforce minimum policies and installation bindings for protected
+  profiles. Rule matchers require the actual profile chain.
+- Enabled mainnet profiles support MCP reads without the write feature.
+  Protected testnet retains its write latch and uses no mainnet write context.
+- Policy signing diagnostics describe protections for either table name.
+  Rotation help names the three identity binding keys and the absent-table case.
+- `stellar-agent profile init`, `profile enable-protections` and
+  approval-credential enrollment support protected testnet V1 profiles in both builds.
+  Runtime signing and submission stay latched with `profile.protected_writes_unavailable`.
+- Require an explicit G-account simulation source for protected CLI rule enumeration and MCP rule list/get, including admitted toolset reads.
+  Validate sources before read-handler audit and RPC work; MCP source validation also precedes full dispatch.
+  Standard testnet keeps its default source when omitted. These reads do not sign or debit the source account.
+  CLI missing-source wording names protected enumeration instead of mainnet enumeration.
+  MCP rule get honors the profile's rule-scan bound, with 50 as the default. List retains its fixed range of IDs 0 through 49.
+  The outer toolset gate still precedes the inner source check, and actual-mainnet toolsets retain their non-payment refusal.
+- Request approval for unlisted-budget excess under protected profiles and report
+  that requirement in spending summaries. Protected-testnet runtime writes remain unavailable.
+- Recompute signed counterparty-edit summaries after verification so the contract
+  transfer fee report reflects the verified authority.
+- Refuse negative debit contributors before unlisted-budget evaluation and sizing.
+- Report a required contract transfer fee cap, with no effective cap, for an
+  uncapped body under a protected profile on either chain. Unprotected testnet
+  profiles keep the testnet default.
+- Allow protected testnet profile initialization, installation enablement, approval credential enrollment and signed remote consent in both builds. Runtime signing and submission remain unavailable until activation.
+- Name the installation command `profile enable-protections`, with visible compatibility alias `enable-mainnet`. Both spellings share enable, rotate, check and state modes.
+- Validate unsigned bootstrap policy scope and signed enrollment inputs before listener startup. Export credentials only after terminal confirmation; owner signing establishes consent trust.
+- Expose the existing signed-chain predicate, stored requirements parser and shared enablement oracle check for bootstrap and provisioning validation. Use the normal testnet RPC default in stored enablement views without rewriting the profile.
+- Compare stored and supplied oracle configuration during enablement and again after its preview. Keep unavailable classic fee caps unset; report a signed cap only for an integer in verified policy.
+- Crate publication verifies the Release run's signatures, provenance, and vendored Wasm evidence for the tag and commit without rebuilding the Wasm.
+- The release workflow refuses a tag unless the tagged commit passed the push CI on `main`, and `ci.yml` can be started by hand for a full run.
+- Protected Stellar Testnet remote library admission requires a signed origin and pinned TLS. Admission runs only from the default profile directory and compares every parsed profile field and protected security setting, including counterparty and pool keys and the full remote configuration. Before the listener opens, admission revalidates the stored profile identity, policy, actual TLS bytes, and one-shot bindings. The listener and one-shot presence reuse the admitted origin, remote, and bind settings. Running listeners refuse scope, RP, origin, or pin drift, and ordinary allowlist authorization cannot authorize protected consent. Protected-testnet CLI provisioning works in both builds, including `profile init`, `profile enable-protections`, `approve credential enroll` (also with `--origin-from`) and signed-origin `approve serve --remote` and `approve --id`. Runtime signing and submission stay latched.
+- Standard Testnet one-shot consent returns the unsupported-presence error before the inner protected authority check.
+- Add the read-only accessors `RemoteApprovalAuthority::profile_dir`, `RemoteApprovalAuthorization::profile`, `RemoteApprovalAuthorization::requirements`, and `RemoteApprovalAuthorization::remote_config`. Signed listeners require the canonical profile counter store; standard listeners keep custom-store support.
+- `approve serve --remote` reports `approve.remote_not_configured` for an absent or disabled remote section, as the remote approval guide documents.
+- Classic preparation selects fresh transaction bounds from effective protection
+  requirements. Protected testnet uses a zero minimum and a 120-second deadline;
+  standard defaults and actual network identity remain unchanged.
+  The public builder adds `with_protection_deadline(requirements)` and retains
+  `with_mainnet_deadline()` as the compatible passphrase-selected adapter.
+  Stored envelopes and presented deadlines retain their bounds.
+  Protected-testnet runtime writes remain latched; existing unsigned CLI pay
+  and claim build-only paths retain their prerequisite checks.
+- Make `FloorSource::checked_floor`, `CheckedFloor::for_mint`, and `invalidate_unconsumed` generic over checked chains in both builds. Public protected Testnet execution remains latched, and Mainnet execution still requires `mainnet-write`.
+- `smart-account rules create` refuses an empty rule name before audit and signer loading.
+- CLI and MCP rule creation refuse duplicate signers by decoded address and key bytes.
+- Rule creation checks stored passkey SEC1 markers, non-empty credential ids, and the 256-byte signer key-data limit through one decoder.
+- `stellar_rule_create` refuses empty External key data as invalid parameters before audit and the policy gate.
+- `smart-account rules create` uses the fixed `sa.auth_entry_construction_failed` verifier-address refusals of `signers add`.
+- MCP rules with only contract delegates need no fallback acknowledgement; External signers without an account delegate still require it.
+- `stellar_rule_create` refuses more than eight authorization rule ids as invalid parameters before audit, dispatch, and simulation.
+- Library rule installs refuse signer addresses of the wrong kind with `sa.auth_entry_construction_failed` at stage `auth_payload`.
+- Share rule proposal and installation coordination while preserving operator approval and replay protection.
+- Refuse direct rule proposals on an unhalted mainnet server before parsing, credential access, audit or dispatch, using the canonical business error envelope. On the toolset route and on a halted profile, an earlier refusal can answer first.
+- Classify consumed approvals from other operations as approval-required at direct rule commit when no nonce marker exists.
+- Refuse mainnet rule simulation and validate local definitions and invocation arguments before verifier and policy contract pin RPCs.
+- Clarify rule proposal input validation for direct calls on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first.
+- Share authorization storage over sealed chain and use markers, retaining the
+  existing mainnet aliases and private construction barriers. Testnet storage
+  and observations work in both builds; protected Testnet execution stays latched.
+  The stored Mainnet marker remains uninhabited without `mainnet-write`.
+  The consuming Soroban transition relinquishes signing authority and need not
+  produce a signature.
+- The security policy is a short page about supported releases, private
+  reporting through GitHub security advisories, coordinated disclosure, and
+  scope. Only the latest published release receives security fixes.
+- The docs and the skill references describe attestation bindings, the Noop
+  engine on mainnet, Ledger passkey consent, and mainnet reservation
+  reconciliation as the code implements them.
+- The security summary scopes the platform-keyring requirement to running
+  `profile enable-mainnet` in any mode and signing mainnet transactions,
+  payment authorizations, or SEP-10 challenges.
+  The linked concepts explain spending release per limit; audit guidance
+  distinguishes recovery commits from receipt projection and MCP from CLI
+  synthesized-profile writer checks.
+- Accounting-expiry guidance uses stored and admitted windows, retaining any
+  longer recorded horizon. Queried windows apply only while exposure remains
+  open, and accounting expiry keeps total-budget debits charged.
+  Untimed exposure stays counted until checked inclusion or an operator clear
+  with `--acknowledge --acknowledge-unbounded`; checked recovery cannot prove
+  its non-inclusion. The clear keeps total-budget debits charged.
+- Share sealed authorization binding, expiry, claim and consumption-expectation checks across supported chain types while preserving mainnet compatibility. Claims compare operation identity even without a canonical intent digest. Testnet-bound checks require both the stored chain and candidate to be Testnet, reporting `ChainMismatch` for either mismatch. Mainnet retains `ChainNotMainnet` for a foreign candidate.
+- `smart-account rules create` now validates each `--signer-ed25519` entry's hex encoding and 32-byte key length before resolving or parsing its verifier, in input order, matching `smart-account signers set-signer-weight` and `smart-account signers batch-add`.
+- Route wallet submission recording through one persistence core before transactions are sent.
+  End attached attempts on early unexposed refusal and retain exposed scope refusals for recovery.
+  Release grant-derived accounting with the matching unsent proof after a failed submitted mark, including empty-entry recorders.
+- Share signed-transaction submission, witness-anchor transfer, and restriction lifetime through outcome reporting between checked Mainnet and protected-Testnet library calls. Public protected-Testnet writes remain unavailable.
+- Report a primary `FAILED` of an authorized protected-Testnet library submission as failed only when the authorization's signed testnet oracle confirms it before the send deadline. Otherwise report `submission.tx_timeout`. Reject unrepresentable submit timeouts before recording and authorized deadlines whose millisecond conversion overflows.
+- Soroban intent resolution, intent consumption, submission derivation, payload-release consumption and the preimage check use checked chain identity for Mainnet and protected Stellar Testnet. Testnet library calls are available in both builds; public protected-Testnet execution remains latched, and Mainnet still requires `mainnet-write`. The policy evaluation of an intent names the checked chain.
+- Intent consumption, submission derivation and payload-release consumption check the continued authorization's profile, chain and claim store before audit or store access. Authenticated intent resolution checks its message receipt's profile and chain before network access. Intent consumption refuses an intent for another consumer, and its receipt keeps the authorization entry's nonce and signature expiration ledger. A submission derivation requires exactly one final authorization entry, with address credentials of the enrolled account carrying that nonce and ledger. For x402 payments, payload-release consumption refuses while the payment's approval is revoked. The preimage check refuses a type 10 preimage bound to any other address, and on Testnet an unknown network refuses as a chain mismatch.
+- Clock failures after the replay lock return the business error `wallet.clock_error`.
+- Bind a checked toolset grant to the profile's effective protection requirements. `GatedInvokeParams` and `GrantRecheckParams` of `stellar-agent-toolsets-runtime` take a required `requirements` field, and `ToolsetGrantEvidence` in `stellar-agent-core` has a required `requirements()` method that reports the requirements the grant was resolved under.
+- Refuse a toolset grant resolution or recheck whose attestation binding names another chain than the requirements with `toolset.binding_mismatch`, before any lock, store, or clock read. Its message now names profiles or chains. A recheck under other requirements than the resolution's refuses with `toolset.grant_invocation_mismatch`.
+- Add `resolve_toolsets_root` to `stellar-agent-toolsets-runtime` and `keyring::read_toolset_pin_key` to `stellar-agent-network`. CLI `toolsets list` and `toolsets run` and MCP `stellar_toolset_list` and `stellar_toolset_invoke` resolve the root and read the pin key through them. `toolsets run` still checks and reports without running the routed tool.
+- Document that a `stellar_toolset_invoke` payment commit holds its toolset grant lease until submission returns, after the send, any oracle reads and the outcome report. Grant insertion, revocation, reinstallation and uninstallation stay refused until then, and owed approval consumption completes after the lease drops. The lease neither renews the grant's end nor stops the clock. Public protected-Testnet writes remain unavailable.
+- Authorization headers retain a checked chain marker and the matching profile
+  snapshot in both builds. Shared assembly preserves supplied records, proof
+  bindings, and leases, and rejects a request whose scalar chain differs.
+  Inner payloads and the generic authorization type compile and are populated in both builds.
+  Mainnet authorizations cannot exist without `mainnet-write`, because the `Mainnet` marker has no values.
+  Shared Testnet header storage grants no public signing authority.
+- Describe the fixed `validation.usage_error` message in the CLI reference and the
+  skill troubleshooting page. The documentation covers error classes, argument
+  names from all command schemas, fixed text when none match, and the help suffix
+  on refusals the argument parser reports. The envelope and exit code
+  are unchanged.
+- Select witness and fee-cap obligations from `ProtectionRequirements` so protected profiles enforce non-skippable evidence on their actual chain in both builds. Preserve the shared readiness and freshness limits.
+- Check the oracle identity and ledger bound for protected bound Soroban payments below threshold, while returning `not_required` without a full witness comparison.
+- Require a signed classic per-operation fee cap on protected profiles in `select_signed_classic_fee_cap`, `check_classic_fee_cap_signed`, and MCP SEP-43 fee checks, including fees above `u32::MAX`, while keeping stored-cap validation for unsigned MCP preparation.
+- Require verified signed contract transfer fee consent on protected profiles in `contract_transfer_fee_cap_for_requirements`, `sep43_fee_check`, and `sac_payment`.
+- Add `requirements: ProtectionRequirements` to `SacPaymentBuildRequest` (source-breaking change for struct literals; pass the profile's `ProtectionRequirements` whose chain matches `context.chain()`).
+- Enforce protected URL, provider attestation, and context bindings before credential, client, or RPC effects in `check_profile_role_provider`, `OracleEndpoint::from_profile`, witness producers, and `LedgerWitnessCapability::acquire_for_profile`.
+- Refuse feature-off mainnet write-evidence witness and ledger-witness entries before credential, client, or RPC effects while keeping internal read-only oracle recovery available.
+
+### Removed
+
+- Breaking (`stellar-agent-network` API): the modules `fee_bump` and
+  `fee_bump_retry` are removed with `build_and_sign_fee_bump`,
+  `submit_fee_bump_idempotent` and `FeeBumpError`. No wallet command built a
+  fee bump of its own; the checks of fee-bump envelopes stay.
+- Breaking (`stellar-agent-network` API): `policy_state::BudgetProjection` and
+  its types are removed; no command showed the report.
+- Breaking (`stellar-agent-network` API): items that only the crate itself
+  or its tests use are removed or no longer public, and code that imports
+  one of them no longer compiles. A caller of `redact_rpc_error_display(&err)`
+  calls `redact_rpc_error(&err.to_string())`. At the crate root these items
+  are `RetryPolicy`, `CATCHUP_MAX_POLLS`, `CATCHUP_POLL_INTERVAL`,
+  `redact_rpc_error_display`, `fetch_account_observed`, `ObservedTransaction`,
+  `MainnetOracle`, `MUXED_CONTRACT_MIN_PROTOCOL`, `check_protocol_version` and
+  `ALLOWED_FRIENDBOT_HOSTS`; `build_bounded_https_client` and
+  `intent_xdr_hash` stay public only with the `test-helpers` feature. The
+  `provenance` fields of `StatusTarget` and `OperationProjection` and
+  `OperationProjection::business_id` are internal to the crate.
+
+### Fixed
+
+- MCP startup validates the selected profile before backend initialization and
+  preserves selected Noop startup when its owner namespace is unavailable.
+  Classic CLI writes apply mainnet structural/build refusal before endpoint flags
+  and halt, including Friendbot's distinct mainnet refusal. Protected profiles
+  refuse endpoint overrides, and loaded protected-testnet profiles retain their latch
+  when their files disappear or change. Classic and x402 MCP entries and toolset
+  payments apply build refusal before halt. Freshness checks repeat this admission
+  before verification reads. Both x402 mainnet entries check freshness before opening
+  an operation. Read-only startup and missing-evidence fallbacks remain available.
+  Missing selected profiles report `validation.profile_not_found`; malformed
+  or schema-invalid profiles report `validation.config_invalid`.
+  Implicit protected selection reports `profile.mainnet_requires_explicit_profile`,
+  and forbidden overlays report `profile.non_overlayable_field`.
+  The MCP kill-switch reports `mcp.disabled_per_profile`, name reconciliation
+  reports `profile.name_mismatch`, and mainnet key-scope conflicts report
+  `profile.key_scope_conflict`. These configuration refusals exit with status 1.
+  Argument and invalid-name refusals remain usage text with exit status 2.
+  Server-construction failures report error text and applicable next steps,
+  without a structured code field. Shared admission and freshness refusals
+  log their own entry names.
+- Collect expired pending, attested and rejected approval payloads without
+  evidence. Require independent durable consumption evidence for consumed
+  tombstones. In standard-testnet `approve gc`, accept the protected time floor
+  at or past the expiry of a consumed x402 payment, rule, payment or trustline
+  approval as that evidence. Accept it only after a successful durable store
+  read, for an entry with no durable record, protected recovery origin or
+  protected consent evidence. Never accept the floor on mainnet or protected
+  testnet. Insertion pruning accepts only receipt evidence.
+  Refuse a restored testnet payment or trustline approval whose
+  expiry lies at or below that floor. Preserve replay protection through
+  collection, deletion and restoration. Count every retained payload and recovery binding
+  toward the 4,096-nonce cap.
+- Require the caller's admitted operation ID in both durable approval library verifiers, after proof verification.
+- Preserve consumed inbox identity through rejection and repeated consumption, including the first outcome.
+- Bind session collection evidence to the consumed snapshot and invalidate it on removal, collection or replacement.
+- Require insertion pruning to match session grants to the consumed snapshot while continuing to accept receipt evidence.
+- Preserve protection provenance when loading approval recovery links, including
+  protected-testnet storage. Reject ambiguous origins and retain legacy mainnet
+  history, signed clocks and terminal dispositions. Durable approvals retain
+  their authenticated operation origin after compaction and payload collection.
+  Reset retains protected approval history on either chain.
+  Protected-testnet public execution remains behind the runtime write latch.
+- Validate approval transaction chain scope before directory and lock creation,
+  and evidence-reservation scope before protection admission. Read and verify
+  held approval state once, preserving deletion refusals without retries.
+- Approval producers share one lock across CLI and MCP selection and cleanup.
+  CLI contention still makes one attempt; MCP still makes five attempts with
+  20 milliseconds between attempts. Integrated CLI admission releases its audit
+  writer before opening the approval inbox.
+
+- Cleanup preserves recovery-bound and attested work, including losing candidates.
+  It removes only matching live orphans after authenticated status excludes a
+  durable reference. Other approval kinds, subject conventions and x402 home domains
+  remain in the inbox. Duplicate payload nonces also survive cleanup.
+- Keep the validated approval identity after an interrupted CLI or MCP opening.
+  Published payments recover an exact retained payload before opening or
+  reserving, and a retry with a missing committed payload refuses without
+  creating a replacement approval.
+- Validate every retained CLI and MCP approval winner against its durable identity,
+  signed payload and applicable intervals. Refuse revoked, consumed, expired or
+  ended-link approvals before evidence effects and again at reservation.
+  Reread authenticated approval state before reuse. Check a selected recovery
+  binding's identity before persisting expiry, preserving foreign bindings.
+  An inbox attestation without authenticated consent cannot extend waiting for
+  integrated recovery; committed consent retains its execution interval.
+  Captured payment intervals still persist an observed recovery binding expiry.
+  When an MCP winner is missing, prepare the operation again under a new
+  `business_id`.
+- An audit open refuses only temporary files of the log it opens. A profile writing its root HMAC sidecar in the shared audit directory does not block the opens of other profiles.
+- Accept canonical G/M addresses for CLI balance reads, fetching the G base and preserving the full address in JSON.
+- Limit balance reads to 100 raw asset entries, including duplicates and native/XLM aliases. Native aliases use the account balance without requesting native trustlines. Account reads accept each requested ledger key at most once. Native trustlines, substituted accounts or assets, and unrequested, duplicate, or conflicting entries refuse with `network.rpc_response_malformed`.
+- Flush balance table output after writing, sanitize balance table errors, and use shared JSON format-character escaping. Failed JSON or table writes and flushes exit 1.
+- Share read endpoint construction while preserving URL admission and exact primary credential binding. Fee-stats reads classify HTTP 401 and 403 as `network.rpc_credential_refused`, and MCP fee errors use the shared envelope boundary with existing error codes and redaction.
+- Evaluate matched balance floors with observed account facts on testnet CLI pay, claim, trustline, and sponsored account creation, including staged pay and claim routes.
+- Read observed floor facts for testnet MCP pay, claim, trustline, and create-account preparations when either the preparation or paired commit rule carries a floor. Off-mainnet commits read floor facts only for their own rule. Mainnet commits continue to consider both rules.
+- Preserve refusal codes for classic floor reads and gates. Typed policy and floor denials carry the CLI verb's policy-denial message and the MCP policy reason. Mainnet CLI signature-stage refusals also say that the signature was withheld and nothing was sent.
+- Return `nonce.replayed` for a matching live consumed toolset payment preparation when its canonical operation resumes, before the envelope binding check and queueing, instead of an intermittent `operation.business_id_conflict`. An unreadable clock in that check returns `wallet.clock_error` without queueing or consuming the nonce.
+- Correct the README branch description: `main` holds the released state, and contributions and unreleased changes go to `next`.
+- The dedicated-account wrappers check access control lists on Linux
+  with `getfacl`: an entry beyond the three base entries refuses with exit 65.
+  On macOS every allow entry refuses and deny entries alone are accepted,
+  including paths with extended attributes. A path whose list cannot be
+  read refuses on both platforms. `provision` checks an existing remote or
+  policy directory before the mainnet state check, and `cli-launch
+  keychain-unlock` checks an existing keyring control directory before it
+  reuses live daemons. The bootstrap tier refuses an existing profile that is
+  not private: `keychain-unlock`, `profile enable-mainnet --state`,
+  `keychain-access-lists`, and `profile init` refuse a profile with another
+  mode, owner, a symlink, or an access control entry that grants access.
+  `provision remote-key` reads the PEM private key from the operator's
+  terminal with echo off, up to its matching END line, at most 200 lines and
+  65,536 bytes. `bootstrap.sh` requires the
+  `acl` package on Linux and refuses a home, `run`, `tmp`, or data root with an
+  access control entry that grants access, naming the repair. The validation
+  scripts take a required `--phase local|signed-origin`, follow the recipe's
+  provisioning order once per run, record one entry per observation ID with an
+  assessment, exit 1 for a failed, 2 for an incomplete, and 0 for a complete
+  record, and refuse `--key`. No real-host run is recorded.
+- Deployment validators require Python 3 for complete JSON evidence parsing,
+  require successful ACL measurements and valid upgrade digests, and bound server
+  shutdown waits on exit or interruption. A shutdown timeout requires root cleanup
+  and fails the server observation. The local phase refuses signed-origin options
+  even when their values are empty.
+- Keep `policy.total_epoch_unavailable`, `policy.total_epoch_stale`, and `policy.total_epoch_retired` wire codes when DEX and DeFindex submissions are refused before signing.
+- Profile and governance documentation and the skill state that the signed
+  path of `profile policy add-counterparty` writes the policy pin keyring
+  entry, and that a `profile sign-policy --file` signature advances the live
+  pin.
+- Point value verbs to the matching audit writer-lock detail in the troubleshooting guide.
+- Name the Friendbot starting balance, 10,000 XLM on the SDF testnet, in the skill CLI reference. Friendbot also pays that amount to an existing account with a lower XLM balance.
+- `submit_transaction_idempotent` refuses a non-V1 envelope with
+  `submit_transaction_idempotent accepts only V1 (Tx) envelopes; got <type>`.
+  The message previously also named a separate fee-bump retry path, which
+  does not exist; the submit workflow records and sends fee-bump envelopes.
+- A cached `Failed` receipt reports `transaction recorded as failed
+  (code=<code>)`. It previously reported `transaction previously failed
+  on-chain`, although the receipt can record an attempt that was never sent.
+- Receipt documentation describes the receipt key as SHA-256 of the supplied
+  base64 envelope string for every envelope type, and a `Failed` receipt as
+  a recorded outcome that does not by itself show the envelope was sent.
+- Remote approval documentation states that a canonical request whose stored
+  intent or challenge envelope does not match its approval record answers
+  HTTP 409 `approval.wrong_kind` without a page. It also states that a
+  signed-origin listener shows an `INCONSISTENT` entry without actions.
+- Remote approval documentation names the session-rule horizon among the
+  compared profile fields. It names the `approval.presence_policy_unavailable`
+  refusal of one-shot consent on standard Testnet, and the
+  `internal.unexpected_state` code of an absent or disabled remote section.
+- x402 documentation states that a matching mainnet `balance_floor` rule makes
+  `getHealth` the first request for a payee other than W. It states that a W
+  payee is checked right after requirement validation, and that mainnet
+  `stellar_x402_create_payment` prepares under the shared early deadline.
+- Toolset documentation names the refusal of each queueing path at the pending
+  approval cap.
+- MCP documentation limits the late readiness check and submission observation
+  to mainnet classic commits. It lists `auth.enrolled_identity_unusable` among
+  the message signing refusals before the signer loads.
+- The skill states that mainnet and protected testnet profiles both support a
+  signed approval origin, including the `approve --id` link. It names the
+  `next` notice that `profile enable-protections` adds for protected testnet.
+- The getting-started guide states that `profile sign-policy` advances the
+  installation pin before it writes the file. The `profile sign-policy`
+  reference names the keyring pin write and the directory and lock file a
+  refused signing can create. It lists `policy.state_lock_busy` from a reader,
+  `policy.pin_unusable` for a pin that cannot be written, and
+  `policy.sequence_rollback` and `policy.sequence_fork` from a pin that moved
+  before the publication.
+- `stellar-agent profile enable-mainnet --rotate` writes the full installation
+  binding whenever the policy table lacks `profile`, `endpoint_host`, or
+  `oracle_host`. Retrying after an interrupted first enablement leaves a policy
+  that `profile sign-policy` accepts.
+- Enforce shared operational readiness (`getHealth` healthy and latest ledger closed within 60 seconds of the host clock; `network.endpoint_not_ready` on endpoint failure and `wallet.clock_error` on clock failure) across CLI classic value verbs (including post-consent pre-mint checks on mainnet), MCP classic prepares and commits (entry identity probe before operation lookup, then entry readiness and source sequence catch-up sharing the 30-second entry deadline on both supplied-envelope and canonical routes so retained replays need no readiness, plus a late pre-sign check and bounded post-mint oracle observation), and both x402 payment tools (entry readiness before SEP-10 and spending-window admission, plus later library readiness replacing the legacy standalone health read).
+- Keep preparation and readiness checks on fixed 30-second pre-send budgets (`PreSendBudget`) independent of `--timeout-seconds` and `submit_timeout_seconds`, while keeping classic send/confirmation and x402 signed re-simulation bounded by `submit_timeout_seconds` and the fixed per-attempt `send_by_ms` bound (`maxTime - 30s` on classic mainnet, 6-ledger headroom and observation-time `send_by_ms` on protected/mainnet x402, capped by authority expiry and unchanged across restart). Recheck the original preparation deadline and `send_by_ms` after x402 persistence/pre-sign callbacks return (immediately before signing), and check the unchanged wall-clock `send_by_ms` immediately before the first signed simulation and every busy retry.
+- On standard testnet and mainnet, reuse one lazily built primary `StellarRpcClient` and one lazily started early 30-second readiness deadline per executing x402 payment across W-payee eligibility, payer preparation, and execution entry (zero clients and no budget started for local no-read approval preparation), check primary identity, W-payee protocol eligibility, operational readiness, and SEP-10 before spending-window admission so pre-admission refusals consume no window budget, and preserve typed readiness, deadline, margin, and clock wire codes through `stellar_x402_authenticated_payment` instead of collapsing them to `x402.payment_build_failed`.
+- Update the published `stellar-agent-x402` payment behavior and additive API: `create_payment` and `create_payment_with_pre_sign` retain their signatures with a 60-second default post-sign timeout while enforcing cumulative 30-second preparation budgets, shared operational readiness, headroom, and in-memory send-by bounds; add `create_payment_with_pre_sign_and_timeout`, `X402MainnetProofs::create_payment_with_timeout` (taking the caller's primary client, explicit post-sign timeout, and send-by-aware pre-sign callback), the public `AuthorizedPayment.send_by_ms` field, and new variants `X402Error::Readiness`, `X402Error::Deadline`, and `X402Error::Margin` on the existing `#[non_exhaustive]` `X402Error` enum (retaining `create_payment_authorized` with compatibility defaults and in-memory-only send-by enforcement; callers needing persisted send-by enforcement across restart should use `X402MainnetProofs::create_payment_with_timeout`).
+- Add `StellarRpcClient::latest_ledger_within`, `StellarRpcClient::simulate_transaction_envelope_within`, `operational::await_before_deadline`, and `PreSendBudget` constructors/deadline accessors in `stellar-agent-network`, enforce exact pre/post-await deadline equality in operational readiness, and make `submission_observation` take a mandatory checked `OperationalReport` while removing its unused primary client parameter.
+- Keep exposed submissions unresolved when a send deadline or pre-send check
+  refuses, including signing intents without a durable identity. Retain recorded
+  receipts, reservations, pending audit rows and spent approvals for recovery.
+  Repair approval consumption from exposure evidence on testnet and mainnet;
+  leave durably unsent attempts unconsumed. Mainnet classic `sent_outcome_unknown`
+  operations require checked outcome or non-inclusion evidence, or an explicit
+  operator clear.
+  On mainnet, an eligible `tx receipt clear --acknowledge` cancels the unknown
+  operation whose authenticated exposure names the cleared receipt's envelope,
+  after clearing that receipt; a transaction hash alone selects no operation.
+  Untimed holds on every network, and on mainnet eligible sent untimed receipts
+  or untimed `sent_outcome_unknown` operations without a hold, also require
+  `--acknowledge-unbounded`. Cancellation commits an
+  `unknown` native release at the time bound, or unconditionally when untimed.
+  The receipt remains. Unlinked untimed window entries stop counting, and only
+  then does the clear report `reservation_released: true`; a hold that accounting
+  expiry ends during the clear reports `false`. Bounded entries keep
+  their accounting horizon. Classified bound signed-intent window legs count
+  through witnessed ledger expiry plus their admitted window, extended by longer
+  queried windows; a timelock schedule also needs its terminal witness. Intents
+  without an authenticated purpose or execution bound never close and count
+  indefinitely. Total-budget debits and any pending audit row
+  remain, and approval is not restored. A refused transition preflight changes
+  nothing; an interrupted cancellation finishes on a rerun with the required flags.
+  An interrupted untimed clear without a remaining hold resumes on its
+  authenticated clear row and reports that row's `reservation_released`.
+  A `pending` or `ambiguous` receipt, recovered or not, still passes the
+  applicable endpoint, oracle and orphan-retention checks before that resume.
+  A recovered receipt that records `success` resumes its interrupted clear
+  without them.
+- The documentation style checker accepts reference definitions with escaped
+  delimiters and balanced parentheses, and it checks a malformed definition,
+  such as an unbalanced destination or an empty label, as prose.
+- Recognize Friendbot HTTP 400 responses containing `createAccountAlreadyExist` without regard to ASCII case. CLI and MCP funding report `network.friendbot_account_already_funded`; test funding accepts the existing account.
+- Name getLedgerEntries once in smart-account ledger-entry fetch errors while preserving the endpoint role, request id, and sanitized diagnostic.
+- Name getTransaction once in timelock event confirmation errors while preserving the endpoint role and sanitized diagnostic.
+- Send Friendbot the funded account as one `addr` query parameter when the endpoint URL carries a query string or a fragment. The request keeps the path and the other query parameters, drops the fragment, and replaces any `addr` pair. A `--friendbot-url-unchecked` URL that does not parse is refused with `network.rpc_unreachable`.
+- Policy diagnostics inspect nested criteria and refuse count overflow.
+  Repeated rejection preserves the original tombstone and expiry.
+  Invalid profile passphrases cause no direct-store side effects.
+  SEP-7 amounts receive complete input validation.
+  Extreme deadlines refuse. Audit codes, prerequisites and polling versus
+  durable-recording deadlines are documented accurately.
+- The four classic MCP prepare tools refuse a mainnet profile at entry with `network.mainnet_write_forbidden` in builds without `mainnet-write`, before any endpoint request, key access, or state write.
+- The MCP docs state that the server answers `initialize` with the requested protocol version from 2024-11-05 to 2025-11-25 and does not support the 2026-07-28 revision.
+- Return `approval.not_found` when CLI or MCP winner validation finds a missing
+  or collected linked payload after authenticated status and recovery identity
+  checks, including after waiting expiry. Integrated CLI admission runs first
+  and preserves its authenticated `approval.expired` refusal. Retries retain
+  the committed record and create no replacement approval after restart.
+- Correct approval storage regression fixtures for version 21 and legacy images.
+  Consent fixtures record consent while the linked operation remains live.
+  New and repeated consent require a nonterminal linked operation and no approval
+  closure marker, including when a receipt predates the waiting expiry.
+  Explicit approval origin selects version 21 and preserves its committed floor.
+- Return an error result with code `wallet.clock_error` from MCP `stellar_pay`, `stellar_pay_commit`, and payment or rule-proposal actions of `stellar_toolset_invoke` when these clock reads fail. This covers canonical and protected preparation deadlines, nonce minting, envelope commit, sign-payment and rule-proposal routers, the replay-locked grant check, and payment preparation and toolset queue approval insertion. Each read stops the call before any later approval write, nonce use, signing or send.
+- Enforce the outer `stellar_toolset_invoke` rule strictly at toolset payment preparation and envelope commit on every admitted chain. On testnet the early outer gate still runs first. Its deferred `balance_floor` and `minimum_reserve` refuse in the routed stage with `account.floor_refused` or `policy.deny.minimum_reserve_breached` before policy approval, nonce use, signing or send. The early outcome's approval requirement and absolute end still apply.
+- Mainnet CLI `pay` and `claim` start a fresh readiness deadline after
+  reservation reconciliation, policy reload, and operation start, so keychain
+  dialogs during those steps no longer cause `network.endpoint_not_ready`.
+- The operator enrollment page disables "Create passkey" during an attempt
+  and after the passkey is sent, so a second click cannot start another
+  passkey creation. A failed attempt enables the button again.
+- `approve list --output table` shows `expired` instead of `expires in expired`.
+  The note about hidden expired entries appears only when entries are hidden,
+  and stays absent with `--include-expired`.
+- A `submission.record_unavailable` refusal after a failed spending-window write states the store error as text. It previously showed the error's debug form.
+- Correct the `counterparty refresh --help` text for the home domain. It states the validator's limits: lowercase LDH ASCII, 1 to 255 bytes, each label 1 to 63 bytes.
+- Mainnet toolset payment commits avoid expired preparation deadlines by signing envelopes rebuilt from stored approved intent with a fresh sequence and bounded deadline.
+  They keep the original operations, memo, fee cap and grant.
+  Unsendable legacy envelope records refuse with `simulation.deadline_invalid` and sign nothing.
+  Canonical MCP commits return `wallet.clock_error` for failed rebuild, policy or final timestamp reads, as do toolset payment candidate checks and queue lookups, without queueing or consuming the approval nonce.
+- A release fails when an archive or its signature is missing, the release workflow verifies every Sigstore bundle before it publishes, and the release checks compare the name and version line of each binary.
+- Refuse a restriction binding without its end, or an end without its binding, with `account.unread` during locked mint admission and resolver binding, including when no balance floor applies.
+- An owner rotation through `profile sign-policy` whose file write fails after
+  the pin advanced completes when the same command runs again with both
+  seeds. The `sign_policy.policy_file_write_failed` refusal names that step,
+  and the refusal of `profile policy add-counterparty` names
+  `profile sign-policy` followed by the edit again.
+- Mainnet CLI `pay` and MCP tools `stellar_pay_commit` and `stellar_x402_authenticated_payment` return `network.mainnet_authorization_refused` when a clock rollback leaves an audit proof dated in the future. They no longer treat such proofs as fresh.
+- CLI `smart-account migrate-verifier --dry-run` builds its plan without fetching the nonexistent simulation sentinel account, instead of failing during plan construction.
+- CLI `pay` keyring signing logs redact account coordinates in construction, success, and failure events; full signer addresses no longer appear, and Unicode coordinates no longer panic.
+- CLI `pay` signer-set reads return `network.rpc_credential_refused` immediately for HTTP 401/403, instead of retrying rejected credentials until the deadline.
+- CLI `pay` readiness checks return `network.endpoint_not_ready` after one HTTP 401/403 ledger response, instead of retrying rejected credentials.
+- Preserve rule-commit refusal order before attestation-key access.
+  Preparation runs without approval store locks. Final validation reads the
+  current expiry and clock under both locks before publishing consumption.
+- Share read-only rule-toolset grant lookup locks so concurrent approved
+  commits install once and the loser reports `policy.approval_consumed`.
+  An active install or grant writer returns `toolset.coordination_busy`.
+- A toolset rule commit through the MCP server stays within the 2 MiB thread stack of a Windows debug build. The rule commit handler and the gated tool route box their futures and the coordinator's check and commit calls.
+- Keep `/info` in the path of the SEP-6 info request when the transfer server URL carries a query string or a fragment. The request keeps the configured query parameters and drops the fragment.
+- Validate SEP-7 `pay` memo values (`MEMO_TEXT` 28-byte UTF-8 limit, `MEMO_ID` unsigned ASCII `u64`, and `MEMO_HASH`/`MEMO_RETURN` 32-byte base64 or base64url decoding) before preview construction.
+- Refuse a SEP-7 `pay` URI whose `amount` has no digit or equals zero, such as `.`,
+  `0` or `0.0000000`. `stellar_sep7_parse_uri` returns an invalid `amount` error
+  for these values.
+- Reject malformed SEP-11 `replace` entries, extra semicolons, and empty parts before comparing replacement identifier sets.
+- `smart-account signers add`, `smart-account signers set-signer-weight`, `smart-account signers batch-add`, `accounts deploy-c`, and weighted `smart-account rules add-policy` now validate stored WebAuthn passkey metadata through the shared decoder. They refuse missing or invalid `0x04` uncompressed SEC1 markers, empty credential ids, and key-plus-id payloads over 256 bytes as `validation.address_invalid` before audit and signer loading.
+- Report `policy.approval_consumed` when a concurrent approval commit reads its protected nonce marker while the winner still holds the spent-record lock.
+  An unavailable lock still refuses when no matching marker is readable.
+  Rule commits and toolset invoke check that evidence before opening pending.
+  Audit access, signer access, and local install checks run without approval store locks; final validation and consume hold both locks.
+  A clock read failure during final validation returns JSON-RPC error -32603 with a `clock_error:` message and leaves the stored record unchanged.
+- Operation entry reports every store policy denial with its `policy.deny.*` code, including `policy.deny.per_period_cap_exceeded` when concurrent usage exhausts a period cap. Non-account denials previously returned `submission.record_unavailable`.
+- Authorization consumption reports a failed audit append as `audit.append_failed` and an inadmissible exposure state as `internal.unexpected_state`. Both previously returned `submission.record_unavailable`.
+- Submitting a transaction through the network library keeps the submission state on the heap. Before this change, a debug build could overflow a 2 MiB thread stack while submitting.
+- Smart-account testnet acceptance tests fail when their binary is missing, and the payment evidence check requires the tested commit and feature state.
+- MCP `stellar_pay_commit` actions of `stellar_toolset_invoke` return `wallet.clock_error` when either grant lease clock read fails, preserving the original diagnostic without signing, sending, acquiring a lease, or consuming the nonce.
+- Toolset grant lease acquisition and recheck return `ToolsetRuntimeError::Clock` with the clock error for an unreadable clock; its Display stays `toolset.io_error: clock_unavailable`.
+- CLI `trustline` reports `network.pre_send_timeout` for a timeout before the send. Its rendered error envelope includes `error.details.preview`.
+- Protected profiles report window-state integrity defects in either build.
+  Inspection preserves the observed defect, and reset verifies its snapshot
+  under the window lock. Standard profiles keep generic integrity errors.
+  Missing authenticated chain scope retains `policy.window_chain_unverifiable`.
+- Window-state reset refuses effective open or claimed authorizations on both
+  networks, including after protections are disabled. Successful reset preserves
+  total-budget accounting, authorization obligations, operation provenance, and
+  mainnet approval history.
+- CLI reset preserves `policy.window_state_unverifiable`,
+  `profile.reset_window_state_open_authorizations`, `reset.operations_open`, and
+  `reset.approvals_pending` in either build. Integrity messages describe protected
+  profiles and include the recovery notice once. Transient failures retain their
+  existing diagnostics.
+- `submit_transaction_idempotent` and `reconcile_receipt` return
+  `ProtocolError::XdrCodecFailed` when a stored transaction hash they decode
+  is not 64 hexadecimal characters, and `redact_tx_hash` accepts any string
+  without panicking. Before this change, including in 0.2.0-alpha.1, a stored
+  hash with multibyte UTF-8 characters could make these functions panic, and
+  a hash written with plus signs, such as `+a+a...`, decoded as valid.
+  Thanks to @badrisatyam1-ctrl.
+- `StellarTomlResolver` keeps cached entries live when its TTL reaches past
+  the platform's time range and reports their `expires_at` as
+  9999-12-31T23:59:59Z. A cached entry whose signed fetch time lies past that
+  range reads as an invalid cache entry. Before this change, both cases
+  panicked on Windows, and Linux and macOS reported such an expiry as an
+  instant 10^13 seconds after 1970. The CLI and the MCP server use a one-hour
+  TTL and are not affected.
+- On Windows x64, unlocking a wallet allocates its locked seed page directly
+  on the heap. Before this change, including in 0.2.0-alpha.1, the page was
+  built on the stack first, so a command or MCP tool that unlocked a wallet,
+  for example to sign, could end the process with an access violation
+  (0xc0000005), depending on how much stack the thread had used before. Linux
+  and macOS are not affected.
+
+### Security
+
+- Confirm a primary endpoint's `FAILED` answer under an authorized submission only through the oracle at the authorization's signed oracle host, on Mainnet and in protected-Testnet library submission. The oracle must report the grant's chain under the protected protocol rule, then answer `FAILED` for the same transaction hash, compared as bytes, with a decodable failure result, before the send deadline.
+- Report every other oracle answer, an oracle outside the signed host or the profile's provider rules, and every authorized send refusal as `submission.tx_timeout`, an unknown outcome. Every negative outcome, a confirmed failure included, keeps the receipt, the pending audit row and the reservation. Public protected-Testnet writes remain unavailable.
+- Counterparty `stellar.toml` responses, anchor responses, and the responses
+  of the `test-helpers` base-URL fetch of `StellarTomlResolver` are read only
+  up to their 64 KiB limit. A larger body, including one without
+  `Content-Length` that never ends, is refused before more than the limit is
+  buffered.
+- Cap SEP-10 and SEP-45 challenge and token answers at 64 KiB (65,536 bytes). Larger successful answers are refused with a fixed oversized detail, and SEP-45 error pages read under the same cap and show `<unreadable>` over it. Answer parse failures report the JSON category, line, and column without the parser's message.
+- Check the signed certificate pin against the leaf the remote approval
+  listener presents. The pin check and the listener read the certificate file
+  with one parse, so a file whose pinned certificate the listener skips
+  refuses with `approval.cert_pin_mismatch`.
+- Bind canonical claim construction and approval reuse to the complete balance
+  record compared with the second endpoint. Recheck that binding before signing
+  and label stored ledger-entry facts in terminal and browser consent.
+  Validate balance identity and canonical assets, and check issued-asset trustlines
+  at commit. Legacy preparation remains unwitnessed; protected-testnet execution stays unavailable.
+- The workspace uses `ed25519-dalek` 3.0.0. The root lockfile resolves
+  `curve25519-dalek` 5.1.0, which fixes RUSTSEC-2026-0620, and `deny.toml` no
+  longer accepts that advisory.
+- Refuse locally invalid enrollment identities before keyring initialization. Signer enrollment derives and persists one zeroizing seed snapshot; repair classifies its single stored identity snapshot before seed access. Owner enrollment zeroizes historical owner-entry bytes and the owned string's spare capacity even when only checking existence.
+- Apply core signer-pin and network owner-binding verification to both protected chains in both builds. Eager keyring loaders compare record and source with the pin before seed access. Protected profiles refuse environment-seed runtime signers with `validation.mainnet_secret_env_refused` before any read. Ledger and keyring resolvers check owner and identity evidence before device or seed access. CLI resolvers keep the comparison of the resolved key with the enrolled signer. Standard testnet has no pin and checks no identity evidence. Final signer construction checks the source against enrolled evidence for Agent and FeePayer roles. Public evidence reads remain permitted; successful checks grant no write authority. `profile bind-signer` and `profile enable-protections` support protected testnet. Only runtime writes stay latched.
+- Keep wallet paths and raw I/O details out of receipt errors in CLI output, MCP results, reconciliation reports, and operator logs. Thanks to @norman-bodis.
+- `serde_json` moves from 1.0.150 to 1.0.157 in the lock. Release 1.0.157 checks
+  that a raw JSON value read from an already parsed JSON map holds exactly one
+  JSON value. Crafted input therefore cannot add fields to the document the raw
+  value is written into. No wallet code takes that path: the wallet reads its
+  only raw value, the recovery run in the policy state file, directly from JSON
+  text. Release 1.0.157 also holds crafted JSON text parsed into a generic JSON
+  value to the nesting limit, so such text cannot crash the process with a stack
+  overflow. The wallet parses answers from Stellar RPC servers, tool arguments
+  from MCP clients, and x402 payment data into such values.
+- Keep mainnet receipts unresolved after a primary-only success report until checked evidence establishes the outcome. Refuse signing or sending a new operation at an unresolved source and sequence until checked evidence permits reuse.
+- Advance the window state format to version 22 whenever pair ownership, envelope identity, detached recovery, or checked pair-release fields are written. Retain a committed version-22 floor across compaction, pruning, reset, and prepared successors; older binaries refuse version-22 files with `UnsupportedVersion`.
+- Checked library message mint, consume and receipt validation support protected Testnet in both builds; Mainnet context construction requires `mainnet-write`.
+- Message consumption refuses a foreign profile, chain or claim-store path before audit access or cleanup.
+- Unknown message authorization records skip refused-consume cleanup; settled-record cleanup preserves expiry maintenance.
+- Soroban intent resolution checks message receipt ownership before network requests. Public protected-Testnet execution remains latched.
+- Under the existing store lock, message consumption on either checked chain refuses a revoked approval. Refused-message cleanup retains spent consent.
+- Enforce key-scope reconciliation, default window-state key rules, and unreadable-document refusal for profiles with mainnet protections (mainnet and protected Stellar Testnet) in both builds. In `stellar-agent-core`, `key_scope_findings`, `key_scope_findings_in_dir`, `enforce_key_scope`, `enforce_message_signing_scope`, and `enforce_message_signing_scope_in_dir` apply these protected rules, including `KeyScopeKind::WindowStateKeyOverride`. Opaque message signing refuses a signer key shared with any protected sibling and treats a sibling with an invalid `protections` setting as unreadable.
+- Refuse runtime environment-seed flags on protected profiles across all CLI runtime resolvers before identity preflight, keyring initialization, environment reads, or device access, with a chain- and flag-neutral refusal message.
+- Require the canonical signer keyring service on protected-profile signer enrollment and repair before keyring initialization, and admit `profile bind-signer` on protected Stellar Testnet and mainnet profiles in both builds. Binding zeroizes legacy owner-entry bytes before release and revalidates the stored signer identity under the window-state lock before mutating it; standard profiles refuse before initialization, and protected-testnet runtime writes remain latched.
+- Retain legacy diagnostic identifiers for compatibility across protected profiles: `mainnet_signer_identity` (`KeyScopeKind::MainnetSignerIdentity`), `validation.mainnet_secret_env_refused`, and `profile.bind_signer_mainnet_required`.
+- `profile sign-policy` and the signed path of `profile policy add-counterparty`
+  advance an existing policy pin to the signed sequence and digest under the
+  policy-state lock, then replace the policy file. A restored earlier signed
+  file then refuses every load. A compare-only load, such as `profile
+  enable-mainnet --check`, refuses with `policy.pin_absent` when the pin entry
+  exists without its lock file or window-state directory. Every authorization
+  minted under the earlier sequence refuses at its signing claim and
+  consumption. A signature at a `--file` path advances the pin too.
+- `profile sign-policy` and the signed path of `profile policy add-counterparty`
+  decide from the keyring whether a policy pin exists. With a pin entry,
+  `profile sign-policy` recreates a missing window-state directory and lock
+  file, then advances the pin. `profile policy add-counterparty` refuses with
+  `policy.pin_absent` when they are missing at the pin read of its start or of
+  a recheck. The body preparation after each such pin read, and the
+  publication, recreate them when they go missing after that read. A directory
+  moved away during a re-sign no longer leaves the earlier signed file
+  loadable.
+- Enforce routed and outer toolset balance floors at locked authorization admission. Bind grant protection requirements to checked resolver contexts and share accounting checks across protected networks.
+- Include the outer toolset rule in MCP payment floor reads for preparation and commit, sharing one observed source across their evaluations; on testnet, the outer toolset floor is read, and the carried provisional outer outcome does not enforce it.
+- Bind shared resolver policy, endpoint and witness admission to the checked network in both builds. Enforce endpoint probe deadlines before polling and before using the probe answer. Protected Testnet execution remains latched.
+- Bind shared resolver final checks to the checked network and current signed policy in both builds. Refuse an enablement record that differs from the signed policy or names another primary host. Protected Testnet execution remains latched.
+- Refuse an authorization whose approval was revoked after its mint, at the
+  signing claim and at the consumption of every domain, with
+  `approval_revoked`. The signer is never called after the revocation.
+- Resolve `tx status` and `stellar_transaction_status` selectors from the retained operations on Mainnet and Testnet alike, before any settlement readiness check or client. A Testnet business id now projects its operation instead of an echo with null keys, an unknown one refuses with `operation.unknown`, and a selection without an exposed hash reads no network.
+- Keep a target's opening protection after the profile's setting changes. A Testnet operation that opened with mainnet-equivalent protections answers from its cached results with no primary lookup, and its hold settles on no primary answer. Without a checked decision it reports `UNKNOWN`; a checked decision shows as stored. A compacted tombstone likewise reports `UNKNOWN` without a checked decision and sends no primary lookup. Its protected settlement and recovery stay deferred in this release: through MCP always, through the CLI while the profile cannot pass the protected enablement check, and paired Testnet recovery in every case.
+- Select `tx receipt clear` targets on both chains: a linked Testnet operation in `sent_outcome_unknown` is cancelled after its clear as on Mainnet. A protected exposure clears only on a verified enablement, so a protected profile later switched to standard cannot clear it. Its oracle must report the exposure's own chain under the protected protocol rule. An untimed `sent_outcome_unknown` operation needs `--acknowledge-unbounded` on either network, and so does an unheld sent untimed receipt of a protected exposure.
+- Keep an unlinked Testnet hold or receipt pending while its profile, stored profile file, window or witness anchor shows protection. Its clear refuses with `submission.not_clearable` before any request, except when a re-run under `--acknowledge` finishes a clear whose row the authenticated audit history already holds. A timed hold still ends at its accounting horizon. Known limit: an unlinked hold without an anchor reads as ordinary once no protection evidence remains. The profile's current requirements and its stored file are standard. The window retains no protected operation record, tombstone or approval and no authorization without an operation link.
+- Refuse a clear whose `submit_timeout_seconds` no deadline can represent with `validation.config_invalid` before any request, instead of panicking.
+- Run only the legacy stage of a dispatch pass whose stored business id cannot be read, and log the read error once. This hardens the library: no deterministic public test produces a failed read followed by a successful one.
+- `pin-project-lite` moves from 0.2.17 to 0.2.19 in the lock. Its maintainer
+  yanked every release from 0.2.14 to 0.2.18, because the `pin_project!` macro
+  accepted forms that break the drop guarantee of pinned values or bypass the
+  macro's own checks. No wallet crate calls the macro. It reaches the wallet
+  through `tokio`, `hyper`, `reqwest`, `rmcp`, and other asynchronous
+  dependencies, and the workspace builds with 0.2.19.
+- `profile sign-policy` refuses a version 1 body with
+  `policy.sequence_rollback` when a policy pin exists, before it reads the
+  owner seed. A version 1 signature carries no sequence, so it could not
+  advance the pin past a restored earlier signed file.
+- Protected and mainnet x402 payments count ledger headroom from the highest
+  of the `getLatestLedger` read, the unsigned simulation's ledger, and the
+  ledgers of the payment library's two readiness checks, before mint and
+  after signing. A readiness check that an MCP tool runs before the library
+  and the oracle's ledger are not counted. A read from a backend behind any
+  counted ledger no longer passes a payment with less than the 6-ledger rule.
+
 ## [0.2.0-alpha.1] - 2026-11-24
 
 An agent can move funds on mainnet through the CLI and MCP server under an owner-signed policy, with passkey approval above policy thresholds. The CLI and MCP server ship as one `stellar-agent` executable.
@@ -6025,7 +6728,8 @@ policy engine, operator-approval spine, and tamper-evident audit log.
 - An agent integration guide (`docs/agents.md`) and capability-isolation example
   toolsets under `examples/toolsets/`.
 
-[Unreleased]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.2.0-alpha.1...HEAD
+[Unreleased]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.2.0-alpha.2...HEAD
+[0.2.0-alpha.2]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.2.0-alpha.1...v0.2.0-alpha.2
 [0.2.0-alpha.1]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.1.0-alpha.13...v0.2.0-alpha.1
 [0.1.0-alpha.13]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.1.0-alpha.12...v0.1.0-alpha.13
 [0.1.0-alpha.12]: https://github.com/Soneso/stellar-agent-wallet/compare/v0.1.0-alpha.11...v0.1.0-alpha.12

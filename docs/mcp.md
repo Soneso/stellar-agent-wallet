@@ -61,9 +61,9 @@ This alpha does not offer an HTTP or SSE transport. stdio is the only transport.
 ### Availability
 
 Install the one package with
-`cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.1`
+`cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2`
 (prebuilt binary from the tagged GitHub release, resolved through crates.io),
-with `cargo install --locked stellar-agent-cli@0.2.0-alpha.1` (built from the
+with `cargo install --locked stellar-agent-cli@0.2.0-alpha.2` (built from the
 published sources and their `Cargo.lock`), or build from source.
 [Install](./getting-started.md#install) states when to spell out the version.
 

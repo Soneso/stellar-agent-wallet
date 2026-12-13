@@ -74,7 +74,7 @@ approval attestations) see `./approvals-and-audit.md` and `./security.md`.
   The `2026-07-28` revision is not supported. Declared capabilities: `tools`
   and `resources`.
 - Server identity at `initialize`: name `stellar-agent-mcp`, version matching
-  the workspace package version, `0.2.0-alpha.1`.
+  the workspace package version, `0.2.0-alpha.2`.
 - The server refuses to start if the active profile sets `mcp_disabled = true`,
   exiting 1 with `mcp.disabled_per_profile`.
 - The operator can halt a running server's profile with
