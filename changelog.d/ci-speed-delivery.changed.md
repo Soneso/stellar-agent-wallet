@@ -1,1 +1,0 @@
-- CI runs the Windows checks as three parallel jobs, advances the mainnet toolset test's clocks instead of waiting, and measures coverage with instrumented nextest and summary reports.

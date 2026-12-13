@@ -1,1 +1,0 @@
-- Refuse a restriction binding without its end, or an end without its binding, with `account.unread` during locked mint admission and resolver binding, including when no balance floor applies.

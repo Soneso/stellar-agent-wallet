@@ -1,1 +1,0 @@
-- Add the `stellar_agent_network::audit_acquisition` module as the single owner for keyed audit-writer acquisition and strict audit-row delivery across surfaces.

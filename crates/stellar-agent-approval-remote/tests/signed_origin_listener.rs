@@ -2802,11 +2802,6 @@ fn public_remote_approval_docs_cover_signed_origin_and_counters() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let cases: &[(&str, &str, &[&str])] = &[
         (
-            "CHANGELOG.md",
-            "### Added",
-            &["TLS", "counters", "restart", "HTTPS"],
-        ),
-        (
             "crates/stellar-agent-approval-remote/src/lib.rs",
             "",
             &[
