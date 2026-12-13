@@ -129,7 +129,11 @@ impl Funded {
     ///
     /// Panics when Friendbot does not fund it: acceptance is then unavailable.
     async fn new(role: &str) -> Self {
-        let signing_key = SigningKey::generate(&mut OsRng);
+        let signing_key = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let address: String =
             stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
                 .to_string()
@@ -622,7 +626,13 @@ async fn muxed_payees_settle_with_ids_and_balance_deltas() {
         let payer = Funded::new("payer").await;
         let facilitator = Funded::new("facilitator").await;
         let (payee, expected, base) = if contract {
-            let id = SigningKey::generate(&mut OsRng).verifying_key().to_bytes();
+            let id = SigningKey::from_bytes(&{
+                let mut bytes = [0u8; 32];
+                rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+                bytes
+            })
+            .verifying_key()
+            .to_bytes();
             (
                 stellar_strkey::MuxedContract {
                     contract_id: id,

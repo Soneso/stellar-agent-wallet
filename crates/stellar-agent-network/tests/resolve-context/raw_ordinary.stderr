@@ -1,0 +1,8 @@
+error[E0308]: mismatched types
+ --> tests/resolve-context/raw_ordinary.rs:5:45
+  |
+5 |     let _ = resolve_tx_sign(TxSignRequest { context, ..request }).await;
+  |                                             ^^^^^^^ expected `&CheckedWriteContext<_>`, found `&NetworkContext`
+  |
+  = note: expected reference `&CheckedWriteContext<_>`
+             found reference `&NetworkContext`

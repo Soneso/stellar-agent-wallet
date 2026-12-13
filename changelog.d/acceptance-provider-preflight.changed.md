@@ -1,0 +1,1 @@
+- Clarify that provider acceptance requires three configured providers with distinct hosts and attested operators, Stellar Testnet identity, and supported protocol versions. Missing prerequisites fail the run.

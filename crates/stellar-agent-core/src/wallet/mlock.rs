@@ -12,7 +12,7 @@
 //! `region::LockGuard` is `Send + Sync`: unlocking is process-scoped, and the
 //! guard exposes no shared-reference operation that touches the locked memory.
 
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use super::{config::MlockRequired, error::WalletLifecycleError};
 
@@ -20,10 +20,100 @@ use super::{config::MlockRequired, error::WalletLifecycleError};
 // seed on supported 4 KiB, 16 KiB, and 64 KiB pages, including at unlock time.
 const SEED_PAGE_ALIGN: usize = 65536;
 
-#[repr(C, align(65536))]
-struct SeedPage {
-    seed: [u8; 32],
-    key: Option<ed25519_dalek::SigningKey>,
+use allocation::{HeapSeedPage, SeedPage};
+
+// Only this owner may allocate or release the over-aligned page. Constructing
+// a page by value can realign a Windows x64 stack past its probed guard page.
+#[allow(
+    unsafe_code,
+    reason = "in-place allocation and ownership of the seed page"
+)]
+mod allocation {
+    use std::alloc::{Layout, alloc_zeroed, dealloc, handle_alloc_error};
+    use std::mem::MaybeUninit;
+    use std::ops::{Deref, DerefMut};
+    use std::ptr::NonNull;
+
+    use zeroize::Zeroize;
+
+    #[repr(C, align(65536))]
+    pub(super) struct SeedPage {
+        pub(super) seed: [u8; 32],
+        pub(super) key: Option<ed25519_dalek::SigningKey>,
+    }
+
+    pub(super) struct HeapSeedPage(NonNull<SeedPage>);
+
+    impl HeapSeedPage {
+        pub(super) fn new() -> Self {
+            let layout = Layout::new::<SeedPage>();
+            // SAFETY: the layout has nonzero size and the required alignment.
+            let raw = unsafe { alloc_zeroed(layout) }.cast::<SeedPage>();
+            let Some(page) = NonNull::new(raw) else {
+                handle_alloc_error(layout);
+            };
+            // SAFETY: this allocation has space for both fields. Write them
+            // without referencing an uninitialized page or assuming that zero
+            // bytes represent None. No SeedPage value is built on the stack.
+            unsafe {
+                std::ptr::addr_of_mut!((*raw).seed).write([0; 32]);
+                std::ptr::addr_of_mut!((*raw).key).write(None);
+            }
+            Self(page)
+        }
+    }
+
+    impl Deref for HeapSeedPage {
+        type Target = SeedPage;
+
+        fn deref(&self) -> &SeedPage {
+            // SAFETY: the owner holds a live, initialized, aligned page. The
+            // shared borrow cannot outlive this owner or mutate the page.
+            unsafe { self.0.as_ref() }
+        }
+    }
+
+    impl DerefMut for HeapSeedPage {
+        fn deref_mut(&mut self) -> &mut SeedPage {
+            // SAFETY: the owner is unique and the exclusive borrow prevents
+            // any other access to its live, initialized, aligned page.
+            unsafe { self.0.as_mut() }
+        }
+    }
+
+    impl Drop for HeapSeedPage {
+        fn drop(&mut self) {
+            self.deref_mut().zeroize();
+            // SAFETY: the uniquely owned page remains initialized after zeroizing.
+            // Run field destructors before wiping and freeing its allocation.
+            unsafe { std::ptr::drop_in_place(self.0.as_ptr()) };
+            let layout = Layout::new::<SeedPage>();
+            // SAFETY: the key has been dropped and the seed cleared. The
+            // uniquely owned allocation remains live for layout.size() bytes.
+            // MaybeUninit includes padding without reading uninitialized bytes.
+            // No typed reference is used after wiping the complete allocation.
+            unsafe {
+                std::slice::from_raw_parts_mut(
+                    self.0.as_ptr().cast::<MaybeUninit<u8>>(),
+                    layout.size(),
+                )
+                .zeroize();
+                dealloc(self.0.as_ptr().cast(), layout);
+            }
+        }
+    }
+
+    // SAFETY: ownership is unique; moving the owner transfers only its pointer.
+    // SeedPage is Send, and allocation/deallocation are not thread-affine.
+    unsafe impl Send for HeapSeedPage {}
+    // SAFETY: shared access exposes only &SeedPage, which is Sync. Mutation
+    // and destruction require exclusive ownership.
+    unsafe impl Sync for HeapSeedPage {}
+
+    const _: fn() = || {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SeedPage>();
+    };
 }
 
 const LOCKED_LEN: usize =
@@ -93,8 +183,8 @@ fn build_key(seed: &[u8; 32]) -> ed25519_dalek::SigningKey {
 ///
 /// [`Drop`] and [`LockedSeed::dispose`] zeroize the key and seed, unlock, then free.
 pub struct LockedSeed {
-    /// Drop zeroizes this home, releases the guard, then frees the box.
-    home: Box<Zeroizing<SeedPage>>,
+    /// Drop clears the fields before unlock; the owner then wipes and frees the page.
+    home: HeapSeedPage,
     /// Absent when locking is disabled or a failure is tolerated.
     guard: Option<region::LockGuard>,
     mlock_degradation: Option<MlockDegradation>,
@@ -138,10 +228,7 @@ impl LockedSeed {
         profile_name: &str,
         page_size: usize,
     ) -> Result<Self, WalletLifecycleError> {
-        let mut home = Box::new(Zeroizing::new(SeedPage {
-            seed: [0u8; 32],
-            key: None,
-        }));
+        let mut home = HeapSeedPage::new();
         let mut mlock_degradation = None;
         #[cfg(any(test, feature = "test-helpers"))]
         LOCK_ATTEMPT.set(None);
@@ -277,6 +364,51 @@ mod tests {
         0x08, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff,
         0x11, 0x22,
     ];
+
+    /// Vary the live caller frame across a 64 KiB alignment period. Each
+    /// thread starts with untouched stack below that frame, so Windows x64
+    /// catches an over-aligned stack temporary that skips the guard page.
+    #[test]
+    fn fresh_threads_allocate_seed_pages_at_every_stack_offset() {
+        #[inline(never)]
+        fn at_offset<const BYTES: usize>() {
+            let mut used_stack = [0_u8; BYTES];
+            std::hint::black_box(&mut used_stack);
+            let locked = LockedSeed::new(&TEST_SEED, MlockRequired::False, "fresh-stack").unwrap();
+            assert_eq!(locked.seed(), &TEST_SEED);
+            assert_eq!(locked.signing_key().to_bytes(), TEST_SEED);
+            assert_eq!(locked.seed().as_ptr() as usize % SEED_PAGE_ALIGN, 0);
+            drop(locked);
+            std::hint::black_box(&mut used_stack);
+        }
+
+        let offsets: [fn(); 16] = [
+            at_offset::<0>,
+            at_offset::<4096>,
+            at_offset::<8192>,
+            at_offset::<12288>,
+            at_offset::<16384>,
+            at_offset::<20480>,
+            at_offset::<24576>,
+            at_offset::<28672>,
+            at_offset::<32768>,
+            at_offset::<36864>,
+            at_offset::<40960>,
+            at_offset::<45056>,
+            at_offset::<49152>,
+            at_offset::<53248>,
+            at_offset::<57344>,
+            at_offset::<61440>,
+        ];
+        for offset in offsets {
+            std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(offset)
+                .unwrap()
+                .join()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn the_signing_key_lives_in_the_locked_home() {

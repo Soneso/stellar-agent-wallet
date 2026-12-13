@@ -30,7 +30,7 @@ use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 use stellar_agent_test_support::EchoIdResponder;
-use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -57,23 +57,7 @@ fn build_signed_envelope() -> SignedTestEnvelope {
         .build()
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 /// The idempotency key the submit paths record under.
 ///
@@ -270,13 +254,13 @@ async fn cached_failed_receipt_returned_without_rpc_call() {
     .await;
 
     let err = result.expect_err("cached Failed receipt must produce Err");
-    // A cached on-chain failure is a deterministic, non-retryable outcome: it
-    // must be categorised as Submission (NOT Network/retryable) and preserve the
-    // original wire code recorded at submission time.
+    // A cached Failed receipt is a recorded, non-retryable outcome: it must be
+    // categorized as Submission (NOT Network/retryable) and preserve the wire
+    // code the receipt recorded.
     assert_eq!(
         err.category(),
         ErrorCategory::Submission,
-        "cached on-chain failure must be Submission, not a retryable Network error; got code={}",
+        "cached Failed receipt must be Submission, not a retryable Network error; got code={}",
         err.code()
     );
     assert_eq!(err.code(), "submission.on_chain_failed");
@@ -560,7 +544,7 @@ async fn reconcile_receipt_impossible_prior_ledger_returns_ambiguous() {
     store
         .try_begin(hash, FAKE_TX_HASH, "", 0, 0, RECORDED_AT_LEDGER)
         .unwrap();
-    // Confirmed at ledger 9000 — far above what getHealth will claim.
+    // Confirmed at ledger 9000: far above what getHealth will claim.
     store
         .finalize(hash, ReceiptStatus::Success, Some(9000))
         .unwrap();
@@ -692,12 +676,8 @@ async fn reconcile_receipt_second_not_found_no_ledger_advance_returns_success() 
 // reconcile_receipt: getHealth error on NOT_FOUND → Ambiguous
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `getTransaction` returns NOT_FOUND and `getHealth` returns a JSON-RPC
-/// error (cannot be parsed as `GetHealthResponse`), `reconcile_receipt` cannot
-/// distinguish retention-drop from re-org and returns `Ambiguous`.
-///
-/// Exercises the `Err(e)` arm of `client.get_health().await` in
-/// `reconcile_receipt`'s NOT_FOUND arm.
+/// After NOT_FOUND, a malformed health result fails deserialization.
+/// Reconciliation returns advisory Ambiguous and does not demote the stored receipt.
 #[tokio::test]
 async fn reconcile_receipt_health_error_on_not_found_returns_ambiguous() {
     let dir = tempfile::tempdir().unwrap();

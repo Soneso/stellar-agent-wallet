@@ -37,6 +37,7 @@
 // Shared decimal-string <-> i128 parse helpers for the DeFi tool args (dex,
 // vault, dex) and other i128-carrying wire fields.
 pub(crate) mod amount_wire;
+mod approval_spent;
 pub(crate) mod approval_status;
 pub(crate) mod balances;
 pub(crate) mod business_entry;
@@ -92,7 +93,7 @@ pub(crate) mod rule_create;
 
 // The mainnet refusal at entry of the commit and sign-and-submit tools.
 #[cfg(test)]
-mod mainnet_entry_refusal_tests;
+pub(crate) mod mainnet_entry_refusal_tests;
 
 // The authenticated x402 payment on an enabled mainnet profile.
 #[cfg(all(test, feature = "mainnet-write"))]

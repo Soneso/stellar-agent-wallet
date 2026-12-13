@@ -47,8 +47,9 @@ that `@stellar/mpp` raises during verification as an internal error with HTTP
 The committed fixture records these pins, except `viem`, as its generation
 environment, and the check compares its whole content, provenance included.
 
-The harness carries no pnpm overrides: `@stellar/stellar-sdk@16.4.1` pins
-`axios` 1.20.0 and does not depend on `toml`.
+The harness uses a pnpm override for `ws` 8.23.1 because `viem` 2.57.2 pins
+`ws` 8.21.0; 8.23.0 is the first release with the security fix.
+`@stellar/stellar-sdk@16.4.1` pins `axios` 1.20.0 and does not depend on `toml`.
 
 The upstream packages are MIT or Apache-2.0 licensed as declared in their package
 manifests. The fixture is generated solely through their public

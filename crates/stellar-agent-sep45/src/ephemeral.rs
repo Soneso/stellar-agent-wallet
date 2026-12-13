@@ -27,7 +27,7 @@
 //! 5. Re-encode all entries as `SorobanAuthorizationEntries` XDR base64.
 //! 6. Submit via [`Sep45Client::submit_signed_challenge`] → return `Sep45Session`.
 //! 7. The `SigningKey` is dropped at end of function scope and zeroed automatically
-//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 2.x; `zeroize`
+//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 3.0.0; `zeroize`
 //!    feature enabled in workspace).
 //!
 //! # Memory discipline
@@ -1441,13 +1441,21 @@ mod tests {
 
     // ── OsRng produces different keys each invocation ─────────────────────────
 
-    /// Generates two `SigningKey` instances via `SigningKey::generate(&mut OsRng)`
-    /// and asserts they differ. This is the same path `auth_with_ephemeral_key`
-    /// takes internally.
+    /// Builds two `SigningKey` instances with `SigningKey::from_bytes` from 32
+    /// bytes of `OsRng` each and asserts they differ. This is the same path
+    /// `auth_with_ephemeral_key` takes internally.
     #[test]
     fn generate_via_osrng_produces_unique_keys() {
-        let key_a = SigningKey::generate(&mut OsRng);
-        let key_b = SigningKey::generate(&mut OsRng);
+        let key_a = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
+        let key_b = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         assert_ne!(
             key_a.verifying_key().to_bytes(),
             key_b.verifying_key().to_bytes(),

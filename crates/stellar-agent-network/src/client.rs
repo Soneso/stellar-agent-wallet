@@ -25,13 +25,16 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use crate::endpoint_identity::{
-    EndpointIdentity, SigningLedgerObservation, check_protocol_version,
+    EndpointIdentity, SigningLedgerObservation, check_protocol_version_for_protection,
 };
 use crate::fees::FeeStatsView;
 use crate::redact::{quote_server_text, redact_url_authority};
-use crate::retry::{RetryPolicy, is_retryable_identity_error, rejected_status, retry_with_backoff};
+use crate::retry::{
+    RetryPolicy, is_retryable_identity_error, rejected_credential_status, retry_with_backoff,
+};
 use crate::submit::MAINNET_PASSPHRASE;
 use crate::transaction_record::TransactionRecord;
+use stellar_agent_core::profile::ProtectionRequirements;
 
 /// The XDR depth limit `stellar-rpc-client` encodes a `sendTransaction`
 /// envelope and decodes a refused send's result under; the wallet's own send
@@ -77,7 +80,7 @@ impl RpcEndpoint {
 
     /// An endpoint whose requests carry `value` at `placement`. The value
     /// itself is kept as one of the credential forms.
-    pub(crate) fn credentialed(
+    fn credentialed(
         url: &str,
         value: Zeroizing<String>,
         placement: &RpcCredentialPlacement,
@@ -125,7 +128,7 @@ impl RpcEndpoint {
     }
 
     /// Replaces every credential form in `text`, leaving URLs as they are.
-    pub(crate) fn redact_credential(&self, text: &str) -> String {
+    fn redact_credential(&self, text: &str) -> String {
         let mut out = Zeroizing::new(text.to_owned());
         for secret in &self.secrets {
             if out.contains(secret.as_str()) {
@@ -262,6 +265,13 @@ impl StellarRpcClient {
     #[cfg(test)]
     pub(crate) fn transport_base_url(&self) -> &str {
         self.inner.base_url()
+    }
+
+    /// The number of `getNetwork` identity probe attempts started through this client.
+    #[cfg(test)]
+    pub(crate) fn identity_requests(&self) -> usize {
+        self.identity_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -443,15 +453,23 @@ impl StellarRpcClient {
     ///
     /// # Errors
     ///
-    /// Returns [`NetworkError`] when the RPC request fails or the response
-    /// cannot be mapped.  The `url` field in the error is authority-only
-    /// (scheme://host\[:port\]).
+    /// Returns [`NetworkError::RpcCredentialRejected`] when the endpoint
+    /// answers HTTP 401 or 403, [`NetworkError::RpcUnreachable`] on other
+    /// transport or RPC failures, or [`NetworkError::RpcResponseMalformed`]
+    /// when the response cannot be mapped.  The `url` field in endpoint errors
+    /// is authority-only (scheme://host\[:port\]).
     pub async fn get_fee_stats(&self) -> Result<FeeStatsView, NetworkError> {
-        let response = self
-            .inner
-            .get_fee_stats()
-            .await
-            .map_err(|e| rpc_unreachable(&self.url, "", &e))?;
+        let response =
+            self.inner
+                .get_fee_stats()
+                .await
+                .map_err(|e| match rejected_credential_status(&e) {
+                    Some(status) => NetworkError::RpcCredentialRejected {
+                        url: self.redacted_url(),
+                        status,
+                    },
+                    None => rpc_unreachable(&self.url, "", &e),
+                })?;
         FeeStatsView::from_rpc(&response)
     }
 
@@ -502,6 +520,34 @@ impl StellarRpcClient {
         .map_err(|e| rpc_unreachable(&self.url, GET_HEALTH_FAILED, &e))
     }
 
+    /// Reads the endpoint's latest ledger sequence within `deadline`.
+    ///
+    /// Sends at most one `getLatestLedger` request. An already-ended `deadline`
+    /// refuses before polling, and an answer that arrives when
+    /// `Instant::now() >= deadline` refuses even when the RPC response succeeded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkError::EndpointNotReady`] when `deadline` has ended
+    /// before or upon completion, or when `getLatestLedger` fails. Any echoed
+    /// endpoint credentials are scrubbed from the error reason.
+    pub async fn latest_ledger_within(&self, deadline: Instant) -> Result<u32, WalletError> {
+        let response =
+            crate::operational::await_before_deadline(deadline, self.inner.get_latest_ledger())
+                .await
+                .ok_or_else(|| {
+                    WalletError::Network(NetworkError::EndpointNotReady {
+                        reason: "getLatestLedger exceeded the deadline".to_owned(),
+                    })
+                })?
+                .map_err(|e| {
+                    WalletError::Network(NetworkError::EndpointNotReady {
+                        reason: format!("getLatestLedger failed: {}", self.url.scrub_display(&e)),
+                    })
+                })?;
+        Ok(response.sequence)
+    }
+
     /// Simulates `envelope` through Stellar RPC `simulateTransaction`.
     ///
     /// The request carries the envelope as given and no `authMode` field, so
@@ -534,6 +580,63 @@ impl StellarRpcClient {
                     )),
                 ),
             })
+    }
+
+    /// Simulates `envelope` with busy retries bounded by `deadline`, running
+    /// `before_attempt` immediately before the first request and each retry.
+    ///
+    /// If `before_attempt` returns `Err(error)`, no request is sent for that
+    /// attempt, retries stop immediately without sleeping, and `Err(error)` is
+    /// returned. If `deadline` expires before polling, in flight, or at the
+    /// exact deadline tick, returns `Ok(None)`. Otherwise returns
+    /// `Ok(Some(result))`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caller's guard error `E` whenever `before_attempt` refuses
+    /// an attempt.
+    pub async fn simulate_transaction_envelope_within<E>(
+        &self,
+        envelope: &TransactionEnvelope,
+        deadline: Instant,
+        mut before_attempt: impl FnMut() -> Result<(), E>,
+    ) -> Result<Option<Result<SimulateTransactionResponse, NetworkError>>, E> {
+        let mut guard_error: Option<E> = None;
+        let answer = crate::operational::await_before_deadline(
+            deadline,
+            crate::retry::retry_preflight_busy(Some(deadline), || {
+                let halted = match before_attempt() {
+                    Ok(()) => None,
+                    Err(error) => {
+                        guard_error = Some(error);
+                        Some(stellar_rpc_client::Error::JsonRpc(
+                            jsonrpsee_core::ClientError::Custom(
+                                "attempt refused by caller guard".to_owned(),
+                            ),
+                        ))
+                    }
+                };
+                async move {
+                    if let Some(error) = halted {
+                        return Err(error);
+                    }
+                    self.witness_simulate(envelope).await
+                }
+            }),
+        )
+        .await;
+        if let Some(error) = guard_error {
+            return Err(error);
+        }
+        match answer {
+            None | Some(Err(crate::retry::BusyRetryError::Expired)) => Ok(None),
+            Some(Ok(response)) => Ok(Some(Ok(response))),
+            Some(Err(crate::retry::BusyRetryError::Rpc(error))) => Ok(Some(Err(rpc_unreachable(
+                &self.url,
+                SIMULATE_TRANSACTION_FAILED,
+                &error,
+            )))),
+        }
     }
 
     /// Simulates `envelope` as [`Self::simulate_transaction_envelope`] does
@@ -667,36 +770,6 @@ impl StellarRpcClient {
         Ok(TransactionRecord::from_raw(raw))
     }
 
-    /// Fetches one transaction via one `getTransaction` request and keeps
-    /// the answer's raw fields and coverage.
-    ///
-    /// The JSON answer is captured before any typed deserialization, so a
-    /// missing or invalid field stays absent here instead of failing the
-    /// read. String fields keep the endpoint's text; the creation time keeps
-    /// its raw JSON value for the caller's own time encoding.
-    ///
-    /// # Errors
-    ///
-    /// [`NetworkError::RpcUnreachable`] when the request fails or answers a
-    /// JSON-RPC error, and [`NetworkError::RpcResponseMalformed`] when the
-    /// result is not a JSON object. The `url` field is authority-only.
-    pub async fn get_transaction_observed(
-        &self,
-        hash: &stellar_xdr::Hash,
-    ) -> Result<ObservedTransaction, NetworkError> {
-        self.recovery_transaction(hash)
-            .await
-            .map_err(|error| match error {
-                RecoveryReadError::Rpc(error) => {
-                    rpc_unreachable(&self.url, GET_TRANSACTION_FAILED, &error)
-                }
-                _ => NetworkError::RpcResponseMalformed {
-                    method: "getTransaction".to_owned(),
-                    detail: "the result is not a JSON object".to_owned(),
-                },
-            })
-    }
-
     pub(crate) async fn recovery_transaction(
         &self,
         hash: &stellar_xdr::Hash,
@@ -725,9 +798,60 @@ impl StellarRpcClient {
     }
 
     pub(crate) async fn recovery_identity(&self) -> Result<EndpointIdentity, RecoveryReadError> {
+        self.recovery_identity_for(crate::endpoint_identity::MAINNET_REQUIREMENTS)
+            .await
+    }
+
+    /// One `getNetwork` request, checked under `requirements` as
+    /// [`Self::read_identity`] checks it.
+    pub(crate) async fn recovery_identity_for(
+        &self,
+        requirements: ProtectionRequirements,
+    ) -> Result<EndpointIdentity, RecoveryReadError> {
         let network = self.inner.get_network().await?;
-        self.validate_mainnet_identity(&network)
+        self.validate_read_identity(&network, requirements)
             .map_err(RecoveryReadError::Validation)
+    }
+
+    /// Checks that the endpoint serves the actual chain of `requirements`,
+    /// for a read that grants no write authority.
+    ///
+    /// The `getNetwork` request, retries and `deadline` of
+    /// [`Self::endpoint_identity`]. Mainnet requires the mainnet passphrase and
+    /// a supported protocol in both builds. Testnet refuses an endpoint that
+    /// reports mainnet, then any other passphrase, then applies the protocol
+    /// rule of its protection setting: strict when protected, a warning
+    /// otherwise.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::endpoint_identity`], and
+    /// [`NetworkError::UnsupportedProtocolVersion`] on mainnet or protected
+    /// testnet.
+    pub(crate) async fn read_identity(
+        &self,
+        requirements: ProtectionRequirements,
+        deadline: Instant,
+    ) -> Result<EndpointIdentity, WalletError> {
+        let network = self
+            .reported_network(&RetryPolicy::default(), deadline)
+            .await?;
+        self.validate_read_identity(&network, requirements)
+    }
+
+    fn validate_read_identity(
+        &self,
+        network: &stellar_rpc_client::GetNetworkResponse,
+        requirements: ProtectionRequirements,
+    ) -> Result<EndpointIdentity, WalletError> {
+        // Mainnet requirements are always protected.
+        let chain = requirements.chain();
+        self.validate_identity(
+            network,
+            chain.network_passphrase(),
+            !chain.is_mainnet(),
+            requirements.is_protected(),
+        )
     }
 
     /// Issues `sendTransaction` for `envelope` through the RPC client's
@@ -782,7 +906,7 @@ impl StellarRpcClient {
     /// One `getNetwork` request answers both questions. Transport failures
     /// are retried with bounded exponential backoff under `deadline`, the
     /// caller's own deadline, using the classification of `sendTransaction`
-    /// ([`is_retryable_send_error`](crate::retry::is_retryable_send_error))
+    /// (`is_retryable_send_error`)
     /// with two exceptions: an answer whose body does not deserialize, for
     /// example one without `protocolVersion`, is not retried, and neither is
     /// an HTTP 401 or 403 answer, which no retry changes. A passphrase
@@ -791,9 +915,10 @@ impl StellarRpcClient {
     /// The checks run in this order: an endpoint reporting the mainnet
     /// passphrase is refused whatever `expected_passphrase` is, then a
     /// passphrase other than `expected_passphrase` is refused, then the
-    /// protocol rule of [`check_protocol_version`] applies. While mainnet
-    /// writes are refused, a mainnet endpoint never reaches the protocol rule,
-    /// so its mainnet branch is not reachable through this method.
+    /// reported protocol is checked against [`crate::SUPPORTED_PROTOCOL_VERSIONS`].
+    /// Matching testnet and custom passphrases warn outside that range in both builds.
+    /// This compatibility entry has no profile protection input.
+    /// Profile callers use [`Self::probe_endpoint`] for protected-testnet enforcement.
     ///
     /// The check is fail-closed: an endpoint whose identity cannot be
     /// established is refused rather than replaced by the caller's
@@ -811,21 +936,68 @@ impl StellarRpcClient {
     ///   mainnet passphrase, whatever `expected_passphrase` is.
     /// - [`NetworkError::EndpointNetworkMismatch`] if the endpoint reports any
     ///   other passphrase that differs from `expected_passphrase`.
-    /// - [`NetworkError::UnsupportedProtocolVersion`] if
-    ///   [`check_protocol_version`] refuses the reported version.
     pub async fn endpoint_identity(
         &self,
         expected_passphrase: &str,
         deadline: Instant,
     ) -> Result<EndpointIdentity, WalletError> {
-        #[cfg(feature = "test-hooks")]
-        IDENTITY_DEADLINES.with_borrow_mut(|deadlines| deadlines.push(deadline));
         let network = self
             .reported_network(&RetryPolicy::default(), deadline)
             .await?;
+        self.validate_identity(&network, expected_passphrase, true, false)
+    }
 
-        // Agreement with a mainnet declaration is still a mainnet write.
-        if network.passphrase == MAINNET_PASSPHRASE {
+    /// Probes the actual chain and protocol required by a profile.
+    ///
+    /// Protected testnet requires a supported protocol in both builds.
+    /// Mainnet requires a supported protocol and the `mainnet-write` feature.
+    /// Standard testnet keeps warning-only protocol handling in both builds.
+    /// This evidence grants no signing authority and retains the caller's absolute deadline.
+    ///
+    /// # Errors
+    /// Mainnet without build support returns [`NetworkError::MainnetWriteForbidden`]
+    /// before any request. Testnet receiving mainnet returns the same error.
+    /// Other passphrase mismatches return [`NetworkError::EndpointNetworkMismatch`]
+    /// before protocol validation. Protected profiles outside the supported range
+    /// return [`NetworkError::UnsupportedProtocolVersion`]. Transport errors follow
+    /// [`Self::endpoint_identity`].
+    pub async fn probe_endpoint(
+        &self,
+        requirements: ProtectionRequirements,
+        deadline: Instant,
+    ) -> Result<EndpointIdentity, WalletError> {
+        self.write_endpoint_under(requirements.chain(), requirements.is_protected(), deadline)
+            .await
+    }
+
+    async fn write_endpoint_under(
+        &self,
+        chain: Caip2,
+        protected: bool,
+        deadline: Instant,
+    ) -> Result<EndpointIdentity, WalletError> {
+        if chain.is_mainnet() && !stellar_agent_core::build_info::MAINNET_WRITE {
+            return Err(NetworkError::MainnetWriteForbidden.into());
+        }
+        let network = self
+            .reported_network(&RetryPolicy::default(), deadline)
+            .await?;
+        self.validate_identity(
+            &network,
+            chain.network_passphrase(),
+            !chain.is_mainnet(),
+            protected,
+        )
+    }
+
+    fn validate_identity(
+        &self,
+        network: &stellar_rpc_client::GetNetworkResponse,
+        expected_passphrase: &str,
+        refuse_mainnet: bool,
+        protected: bool,
+    ) -> Result<EndpointIdentity, WalletError> {
+        if refuse_mainnet && network.passphrase == MAINNET_PASSPHRASE {
             return Err(WalletError::Network(NetworkError::MainnetWriteForbidden));
         }
         if network.passphrase != expected_passphrase {
@@ -836,7 +1008,7 @@ impl StellarRpcClient {
                 },
             ));
         }
-        self.checked_identity(&network)
+        self.checked_identity(network, protected)
     }
 
     /// Checks the endpoint's identity once for a signing path and returns a
@@ -869,65 +1041,21 @@ impl StellarRpcClient {
         })
     }
 
-    /// Asks the endpoint which network it serves for a submission under a
-    /// mainnet grant, and returns that identity once the endpoint reports the
-    /// mainnet passphrase and passes the protocol rule.
-    ///
-    /// The same `getNetwork` request, retry classification, `deadline`, and
-    /// identity construction as [`Self::endpoint_identity`]; only the
-    /// passphrase verdict differs: mainnet is required, and every other
-    /// passphrase is refused.
+    /// Probes the endpoint under `requirements` once and binds a latest-ledger read.
     ///
     /// # Errors
-    ///
-    /// - [`NetworkError::RpcCredentialRejected`] and
-    ///   [`NetworkError::EndpointIdentityUnavailable`] as for
-    ///   [`Self::endpoint_identity`].
-    /// - [`NetworkError::EndpointNetworkMismatch`] if the endpoint reports a
-    ///   passphrase other than mainnet's.
-    /// - [`NetworkError::UnsupportedProtocolVersion`] if
-    ///   [`check_protocol_version`] refuses the reported version.
-    pub(crate) async fn mainnet_endpoint_identity(
+    /// Returns the errors of [`Self::probe_endpoint`].
+    pub async fn prepare_signing_ledger_observation_for_requirements(
         &self,
+        requirements: ProtectionRequirements,
         deadline: Instant,
-    ) -> Result<EndpointIdentity, WalletError> {
-        self.mainnet_identity_under(&RetryPolicy::default(), deadline)
-            .await
-    }
-
-    /// The mainnet identity check, its `getNetwork` request issued under
-    /// `policy`.
-    async fn mainnet_identity_under(
-        &self,
-        policy: &RetryPolicy,
-        deadline: Instant,
-    ) -> Result<EndpointIdentity, WalletError> {
-        let network = self.reported_network(policy, deadline).await?;
-        self.validate_mainnet_identity(&network)
-    }
-
-    fn validate_mainnet_identity(
-        &self,
-        network: &stellar_rpc_client::GetNetworkResponse,
-    ) -> Result<EndpointIdentity, WalletError> {
-        if network.passphrase != MAINNET_PASSPHRASE {
-            return Err(WalletError::Network(
-                NetworkError::EndpointNetworkMismatch {
-                    expected: MAINNET_PASSPHRASE.to_owned(),
-                    server: ReportedPassphrase::from_reported(&network.passphrase),
-                },
-            ));
-        }
-        self.checked_identity(network)
-    }
-
-    /// Checks that the endpoint reports mainnet and a supported protocol.
-    ///
-    /// # Errors
-    /// Returns the identity probe errors, or `network.mainnet_write_forbidden`
-    /// without a request when mainnet writes are disabled.
-    pub async fn check_mainnet_endpoint(&self, deadline: Instant) -> Result<(), WalletError> {
-        self.mainnet_endpoint(deadline).await.map(|_| ())
+    ) -> Result<PreparedSigningLedgerRead<'_>, WalletError> {
+        let identity = self.probe_endpoint(requirements, deadline).await?;
+        Ok(PreparedSigningLedgerRead {
+            identity,
+            client: self,
+            deadline,
+        })
     }
 
     /// Returns the checked identity of the mainnet endpoint.
@@ -939,15 +1067,8 @@ impl StellarRpcClient {
         &self,
         deadline: Instant,
     ) -> Result<EndpointIdentity, WalletError> {
-        #[cfg(feature = "mainnet-write")]
-        {
-            self.mainnet_endpoint_identity(deadline).await
-        }
-        #[cfg(not(feature = "mainnet-write"))]
-        {
-            let _ = deadline;
-            Err(NetworkError::MainnetWriteForbidden.into())
-        }
+        self.write_endpoint_under(Caip2::Mainnet, true, deadline)
+            .await
     }
 
     /// Issues the bounded `getNetwork` request of the identity probes, retried
@@ -957,6 +1078,8 @@ impl StellarRpcClient {
         policy: &RetryPolicy,
         deadline: Instant,
     ) -> Result<stellar_rpc_client::GetNetworkResponse, WalletError> {
+        #[cfg(feature = "test-hooks")]
+        IDENTITY_DEADLINES.with_borrow_mut(|deadlines| deadlines.push(deadline));
         retry_with_backoff(policy, deadline, is_retryable_identity_error, || async {
             #[cfg(test)]
             self.identity_requests
@@ -965,12 +1088,12 @@ impl StellarRpcClient {
         })
         .await
         .map_err(|e| {
-            WalletError::Network(match rejected_status(&e) {
-                Some(status @ (401 | 403)) => NetworkError::RpcCredentialRejected {
+            WalletError::Network(match rejected_credential_status(&e) {
+                Some(status) => NetworkError::RpcCredentialRejected {
                     url: self.redacted_url(),
                     status,
                 },
-                _ => NetworkError::EndpointIdentityUnavailable {
+                None => NetworkError::EndpointIdentityUnavailable {
                     url: self.redacted_url(),
                 },
             })
@@ -982,9 +1105,11 @@ impl StellarRpcClient {
     fn checked_identity(
         &self,
         network: &stellar_rpc_client::GetNetworkResponse,
+        protected: bool,
     ) -> Result<EndpointIdentity, WalletError> {
         let chain_id = Caip2::from_passphrase(&network.passphrase);
-        check_protocol_version(chain_id, network.protocol_version).map_err(WalletError::Network)?;
+        check_protocol_version_for_protection(chain_id, network.protocol_version, protected)
+            .map_err(WalletError::Network)?;
         Ok(EndpointIdentity::checked(
             chain_id,
             network.protocol_version,
@@ -1059,10 +1184,11 @@ pub(crate) fn accepted_hash(
 /// An endpoint identity checked for a signing path, bound to the client it
 /// was established through and to the deadline of the signing attempt.
 ///
-/// [`StellarRpcClient::prepare_signing_ledger_observation`] is the only
-/// constructor. The prepared read keeps its identity, client, and deadline
-/// bound together. Each read checks the client identity before requesting a
-/// height. A read takes no client, identity, or deadline of its own, so every
+/// Constructed by [`StellarRpcClient::prepare_signing_ledger_observation`] and
+/// [`StellarRpcClient::prepare_signing_ledger_observation_for_requirements`].
+/// The prepared read keeps its identity, client, and deadline bound together.
+/// Each read checks the client identity before requesting a height. A read
+/// takes no client, identity, or deadline of its own, so every
 /// [`SigningLedgerObservation`] it returns carries the identity of the
 /// endpoint that reported the height, read under the original deadline.
 ///
@@ -1141,8 +1267,8 @@ impl PreparedSigningLedgerRead<'_> {
     /// # Errors
     ///
     /// [`NetworkError::RpcUnreachable`] if the identity names another client,
-    /// or if the `getLatestLedger` request does not complete within the
-    /// deadline, fails, or returns a body that does not deserialize. The
+    /// or if the `getLatestLedger` request does not complete strictly before
+    /// the deadline, fails, or returns a body that does not deserialize. The
     /// `url` field is authority-only.
     /// [`stellar_agent_core::error::WalletStateError::ClockError`] if the local
     /// arrival time cannot be read in store clock milliseconds.
@@ -1154,22 +1280,25 @@ impl PreparedSigningLedgerRead<'_> {
                 reason: PREPARED_READ_CLIENT_MISMATCH.to_owned(),
             }));
         }
-        let latest = tokio::time::timeout_at(self.deadline, client.witness_latest_ledger())
-            .await
-            .map_err(|_| {
-                WalletError::Network(NetworkError::RpcUnreachable {
-                    url: client.redacted_url(),
-                    reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
-                })
-            })?
-            .map_err(|e| {
-                WalletError::Network(rpc_unreachable(&client.url, GET_LATEST_LEDGER_FAILED, &e))
-            })?;
+        let latest = crate::operational::await_before_deadline(
+            self.deadline,
+            client.witness_latest_ledger(),
+        )
+        .await
+        .ok_or_else(|| {
+            WalletError::Network(NetworkError::RpcUnreachable {
+                url: client.redacted_url(),
+                reason: LATEST_LEDGER_DEADLINE_ELAPSED.to_owned(),
+            })
+        })?
+        .map_err(|e| {
+            WalletError::Network(rpc_unreachable(&client.url, GET_LATEST_LEDGER_FAILED, &e))
+        })?;
         Ok(SigningLedgerObservation::checked(
             self.identity.clone(),
             latest.sequence,
             Instant::now(),
-            crate::mainnet::clock::now_ms()?,
+            crate::clock::now_ms()?,
         ))
     }
 }
@@ -1185,8 +1314,8 @@ impl std::fmt::Debug for PreparedSigningLedgerRead<'_> {
 
 #[cfg(feature = "test-hooks")]
 thread_local! {
-    /// Calls to [`StellarRpcClient::new`] and [`StellarRpcClient::with_credential`]
-    /// on this thread, failed ones included.
+    /// Calls to `StellarRpcClient` constructors on the calling thread
+    /// (`new`, `with_credential`, and `with_test_transport`), failed ones included.
     static CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEND_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static IDENTITY_DEADLINES: std::cell::RefCell<Vec<Instant>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1199,9 +1328,10 @@ pub fn take_identity_deadlines_for_test() -> Vec<Instant> {
     IDENTITY_DEADLINES.take()
 }
 
-/// Returns how many times [`StellarRpcClient::new`] or
-/// [`StellarRpcClient::with_credential`] has run on the calling thread, failed
-/// constructions included.
+/// Returns how many times a [`StellarRpcClient`] constructor has run on the
+/// calling thread, including [`StellarRpcClient::new`],
+/// [`StellarRpcClient::with_credential`], routed test-transport constructions,
+/// and failed constructions.
 ///
 /// A test reads it before and after one command or tool call on a
 /// current-thread runtime. The difference is the number of clients that call
@@ -1324,38 +1454,38 @@ pub(crate) fn unexpected_status(
 
 /// One endpoint's `getTransaction` answer as received, with its coverage.
 ///
-/// Built by [`StellarRpcClient::get_transaction_observed`]. A field the
+/// Built by [`StellarRpcClient::recovery_transaction`]. A field the
 /// answer omits, or holds in another JSON type, is `None`. Coverage ledgers
 /// are positive 32-bit ledger numbers or `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ObservedTransaction {
+pub(crate) struct ObservedTransaction {
     /// The status text as received.
-    pub status: Option<String>,
+    pub(crate) status: Option<String>,
     /// The including ledger.
-    pub ledger: Option<u32>,
+    pub(crate) ledger: Option<u32>,
     /// The raw `createdAt` value: a number, a string or another JSON value.
-    pub created_at: Option<serde_json::Value>,
+    pub(crate) created_at: Option<serde_json::Value>,
     /// The transaction hash text as received.
-    pub tx_hash: Option<String>,
+    pub(crate) tx_hash: Option<String>,
     /// The envelope XDR text as received.
-    pub envelope_xdr: Option<String>,
+    pub(crate) envelope_xdr: Option<String>,
     /// The result XDR text as received.
-    pub result_xdr: Option<String>,
+    pub(crate) result_xdr: Option<String>,
     /// The endpoint's latest ledger.
-    pub latest_ledger: Option<u32>,
+    pub(crate) latest_ledger: Option<u32>,
     /// The endpoint's oldest retained ledger.
-    pub oldest_ledger: Option<u32>,
+    pub(crate) oldest_ledger: Option<u32>,
     /// The raw close time at the latest retention boundary.
-    pub latest_ledger_close_time: Option<serde_json::Value>,
+    pub(crate) latest_ledger_close_time: Option<serde_json::Value>,
     /// The raw close time at the oldest retention boundary.
-    pub oldest_ledger_close_time: Option<serde_json::Value>,
+    pub(crate) oldest_ledger_close_time: Option<serde_json::Value>,
 }
 
 impl ObservedTransaction {
     /// Reads the fields of a `getTransaction` result object; `None` when
     /// `answer` is not an object.
     #[must_use]
-    pub fn from_json(answer: &serde_json::Value) -> Option<Self> {
+    pub(crate) fn from_json(answer: &serde_json::Value) -> Option<Self> {
         let object = answer.as_object()?;
         let text = |name: &str| {
             object
@@ -1408,7 +1538,7 @@ impl From<stellar_rpc_client::Error> for RecoveryReadError {
 pub(crate) struct ObservedHealth {
     pub(crate) health: GetHealthResponse,
     pub(crate) latest_close: u64,
-    pub(crate) oldest_close: u64,
+    oldest_close: u64,
 }
 
 impl ObservedHealth {
@@ -1442,6 +1572,396 @@ mod tests {
     )]
 
     use super::*;
+    #[test]
+    fn protected_identity_verdict_binds_chain_protocol_and_digest() {
+        use stellar_agent_core::mainnet::fact::{FACT_LABEL_ENDPOINT, FactDigest};
+        let client = StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
+        let other_client =
+            StellarRpcClient::new("https://rpc.example/path?SECRET_SENTINEL").unwrap();
+        assert_ne!(client.id(), other_client.id());
+        let min = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+        let max = *crate::SUPPORTED_PROTOCOL_VERSIONS.end();
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for version in [min - 1, min, max, max + 1] {
+                let network: stellar_rpc_client::GetNetworkResponse =
+                    serde_json::from_value(serde_json::json!({
+                        "passphrase": chain.network_passphrase(), "protocolVersion": version
+                    }))
+                    .unwrap();
+                let result = client.validate_identity(
+                    &network,
+                    chain.network_passphrase(),
+                    !chain.is_mainnet(),
+                    true,
+                );
+                if crate::SUPPORTED_PROTOCOL_VERSIONS.contains(&version) {
+                    let identity = result.unwrap();
+                    assert_eq!(identity.chain_id(), Some(chain));
+                    assert_eq!(identity.client_id(), client.id());
+                    assert_eq!(identity.authority(), "https://rpc.example");
+                    assert_eq!(identity.protocol_version(), version);
+                    let mut digest = FactDigest::new(FACT_LABEL_ENDPOINT);
+                    digest
+                        .present(true)
+                        .bytes(chain.caip2_str().as_bytes())
+                        .u32(version)
+                        .bytes(b"https://rpc.example")
+                        .u64(client.id());
+                    assert_eq!(identity.fact_digest(), digest.finish());
+                } else {
+                    assert!(matches!(
+                        result,
+                        Err(WalletError::Network(NetworkError::UnsupportedProtocolVersion {
+                            protocol_version,
+                            supported_min,
+                            supported_max,
+                        })) if protocol_version == version
+                            && supported_min == min
+                            && supported_max == max
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn identity_passphrase_refusals_precede_protocol() {
+        for protected in [false, true] {
+            let client = StellarRpcClient::new("https://rpc.example").unwrap();
+            for (reported, expected, refuse_mainnet, code) in [
+                (
+                    MAINNET_PASSPHRASE,
+                    Caip2::Testnet.network_passphrase(),
+                    true,
+                    "network.mainnet_write_forbidden",
+                ),
+                (
+                    "UNKNOWN_SENTINEL",
+                    Caip2::Testnet.network_passphrase(),
+                    true,
+                    "network.endpoint_network_mismatch",
+                ),
+                (
+                    Caip2::Testnet.network_passphrase(),
+                    MAINNET_PASSPHRASE,
+                    false,
+                    "network.endpoint_network_mismatch",
+                ),
+            ] {
+                let network = serde_json::from_value(
+                    serde_json::json!({"passphrase": reported, "protocolVersion": 31}),
+                )
+                .unwrap();
+                let error = client
+                    .validate_identity(&network, expected, refuse_mainnet, protected)
+                    .unwrap_err();
+                assert_eq!(error.code(), code);
+                assert!(!format!("{error:?} {error}").contains("UNKNOWN_SENTINEL"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn requirements_probe_keeps_mainnet_build_refusal_local() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        let requirements = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+        for entry in 0..2 {
+            let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+            let deadline = Instant::now() - std::time::Duration::from_secs(1);
+            let result = match entry {
+                0 => client
+                    .probe_endpoint(requirements, deadline)
+                    .await
+                    .map(|_| ()),
+                _ => client.mainnet_endpoint(deadline).await.map(|_| ()),
+            };
+            let error = result.unwrap_err();
+            let attempts = client
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(error.code(), "network.endpoint_identity_unavailable");
+                assert_eq!(attempts, 1);
+            } else {
+                assert_eq!(error.code(), "network.mainnet_write_forbidden");
+                assert_eq!(attempts, 0);
+            }
+        }
+
+        let min = *crate::SUPPORTED_PROTOCOL_VERSIONS.start();
+        let max = *crate::SUPPORTED_PROTOCOL_VERSIONS.end();
+        for (passphrase, version, valid) in [
+            (MAINNET_PASSPHRASE, min, true),
+            (MAINNET_PASSPHRASE, max, true),
+            (TESTNET_PASSPHRASE, min, false),
+            (TESTNET_PASSPHRASE, max, false),
+        ] {
+            for entry in 0..2 {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                        serde_json::json!({
+                            "passphrase": passphrase,
+                            "protocolVersion": version,
+                        }),
+                    ))
+                    .mount(&server)
+                    .await;
+                let client = StellarRpcClient::new(&server.uri()).unwrap();
+                let deadline = Instant::now() + std::time::Duration::from_secs(5);
+                let result = match entry {
+                    0 => client.probe_endpoint(requirements, deadline).await,
+                    _ => client.mainnet_endpoint(deadline).await,
+                };
+                let attempts = client
+                    .identity_requests
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                let requests = server.received_requests().await.unwrap().len();
+                let cell = format!("passphrase={passphrase}, version={version}, entry={entry}");
+                if !stellar_agent_core::build_info::MAINNET_WRITE {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        "network.mainnet_write_forbidden",
+                        "{cell}"
+                    );
+                    assert_eq!(attempts, 0, "{cell}");
+                    assert_eq!(requests, 0, "{cell}");
+                } else if valid {
+                    let identity = result.expect(&cell);
+                    assert_eq!(identity.chain_id(), Some(Caip2::Mainnet), "{cell}");
+                    assert_eq!(identity.protocol_version(), version, "{cell}");
+                    assert_eq!(attempts, 1, "{cell}");
+                    assert_eq!(requests, 1, "{cell}");
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().code(),
+                        "network.endpoint_network_mismatch",
+                        "{cell}"
+                    );
+                    assert_eq!(attempts, 1, "{cell}");
+                    assert_eq!(requests, 1, "{cell}");
+                }
+            }
+        }
+
+        let protected_testnet = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({
+                    "passphrase": TESTNET_PASSPHRASE,
+                    "protocolVersion": max + 1,
+                }),
+            ))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let error = client
+            .probe_endpoint(
+                protected_testnet,
+                Instant::now() + std::time::Duration::from_secs(5),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "network.unsupported_protocol_version");
+        assert_eq!(
+            client
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[cfg(feature = "test-hooks")]
+    #[tokio::test]
+    async fn bounded_identity_entries_observe_deadline_once() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        for entry in 0..5 {
+            let mainnet_entry = entry >= 3;
+            let passphrase = if mainnet_entry {
+                MAINNET_PASSPHRASE
+            } else {
+                Caip2::Testnet.network_passphrase()
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": passphrase,
+                        "protocolVersion": 30,
+                    }),
+                ))
+                .mount(&server)
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            take_identity_deadlines_for_test();
+            let result = match entry {
+                0 => client
+                    .endpoint_identity(Caip2::Testnet.network_passphrase(), deadline)
+                    .await
+                    .map(|_| ()),
+                1 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(
+                            Caip2::Testnet,
+                            Some(ProtectionSetting::Standard),
+                        )
+                        .unwrap(),
+                        deadline,
+                    )
+                    .await
+                    .map(|_| ()),
+                2 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(
+                            Caip2::Testnet,
+                            Some(ProtectionSetting::MainnetEquivalent),
+                        )
+                        .unwrap(),
+                        deadline,
+                    )
+                    .await
+                    .map(|_| ()),
+                3 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+                        deadline,
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => client.mainnet_endpoint(deadline).await.map(|_| ()),
+            };
+            let attempts = client
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if mainnet_entry && !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
+                assert!(take_identity_deadlines_for_test().is_empty());
+                assert_eq!(attempts, 0);
+                assert_eq!(server.received_requests().await.unwrap().len(), 0);
+            } else {
+                result.unwrap();
+                assert_eq!(take_identity_deadlines_for_test(), vec![deadline]);
+                assert_eq!(attempts, 2);
+                assert_eq!(server.received_requests().await.unwrap().len(), 2);
+            }
+
+            let failing = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(500))
+                .mount(&failing)
+                .await;
+            let client = StellarRpcClient::new(&failing.uri()).unwrap();
+            let expired = Instant::now() - std::time::Duration::from_secs(1);
+            take_identity_deadlines_for_test();
+            let result = match entry {
+                0 => client
+                    .endpoint_identity(Caip2::Testnet.network_passphrase(), expired)
+                    .await
+                    .map(|_| ()),
+                1 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(
+                            Caip2::Testnet,
+                            Some(ProtectionSetting::Standard),
+                        )
+                        .unwrap(),
+                        expired,
+                    )
+                    .await
+                    .map(|_| ()),
+                2 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(
+                            Caip2::Testnet,
+                            Some(ProtectionSetting::MainnetEquivalent),
+                        )
+                        .unwrap(),
+                        expired,
+                    )
+                    .await
+                    .map(|_| ()),
+                3 => client
+                    .probe_endpoint(
+                        ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap(),
+                        expired,
+                    )
+                    .await
+                    .map(|_| ()),
+                _ => client.mainnet_endpoint(expired).await.map(|_| ()),
+            };
+            let attempts = client
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if mainnet_entry && !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
+                assert!(take_identity_deadlines_for_test().is_empty());
+                assert_eq!(attempts, 0);
+                assert_eq!(failing.received_requests().await.unwrap().len(), 0);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.endpoint_identity_unavailable"
+                );
+                assert_eq!(take_identity_deadlines_for_test(), vec![expired]);
+                assert_eq!(attempts, 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn oracle_read_probe_attempts_request_in_both_builds() {
+        let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let error = crate::ReadOracle::verify(
+            &client,
+            crate::endpoint_identity::MAINNET_REQUIREMENTS,
+            Instant::now() - std::time::Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "network.witness_unavailable");
+        assert_eq!(
+            client
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_identity_keeps_transport_failures_distinct_from_validation() {
+        let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
+        let result = crate::MainnetOracle::verify_once(
+            &client,
+            Instant::now() + std::time::Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(result, Err(RecoveryReadError::Rpc(_))));
+    }
     use crate::redact::rpc_error_fixtures::{
         ECHOED_URL, ENDPOINT, ENDPOINT_AUTHORITY, ERROR_OBJECTS, assert_scrubbed, call_error,
     };
@@ -1591,7 +2111,7 @@ mod tests {
                 .mount(&server)
                 .await;
             let client = StellarRpcClient::new(&server.uri()).unwrap();
-            let observed = client.get_transaction_observed(&hash).await.unwrap();
+            let observed = client.recovery_transaction(&hash).await.unwrap();
             assert_eq!(observed.latest_ledger, latest, "{coverage}");
             assert_eq!(observed.oldest_ledger, oldest, "{coverage}");
             assert_eq!(observed.status.as_deref(), Some("NOT_FOUND"));
@@ -1604,6 +2124,13 @@ mod tests {
             ObservedTransaction::from_json(&serde_json::json!([1])),
             None
         );
+        let zero_ledger = ObservedTransaction::from_json(&serde_json::json!({
+            "ledger": 0,
+            "latestLedger": 0,
+        }))
+        .unwrap();
+        assert_eq!(zero_ledger.ledger, Some(0));
+        assert_eq!(zero_ledger.latest_ledger, None);
     }
 
     fn unreachable_parts(err: NetworkError) -> (String, String) {
@@ -1797,7 +2324,10 @@ mod tests {
     fn with_credential_refuses_a_bad_value_or_placement() {
         for (value, defect) in [
             (String::new(), RpcCredentialDefect::Empty),
-            ("a".repeat(1025), RpcCredentialDefect::TooLong),
+            (
+                "a".repeat(stellar_agent_core::profile::schema::MAX_RPC_CREDENTIAL_BYTES + 1),
+                RpcCredentialDefect::TooLong,
+            ),
             ("a\nb".to_owned(), RpcCredentialDefect::ControlCharacter),
         ] {
             let err = StellarRpcClient::with_credential(
@@ -2046,72 +2576,6 @@ mod tests {
         );
         assert!(out.ends_with("\"..."), "{out}");
     }
-    #[cfg(not(feature = "mainnet-write"))]
-    #[test]
-    fn check_mainnet_endpoint_refuses_feature_off_without_request() {
-        let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let result = runtime.block_on(async {
-            client
-                .mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-                .await
-        });
-        assert_eq!(
-            client
-                .identity_requests
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        let error = result.unwrap_err();
-        assert_eq!(error.code(), "network.mainnet_write_forbidden");
-    }
-
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    async fn check_mainnet_endpoint_accepts_mainnet() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(
-                    stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
-                ),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-        StellarRpcClient::new(&server.uri())
-            .unwrap()
-            .check_mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-            .await
-            .unwrap();
-    }
-    #[cfg(feature = "mainnet-write")]
-    #[tokio::test]
-    async fn check_mainnet_endpoint_refuses_testnet() {
-        use wiremock::matchers::method;
-        use wiremock::{Mock, MockServer};
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
-                stellar_agent_test_support::signed_envelope::get_network_result(
-                    stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
-                ),
-            ))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let error = StellarRpcClient::new(&server.uri())
-            .unwrap()
-            .check_mainnet_endpoint(Instant::now() + std::time::Duration::from_secs(1))
-            .await
-            .unwrap_err();
-        assert_eq!(error.code(), "network.endpoint_network_mismatch");
-    }
 
     /// A prepared read whose identity names another client sends no request
     /// and refuses with the binding reason under the endpoint's authority. The
@@ -2158,5 +2622,293 @@ mod tests {
         };
         assert_eq!(bound.read().await.unwrap().ledger(), 1000);
         assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    struct GatedRpcResponder {
+        result: serde_json::Value,
+        arrived: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        release: std::sync::Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl wiremock::Respond for GatedRpcResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            self.arrived
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let rx = self.release.lock().unwrap().take();
+            if let Some(rx) = rx {
+                let _ = rx.recv();
+            }
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": self.result,
+            }))
+        }
+    }
+
+    /// Under a paused Tokio clock, an answer that arrives at `Instant::now() == deadline`
+    /// refuses even when the RPC answer succeeded; an answer arriving just before the
+    /// deadline succeeds, and an already-ended deadline sends no request.
+    #[tokio::test(start_paused = true)]
+    async fn prepared_signing_ledger_read_refuses_answer_at_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        for at_deadline in [true, false] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(GatedRpcResponder {
+                    result: serde_json::json!({
+                        "id": "ab".repeat(32),
+                        "sequence": 1000,
+                        "protocolVersion": 29,
+                    }),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&server)
+                .await;
+
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let start = Instant::now();
+            let span = Duration::from_secs(2);
+            let deadline = start + span;
+            let identity = EndpointIdentity::checked(
+                Some(Caip2::Testnet),
+                29,
+                client.redacted_url(),
+                client.id(),
+            );
+            let prepared = PreparedSigningLedgerRead {
+                identity,
+                client: &client,
+                deadline,
+            };
+
+            let mut read = std::pin::pin!(prepared.read());
+            tokio::select! {
+                biased;
+                res = &mut read => panic!("gated read completed before release: {res:?}"),
+                () = wait_until("getLatestLedger arrived", || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start);
+
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start);
+
+            let step = if at_deadline {
+                span
+            } else {
+                span - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            if at_deadline {
+                assert_eq!(Instant::now(), deadline);
+            } else {
+                assert!(Instant::now() < deadline);
+            }
+
+            let result = read.await;
+            if at_deadline {
+                match result {
+                    Err(WalletError::Network(NetworkError::RpcUnreachable { url, reason })) => {
+                        assert_eq!(url, server.uri());
+                        assert_eq!(reason, LATEST_LEDGER_DEADLINE_ELAPSED);
+                    }
+                    other => panic!("answer arriving at exact deadline must refuse: {other:?}"),
+                }
+            } else {
+                assert_eq!(result.unwrap().ledger(), 1000);
+            }
+        }
+
+        // Already-ended deadline sends no request.
+        let _hold = ClockHold::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({"id": "ab".repeat(32), "sequence": 1000, "protocolVersion": 29}),
+            ))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let expired = PreparedSigningLedgerRead {
+            identity: EndpointIdentity::checked(
+                Some(Caip2::Testnet),
+                29,
+                client.redacted_url(),
+                client.id(),
+            ),
+            client: &client,
+            deadline: Instant::now(),
+        };
+        match expired.read().await {
+            Err(WalletError::Network(NetworkError::RpcUnreachable { url, reason })) => {
+                assert_eq!(url, server.uri());
+                assert_eq!(reason, LATEST_LEDGER_DEADLINE_ELAPSED);
+            }
+            other => panic!("expired prepared read must refuse: {other:?}"),
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// Under a paused Tokio clock, `latest_ledger_within` refuses an already-ended
+    /// deadline without sending a request, refuses an answer arriving exactly at
+    /// `deadline` with `network.endpoint_not_ready`, accepts an answer arriving
+    /// just before `deadline`, and maps an in-budget RPC error to
+    /// `network.endpoint_not_ready` with credential scrubbing.
+    #[tokio::test(start_paused = true)]
+    async fn latest_ledger_within_refuses_at_deadline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, let_io_run, wait_until};
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer};
+
+        for at_deadline in [true, false] {
+            let _hold = ClockHold::new();
+            let arrived = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(GatedRpcResponder {
+                    result: serde_json::json!({
+                        "id": "ab".repeat(32),
+                        "sequence": 4321,
+                        "protocolVersion": 29,
+                    }),
+                    arrived: Arc::clone(&arrived),
+                    release: Arc::new(Mutex::new(Some(rx))),
+                })
+                .mount(&server)
+                .await;
+
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            let start = Instant::now();
+            let span = Duration::from_secs(2);
+            let deadline = start + span;
+
+            let mut read = std::pin::pin!(client.latest_ledger_within(deadline));
+            tokio::select! {
+                biased;
+                res = &mut read => panic!("gated latest_ledger_within finished early: {res:?}"),
+                () = wait_until("latest_ledger_within arrived", || arrived.load(Ordering::SeqCst)) => {}
+            }
+            assert_eq!(Instant::now(), start);
+
+            tx.send(()).unwrap();
+            let_io_run(Duration::from_millis(50)).await;
+            assert_eq!(Instant::now(), start);
+
+            let step = if at_deadline {
+                span
+            } else {
+                span - Duration::from_millis(1)
+            };
+            tokio::time::advance(step).await;
+            let result = read.await;
+            if at_deadline {
+                let err = result.unwrap_err();
+                assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+            } else {
+                assert_eq!(result.unwrap(), 4321);
+            }
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+
+        // Already-ended deadline sends no request.
+        let _hold = ClockHold::new();
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                serde_json::json!({"id": "ab".repeat(32), "sequence": 4321, "protocolVersion": 29}),
+            ))
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let err = client
+            .latest_ledger_within(Instant::now())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // In-budget RPC error maps to EndpointNotReady and scrubs credentials.
+        let err_server = MockServer::start().await;
+        let authority = err_server.address().to_string();
+        let url = format!("http://agent:SECRET-TOKEN@{authority}/rpc");
+        Mock::given(method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "error": { "code": -32603, "message": format!("upstream {url} failed") }
+                })),
+            )
+            .mount(&err_server)
+            .await;
+        let cred_client = StellarRpcClient::new(&url).unwrap();
+        let err = cred_client
+            .latest_ledger_within(Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "network.endpoint_not_ready", "{err:?}");
+        assert!(!err.to_string().contains("SECRET-TOKEN"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn get_fee_stats_classifies_http_401_and_403_as_credential_rejected() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        for status in [
+            http::StatusCode::UNAUTHORIZED.as_u16(),
+            http::StatusCode::FORBIDDEN.as_u16(),
+        ] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status))
+                .expect(1)
+                .mount(&server)
+                .await;
+            let client =
+                StellarRpcClient::new(&format!("{}/rpc?token=SECRET", server.uri())).unwrap();
+            let err = client.get_fee_stats().await.unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    NetworkError::RpcCredentialRejected { url, status: actual }
+                        if url == &server.uri() && *actual == status
+                ),
+                "HTTP {status} must map to RpcCredentialRejected with authority URL, got {err:?}"
+            );
+            assert_eq!(
+                WalletError::Network(err).code(),
+                "network.rpc_credential_refused"
+            );
+            server.verify().await;
+        }
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let client = StellarRpcClient::new(&server.uri()).unwrap();
+        let err = client.get_fee_stats().await.unwrap_err();
+        assert!(
+            matches!(err, NetworkError::RpcUnreachable { .. }),
+            "HTTP 500 must stay RpcUnreachable, got {err:?}"
+        );
+        server.verify().await;
     }
 }

@@ -370,6 +370,13 @@ pub(crate) fn cleanup_authorization(
 /// committed as `Sending` after the mint and before the signature; a canonical
 /// record's attempt commits in the same write as its mint. Every refusal
 /// before any send ends it as `NotSent`.
+///
+/// A toolset `restriction` holds its grant lease through the outcome report.
+/// Under a mainnet guard it moves into the resolved authorization, and the
+/// submit workflow drops it after the awaited outcome report. Without a guard
+/// this function holds it through the signing and the awaited submission and
+/// drops it after the submission returns. Either way, the approval
+/// consumption a restricted outcome leaves owed completes after the drop.
 #[allow(
     clippy::too_many_arguments,
     reason = "one call owns the signing and submission lifecycle"
@@ -396,7 +403,7 @@ pub(crate) async fn sign_and_submit_classic(
             submit_transaction_and_wait,
         },
     };
-    let render = |error: WalletError| submission_error_result(&error, envelope);
+    let render = |error: WalletError| submission_error_result(&error, "");
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope)
         .map_err(render)?;
     let timeout = super::common::submit_timeout(record.profile);
@@ -415,18 +422,22 @@ pub(crate) async fn sign_and_submit_classic(
         })?;
         // The oracle confirms a negative answer of the primary endpoint after
         // the send; a stored oracle URL off the signed oracle host, or a
-        // client that cannot be built, refuses before the signer loads.
+        // client that cannot be built, refuses before the signer loads. The
+        // submit path checks the client against the grant's signed oracle
+        // scope again before any oracle request.
         let oracle = guard
             .context
             .oracle_client(guard.enablement)
             .map_err(render)?;
-        let observation = stellar_agent_network::policy_state::submission_observation(
-            client,
-            oracle.as_ref(),
-            None,
-            stellar_agent_network::operational::readiness_deadline(),
-        )
-        .await;
+        // Mandatory late primary readiness check before resolver/mint: any
+        // failure stops execution before authorization mint or signing.
+        let report = server
+            .check_write_endpoint_ready(
+                client,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .map_err(render)?;
         let signer = server.mainnet_enrolled_signer(guard).map_err(render)?;
         let handle = stellar_agent_network::keyring::lazy_signer_from_keyring(
             signer.seed_entry(),
@@ -518,6 +529,15 @@ pub(crate) async fn sign_and_submit_classic(
                 end_unsent_attempt(&store, profile, &writer, &request_id, attempt, code);
             }
         };
+        // Optional oracle provenance observation runs immediately before
+        // signing, reusing the checked primary report under the authorization-
+        // bounded deadline (at most 2s and half remaining authority).
+        let observation = stellar_agent_network::policy_state::submission_observation(
+            oracle.as_ref(),
+            &report,
+            stellar_agent_network::policy_state::recovery::bound_read_deadline(&authorization),
+        )
+        .await;
         let signed = match attach_signature_authorized(
             envelope,
             &handle,
@@ -591,6 +611,8 @@ pub(crate) async fn sign_and_submit_classic(
             Some(&recorder),
         )
         .await;
+        // The caller's restriction held the lease through the awaited
+        // outcome report; the owed approval completes after it drops.
         drop(restriction);
         recorder.complete_owed_approval();
         result.map_err(|error| submission_error_result(&error, &signed))
@@ -831,6 +853,7 @@ mod tests {
     #[cfg(feature = "mainnet-write")]
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn recovery_mcp_build_stores_the_minimum_bound_or_none() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1384,8 +1407,8 @@ mod tests {
     /// multibyte diagnostic renders intact.
     #[test]
     fn a_total_overflow_keeps_its_code_and_text() {
-        let detail = "the spending-window reservation could not be written: Invalid { \
-                      detail: \"a total-budget sum overflows\" } profil \u{e9}t\u{e9} \u{20ac}";
+        let detail = "the spending-window reservation could not be written: policy window-state \
+                      store file is invalid: a total-budget sum overflows profil \u{e9}t\u{e9} \u{20ac}";
         let err = WalletError::Submission(SubmissionError::RecordUnavailable {
             detail: detail.to_owned(),
         });
@@ -1584,8 +1607,15 @@ mod tests {
                 std::fs::write(f.server.window_store.path(), "invalid window state").unwrap();
             }
             if defect == "window_chain" {
-                let mut foreign = profile.clone();
-                foreign.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                let mut foreign = Profile::builder_testnet(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                    &profile.mcp_nonce_key_alias.service,
+                    &profile.mcp_nonce_key_alias.account,
+                )
+                .with_noop_engine()
+                .build();
+                foreign.policy_window_state_key_id = profile.policy_window_state_key_id.clone();
                 f.server
                     .window_store
                     .record_and_persist(&foreign, &[])
@@ -1631,6 +1661,30 @@ mod tests {
                     "submission.record_unavailable"
                 };
                 assert_eq!(error.code(), code, "{defect}");
+                if defect == "receipts" {
+                    let result = submission_error_result(&error, "");
+                    assert_eq!(result.is_error, Some(true));
+                    let serialized = serde_json::to_string(&result).unwrap();
+                    let envelope: serde_json::Value =
+                        serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+                    assert_eq!(envelope["error"]["code"], "submission.record_unavailable");
+                    assert_eq!(
+                        envelope["error"]["message"],
+                        "the submission could not be durably recorded, so nothing was sent: the submission receipt store could not be opened: receipt store JSON error: the store is not valid JSON (line 1, column 1)"
+                    );
+                    let directory =
+                        stellar_agent_core::profile::receipt::default_receipts_dir().unwrap();
+                    for marker in [
+                        directory.to_str().unwrap(),
+                        "operator.json",
+                        "invalid receipt state",
+                    ] {
+                        stellar_agent_test_support::rejected_value::assert_no_marker_in_text(
+                            &serialized,
+                            marker,
+                        );
+                    }
+                }
                 assert_eq!(
                     std::fs::read(f.server.window_store.path()).ok(),
                     window_before

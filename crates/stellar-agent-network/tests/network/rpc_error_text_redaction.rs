@@ -39,9 +39,7 @@ use stellar_agent_network::submission_record::{
 use stellar_agent_network::submit::submit_transaction_and_wait;
 use stellar_agent_network::wasm_hash::{FetchContractWasmHashError, fetch_contract_wasm_hash};
 use stellar_agent_test_support::EchoIdResponder;
-use stellar_agent_test_support::signed_envelope::{
-    SignedTestEnvelope, TESTNET_PASSPHRASE, get_network_result,
-};
+use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, TESTNET_PASSPHRASE};
 use wiremock::matchers::{body_partial_json, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -372,22 +370,7 @@ async fn wasm_hash_fetch_carries_the_scrubbed_network_error() {
     endpoint.assert_scrubbed(&display);
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source account.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 /// A send the endpoint answers with an error object, without a recorder,
 /// reports a malformed transaction whose detail keeps the client's wording and

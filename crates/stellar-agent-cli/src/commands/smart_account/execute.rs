@@ -122,8 +122,8 @@ use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
     SignerSourceFlags, construct_signers_manager_from_fields, load_command_profile,
-    map_access_error, open_audit_writer, open_verifier_registry, resolve_signer,
-    signing_secondary_rpc_url, wrap_sa_error,
+    map_access_error, open_audit_writer, open_verifier_registry, signing_secondary_rpc_url,
+    wrap_sa_error,
 };
 use crate::commands::value_audit::write_row_logged;
 use crate::common::network::{
@@ -133,7 +133,6 @@ use crate::common::render::{render_json, sanitize_for_table};
 use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
-    resolve_software_signer_from_env,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -507,60 +506,37 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
     // ── Rule-signer key ceremony (shared mlock ceremony) ─────────────────────
     // Funded-source verification is SKIPPED: a rule key has no on-chain
     // account.
+    let (outcome, rule_pubkey) = match resolve_rule_signer(args, &profile, &profile_name).await {
+        Ok(result) => result,
+        Err(error) => return emit_error(&error, args.output, &request_id),
+    };
     let SignerCeremonyOutcome {
         signer: rule_signer,
         mlock_degradation: rule_signer_mlock_degradation,
-    } = match resolve_software_signer_from_env(
-        &args.rule_signer_ed25519_secret_env,
-        "smart-account-execute",
-        &profile,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(e) => return emit_error(&e, args.output, &request_id),
-    };
-
-    let rule_pubkey = match rule_signer.public_key().await {
-        Ok(pk) => pk,
-        Err(e) => {
-            drop(rule_signer);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
+    } = outcome;
     let rule_pubkey_hex = hex::encode(rule_pubkey.0);
     let rule_pubkey_first8 = rule_pubkey_hex
         .get(..8)
         .unwrap_or(&rule_pubkey_hex)
         .to_owned();
 
-    // On a mainnet profile the rule signer must be the enrolled identity.
-    if let Err(e) = require_enrolled_signer(&profile_name, &profile, &rule_signer).await {
-        drop(rule_signer);
-        return emit_error(&e, args.output, &request_id);
-    }
-    // Fail closed BEFORE signing if --expect-rule-signer is set and differs.
-    if let Err(e) = check_expected_rule_signer(args.expect_rule_signer.as_deref(), &rule_pubkey_hex)
-    {
-        drop(rule_signer);
-        return emit_error(&e, args.output, &request_id);
-    }
-
     // ── Fee-payer signer ────────────────────────────────────────────────────
-    let (fee_payer_signer, fee_payer_mlock_degradation) = match resolve_signer(
-        &args.signer_source,
-        &profile,
-        &resolved_profile.name,
-        "smart-account-write",
-    )
-    .await
-    {
-        Ok(pair) => pair,
-        Err(e) => {
-            drop(rule_signer);
-            return emit_error(&e, args.output, &request_id);
-        }
-    };
+    let (fee_payer_signer, fee_payer_mlock_degradation) =
+        match super::common::resolve_signer_for_role(
+            &args.signer_source,
+            &profile,
+            &resolved_profile.name,
+            "smart-account-write",
+            stellar_agent_network::keyring::EnrolledRole::FeePayer,
+        )
+        .await
+        {
+            Ok(pair) => pair,
+            Err(e) => {
+                drop(rule_signer);
+                return emit_error(&e, args.output, &request_id);
+            }
+        };
 
     let chain_id = context.chain_id.caip2_str();
     let auth_rule_ids_display: Vec<u32> = args.auth_rule_id.clone();
@@ -850,6 +826,26 @@ fn emit_success(result: &ExecuteResult, output: OutputFormat, request_id: &str) 
     0
 }
 
+/// Resolves the rule signer after the handler's structural, halt and audit admission.
+async fn resolve_rule_signer(
+    args: &ExecuteArgs,
+    profile: &stellar_agent_core::profile::Profile,
+    profile_name: &str,
+) -> Result<(SignerCeremonyOutcome, stellar_strkey::ed25519::PublicKey), WalletError> {
+    use crate::common::signer_ceremony as ceremony;
+    let identity = ceremony::runtime_env_signer_preflight(profile)?;
+    let outcome = ceremony::software_signer_after_preflight(
+        &identity,
+        &args.rule_signer_ed25519_secret_env,
+        "smart-account-execute",
+    )
+    .await?;
+    require_enrolled_signer(profile_name, profile, &outcome.signer).await?;
+    let key = outcome.signer.public_key().await?;
+    check_expected_rule_signer(args.expect_rule_signer.as_deref(), &hex::encode(key.0))?;
+    Ok((outcome, key))
+}
+
 /// Typed parser for `--expect-rule-signer`.
 ///
 /// Accepts exactly 64 hexadecimal characters, upper- or lowercase, and stores
@@ -868,22 +864,14 @@ impl clap::builder::TypedValueParser for RuleSignerHexFlag {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        use clap::error::{ContextKind, ContextValue, ErrorKind};
         let flag = arg
             .and_then(clap::Arg::get_long)
             .unwrap_or("expect-rule-signer");
         let refusal = || {
-            let mut error = clap::Error::raw(
-                ErrorKind::ValueValidation,
+            crate::common::usage_refusal(
                 format!("--{flag} must be exactly 64 hexadecimal characters"),
-            );
-            if let Some(long) = arg.and_then(clap::Arg::get_long) {
-                error.insert(
-                    ContextKind::InvalidArg,
-                    ContextValue::String(format!("--{long}")),
-                );
-            }
-            error
+                arg,
+            )
         };
         let value = match value.to_str() {
             Some(value) => value,
@@ -1285,6 +1273,126 @@ mod tests {
 
     // ── Runtime refusals ────────────────────────────────────────────────────
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn expected_rule_signer_refuses_before_public_evidence() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+        use stellar_agent_test_support::keyring_mock::{self, ReadHook};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let key = stellar_strkey::ed25519::PublicKey([42; 32]);
+            let mut profile = stellar_agent_core::profile::Profile::builder_testnet_named(
+                "enrolled",
+                "s",
+                key.to_string().as_ref(),
+                "n",
+                "a",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+            profile.chain_id = chain;
+            let reads = Arc::new(AtomicUsize::new(0));
+            let observed = reads.clone();
+            keyring_mock::install_with_read_hooks(vec![ReadHook::new(
+                &profile.policy_owner_key_id.service,
+                &profile.policy_owner_key_id.account,
+                Arc::new(move || {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }),
+            )])
+            .unwrap();
+            let _directory_trap = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+                "STELLAR_AGENT_HOME",
+                Some(std::ffi::OsStr::new("relative-profile-home")),
+            );
+            for expect in [Some(hex::encode([43; 32])), Some(hex::encode(key.0)), None] {
+                let mut args = minimal_args();
+                args.expect_rule_signer = expect;
+                let before = crate::common::signer_ceremony::signer_resolutions_on_this_thread();
+                let error = resolve_rule_signer(&args, &profile, "enrolled")
+                    .await
+                    .err()
+                    .unwrap();
+                assert_eq!(error.code(), "validation.mainnet_secret_env_refused");
+                assert_eq!(
+                    error.to_string(),
+                    "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+                );
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+                assert_eq!(
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                    before
+                );
+            }
+        }
+
+        // Standard testnet keeps the no-read token path and post-resolution --expect-rule-signer check.
+        let mut standard = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "enrolled", "s", "default", "n", "a",
+        )
+        .build();
+        standard.wallet.mlock_required = stellar_agent_core::wallet::MlockRequired::False;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let observed = reads.clone();
+        keyring_mock::install_with_read_hooks(vec![ReadHook::new(
+            &standard.policy_owner_key_id.service,
+            &standard.policy_owner_key_id.account,
+            Arc::new(move || {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }),
+        )])
+        .unwrap();
+        let rule = crate::test_rpc::EnvSigner::new([42; 32], "__EXEC_STD_RULE_SIGNER");
+        let rule_pk = stellar_strkey::ed25519::PublicKey::from_string(&rule.g).unwrap();
+        let mut args = minimal_args();
+        args.rule_signer_ed25519_secret_env = rule.var.to_owned();
+        args.expect_rule_signer = Some(hex::encode([43; 32]));
+        let err = resolve_rule_signer(&args, &standard, "enrolled")
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            err,
+            WalletError::Auth(AuthError::SignerKeyMismatch {
+                what: "--expect-rule-signer",
+                expected,
+                got,
+            }) if expected == hex::encode([43; 32]) && got == hex::encode(rule_pk.0)
+        ));
+        args.expect_rule_signer = Some(hex::encode(rule_pk.0));
+        let (_, derived) = resolve_rule_signer(&args, &standard, "enrolled")
+            .await
+            .expect("matching standard rule signer succeeds");
+        assert_eq!(derived, rule_pk);
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_resolvers_preflight_before_env_or_device() {
+        crate::common::signer_ceremony::test_fixtures::assert_runtime_preflight(
+            |profile, hardware, variable, source| {
+                Box::pin(async move {
+                    let mut args = minimal_args();
+                    let _ = (hardware, source);
+                    args.rule_signer_ed25519_secret_env = variable.unwrap().into();
+                    resolve_rule_signer(&args, profile, "enrolled")
+                        .await
+                        .map(|_| ())
+                })
+            },
+            false,
+            None,
+            false,
+        )
+        .await;
+    }
+
     fn minimal_args() -> ExecuteArgs {
         ExecuteArgs {
             account: ACCOUNT_C.to_owned(),
@@ -1548,7 +1656,11 @@ mod tests {
     async fn seed_ceremony_derives_matching_pubkey() {
         use ed25519_dalek::SigningKey;
 
-        let signing_key = SigningKey::generate(&mut rand_core::OsRng);
+        let signing_key = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut bytes);
+            bytes
+        });
         let seed_bytes = signing_key.to_bytes();
         let s_strkey = stellar_strkey::ed25519::PrivateKey::from_payload(&seed_bytes)
             .unwrap()

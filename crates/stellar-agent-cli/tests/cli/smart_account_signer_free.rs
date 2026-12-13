@@ -800,3 +800,340 @@ fn audit_key_required_signers_list() {
 fn audit_key_required_signers_refresh() {
     audit_key_required_case(Verb::SignersRefresh);
 }
+
+fn run_rule_list(home: &Path, canonical: bool, extra: &[&str]) -> Run {
+    let output = stellar_agent_test_support::cli_child::cli_command(
+        env!("CARGO_BIN_EXE_stellar-agent"),
+        home,
+    )
+    .expect("isolated CLI child")
+    .args(if canonical {
+        vec!["smart-account", "rules", "list"]
+    } else {
+        vec!["smart-account", "list-rules"]
+    })
+    .args(["--account", ACCOUNT, "--profile", PROFILE])
+    .args(extra)
+    .env("STELLAR_AGENT_HOME", home)
+    .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+    .env(
+        "STELLAR_AGENT_HEADLESS_KEYRING_KEY",
+        URL_SAFE_NO_PAD.encode(HEADLESS_KEY),
+    )
+    .env_remove("STELLAR_AGENT_PROFILE")
+    .env_remove("STELLAR_AGENT_CHAIN_ID")
+    .env_remove("STELLAR_AGENT_RPC_URL")
+    .env_remove("STELLAR_AGENT_SECONDARY_RPC_URL")
+    .env_remove("STELLAR_AGENT_ORACLE_PROVIDER_URL")
+    .env_remove("STELLAR_AGENT_MCP_SIGNER_DEFAULT")
+    .output()
+    .expect("stellar-agent binary must run");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("no JSON envelope; stdout={stdout} stderr={stderr}"));
+    Run {
+        code: output.status.code().expect("process must exit with a code"),
+        envelope: serde_json::from_str(line).expect("the envelope line is JSON"),
+        stdout,
+        stderr,
+    }
+}
+
+#[test]
+#[serial]
+fn protected_cli_rule_lists_report_missing_source_directly() {
+    use stellar_agent_core::profile::protections::ProtectionSetting;
+    for mainnet in [false, true] {
+        for canonical in [false, true] {
+            let counter = ConnectionCounter::start().unwrap();
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut profile = if mainnet {
+                mainnet_profile(home.path(), &counter.https_uri())
+            } else {
+                let mut p = testnet_profile(home.path(), &counter.https_uri());
+                p.version = 3;
+                let mut raw = serde_json::to_value(&p).unwrap();
+                raw["protections"] = json!(ProtectionSetting::MainnetEquivalent);
+                p = serde_json::from_value(raw).unwrap();
+                p
+            };
+            profile.audit_log_path = audit_log_path(home.path());
+            save_with_audit_key(home.path(), &profile);
+            let result = run_rule_list(home.path(), canonical, &[]);
+            assert_eq!(result.code, 1, "{}", result.describe());
+            assert_eq!(
+                result.error_code(),
+                Some("validation.address_invalid"),
+                "{}",
+                result.describe()
+            );
+            assert_eq!(
+                result.error_message(),
+                "--source-account is required for protected rule enumeration; pass a funded G-strkey (no signing is performed against it)"
+            );
+            assert_eq!(counter.accepted().unwrap(), 0);
+            assert!(!profile.audit_log_path.exists());
+            // A directory cannot be opened as an audit log.
+            let control_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _control_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(control_home.path());
+            profile.audit_log_path = control_home.path().to_path_buf();
+            save_with_audit_key(control_home.path(), &profile);
+            let control = run_rule_list(
+                control_home.path(),
+                canonical,
+                &["--source-account", EXPLICIT_SOURCE_G],
+            );
+            assert_eq!(control.code, 1, "{}", control.describe());
+            assert!(
+                control.error_code().unwrap().starts_with("audit."),
+                "{}",
+                control.describe()
+            );
+            assert_eq!(counter.accepted().unwrap(), 0);
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn rule_lists_reject_non_g_sources_before_read_effects() {
+    use stellar_agent_core::profile::protections::ProtectionSetting;
+    let muxed = stellar_strkey::ed25519::MuxedAccount {
+        ed25519: [7; 32],
+        id: 1,
+    }
+    .to_string();
+    for mainnet in [false, true] {
+        for canonical in [false, true] {
+            let counter = ConnectionCounter::start().unwrap();
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut profile = if mainnet {
+                mainnet_profile(home.path(), &counter.https_uri())
+            } else {
+                testnet_profile(home.path(), &counter.https_uri())
+            };
+            profile.version = if mainnet { 2 } else { 3 };
+            let mut raw = serde_json::to_value(&profile).unwrap();
+            raw["protections"] = json!(ProtectionSetting::MainnetEquivalent);
+            profile = serde_json::from_value(raw).unwrap();
+            save_with_audit_key(home.path(), &profile);
+            for source in [
+                "",
+                " ",
+                "distinctive-invalid-source",
+                &format!(" {EXPLICIT_SOURCE_G}"),
+                &format!("{EXPLICIT_SOURCE_G} "),
+                &format!("{}A", &EXPLICIT_SOURCE_G[..55]),
+                ACCOUNT,
+                &muxed,
+            ] {
+                let result = run_rule_list(home.path(), canonical, &["--source-account", source]);
+                assert_eq!(result.code, 1, "{}", result.describe());
+                assert_eq!(
+                    result.error_code(),
+                    Some("validation.address_invalid"),
+                    "{}",
+                    result.describe()
+                );
+                assert_eq!(result.error_message(), "--source-account: invalid G-strkey");
+                assert!(!result.stdout.contains("distinctive-invalid-source"));
+                assert!(!result.stderr.contains("distinctive-invalid-source"));
+                assert_eq!(counter.accepted().unwrap(), 0);
+                assert!(!audit_log_path(home.path()).exists());
+            }
+            let control = run_rule_list(
+                home.path(),
+                canonical,
+                &[
+                    "--source-account",
+                    EXPLICIT_SOURCE_G,
+                    "--timeout-seconds",
+                    "1",
+                ],
+            );
+            assert!(counter.accepted().unwrap() >= 1, "{}", control.describe());
+        }
+    }
+}
+
+#[test]
+#[serial]
+fn rule_list_admission_without_listener() {
+    use stellar_agent_core::profile::protections::ProtectionSetting;
+    for mainnet in [false, true] {
+        for canonical in [false, true] {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut profile = if mainnet {
+                mainnet_profile(home.path(), "https://127.0.0.1:9")
+            } else {
+                Profile::builder_testnet_named(PROFILE, "s", "a", "n", "a")
+                    .rpc_url("https://127.0.0.1:9")
+                    .protections(ProtectionSetting::MainnetEquivalent)
+                    .with_noop_engine()
+                    .build()
+            };
+            profile.audit_log_path = audit_log_path(home.path());
+            save_with_audit_key(home.path(), &profile);
+            for source in [None, Some("distinctive-invalid-source")] {
+                let extra = source
+                    .map(|s| vec!["--source-account", s])
+                    .unwrap_or_default();
+                let result = run_rule_list(home.path(), canonical, &extra);
+                assert_eq!(result.code, 1, "{}", result.describe());
+                assert_eq!(
+                    result.error_code(),
+                    Some("validation.address_invalid"),
+                    "{}",
+                    result.describe()
+                );
+                assert_eq!(
+                    result.error_message(),
+                    if source.is_some() {
+                        "--source-account: invalid G-strkey"
+                    } else {
+                        "--source-account is required for protected rule enumeration; pass a funded G-strkey (no signing is performed against it)"
+                    }
+                );
+                assert!(!result.stdout.contains("distinctive-invalid-source"));
+                assert!(!result.stderr.contains("distinctive-invalid-source"));
+                assert!(!profile.audit_log_path.exists());
+            }
+            // A directory cannot be opened as an audit log.
+            let control_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _control_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(control_home.path());
+            profile.audit_log_path = control_home.path().to_path_buf();
+            save_with_audit_key(control_home.path(), &profile);
+            let control = run_rule_list(
+                control_home.path(),
+                canonical,
+                &["--source-account", EXPLICIT_SOURCE_G],
+            );
+            assert_eq!(control.code, 1, "{}", control.describe());
+            assert!(
+                control.error_code().unwrap().starts_with("audit."),
+                "{}",
+                control.describe()
+            );
+        }
+    }
+}
+
+struct ListResponder {
+    source: String,
+}
+
+impl Respond for ListResponder {
+    fn respond(&self, request: &Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        if body["method"] != "simulateTransaction" {
+            return RuleResponder::with_account(&self.source).respond(request);
+        }
+        let TransactionEnvelope::Tx(tx) = TransactionEnvelope::from_xdr_base64(
+            body["params"]["transaction"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap() else {
+            panic!("tx")
+        };
+        let stellar_xdr::OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
+            panic!("invoke")
+        };
+        let stellar_xdr::HostFunction::InvokeContract(call) = &op.host_function else {
+            panic!("call")
+        };
+        let result = if call.function_name.0.as_slice() == b"get_context_rules_count" {
+            json!({"results": [{"auth": [], "xdr": ScVal::U32(1).to_xdr_base64(Limits::none()).unwrap()}], "latestLedger": 1000})
+        } else if call.args[0] == ScVal::U32(1) {
+            let ScVal::Map(Some(map)) = delegated_rule() else {
+                panic!("map")
+            };
+            let mut entries = map.0.to_vec();
+            entries.push(ScMapEntry {
+                key: ScVal::Symbol(ScSymbol::try_from("context_type").unwrap()),
+                val: ScVal::Vec(Some(ScVec(
+                    vec![ScVal::Symbol(ScSymbol::try_from("Default").unwrap())]
+                        .try_into()
+                        .unwrap(),
+                ))),
+            });
+            entries.push(ScMapEntry {
+                key: ScVal::Symbol(ScSymbol::try_from("name").unwrap()),
+                val: ScVal::String(stellar_xdr::ScString(
+                    b"list-rule".to_vec().try_into().unwrap(),
+                )),
+            });
+            let rule = ScVal::Map(Some(ScMap(entries.try_into().unwrap())));
+            json!({"results": [{"auth": [], "xdr": rule.to_xdr_base64(Limits::none()).unwrap()}], "latestLedger": 1000})
+        } else {
+            json!({"error": "HostError: Error(Contract, #3000)", "latestLedger": 1000})
+        };
+        ResponseTemplate::new(200)
+            .set_body_json(json!({"jsonrpc": "2.0", "id": body["id"], "result": result}))
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn cli_rule_list_aliases_use_selected_source() {
+    const FALLBACK: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
+    for canonical in [false, true] {
+        for supplied in [false, true] {
+            let source = if supplied {
+                EXPLICIT_SOURCE_G
+            } else {
+                FALLBACK
+            };
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ListResponder {
+                    source: source.to_owned(),
+                })
+                .mount(&rpc)
+                .await;
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let mut profile = testnet_profile(home.path(), &rpc.uri());
+            profile.smart_account_max_context_rule_scan_id = Some(1);
+            save_with_audit_key(home.path(), &profile);
+            let mut extra = vec!["--max-scan-id", "2"];
+            if supplied {
+                extra.extend(["--source-account", source]);
+            }
+            let result = run_rule_list(home.path(), canonical, &extra);
+            assert_eq!(result.code, 0, "{}", result.describe());
+            let data = &result.envelope["data"];
+            assert_eq!(data["rules"][0]["rule_id"], 1);
+            assert_eq!(data["gaps_seen"], 1);
+            let trace = recorded(&rpc).await;
+            assert!(!trace.simulations.is_empty());
+            assert!(
+                trace
+                    .account_lookups()
+                    .iter()
+                    .all(|key| *key == account_ledger_key_xdr(source))
+            );
+            assert!(
+                trace
+                    .simulations
+                    .iter()
+                    .all(|tx| simulation_source(tx) == account_bytes(source))
+            );
+            assert!(trace.simulations.iter().all(|tx| tx.signatures.is_empty()));
+            assert!(
+                !trace
+                    .methods
+                    .iter()
+                    .any(|method| method == "sendTransaction")
+            );
+        }
+    }
+}

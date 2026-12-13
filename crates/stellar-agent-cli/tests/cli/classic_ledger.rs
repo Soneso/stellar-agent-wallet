@@ -34,23 +34,27 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
+fn readiness_result_at(rpc_method: &str, latest_ledger: u32) -> Option<Value> {
+    match rpc_method {
+        "getHealth" => Some(json!({
+            "status": "healthy", "latestLedger": latest_ledger, "oldestLedger": 1,
+            "ledgerRetentionWindow": latest_ledger.saturating_sub(1)
+        })),
+        "getLedgers" => Some(json!({
+            "latestLedger": latest_ledger, "oldestLedger": 1,
+            "latestLedgerCloseTime": now_unix().to_string(),
+            "oldestLedgerCloseTime": 1, "cursor": latest_ledger.to_string(), "ledgers": []
+        })),
+        _ => None,
+    }
+}
+
 /// The answer of a healthy, current endpoint to the readiness read
 /// `rpc_method`: `getHealth` reports latest ledger 2000, and `getLedgers`
 /// reports that ledger closed at the time of the request. `None` for any
 /// other method.
 pub fn readiness_result(rpc_method: &str) -> Option<Value> {
-    match rpc_method {
-        "getHealth" => Some(json!({
-            "status": "healthy", "latestLedger": 2000, "oldestLedger": 1,
-            "ledgerRetentionWindow": 1999
-        })),
-        "getLedgers" => Some(json!({
-            "latestLedger": 2000, "oldestLedger": 1,
-            "latestLedgerCloseTime": now_unix().to_string(),
-            "oldestLedgerCloseTime": 1, "cursor": "2000", "ledgers": []
-        })),
-        _ => None,
-    }
+    readiness_result_at(rpc_method, 2000)
 }
 
 /// The native balance of every account the ledger funds: 10 000 XLM.
@@ -164,7 +168,9 @@ impl Respond for ClassicLedger {
                 "status": "SUCCESS", "txHash": body["params"]["hash"], "ledger": 1005,
                 "createdAt": "1700000005", "latestLedger": 1006, "oldestLedger": 1
             }),
-            readiness @ ("getHealth" | "getLedgers") => readiness_result(readiness).unwrap(),
+            readiness @ ("getHealth" | "getLedgers") => {
+                readiness_result_at(readiness, 1001).unwrap()
+            }
             other => panic!("unexpected RPC method {other}"),
         };
         ResponseTemplate::new(200)

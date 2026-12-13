@@ -14,7 +14,9 @@ For the cryptographic detail behind these states see [Security internals](securi
 
 **Where it surfaces.**
 
-- Every value-moving CLI verb and MCP tool, before any signing key is touched or any transaction is submitted.
+- MCP value-signing and commit/submit tools require the keyed audit writer for persisted and synthesized profiles, before signing-key access or submission.
+- CLI value-moving signing verbs require it for persisted profiles; `pay`, `claim`, and `accounts create` attempt a keyed open for synthesized profiles and can continue without a writer.
+- CLI `tx receipt clear` uses the same origin-aware check before mutation; synthesized profiles still refuse `audit.log_binding_changed` in all these paths.
 - `stellar-agent audit verify --profile <name> <log-path>`, when the path is the one that profile configures.
 - `stellar-agent profile rotate-audit-key <name>`, before the key is rotated.
 
@@ -100,7 +102,7 @@ The reporting form prints the anchor in force as `none`. The acknowledging form 
 
 ## 2. Partial rotation
 
-**Wire code:** `audit.partial_rotation` from `audit verify`. A writer open on a value verb reports it as a detail sub-code under `audit.chain_key_unavailable`.
+**Wire code:** `audit.partial_rotation`. A writer open on a value verb reports it as a detail sub-code under `audit.chain_key_unavailable`.
 
 Rotation renames the active log to an archive, renames its `.root_hmac` sidecar alongside, and creates a fresh active file. A crash part-way through leaves a directory state the writer refuses to open, rather than guessing. Three shapes are detected.
 
@@ -112,9 +114,13 @@ Recovery: confirm the archive log really is absent rather than moved elsewhere. 
 
 ### 2.2 Mid-rename temporary file
 
-A `.tmp` file is present in the audit directory. Every atomic write in this subsystem writes to a sibling temp file and renames; a leftover means an interruption.
+The writer refuses temporary entries belonging to the log it opens. For active basename `<stem>`, these are `<stem>.tmp`, `<stem>.root_hmac.tmp`, `<stem>.pruned.tmp`, `<archive>.tmp`, and `<archive>.root_hmac.tmp`.
 
-Recovery: inspect the `.tmp` file. It is a partial sidecar or a partial state file, never a partial log. Move it out of the audit directory and reopen.
+An `<archive>` must match that log's rotated archive pattern: `<stem>.YYYYMMDDTHHMMSS`, `<stem>.YYYYMMDDTHHMMSSmmm`, or the millisecond form followed by `-` and decimal digits. Matching uses exact names, so extending another profile's name does not join its lineage.
+
+Temporary files of another log, and unrelated temporary files, do not refuse the open. Sidecar and pruning-marker writes use a sibling temporary file followed by a rename; a leftover in this lineage indicates an interrupted operation.
+
+Recovery: preserve and inspect the named `.tmp` entry for this log. Move it out of the audit directory and reopen.
 
 ### 2.3 Truncated last entry
 
@@ -303,7 +309,7 @@ Only operator rows (`approval_attested`, `approval_attested_remote`, `profile_ha
 - when it opens, right after the tip-anchor check;
 - on every keyed acquisition in a running process, under the same lock as that check;
 - before each row of its own;
-- when the MCP server exits on client EOF, on SIGINT or SIGTERM on Unix, or on Ctrl-C, Ctrl-Break, or console close on Windows, for every keyed writer it caches.
+- when the MCP server exits on client EOF, on SIGINT or SIGTERM on Unix, or on Ctrl-C, Ctrl-Break, or console close on Windows, for cached keyed writers except those marked for eviction.
 
 A command that consumes an approval acquires the writer after it reads the approval and before it loads a signing key. A queued consent row is therefore in the log before the key is touched. `audit reanchor` drains after its repair rows. The repair writer never drains when it opens, and its reporting form never drains.
 
@@ -312,9 +318,15 @@ The next drain recognizes that batch, truncates the outbox, and appends nothing.
 A crash before reset can repeat appends; repeated rows retain their `request_id`.
 An append that never returned `Ok` can leave a torn final segment; the next append or drain discards it with a warning.
 
-**A row can record a consent that did not take effect.** The consent row is written, or queued, before the approval is persisted. A persist failure after the row, or a crash between the row and the persist, leaves an `approval_attested` row for an approval that never took effect. To tell, find the entry whose nonce starts with the row's `nonce_prefix` in `stellar-agent approve list --profile <name> --include-expired`. The approval took effect when the entry shows `attested: true` or kind `Consumed`. It did not when the entry still shows its original kind with `attested: false`, or is a `Rejected` tombstone. A listed toolset gate entry is inconclusive, because its removal after a persisted grant is best-effort. An entry already removed by `approve gc` cannot be judged from the store.
+**A row alone does not prove persisted consent.** The consent row is written, or queued, before the approval is persisted.
+A crash before replacement leaves a row without an attestation; a persistence failure after replacement can leave both on disk.
+Recovery reopens the durable image and verifies it instead of treating the failed call's memory as committed state.
+Find the entry whose nonce starts with the row's `nonce_prefix` in `stellar-agent approve list --profile <name> --include-expired`.
+An attested entry records persisted consent, but protected signing also requires the authenticated publication, window commit and delivered evidence.
+A listed toolset gate entry is inconclusive because its removal after a persisted grant is best effort.
+An entry already removed by `approve gc` cannot be judged from the inbox alone.
 
-**Timestamps.** A drained row keeps the timestamp of the operator action it records. Every draining writer drains before its own rows, so the log stays in time order. Three cases can still put an older timestamp after a newer one. The first is a row from a writer that does not drain: the CLI startup advisory, the zero-config path, or the `audit reanchor` repair rows. The second is a repeated row after a crash. The third is the adoption row an acquisition appends when its drain refuses. `audit verify` can then report `backward_timestamp_jump`; with the `request_id` of a repeated row, or the row's kind, that warning is explained.
+**Timestamps.** A drained row keeps the timestamp of the operator action it records. Every draining writer drains before its own rows, so the log stays in time order. Three cases can still put an older timestamp after a newer one. The first is a row from a writer that does not drain: the CLI startup advisory, an unkeyed zero-config writer, or the `audit reanchor` repair rows. The second is a repeated row after a crash. The third is the adoption row an acquisition appends when its drain refuses. `audit verify` can then report `backward_timestamp_jump`; with the `request_id` of a repeated row, or the row's kind, that warning is explained.
 
 **Legacy state only.** **Committed queue.** A missing, shortened, changed, or reordered committed prefix refuses with `audit.outbox_rows_missing` before delivery, as does a complete line past the commitment.
 This blocks keyed acquisition and approval consumption until the operator acknowledges the loss.
@@ -591,6 +603,7 @@ The strict mainnet attester stores a sink handoff in the same inbox replacement 
 The handoff is an HMAC under the attestation key with domain `stellar-agent-consent-publication:v1`.
 Recovery takes the sink only from a verified handoff, and a `written` or `recovered` row never becomes direct anchoring.
 A repeated publication returns the committed consent only for an identical receipt, delivery, and reference, and refuses after payload release.
+First and repeated consent require a nonterminal linked operation and no approval closure marker.
 Queued success reports `audit.outbox_queued` at once and never waits for delivery.
 
 The CLI confirmation routes for payment, account creation, claim, and trustline use the shared kind capability.
@@ -614,29 +627,40 @@ The MCP payment, account creation, claim, trustline, and both x402 producers sel
 The x402 payment capability is enabled, so both x402 tools reserve, publish, and consume through the integrated route.
 When enabled, an MCP producer opens or selects the committed record and reserves before it stores the inbox entry or returns an approval block.
 The audited open borrows the held value audit writer, and the entry is stored only after that writer is released.
-A conflicting open answers with the committed winner's entry and never stores the loser.
-A retry reacquires the committed record's slot before it returns the linked approval block, so a full scope still answers the retry.
-A revoked record refuses with `approval.revoked` before that reacquisition.
+A conflicting open answers with the validated winner. Only authenticated disposable
+losing work is eligible for removal.
+A retry validates the retained winner before reacquiring the committed record's slot and returning the linked approval block, so a full scope still answers a valid retry.
+Revoked, consumed and expired records return their approval refusal before reacquisition; ended operation links also refuse before evidence changes.
+Reservation rereads and checks the current authenticated record.
 A refusal keeps its wire code, such as `approval.evidence_capacity` or `audit.outbox_evidence_unusable`, and exposes no approval block.
-The payment producer binds its recovery entry after the reservation; a retained binding of the same payment refuses with `approval.entry_inconsistent`.
+Direct and Toolset payments select an exact retained binding before build or admission.
+A matching binding keeps its payload and clocks. A fresh payment binds only
+after reservation.
 A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.
-No route, MCP or CLI, rebuilds the entry: its absence is indistinguishable from an entry that was rejected and then collected, and a rejection lives only in the unauthenticated inbox.
+After authenticated status and recovery identity checks, a missing or collected
+linked payload returns `approval.not_found`, including after its waiting expiry.
+Within the same invocation, only its original complete candidate can fill
+that gap, and only if its facts match the authenticated record.
+Collection retains a rejected payload until its expiry.
 A lost entry of an outer toolset approval leaves the operation open when the payment's own rules allow it.
-A toolset preparation of that record refuses with `approval.not_found`, and so does a toolset commit whose nonce the running server still holds; after a restart that commit refuses with `nonce.expired`.
+A toolset preparation of that live record refuses with `approval.not_found`.
+A toolset commit whose nonce the running server still holds also refuses; after a restart that commit refuses with `nonce.expired`.
 A direct `stellar_pay_commit` still completes it under policy authority, because the allowing rule needs no approval.
 A record that `stellar_pay` prepared directly completes this way within its window.
-A record that a toolset preparation opened completes by a direct `stellar_pay` preparation under the same business id, which returns the stored envelope with a fresh nonce.
-A direct `stellar_pay_commit` of that envelope with that nonce and expiry then completes it, more than 30 seconds before the envelope's deadline.
+A canonical record from either preparation route completes directly under its stored intent.
+A legacy envelope-only record needs its retained envelope, a live nonce and expiry.
+Its commit must leave more than 30 seconds before the envelope's deadline.
 For every other lost entry the business id ends there.
 That operation ends at its waiting expiry; prepare the operation again under a new business id.
 The readiness proof precedes every admission and every reacquisition.
 
 A crash after the pending open retains its identity even if reservation or insertion fails.
-A missing winner inbox entry refuses; it never supplies authority to release evidence or create a replacement grant.
+A missing winner on retry refuses. It releases no evidence and creates no replacement grant.
 A crash after the consent row but before inbox persistence leaves no authenticated grant.
 A present Queued row and a Delivered row cannot be retargeted to a different consent digest.
 A missing queued row permits the existing retry protocol; direct row-only recovery can append another row.
-An attested inbox entry without window publication retries its original receipt, sink, reference, and clocks without another ceremony or row.
+Within the record's waiting interval, an attested inbox entry without window publication retries its original receipt, sink, reference, and clocks without another ceremony or row.
+Once waiting expires, integrated reacquisition refuses unless authenticated consent supplies an execution interval.
 Missing, edited, or foreign handoffs refuse publication.
 A pre-counter commit failure returns no success; an exact authenticated post-counter record completes successfully even if compaction fails.
 Recoverable failures retry the same CLI command. Unrecoverable row-only bindings wait for expiry and a fresh preparation, or use `approve revoke --id` to end the grant.
@@ -728,7 +752,7 @@ Live consumed approvals retain their provenance for same-operation retries.
 Ended classification requires authenticated expiry, revocation, or linked-operation termination and grants no authority.
 
 Consumers hold one writer mutex through a fresh drain and the subsequent evidence query.
-Queued consent requires exact Delivered identity and full-digest membership; queue coordinates alone never suffice.
+Queued consent requires a Delivered record with the exact identity, queue generation, sequence and full digest; queue coordinates alone never suffice.
 Direct and ended classifications still require an initialized image and its floor.
 A deferred zero drain does not bypass the explicit query's integrity refusal.
 The consumer requires `consent_at <= max(wall_time, evidence_floor) < execution_expires_at` before readiness, mint, signing, or sending.
@@ -767,10 +791,12 @@ A submission recorded through the pending row, the window-state reset, and an
 x402 payment require repair before and after their pre-action row.
 The pending row maps the refusal to `submission.record_unavailable`; the reset
 and x402 use `audit.chain_key_unavailable`. The detail names the sub-code.
-A pending-row refusal before the row writes no receipt and no row. After the
-row, the recorder attempts the release of the reservation, a
-`value_action_failed` row under `submission.record_unavailable` that closes
-the pending row, and the removal of the receipt, each best-effort and logged.
+For an unexposed submission, an anchor refusal before receipt claiming writes
+no receipt and no row. After the row, cleanup attempts reservation release,
+a `value_action_failed` row and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+Refusal retains existing records and attempts reservation recording, the
+submitted mark and approval consumption. No send starts.
 On the authorized mainnet path, an anchor that still does not cover the
 pending row refuses with `network.mainnet_authorization_refused`, and the
 closing row carries that code.
@@ -778,8 +804,8 @@ A resend that the reservation's duplicate check refuses after its row leaves
 that row open for the original submission's settlement. Nothing is sent.
 On testnet, an x402 refusal keeps the admitted spend. On mainnet, an anchor
 refusal follows the signature and precedes intent consumption, so the claimed
-intent keeps its spend counted until it is consumed or leaves the spending
-windows. A refusal after the authorized row also records
+intent keeps its capacity reserved until consumption records the debit or expiry converts the claim to spend.
+Window charges then age out; total-budget debits remain charged. A refusal after the authorized row also records
 `x402_authorization_withheld` with stage `anchor_unavailable`.
 MPP's charge row keeps its existing flow.
 

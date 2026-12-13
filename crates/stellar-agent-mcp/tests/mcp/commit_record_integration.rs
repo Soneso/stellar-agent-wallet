@@ -611,6 +611,25 @@ async fn a_reported_sep43_success_keeps_its_pending_row_owed() {
         pending[0]["envelope_hash"], envelope_hash,
         "the pending row names the submission: {rows:?}"
     );
+    let requests = mock_server.received_requests().await.unwrap();
+    let sends: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .filter(|request: &serde_json::Value| request["method"] == "sendTransaction")
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(sends[0]["params"]["transaction"], signed_xdr);
+    let actual_hash = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+        signed_xdr,
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    );
+    assert_eq!(json["data"]["txHash"], actual_hash);
+    for request in &requests {
+        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+        if body["method"] == "getTransaction" {
+            assert_eq!(body["params"]["hash"], actual_hash);
+        }
+    }
     let profile_name = server.profile_name_for_approval();
     let writer = stellar_agent_core::audit_log::AuditWriterRegistry::get_or_open_keyed(
         &profile_name,

@@ -28,7 +28,7 @@
 //!
 //! ## Algorithm
 //!
-//! ed25519 (`ed25519-dalek 2.2.0`, `verify_strict`).  `verify_strict` is
+//! ed25519 (`ed25519-dalek 3.0.0`, `verify_strict`).  `verify_strict` is
 //! mandatory — it rejects small-order / malleable signatures.
 //!
 //! ## Auditor trust set
@@ -396,7 +396,11 @@ mod tests {
     use crate::signature::{DOMAIN_TAG, build_preimage};
 
     fn make_auditor_keypair() -> (SigningKey, [u8; 32]) {
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         (sk, pk)
     }

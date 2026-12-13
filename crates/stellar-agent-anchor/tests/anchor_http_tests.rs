@@ -3,6 +3,9 @@
 //! Covers client.rs paths not reachable via offline unit tests:
 //! - Non-200 HTTP status → `HttpStatusError`.
 //! - Response body exceeding 64 KiB → `AnchorResponseDecodeFailed`.
+//! - Streamed body without a length that passes 64 KiB and never ends →
+//!   `AnchorResponseDecodeFailed` once it passes the cap.
+//! - Body that breaks off mid-stream → `AnchorFetchFailed`.
 //! - Non-UTF-8 body → `AnchorResponseDecodeFailed`.
 //! - POST JSON + bearer → non-200 HTTP status → `HttpStatusError`.
 //! - POST JSON + bearer → 200 with valid JSON body → decoded correctly.
@@ -24,9 +27,53 @@
     reason = "test-only; panics acceptable in integration tests"
 )]
 
+use std::time::Duration;
+
 use stellar_agent_anchor::{AnchorError, test_helpers::AnchorClient};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+/// Bounds each raw-server call from the outside, so a read that waits for the
+/// end of a body that never ends fails here instead of hanging the run.
+const STREAM_GUARD: Duration = Duration::from_secs(5);
+
+/// What the raw server does with the connection after it writes the response.
+enum AfterResponse {
+    /// Holds the connection open, so a body without a length never ends.
+    HoldOpen,
+    /// Shuts the write side down and closes the connection.
+    Close,
+}
+
+/// Accepts one connection on `127.0.0.1`, reads the request head up to the
+/// blank line, writes `response`, then holds or closes the connection.
+///
+/// Serves the response shapes wiremock does not produce. Returns the server's
+/// base URL and its task; the test aborts the task at its end.
+async fn serve_raw_response(
+    response: Vec<u8>,
+    after: AfterResponse,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0 && request.len() + count <= 4096);
+            request.extend_from_slice(&chunk[..count]);
+        }
+        socket.write_all(&response).await.unwrap();
+        match after {
+            AfterResponse::HoldOpen => std::future::pending::<()>().await,
+            AfterResponse::Close => socket.shutdown().await.unwrap(),
+        }
+    });
+    (base_url, server)
+}
 
 /// Helper: deserialise a raw request body to a JSON object map.
 fn parse_json_body_map(raw: &[u8]) -> serde_json::Map<String, serde_json::Value> {
@@ -319,51 +366,65 @@ async fn post_json_with_bearer_401_returns_http_status_error() {
 
 /// Body read error mid-stream → `AnchorFetchFailed`.
 ///
-/// Opens a raw TCP listener that sends valid HTTP response headers and the
-/// first few bytes of a body, then abruptly closes the connection.  This
-/// exercises the `Err(e)` arm in `read_capped_body` (the chunk-streaming
-/// error path) without needing to cause a TLS-level failure.
+/// The raw server sends a head that declares 10000 body bytes and the first
+/// few of them, then closes the connection.  This exercises the read-failure
+/// mapping of `read_capped_body` (`CappedBodyError::Read` to
+/// `AnchorFetchFailed`) without needing to cause a TLS-level failure.
 #[tokio::test]
 async fn fetch_json_str_mid_stream_close_returns_fetch_failed() {
-    use tokio::io::AsyncWriteExt;
-    use tokio::net::TcpListener;
-
-    // Bind to any available loopback port.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-
-    // Spawn a task that accepts the connection, sends partial HTTP response,
-    // and immediately closes — causing reqwest to report a body read error.
-    tokio::spawn(async move {
-        if let Ok((mut stream, _)) = listener.accept().await {
-            // Read and discard the HTTP request.
-            let mut buf = [0u8; 4096];
-            let _ = stream.try_read(&mut buf);
-
-            // Write a valid response header claiming 10_000 bytes of body,
-            // then close without sending the body.  reqwest will get an
-            // unexpected EOF while streaming chunks.
-            let partial = b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\npartial";
-            let _ = stream.write_all(partial).await;
-            // stream is dropped here, closing the connection abruptly.
-        }
-    });
+    let (base_url, server) = serve_raw_response(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\n\r\npartial".to_vec(),
+        AfterResponse::Close,
+    )
+    .await;
 
     let client = AnchorClient::new_without_https_enforcement().unwrap();
-    let url = format!("http://127.0.0.1:{port}/info");
-    let result = client.fetch_json_str(&url, "127.0.0.1").await;
+    let url = format!("{base_url}/info");
+    let result = tokio::time::timeout(STREAM_GUARD, client.fetch_json_str(&url, "127.0.0.1"))
+        .await
+        .expect("a broken body must fail within the bound");
 
-    // reqwest reports the unexpected EOF / connection reset as either
-    // AnchorFetchFailed (transport error) or AnchorResponseDecodeFailed
-    // (body incomplete), depending on how the OS surfaces the truncation.
-    assert!(
-        matches!(
-            result,
-            Err(AnchorError::AnchorFetchFailed { .. })
-                | Err(AnchorError::AnchorResponseDecodeFailed { .. })
-        ),
-        "mid-stream close must return a transport or decode error; got: {result:?}"
-    );
+    match result {
+        Err(AnchorError::AnchorFetchFailed {
+            authority_hint,
+            detail,
+        }) => {
+            assert_eq!(authority_hint, "127.0.0.1");
+            assert_eq!(detail, "body read failed: error decoding response body");
+        }
+        other => panic!("mid-stream close must return AnchorFetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// A body without a length that passes 64 KiB and never ends →
+/// `AnchorResponseDecodeFailed`, returned once the body passes the cap instead
+/// of at the 30 s request timeout.
+#[tokio::test]
+async fn fetch_json_str_refuses_an_unended_body_over_the_cap() {
+    let mut response = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+    response.resize(response.len() + 64 * 1024 + 1, b'x');
+    let (base_url, server) = serve_raw_response(response, AfterResponse::HoldOpen).await;
+
+    let client = AnchorClient::new_without_https_enforcement().unwrap();
+    let url = format!("{base_url}/info");
+    let result = tokio::time::timeout(STREAM_GUARD, client.fetch_json_str(&url, "anchor-hint"))
+        .await
+        .expect("the refusal must not wait for the end of the body");
+
+    match result {
+        Err(AnchorError::AnchorResponseDecodeFailed {
+            authority_hint,
+            detail,
+        }) => {
+            assert_eq!(authority_hint, "anchor-hint");
+            assert_eq!(detail, "response body exceeds 64 KiB cap (> 65536 bytes)");
+        }
+        other => {
+            panic!("a body over the cap must return AnchorResponseDecodeFailed; got: {other:?}")
+        }
+    }
+    server.abort();
 }
 
 /// GET request to a refused connection → `AnchorFetchFailed`.

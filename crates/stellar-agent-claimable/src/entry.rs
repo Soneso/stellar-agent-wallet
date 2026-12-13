@@ -2,9 +2,11 @@
 //!
 //! Both fetches go through [`stellar_agent_network::StellarRpcClient::get_ledger_entries`],
 //! the wallet's single RPC read boundary — there is no dedicated
-//! `getClaimableBalance` or `getTrustline` endpoint. All entry XDR returned
-//! by `getLedgerEntries` is decoded with
-//! [`stellar_agent_xdr_limits::untrusted_decode_limits`], bounding both
+//! `getClaimableBalance` or `getTrustline` endpoint. The reads delegate to
+//! [`stellar_agent_network::fetch_claimable_balance_entry`] and
+//! [`stellar_agent_network::fetch_trustline_entry`]. All entry XDR returned
+//! by `getLedgerEntries` is decoded in `stellar-agent-network` with
+//! `stellar_agent_xdr_limits::untrusted_decode_limits`, bounding both
 //! recursion depth and allocation size against a malformed or adversarial
 //! RPC response.
 //!
@@ -18,12 +20,11 @@
 //! documentation for why [`crate::preview::ClaimPreview`] carries no
 //! `sponsor` field.
 
-use stellar_agent_core::error::{ProtocolError, ValidationError, WalletError};
+use stellar_agent_core::error::{ValidationError, WalletError};
 use stellar_agent_network::StellarRpcClient;
 use stellar_xdr::{
     AccountId, AlphaNum4, AlphaNum12, AssetCode4, AssetCode12, ClaimableBalanceEntry,
-    ClaimableBalanceId, Hash, LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance, PublicKey,
-    ReadXdr, TrustLineAsset, TrustLineEntry, Uint256,
+    ClaimableBalanceId, Hash, PublicKey, TrustLineAsset, TrustLineEntry, Uint256,
 };
 
 use crate::error::ClaimError;
@@ -37,36 +38,19 @@ use crate::id::BalanceId;
 ///   the expected outcome when the balance has already been claimed — the
 ///   entry is deleted from the ledger on claim, not marked claimed.
 /// - [`ClaimError::Wallet`] wrapping the network error on RPC failure, or a
-///   `protocol.xdr_codec_failed` error if the response XDR cannot be decoded.
+///   `protocol.xdr_codec_failed` for malformed XDR, wrong response keys,
+///   internal IDs, data kinds or extra entries.
 pub async fn fetch_claimable_balance_entry(
     client: &StellarRpcClient,
     id: &BalanceId,
 ) -> Result<ClaimableBalanceEntry, ClaimError> {
-    let key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
-        balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(id.hash())),
-    });
-
-    let response = client
-        .get_ledger_entries(std::slice::from_ref(&key))
-        .await
-        .map_err(WalletError::Network)?;
-
-    for e in response.entries.unwrap_or_default() {
-        let led = LedgerEntryData::from_xdr_base64(
-            &e.xdr,
-            stellar_agent_xdr_limits::untrusted_decode_limits(e.xdr.len()),
-        )
-        .map_err(|err| {
-            WalletError::Protocol(ProtocolError::XdrCodecFailed {
-                detail: format!("failed to decode claimable-balance entry XDR: {err}"),
-            })
-        })?;
-        if let LedgerEntryData::ClaimableBalance(cbe) = led {
-            return Ok(cbe);
-        }
-    }
-
-    Err(ClaimError::BalanceNotFound)
+    stellar_agent_network::fetch_claimable_balance_entry(
+        client,
+        &ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(id.hash())),
+    )
+    .await
+    .map_err(WalletError::from)?
+    .ok_or(ClaimError::BalanceNotFound)
 }
 
 /// The claiming account's trustline state for a non-native asset, as needed
@@ -202,8 +186,9 @@ mod tests {
     use stellar_xdr::{
         AccountId as XdrAccountId, Asset, ClaimPredicate,
         ClaimableBalanceEntry as XdrClaimableBalanceEntry, ClaimableBalanceEntryExt, Claimant,
-        ClaimantV0, LedgerKeyTrustLine, Limits, PublicKey as XdrPublicKey, TrustLineEntryExt,
-        Uint256 as XdrUint256, VecM, WriteXdr,
+        ClaimantV0, LedgerEntryData, LedgerKey, LedgerKeyClaimableBalance, LedgerKeyTrustLine,
+        Limits, PublicKey as XdrPublicKey, TrustLineEntryExt, Uint256 as XdrUint256, VecM,
+        WriteXdr,
     };
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer};
@@ -230,6 +215,40 @@ mod tests {
     }
 
     // ─── fetch_claimable_balance_entry: hit ───────────────────────────────
+
+    #[tokio::test]
+    async fn claim_fetch_rejects_another_internal_id() {
+        for asset in [
+            Asset::Native,
+            Asset::CreditAlphanum4(AlphaNum4 {
+                asset_code: AssetCode4(*b"USDC"),
+                issuer: g_account_id(ISSUER_G),
+            }),
+        ] {
+            let id = BalanceId::parse(&"ab".repeat(32)).unwrap();
+            let entry = XdrClaimableBalanceEntry {
+                balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([99; 32])),
+                claimants: VecM::try_from(vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                    destination: g_account_id(CLAIMANT_G),
+                    predicate: ClaimPredicate::Unconditional,
+                })])
+                .unwrap(),
+                asset,
+                amount: 42,
+                ext: ClaimableBalanceEntryExt::V0,
+            };
+            let server = MockServer::start().await;
+            Mock::given(method("POST")).respond_with(EchoIdResponder::new(json!({"entries": [{"key": claimable_balance_key_xdr(&id), "xdr": LedgerEntryData::ClaimableBalance(entry).to_xdr_base64(Limits::none()).unwrap(), "lastModifiedLedgerSeq": 1}], "latestLedger": 1}))).mount(&server).await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+            assert_eq!(
+                fetch_claimable_balance_entry(&client, &id)
+                    .await
+                    .unwrap_err()
+                    .code(),
+                "protocol.xdr_codec_failed"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn fetch_entry_hit_returns_entry() {

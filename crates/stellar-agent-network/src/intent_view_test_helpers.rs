@@ -12,7 +12,8 @@ use stellar_xdr::{
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 /// The retention interval in milliseconds.
-pub const RETENTION: u64 = 604_800_000;
+pub const RETENTION: u64 =
+    stellar_agent_core::policy::v1::criteria::per_period_cap::MAX_SUPPORTED_WINDOW_SECS * 1_000;
 /// The explanation for an open intent without an authenticated purpose.
 pub const PERMANENT: &str = "An open intent without an authenticated purpose permanently blocks reset for this profile. Continue with a new profile.";
 /// The explanation for an open intent whose stored secondary is absent.
@@ -41,16 +42,17 @@ pub struct IntentViewFixture {
     clients_before: usize,
     endpoint: MockServer,
     expected_requests: usize,
-    _clock: crate::mainnet::clock::TestClockGuard,
+    _clock: crate::clock::TestClockGuard,
     _home: stellar_agent_test_support::StellarAgentHomeGuard,
     _dir: stellar_agent_test_support::sandbox::StateSandbox,
 }
 
 impl IntentViewFixture {
-    /// Seeds an invocation, terminal schedule, or unclassified intent.
+    /// Seeds an intent with mode `invoke`, `done`, `unset`, or `unclassified`.
+    /// The schedule modes are `done` and `unset`; `invoke` seeds an invocation.
     ///
     /// # Panics
-    /// Panics if fixture construction or observation fails.
+    /// Panics for an unsupported mode, or if fixture construction or observation fails.
     pub async fn new(mode: &'static str) -> Self {
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -61,7 +63,7 @@ impl IntentViewFixture {
             "owned wallet root is marked before the home guard"
         );
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+        let clock = crate::clock::set_now_ms_for_test(1000);
         let endpoint = MockServer::start().await;
         let state = ScVal::U32(u32::from(mode == "done"))
             .to_xdr_base64(Limits::none())

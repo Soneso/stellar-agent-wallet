@@ -38,29 +38,28 @@ fn seal_floor(l: &Ledger, mut wire: WireFile) {
 }
 
 fn malformed_floor(error: &WindowStoreError) -> bool {
-    #[cfg(feature = "mainnet-write")]
-    {
-        matches!(
-            error,
-            WindowStoreError::MainnetStateUnverifiable {
-                defect: super::super::store::StateDefect::Malformed
-            }
-        )
-    }
-    #[cfg(not(feature = "mainnet-write"))]
-    {
-        matches!(error, WindowStoreError::Invalid { .. })
-    }
+    matches!(
+        error,
+        WindowStoreError::MainnetStateUnverifiable {
+            defect: super::super::store::StateDefect::Malformed
+        }
+    )
 }
 
 #[test]
 #[serial]
 fn floor_projection_release_and_legacy_matrix() {
+    for chain in [Caip2::Mainnet, Caip2::Testnet] {
+        floor_release_on_chain(chain);
+    }
+}
+
+fn floor_release_on_chain(chain: Caip2) {
     use super::super::operations::{CommitId, ReleaseBound, ReleaseClass, ReleaseRow};
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let l = Ledger::new();
+    let l = Ledger::on_chain(chain, false);
     cover(&l);
     let mut request = l.request(
         tx(1),
@@ -69,7 +68,7 @@ fn floor_projection_release_and_legacy_matrix() {
     request.native_reservation = Some(NATIVE);
     let minted = l.mint(&request).unwrap();
     l.claim(&request, &minted).unwrap();
-    l.consume(&request, &minted, &consumption_of(&request.binding))
+    l.consume(&request, &minted, &l.consumption(&request.binding))
         .unwrap();
     l.pin(8, [8; 32]);
     assert_eq!(
@@ -97,8 +96,10 @@ fn floor_projection_release_and_legacy_matrix() {
     );
     let baseline = l.wire();
     for (bound, released) in [
+        (ReleaseBound::Ledger(99), true),
         (ReleaseBound::Ledger(100), true),
         (ReleaseBound::Ledger(101), false),
+        (ReleaseBound::CloseTime(T0 - 5_001), true),
         (ReleaseBound::CloseTime(T0 - 5_000), true),
         (ReleaseBound::CloseTime(T0 - 4_999), false),
         (ReleaseBound::Always, true),
@@ -136,7 +137,7 @@ fn floor_projection_release_and_legacy_matrix() {
             "pruned release coverage"
         );
     }
-    let l = Ledger::new();
+    let l = Ledger::on_chain(chain, false);
     cover(&l);
     l.mint(&l.request(message(1), vec![])).unwrap();
     assert_eq!(
@@ -471,15 +472,12 @@ fn floor_first_image_failure_never_reads_empty() {
         floor_sum(&l, Some(floor_seen())).unwrap_err(),
         l.mint(&request).unwrap_err(),
     ] {
-        #[cfg(feature = "mainnet-write")]
         let missing = matches!(
             error,
             WindowStoreError::MainnetStateUnverifiable {
                 defect: super::super::store::StateDefect::MissingFileWithGeneration
             }
         );
-        #[cfg(not(feature = "mainnet-write"))]
-        let missing = matches!(error, WindowStoreError::GenerationMismatch);
         assert!(
             missing,
             "a committed generation without its first image is not zero exposure: {error:?}"
@@ -801,6 +799,12 @@ fn legacy_unlinked_rows_refuse_floor_use_forever() {
     legacy.version = super::super::store::WIRE_VERSION_POLICY_AUTHORITY;
     legacy.native_coverage = None;
     legacy.admissible_floor_close_time_ms = None;
+    for auth in &mut legacy.authorizations {
+        auth.pair_owned = false;
+        if let DomainBinding::Transaction { max_time, .. } = &mut auth.binding {
+            *max_time = None;
+        }
+    }
     seal_floor(&l, legacy);
     l.store.record_and_persist(&l.profile, &[]).unwrap();
     assert!(
@@ -838,7 +842,7 @@ fn native_coverage_writes_version_18_and_older_max_refuses() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let l = Ledger::new();
-    let written = l.mint(&l.request(tx(1), vec![]));
+    let written = l.mint(&l.request(message(1), vec![]));
     assert!(
         written.is_ok(),
         "a marker write selects its version: {written:?}"
@@ -850,7 +854,7 @@ fn native_coverage_writes_version_18_and_older_max_refuses() {
     let bytes = l.bytes();
     READER_VERSION_CAP.set(Some(WIRE_VERSION_CANONICAL_LINEAGE));
     let read = l.store.read_for_inspection(&l.profile).map(|_| ());
-    let mint = l.mint(&l.request(tx(2), vec![])).map(|_| ());
+    let mint = l.mint(&l.request(message(2), vec![])).map(|_| ());
     READER_VERSION_CAP.set(None);
     for result in [read, mint] {
         assert!(
@@ -893,11 +897,23 @@ fn native_coverage_below_version_18_is_invalid() {
 #[test]
 #[serial]
 fn reset_keeps_unreleased_native_rows() {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
     let l = Ledger::new();
     let (_, kept) = used_native(&l, 1);
-    let (_, bounded) = used_native(&l, 2);
+    let (bounded_req, bounded) = used_native(&l, 2);
+    let DomainBinding::Transaction {
+        source,
+        sequence,
+        unsigned_envelope_sha256,
+        tx_hash,
+        ..
+    } = &bounded_req.binding
+    else {
+        panic!("expected transaction binding");
+    };
+    let commit_id = CommitId::random();
     let mut wire = l.wire();
     wire.authorizations
         .iter_mut()
@@ -907,7 +923,19 @@ fn reset_keeps_unreleased_native_rows() {
         class: ReleaseClass::Settled,
         bound: super::super::operations::ReleaseBound::Ledger(101),
         observed_ledger: Some(101),
-        commit_id: CommitId::random(),
+        commit_id,
+    });
+    wire.pair_releases.push(PairRelease {
+        chain: super::super::store::ChainScope::for_chain(l.profile.chain_id),
+        source: source.clone(),
+        sequence: *sequence,
+        identity: EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
+        tx_hash: *tx_hash,
+        commit_id,
+        evidence_digest: [0x22; 32],
+        primary_ledger: 101,
+        witness_ledger: 101,
+        outcome_checked: true,
     });
     seal_floor(&l, wire);
     let ended = T0 + APPROVAL_MS + 1;
@@ -922,6 +950,119 @@ fn reset_keeps_unreleased_native_rows() {
         l.wire().admissible_floor_ledger,
         Some(101),
         "the dropped bounded row raises the ledger floor"
+    );
+    assert!(
+        l.wire().pair_releases.iter().any(|release| {
+            release.source == *source
+                && release.sequence == *sequence
+                && release.identity == EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256)
+                && release.outcome_checked
+        }),
+        "the reset successor keeps the checked pair release"
+    );
+}
+
+#[test]
+#[serial]
+fn settled_native_release_without_pair_release_survives_reset_and_pruning() {
+    use stellar_agent_core::profile::receipt::EnvelopeIdentity;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let l = Ledger::new();
+    let (settled_req, settled_only) = used_native(&l, 1);
+    let DomainBinding::Transaction {
+        source,
+        sequence,
+        unsigned_envelope_sha256,
+        tx_hash,
+        ..
+    } = &settled_req.binding
+    else {
+        panic!("expected transaction binding");
+    };
+    let commit_id = CommitId::random();
+    let mut wire = l.wire();
+    wire.authorizations
+        .iter_mut()
+        .find(|auth| auth.id == settled_only.id)
+        .unwrap()
+        .native_release = Some(ReleaseRow {
+        class: ReleaseClass::Settled,
+        bound: super::super::operations::ReleaseBound::Ledger(101),
+        observed_ledger: Some(101),
+        commit_id,
+    });
+    // A pair release for another sequence and a sequence-only release for the same
+    // sequence neither prove a checked outcome for this authorization.
+    wire.pair_releases.push(PairRelease {
+        chain: super::super::store::ChainScope::for_chain(l.profile.chain_id),
+        source: source.clone(),
+        sequence: *sequence + 1,
+        identity: EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
+        tx_hash: *tx_hash,
+        commit_id,
+        evidence_digest: [0x33; 32],
+        primary_ledger: 101,
+        witness_ledger: 101,
+        outcome_checked: true,
+    });
+    wire.pair_releases.push(PairRelease {
+        chain: super::super::store::ChainScope::for_chain(l.profile.chain_id),
+        source: source.clone(),
+        sequence: *sequence,
+        identity: EnvelopeIdentity::Unsigned(*unsigned_envelope_sha256),
+        tx_hash: *tx_hash,
+        commit_id,
+        evidence_digest: [0x34; 32],
+        primary_ledger: 101,
+        witness_ledger: 101,
+        outcome_checked: false,
+    });
+    seal_floor(&l, wire);
+
+    let aged = T0 + 100 * DAY_MS;
+    l.clock.set(aged);
+    l.store.record_and_persist(&l.profile, &[]).unwrap();
+    assert!(
+        retains(&l, settled_only.id),
+        "a settled native release without a checked pair release must survive history pruning"
+    );
+    assert_eq!(
+        l.wire().admissible_floor_ledger,
+        None,
+        "retained row must not be dropped during pruning"
+    );
+
+    l.reset(aged).unwrap();
+    assert!(
+        retains(&l, settled_only.id),
+        "a settled native release without a checked pair release must survive reset"
+    );
+    assert_eq!(
+        l.wire().admissible_floor_ledger,
+        None,
+        "retained row must not be dropped during reset"
+    );
+
+    // Once checked pair-release evidence for the matching source, sequence and
+    // unsigned identity is recorded, pruning drops the aged settled row and
+    // raises the ledger floor.
+    let mut wire = l.wire();
+    wire.pair_releases
+        .iter_mut()
+        .find(|release| release.sequence == *sequence)
+        .unwrap()
+        .outcome_checked = true;
+    seal_floor(&l, wire);
+    l.store.record_and_persist(&l.profile, &[]).unwrap();
+    assert!(
+        !retains(&l, settled_only.id),
+        "a settled row with matching checked pair release leaves on pruning"
+    );
+    assert_eq!(
+        l.wire().admissible_floor_ledger,
+        Some(101),
+        "the dropped row raises the ledger floor once checked release is recorded"
     );
 }
 

@@ -9,10 +9,60 @@
 
 #![allow(clippy::panic, clippy::unwrap_used, reason = "source scan assertions")]
 
-use stellar_agent_test_support::source_order::{assert_called_between, production_half};
+use stellar_agent_test_support::source_order::{
+    assert_called_between, function_body, production_half,
+};
 
 /// The shared mainnet steps, from the signer choice to the submit.
 const MAINNET_WRITE: &str = include_str!("../../src/common/mainnet_write.rs");
+
+fn mainnet_write_pipeline() -> &'static str {
+    let production = production_half(MAINNET_WRITE);
+    let wrapper = function_body(
+        "common/mainnet_write.rs",
+        production,
+        "pub(crate) async fn authorize_and_submit(",
+    );
+    let parsed: syn::ItemFn = syn::parse_str(wrapper).unwrap();
+    let [syn::Stmt::Expr(syn::Expr::Await(awaited), None)] = parsed.block.stmts.as_slice() else {
+        panic!(
+            "common/mainnet_write.rs: authorize_and_submit must only await authorize_and_submit_inner"
+        );
+    };
+    let syn::Expr::Call(pin_call) = &*awaited.base else {
+        panic!(
+            "common/mainnet_write.rs: authorize_and_submit must Box::pin authorize_and_submit_inner"
+        );
+    };
+    let syn::Expr::Path(pin_path) = &*pin_call.func else {
+        panic!("common/mainnet_write.rs: authorize_and_submit must call Box::pin");
+    };
+    let pin_segments: Vec<_> = pin_path
+        .path
+        .segments
+        .iter()
+        .map(|s| s.ident.to_string())
+        .collect();
+    assert_eq!(pin_segments, ["Box", "pin"]);
+    assert_eq!(pin_call.args.len(), 1);
+    let syn::Expr::Call(inner_call) = &pin_call.args[0] else {
+        panic!("common/mainnet_write.rs: Box::pin must wrap authorize_and_submit_inner(req)");
+    };
+    let syn::Expr::Path(inner_path) = &*inner_call.func else {
+        panic!("common/mainnet_write.rs: Box::pin must call authorize_and_submit_inner");
+    };
+    assert!(inner_path.path.is_ident("authorize_and_submit_inner"));
+    assert_eq!(inner_call.args.len(), 1);
+    assert!(matches!(
+        &inner_call.args[0],
+        syn::Expr::Path(arg) if arg.path.is_ident("req")
+    ));
+    function_body(
+        "common/mainnet_write.rs",
+        production,
+        "async fn authorize_and_submit_inner(",
+    )
+}
 
 #[test]
 fn confirm_mainnet_write_has_one_production_caller() {
@@ -221,7 +271,7 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
     assert_called_between(
         "commands/trustline.rs",
         TRUSTLINE,
-        "async fn run_with_dependencies<",
+        "async fn run_non_mainnet<",
         "require_value_audit_writer(",
         "clawback_gate(",
         "sign_and_submit(",
@@ -240,8 +290,8 @@ fn trustline_acquires_the_writer_between_the_opt_in_read_and_the_signer() {
 fn the_mainnet_confirmation_follows_the_enrolled_proof() {
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
-        "async fn authorize_and_submit(",
+        mainnet_write_pipeline(),
+        "async fn authorize_and_submit_inner(",
         "enrolled_signer(",
         "cli_mainnet_authority(",
         "drain_consent_rows_before_signing(",
@@ -250,18 +300,26 @@ fn the_mainnet_confirmation_follows_the_enrolled_proof() {
 
 #[test]
 fn the_mainnet_drain_sits_between_the_confirmation_and_the_readiness_proof() {
+    let delivery = function_body(
+        "common/mainnet_write.rs",
+        production_half(MAINNET_WRITE),
+        "fn consent_delivered(",
+    );
+    assert!(delivery.contains("operation_entry::require_consent_delivery("));
+    assert!(!delivery.contains(".consent_delivery("));
+    assert!(!delivery.contains("require_consent_delivered("));
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
-        "async fn authorize_and_submit(",
+        mainnet_write_pipeline(),
+        "async fn authorize_and_submit_inner(",
         "cli_mainnet_authority(",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
     );
     assert_called_between(
         "common/mainnet_write.rs",
-        MAINNET_WRITE,
-        "async fn authorize_and_submit(",
+        mainnet_write_pipeline(),
+        "async fn authorize_and_submit_inner(",
         "drain_consent_rows_before_signing(",
         "consent_delivered(",
         "audit_readiness(",
@@ -274,54 +332,63 @@ const MAINNET_CONFIRM: &str = include_str!("../../src/common/mainnet_confirm.rs"
 
 #[test]
 fn the_committed_consent_is_verified_from_the_captured_proof_after_the_commit() {
-    assert_called_between(
+    use stellar_agent_test_support::source_order::assert_calls_in_order;
+    assert_calls_in_order(
+        "common/mainnet_confirm.rs",
+        MAINNET_CONFIRM,
+        "fn start_integrated(",
+        &["drop(guard)", ".reconcile_approval("],
+    );
+    assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
         "fn commit_durable(",
-        "persisted_attestation(&pending, nonce)",
-        "publication_completion(",
-        "drop(pending)",
+        &[
+            "persisted_attestation(&pending, nonce)",
+            "publication_completion(",
+            "drop(pending)",
+            "commit_consent(&window, profile, &completion)",
+            "verify_committed(context, policy, nonce, &presented, check)",
+        ],
     );
-    assert_called_between(
-        "common/mainnet_confirm.rs",
-        MAINNET_CONFIRM,
-        "fn commit_durable(",
-        "commit_consent(&window, profile, &completion)",
-        "verify_committed(context, policy, nonce, &presented, check)",
-        "fn verify_committed(",
-    );
-    assert_called_between(
+    assert_calls_in_order(
         "common/mainnet_confirm.rs",
         MAINNET_CONFIRM,
         "fn verify_committed(",
-        "find_approval_holder(nonce, &lineage)",
-        "facts_by_nonce(nonce)",
-        "verify_durable_approval(",
+        &[
+            "find_approval_holder(nonce, &lineage)",
+            "facts_by_nonce(nonce)",
+            "verify_durable_approval(",
+        ],
     );
 }
 
 #[test]
 fn the_mainnet_recorder_is_prepared_between_the_readiness_proof_and_the_mint() {
-    assert_called_between(
-        "common/mainnet_write.rs",
-        MAINNET_WRITE,
-        "async fn authorize_and_submit(",
-        "audit_readiness(",
-        "prepare_mainnet_recorder(",
-        "resolve_tx_sign(",
-    );
+    for resolver in ["resolve_tx_sign(", "resolve_canonical_tx_sign("] {
+        assert_called_between(
+            "common/mainnet_write.rs",
+            mainnet_write_pipeline(),
+            "async fn authorize_and_submit_inner(",
+            "audit_readiness(",
+            "prepare_mainnet_recorder(",
+            resolver,
+        );
+    }
 }
 
 #[test]
 fn the_mainnet_signer_is_built_between_the_mint_and_the_attach() {
-    assert_called_between(
-        "common/mainnet_write.rs",
-        MAINNET_WRITE,
-        "async fn authorize_and_submit(",
-        "resolve_tx_sign(",
-        "mainnet_signer(",
-        "attach_signature_authorized(",
-    );
+    for mint in ["resolve_tx_sign(", "begin_canonical_attempt("] {
+        assert_called_between(
+            "common/mainnet_write.rs",
+            mainnet_write_pipeline(),
+            "async fn authorize_and_submit_inner(",
+            mint,
+            "mainnet_signer(",
+            "attach_signature_authorized(",
+        );
+    }
 }
 
 #[test]

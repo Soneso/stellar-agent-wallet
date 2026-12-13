@@ -1,25 +1,9 @@
-//! Integration tests for `submit_transaction_idempotent`.
+//! Integration tests for `submit_transaction_idempotent` against deterministic
+//! JSON-RPC mocks and signed envelopes built from public byte-seed fixtures.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.
-//! The test fixture builds a real signed `TransactionEnvelope` (testnet keys,
-//! no committed S-strkey seed — all keys are derived in-process via fixed
-//! byte-seeds that are public test fixtures).
-//!
-//! # Coverage
-//!
-//! (a) Terminal-cached path: a resubmit of an already-terminal-recorded
-//!     envelope returns the cached receipt WITHOUT a `sendTransaction` RPC call.
-//! (b) Submit + poll SUCCESS path: sendTransaction→PENDING, then
-//!     getTransaction→SUCCESS; receipt is finalised to Success.
-//! (c) Concurrent submit of the SAME envelope: exactly ONE `sendTransaction`
-//!     call is made; both callers receive the same receipt (winner/loser rule).
-//!
-//! # Parallelism
-//!
-//! Tests (a) and (b) are independent and do not share global state.  Test (c)
-//! spawns concurrent tasks; it does NOT share a process-global receipt store
-//! path so `#[serial]` is not required.  All stores are opened in per-test
-//! `tempdir()` directories.
+//! Tests cover cached Success without RPC, PENDING followed by SUCCESS,
+//! and concurrent callers producing one send and matching submission results.
+//! Each test opens its receipt store in a separate temporary directory.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,9 +33,7 @@ const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
 const FAKE_TX_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const FAKE_LEDGER: u32 = 1234;
 
-/// Seed for the transaction source account.  A fixed byte seed so there is no
-/// committed S-strkey — `[1u8; 32]` is a public test fixture, not a production
-/// key.
+/// Public byte-seed fixture for the transaction source account.
 const SOURCE_SEED: [u8; 32] = [1u8; 32];
 
 /// Builds a signed test envelope whose source account is the signing key's own
@@ -63,23 +45,7 @@ fn build_signed_envelope() -> SignedTestEnvelope {
         .build()
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 /// The idempotency key the submit paths record under.
 ///
@@ -117,13 +83,8 @@ fn get_transaction_success_response(envelope: &SignedTestEnvelope) -> serde_json
 // (a) Terminal-cached path: resubmit returns cached receipt; NO sendTransaction
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// If a terminal Success receipt is already in the store,
-/// `submit_transaction_idempotent` returns it WITHOUT calling `sendTransaction`.
-///
-/// Verified by starting a `wiremock` server with NO registered mocks —
-/// if the code hits the RPC, the server returns 404/connection-refused, which
-/// would cause the call to fail.  The test asserts `Ok(result)` with the
-/// expected ledger from the cached receipt.
+/// A cached Success receipt returns its recorded ledger without RPC.
+/// The mock server has no handlers, and the test asserts zero received requests.
 #[tokio::test]
 async fn terminal_cached_receipt_no_send_transaction() {
     let envelope = build_signed_envelope();
@@ -140,7 +101,7 @@ async fn terminal_cached_receipt_no_send_transaction() {
         .finalize(&envelope_hash, ReceiptStatus::Success, Some(FAKE_LEDGER))
         .unwrap();
 
-    // Start a wiremock server — no mocks registered.
+    // No handlers are needed when the cached receipt supplies the outcome.
     let server = MockServer::start().await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
 
@@ -173,14 +134,8 @@ async fn terminal_cached_receipt_no_send_transaction() {
 // (b) Normal submit path: sendTransaction→PENDING then getTransaction→SUCCESS
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A fresh submission (no prior receipt): `sendTransaction` returns PENDING,
-/// `getTransaction` returns SUCCESS.  The receipt is finalised to Success and
-/// `Ok(SubmissionResult)` is returned.
-///
-/// This also validates the DUPLICATE use case: when `sendTransaction` is
-/// re-invoked for a transaction that was already submitted (DUPLICATE maps to
-/// the same PENDING/poll path in stellar-rpc-client), the idempotent wrapper
-/// polls until SUCCESS and finalises the receipt.
+/// A fresh submission receives PENDING, then SUCCESS from the mock endpoint.
+/// The call returns `SubmissionResult` and finalizes the receipt as Success.
 #[tokio::test]
 async fn send_pending_then_get_success_finalises_receipt() {
     let envelope = build_signed_envelope();
@@ -259,28 +214,45 @@ async fn send_pending_then_get_success_finalises_receipt() {
 /// until the winner finalises, then returns the same receipt.
 #[tokio::test]
 async fn concurrent_same_envelope_exactly_one_send_transaction() {
+    struct NotifyDelayEcho {
+        inner: EchoIdResponder,
+        notify: Arc<tokio::sync::Notify>,
+        delay: Duration,
+    }
+    impl wiremock::Respond for NotifyDelayEcho {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            self.notify.notify_one();
+            self.inner.respond(request).set_delay(self.delay)
+        }
+    }
+
     let envelope = build_signed_envelope();
     let signed_xdr = Arc::new(envelope.envelope_xdr().to_owned());
     let dir = Arc::new(tempfile::tempdir().unwrap());
+    let send_started = Arc::new(tokio::sync::Notify::new());
 
     let server = MockServer::start().await;
     let server_uri = server.uri();
     mount_probe_and_signers(&server, &envelope).await;
 
-    // sendTransaction → PENDING (first call; loser must not hit this).
+    // sendTransaction -> PENDING (first call; loser must not hit this).
+    // Notify task2 once task1 has written Pending and entered sendTransaction,
+    // and delay the reply so task2 deterministically enters wait_for_winner.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({
             "method": "sendTransaction"
         })))
-        .respond_with(EchoIdResponder::new(send_transaction_pending_response(
-            &envelope,
-        )))
+        .respond_with(NotifyDelayEcho {
+            inner: EchoIdResponder::new(send_transaction_pending_response(&envelope)),
+            notify: Arc::clone(&send_started),
+            delay: Duration::from_millis(150),
+        })
         .up_to_n_times(10)
         .mount(&server)
         .await;
 
-    // getTransaction → NOT_FOUND once, then SUCCESS.
+    // getTransaction -> NOT_FOUND once, then SUCCESS.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({
@@ -317,6 +289,7 @@ async fn concurrent_same_envelope_exactly_one_send_transaction() {
     let store2 = Arc::clone(&store);
     let uri1 = server_uri.clone();
     let uri2 = server_uri.clone();
+    let wait_send = Arc::clone(&send_started);
 
     // Spawn two concurrent submissions of the same envelope.
     let task1 = tokio::spawn(async move {
@@ -333,9 +306,9 @@ async fn concurrent_same_envelope_exactly_one_send_transaction() {
     });
 
     let task2 = tokio::spawn(async move {
-        // Short sleep so task1 usually inserts the Pending entry first.
-        // The test is still correct if they race since try_begin is atomic.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Wait until task1 has recorded Pending and reached sendTransaction so
+        // task2 deterministically takes the wait_for_winner loser path.
+        wait_send.notified().await;
         let client = StellarRpcClient::new(&uri2).unwrap();
         submit_transaction_idempotent(
             &client,
@@ -349,30 +322,21 @@ async fn concurrent_same_envelope_exactly_one_send_transaction() {
     });
 
     let (r1, r2) = tokio::join!(task1, task2);
-    let r1 = r1.expect("task1 must not panic");
-    let r2 = r2.expect("task2 must not panic");
+    let s1 = r1
+        .expect("task1 must not panic")
+        .expect("winner task must succeed");
+    let s2 = r2
+        .expect("task2 must not panic")
+        .expect("loser task must succeed with the finalized winner result");
 
-    // At least ONE task must succeed — the winner always submits successfully.
-    // If both error, that is a regression (the winner path is broken).
-    let at_least_one_ok = r1.is_ok() || r2.is_ok();
-    assert!(
-        at_least_one_ok,
-        "at least the winner task must succeed; both errored: r1={r1:?}, r2={r2:?}"
+    assert_eq!(
+        s1.tx_hash, s2.tx_hash,
+        "both tasks must receive the same tx_hash"
     );
-
-    // If both succeed, ledgers must agree.
-    if let (Ok(s1), Ok(s2)) = (&r1, &r2) {
-        assert_eq!(
-            s1.ledger, s2.ledger,
-            "both tasks must receive the same ledger"
-        );
-    } else {
-        // Loser may time out if winner is slow; log for diagnosis.
-        eprintln!(
-            "concurrent test: r1={r1:?}, r2={r2:?}. \
-             Loser may have timed out before winner finalised (acceptable under load)."
-        );
-    }
+    assert_eq!(
+        s1.ledger, s2.ledger,
+        "both tasks must receive the same ledger"
+    );
 
     // KEY assertion: exactly ONE sendTransaction call was made.
     let requests = server.received_requests().await.unwrap();

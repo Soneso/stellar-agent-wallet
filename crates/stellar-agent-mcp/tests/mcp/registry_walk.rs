@@ -56,6 +56,348 @@ use stellar_agent_test_support::source_order::{
     assert_called_between, assert_calls_in_order, assert_not_called, production_half,
 };
 
+/// Pins integration order within shared compositions and CLI fee selection;
+/// donor checks establish single ownership and adapter absence.
+#[test]
+fn balance_fee_clients_follow_validation() {
+    assert_calls_in_order(
+        "network account",
+        include_str!("../../../stellar-agent-network/src/account.rs"),
+        "pub async fn read_balances<",
+        &[
+            "validate_balance_read(",
+            "Vec::with_capacity(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["resolve_rpc_url(", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+    assert_calls_in_order(
+        "network read client",
+        include_str!("../../../stellar-agent-network/src/rpc_endpoint.rs"),
+        "pub(crate) fn build_read_client(",
+        &[
+            "validate_profile_rpc_url(",
+            "selected.rpc_url =",
+            "selected.primary_client(",
+        ],
+    );
+}
+
+#[test]
+fn balance_fee_shared_reads_follow_dispatch() {
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &["dispatch_gate(", "read_balances("],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &[
+            "dispatch_gate(",
+            "self.security_profile()",
+            "read_fee_statistics(",
+        ],
+    );
+    assert_calls_in_order(
+        "balance delegate",
+        include_str!("../../src/tools/balances.rs"),
+        "pub(crate) async fn invoke_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "toolset route",
+        include_str!("../../src/tools/toolsets.rs"),
+        "pub(crate) async fn route_to_matrix_tool(",
+        &["StellarBalancesArgs", "invoke_stellar_balances("],
+    );
+    for name in ["stellar_balances", "stellar_fee_stats"] {
+        let registration = find_registration(name).unwrap();
+        assert!(registration.read_only_hint);
+        assert_eq!(
+            registration.value_kind,
+            stellar_agent_core::policy::ToolValueKind::ReadOnly
+        );
+    }
+}
+
+#[test]
+fn balances_use_one_read_composition() {
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "read_balances(",
+            "ReadEndpoint::Standalone(",
+            "Asset::parse(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "read_balances(",
+            "ReadEndpoint::Context(",
+            "Asset::from_code_and_issuer(",
+        ],
+    );
+    assert_calls_in_order(
+        "balance delegate",
+        include_str!("../../src/tools/balances.rs"),
+        "pub(crate) async fn invoke_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "balance test helper",
+        include_str!("../../src/tools/balances.rs"),
+        "pub async fn call_stellar_balances(",
+        &["self.stellar_balances("],
+    );
+    assert_calls_in_order(
+        "toolset route",
+        include_str!("../../src/tools/toolsets.rs"),
+        "pub(crate) async fn route_to_matrix_tool(",
+        &["StellarBalancesArgs", "invoke_stellar_balances("],
+    );
+}
+
+#[test]
+fn fees_use_one_read_composition() {
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["resolve_rpc_url(", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &["ReadEndpoint::ProfileFee", "read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "fee test helper",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "pub async fn call_stellar_fee_stats(",
+        &["self.stellar_fee_stats("],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+}
+
+#[test]
+fn balance_fee_composition_keeps_output_boundaries() {
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "read_balances(",
+            "print_success(",
+            "BalanceReadCompositionError::Validation(",
+            "print_error(",
+            "BalanceReadCompositionError::Asset(",
+            "BalanceReadCompositionError::Client(",
+            "into_wallet_error(\"--rpc-url\")",
+            "BalanceReadCompositionError::Fetch(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &[
+            "resolve_rpc_url(",
+            "print_error(",
+            "read_fee_statistics(",
+            "print_success(",
+            "FeeReadCompositionError::Client(",
+            "into_wallet_error(\"--rpc-url\")",
+            "FeeReadCompositionError::Fetch(",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees print_success",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_success(",
+        &["print_success_table_to(", "render_json("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_success_table_to",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_success_table_to(",
+        &[
+            "exit_code_after_output(",
+            "render_fee_stats_table(",
+            "out.flush()",
+        ],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error(",
+        &["print_error_table_to(", "render_json("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error_table_to",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error_table_to(",
+        &["exit_code_after_output(", "print_error_table("],
+    );
+    assert_calls_in_order(
+        "CLI fees print_error_table",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "fn print_error_table(",
+        &["sanitize_for_table(", "out.flush()"],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "read_balances(",
+            "Envelope::ok(",
+            "BalanceReadCompositionError::Validation(",
+            "validate_g_strkey(",
+            "rmcp::ErrorData::invalid_params(",
+            "BalanceReadCompositionError::Asset(",
+            "asset_refusal_text(",
+            "BalanceReadCompositionError::Client(",
+            "rpc_client_failure(",
+            "BalanceReadCompositionError::Fetch(",
+            "redacted_wallet_error_envelope(",
+        ],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &[
+            "read_fee_statistics(",
+            "Envelope::ok(",
+            "FeeReadCompositionError::Client(ReadClientError::InvalidInput(",
+            "rmcp::ErrorData::invalid_params(",
+            "FeeReadCompositionError::Client(ReadClientError::Construction(",
+            "rpc_client_failure(",
+            "FeeReadCompositionError::Fetch(",
+            "redacted_wallet_error_envelope(",
+        ],
+    );
+}
+
+#[test]
+fn balance_fee_composition_has_no_surface_donors() {
+    assert_not_called(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_not_called(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_not_called(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+    assert_not_called(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &[
+            "fee_stats_client(",
+            "build_read_client(",
+            "fetch_fee_stats(",
+        ],
+    );
+    let mcp_fee_prod = production_half(include_str!("../../src/tools/fee_stats.rs"));
+    assert!(
+        !mcp_fee_prod.contains("fn fee_stats_client"),
+        "MCP fees production code must remove fee_stats_client"
+    );
+    assert!(
+        !mcp_fee_prod.contains("FeeStatsClientError"),
+        "MCP fees production code must remove FeeStatsClientError"
+    );
+    assert_calls_in_order(
+        "CLI balances",
+        include_str!("../../../stellar-agent-cli/src/commands/balances.rs"),
+        "pub async fn run(",
+        &["read_balances("],
+    );
+    assert_calls_in_order(
+        "MCP balances",
+        include_str!("../../src/tools/balances.rs"),
+        "async fn stellar_balances(",
+        &["read_balances("],
+    );
+    assert_calls_in_order(
+        "CLI fees",
+        include_str!("../../../stellar-agent-cli/src/commands/fees/stats.rs"),
+        "pub async fn run(",
+        &["read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "MCP fees",
+        include_str!("../../src/tools/fee_stats.rs"),
+        "async fn stellar_fee_stats(",
+        &["read_fee_statistics("],
+    );
+    assert_calls_in_order(
+        "network account",
+        include_str!("../../../stellar-agent-network/src/account.rs"),
+        "pub async fn read_balances<",
+        &[
+            "validate_balance_read(",
+            "prepare_balance_assets(",
+            "build_read_client(",
+            "fetch_account(",
+        ],
+    );
+    assert_calls_in_order(
+        "network fees",
+        include_str!("../../../stellar-agent-network/src/fees.rs"),
+        "pub async fn read_fee_statistics(",
+        &["build_read_client(", "fetch_fee_stats("],
+    );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helper: iterate all registered McpToolRegistration records
 // ─────────────────────────────────────────────────────────────────────────────
@@ -136,59 +478,62 @@ fn every_registry_record_appears_in_router() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (c) stellar_balances — annotation values correct
+// Registered tool annotation contract
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Acceptance (c): `stellar_balances` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// Also verifies that `WalletServer::new`'s tool registry returns the same
-/// values as the inventory record — confirming the registry builder preserves
-/// the #[mcp_tool_item] annotations through to the policy-engine dispatch site.
+/// Every covered tool is registered in inventory with its expected
+/// `destructive_hint`, `read_only_hint`, and `chain_id_required` annotations.
 #[test]
-fn stellar_balances_annotations_correct() {
-    let reg = find_registration("stellar_balances").expect(
-        "stellar_balances McpToolRegistration not found in inventory registry; \
-         ensure #[mcp_tool_item(name = \"stellar_balances\", ...)] is present on the fn",
-    );
+fn registered_tool_annotations_match_contract() {
+    const CASES: [(&str, bool, bool, bool); 32] = [
+        ("stellar_balances", false, true, true),
+        ("stellar_friendbot", true, false, true),
+        ("stellar_create_account", false, false, true),
+        ("stellar_create_account_commit", true, false, true),
+        ("stellar_pay", false, false, true),
+        ("stellar_pay_commit", true, false, true),
+        ("stellar_sep43_get_address", false, true, true),
+        ("stellar_sep43_get_network", false, true, true),
+        ("stellar_sep43_sign_transaction", false, false, true),
+        ("stellar_sep43_sign_auth_entry", false, false, true),
+        ("stellar_sep43_sign_message", false, false, true),
+        ("stellar_x402_create_payment", false, false, true),
+        ("stellar_x402_parse_receipt", false, true, false),
+        ("stellar_sep48_preview_invocation", false, true, true),
+        ("stellar_sep47_discover", false, true, true),
+        ("stellar_sep53_sign_message", false, false, true),
+        ("stellar_sep53_verify_message", false, true, true),
+        ("stellar_sep7_parse_uri", false, true, true),
+        ("stellar_sep6_deposit_info", false, true, true),
+        ("stellar_sep24_interactive_url", false, false, true),
+        ("stellar_x402_authenticated_payment", false, false, true),
+        ("stellar_toolset_list", false, true, false),
+        ("stellar_toolset_invoke", true, false, false),
+        ("stellar_trustline", false, false, true),
+        ("stellar_trustline_commit", true, false, true),
+        ("stellar_claim", false, false, true),
+        ("stellar_claim_commit", true, false, true),
+        ("stellar_rules_list", false, true, true),
+        ("stellar_rules_get", false, true, true),
+        ("stellar_rule_create", false, false, true),
+        ("stellar_rule_create_commit", true, false, true),
+        ("stellar_signed_intents_list", false, true, false),
+    ];
 
-    assert!(
-        !reg.destructive_hint,
-        "stellar_balances: destructive_hint must be false (read-only tool)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_balances: read_only_hint must be true (read-only tool)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_balances: chain_id_required must be true (CAIP-2 chain_id arg required)"
-    );
-}
-
-/// Acceptance (d): `stellar_friendbot` must have
-/// `destructive_hint == true`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// With two tools registered, the parity assertions above are not vacuous.
-#[test]
-fn stellar_friendbot_annotations_correct() {
-    let reg = find_registration("stellar_friendbot").expect(
-        "stellar_friendbot McpToolRegistration not found in inventory registry; \
-         ensure #[mcp_tool_item(name = \"stellar_friendbot\", ...)] is present on the fn",
-    );
-
-    assert!(
-        reg.destructive_hint,
-        "stellar_friendbot: destructive_hint must be true (mainnet-gated tool)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_friendbot: read_only_hint must be false (writes on-chain state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_friendbot: chain_id_required must be true (CAIP-2 chain_id arg required)"
-    );
+    for (tool, destructive, read_only, chain_id_required) in CASES {
+        let reg = find_registration(tool).unwrap_or_else(|| {
+            panic!("case {tool}: McpToolRegistration not found in inventory registry")
+        });
+        assert_eq!(
+            reg.destructive_hint, destructive,
+            "case {tool}: destructive_hint"
+        );
+        assert_eq!(reg.read_only_hint, read_only, "case {tool}: read_only_hint");
+        assert_eq!(
+            reg.chain_id_required, chain_id_required,
+            "case {tool}: chain_id_required"
+        );
+    }
 }
 
 /// Confirms that `WalletServer::new`'s built registry propagates annotation values
@@ -566,601 +911,6 @@ fn duplicate_registration_fails_closed() {
     );
 }
 
-/// Acceptance (e): `stellar_create_account` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// Simulate step; does NOT submit a transaction.
-#[test]
-fn stellar_create_account_annotations_correct() {
-    let reg = find_registration("stellar_create_account")
-        .expect("stellar_create_account McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_create_account: destructive_hint must be false (simulate step only)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_create_account: read_only_hint must be false (mints nonce = wallet state change)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_create_account: chain_id_required must be true"
-    );
-}
-
-/// Acceptance (f): `stellar_create_account_commit` must have
-/// `destructive_hint == true`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// Commit step; signs and submits a transaction.
-#[test]
-fn stellar_create_account_commit_annotations_correct() {
-    let reg = find_registration("stellar_create_account_commit").expect(
-        "stellar_create_account_commit McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        reg.destructive_hint,
-        "stellar_create_account_commit: destructive_hint must be true (submits transaction)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_create_account_commit: read_only_hint must be false"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_create_account_commit: chain_id_required must be true"
-    );
-}
-
-/// Acceptance (g): `stellar_pay` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// Simulate step; does NOT submit a transaction.
-#[test]
-fn stellar_pay_annotations_correct() {
-    let reg = find_registration("stellar_pay")
-        .expect("stellar_pay McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_pay: destructive_hint must be false (simulate step only)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_pay: read_only_hint must be false (mints nonce = wallet state change)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_pay: chain_id_required must be true"
-    );
-}
-
-/// Acceptance (h): `stellar_pay_commit` must have
-/// `destructive_hint == true`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// Commit step; signs and submits a transaction.
-#[test]
-fn stellar_pay_commit_annotations_correct() {
-    let reg = find_registration("stellar_pay_commit")
-        .expect("stellar_pay_commit McpToolRegistration not found in inventory registry");
-    assert!(
-        reg.destructive_hint,
-        "stellar_pay_commit: destructive_hint must be true (submits transaction)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_pay_commit: read_only_hint must be false"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_pay_commit: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep43_get_address` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// SEP-43 `getAddress` returns the active wallet address; it is read-only and
-/// does NOT modify chain state or access the keyring signer.
-#[test]
-fn stellar_sep43_get_address_annotations_correct() {
-    let reg = find_registration("stellar_sep43_get_address")
-        .expect("stellar_sep43_get_address McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep43_get_address: destructive_hint must be false (read-only address lookup)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep43_get_address: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep43_get_address: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep43_get_network` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// SEP-43 `getNetwork` returns the active network name and passphrase; it is
-/// read-only and does NOT modify chain state.
-#[test]
-fn stellar_sep43_get_network_annotations_correct() {
-    let reg = find_registration("stellar_sep43_get_network")
-        .expect("stellar_sep43_get_network McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep43_get_network: destructive_hint must be false (read-only network info)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep43_get_network: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep43_get_network: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep43_sign_transaction` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// SEP-43 `signTransaction` creates a signature but does NOT submit a
-/// transaction to the network. The `submit?` option defaults to `false` per
-/// the SEP-43 spec; submission is a separate step.
-#[test]
-fn stellar_sep43_sign_transaction_annotations_correct() {
-    let reg = find_registration("stellar_sep43_sign_transaction").expect(
-        "stellar_sep43_sign_transaction McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep43_sign_transaction: destructive_hint must be false \
-         (signs only, does not submit to network)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_sep43_sign_transaction: read_only_hint must be false (creates a signature)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep43_sign_transaction: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep43_sign_auth_entry` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// SEP-43 `signAuthEntry` creates a signature over a `SorobanAuthorizationEntry`
-/// but does NOT submit anything to the network.
-#[test]
-fn stellar_sep43_sign_auth_entry_annotations_correct() {
-    let reg = find_registration("stellar_sep43_sign_auth_entry").expect(
-        "stellar_sep43_sign_auth_entry McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep43_sign_auth_entry: destructive_hint must be false \
-         (signs only, does not submit to network)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_sep43_sign_auth_entry: read_only_hint must be false (creates a signature)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep43_sign_auth_entry: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep43_sign_message` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// SEP-43 `signMessage` creates a signature over an arbitrary UTF-8 message
-/// but does NOT modify chain state or submit a transaction.
-#[test]
-fn stellar_sep43_sign_message_annotations_correct() {
-    let reg = find_registration("stellar_sep43_sign_message")
-        .expect("stellar_sep43_sign_message McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep43_sign_message: destructive_hint must be false \
-         (signs only, does not submit to network)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_sep43_sign_message: read_only_hint must be false (creates a signature)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep43_sign_message: chain_id_required must be true"
-    );
-}
-
-/// `stellar_x402_create_payment` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// The tool constructs and signs a payment payload (accesses keyring) but does
-/// NOT submit anything to the network.  The MCP host performs the HTTP-402 submit.
-#[test]
-fn stellar_x402_create_payment_annotations_correct() {
-    let reg = find_registration("stellar_x402_create_payment")
-        .expect("stellar_x402_create_payment McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_x402_create_payment: destructive_hint must be false \
-         (produces signed payload only; wallet does not submit)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_x402_create_payment: read_only_hint must be false \
-         (accesses keyring + creates a signed artifact)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_x402_create_payment: chain_id_required must be true"
-    );
-}
-
-/// `stellar_x402_parse_receipt` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == false`.
-///
-/// The tool is a pure decode of the `PAYMENT-RESPONSE` header; it does not
-/// access the keyring, sign anything, or interact with the network.
-#[test]
-fn stellar_x402_parse_receipt_annotations_correct() {
-    let reg = find_registration("stellar_x402_parse_receipt")
-        .expect("stellar_x402_parse_receipt McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_x402_parse_receipt: destructive_hint must be false (read-only decode)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_x402_parse_receipt: read_only_hint must be true (pure decode, no side effects)"
-    );
-    assert!(
-        !reg.chain_id_required,
-        "stellar_x402_parse_receipt: chain_id_required must be false \
-         (receipt parsing is chain-agnostic)"
-    );
-}
-
-/// `stellar_sep48_preview_invocation` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// The tool fetches the on-chain SEP-48 spec and renders typed args; it does not
-/// sign, submit, or modify any chain state.
-#[test]
-fn stellar_sep48_preview_invocation_annotations_correct() {
-    let reg = find_registration("stellar_sep48_preview_invocation").expect(
-        "stellar_sep48_preview_invocation McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep48_preview_invocation: destructive_hint must be false (read-only spec fetch)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep48_preview_invocation: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep48_preview_invocation: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep47_discover` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// The tool fetches the contract WASM and reads the `contractmetav0` `sep` entry;
-/// it does not sign, submit, or modify any chain state.
-#[test]
-fn stellar_sep47_discover_annotations_correct() {
-    let reg = find_registration("stellar_sep47_discover")
-        .expect("stellar_sep47_discover McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep47_discover: destructive_hint must be false (read-only meta fetch)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep47_discover: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep47_discover: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep53_sign_message` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// The tool accesses the keyring to produce a SEP-53 prefixed signature but
-/// does NOT submit any transaction to the network.
-#[test]
-fn stellar_sep53_sign_message_annotations_correct() {
-    let reg = find_registration("stellar_sep53_sign_message")
-        .expect("stellar_sep53_sign_message McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep53_sign_message: destructive_hint must be false (signs only, does not submit)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_sep53_sign_message: read_only_hint must be false (accesses keyring)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep53_sign_message: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep53_verify_message` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// The tool is pure verification — no keyring access, no network calls, no
-/// state mutation.
-#[test]
-fn stellar_sep53_verify_message_annotations_correct() {
-    let reg = find_registration("stellar_sep53_verify_message")
-        .expect("stellar_sep53_verify_message McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep53_verify_message: destructive_hint must be false (read-only verification)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep53_verify_message: read_only_hint must be true (pure verification, no side effects)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep53_verify_message: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep7_parse_uri` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// The tool is parse-and-verify-only: no keyring access, no signing,
-/// no callback POST.  Verification is a read-only HTTPS GET of stellar.toml.
-#[test]
-fn stellar_sep7_parse_uri_annotations_correct() {
-    let reg = find_registration("stellar_sep7_parse_uri")
-        .expect("stellar_sep7_parse_uri McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep7_parse_uri: destructive_hint must be false (parse-and-verify-only)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep7_parse_uri: read_only_hint must be true (no keyring, no signing)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep7_parse_uri: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep6_deposit_info` must have
-/// `destructive_hint == false`, `read_only_hint == true`, `chain_id_required == true`.
-///
-/// The tool calls GET /info ONLY.  Never initiates a deposit, transmits KYC,
-/// or modifies any state.
-#[test]
-fn stellar_sep6_deposit_info_annotations_correct() {
-    let reg = find_registration("stellar_sep6_deposit_info")
-        .expect("stellar_sep6_deposit_info McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep6_deposit_info: destructive_hint must be false (GET /info only)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_sep6_deposit_info: read_only_hint must be true (no keyring, no state mutation)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep6_deposit_info: chain_id_required must be true"
-    );
-}
-
-/// `stellar_sep24_interactive_url` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// The tool accesses a JWT Bearer token (keyring-derived path) but does not
-/// modify on-chain state.  `read_only_hint=false` (JWT access path).
-#[test]
-fn stellar_sep24_interactive_url_annotations_correct() {
-    let reg = find_registration("stellar_sep24_interactive_url").expect(
-        "stellar_sep24_interactive_url McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        !reg.destructive_hint,
-        "stellar_sep24_interactive_url: destructive_hint must be false \
-         (no on-chain state modification)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_sep24_interactive_url: read_only_hint must be false \
-         (initiates anchor session via JWT)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_sep24_interactive_url: chain_id_required must be true"
-    );
-}
-
-/// `stellar_x402_authenticated_payment` must have
-/// `destructive_hint == false`, `read_only_hint == false`, `chain_id_required == true`.
-///
-/// The tool runs a SEP-10 ephemeral auth session (anchor interaction) + accesses
-/// the keyring + constructs a signed payment artifact but does NOT submit anything
-/// to the network.  `read_only_hint=false` (keyring + anchor session).
-#[test]
-fn stellar_x402_authenticated_payment_annotations_correct() {
-    let reg = find_registration("stellar_x402_authenticated_payment").expect(
-        "stellar_x402_authenticated_payment McpToolRegistration not found in inventory registry",
-    );
-    assert!(
-        !reg.destructive_hint,
-        "stellar_x402_authenticated_payment: destructive_hint must be false \
-         (produces signed payload + JWT only; wallet does not submit)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_x402_authenticated_payment: read_only_hint must be false \
-         (accesses keyring + initiates anchor auth session)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_x402_authenticated_payment: chain_id_required must be true"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Toolset dispatcher tool annotation tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies `stellar_toolset_list` annotations: read-only, not destructive,
-/// chain_id not required.
-#[test]
-fn stellar_toolset_list_annotations_correct() {
-    let reg = find_registration("stellar_toolset_list")
-        .expect("stellar_toolset_list McpToolRegistration not found");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_toolset_list: destructive_hint must be false (read-only enumeration)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_toolset_list: read_only_hint must be true (reads install metadata only)"
-    );
-    assert!(
-        !reg.chain_id_required,
-        "stellar_toolset_list: chain_id_required must be false (no network call)"
-    );
-}
-
-/// Verifies `stellar_toolset_invoke` annotations: destructive, not read-only,
-/// chain_id not required at the outer gate level.
-#[test]
-fn stellar_toolset_invoke_is_annotated_destructive() {
-    let reg = find_registration("stellar_toolset_invoke")
-        .expect("stellar_toolset_invoke McpToolRegistration not found");
-    assert!(
-        reg.destructive_hint,
-        "stellar_toolset_invoke: destructive_hint must be true (its signing actions route to the signing commit tools)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_toolset_invoke: read_only_hint must be false (its signing actions route to the signing commit tools)"
-    );
-    assert!(
-        !reg.chain_id_required,
-        "stellar_toolset_invoke: chain_id_required must be false (outer gate; routed tool handles chain_id)"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Stablecoin trustline tool annotation tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies `stellar_trustline` annotations: simulate step — not destructive,
-/// not read-only, chain_id required.
-///
-/// `destructive_hint=false`: does NOT submit a transaction (mints a nonce only).
-/// `read_only_hint=false`: mints a nonce (wallet state mutation).
-/// `chain_id_required=true`: denomination resolver requires network passphrase.
-#[test]
-fn stellar_trustline_annotations_correct() {
-    let reg = find_registration("stellar_trustline")
-        .expect("stellar_trustline McpToolRegistration not found");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_trustline: destructive_hint must be false (simulate step; does not submit)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_trustline: read_only_hint must be false (mints a nonce)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_trustline: chain_id_required must be true"
-    );
-}
-
-/// Verifies `stellar_trustline_commit` annotations: commit step — destructive,
-/// not read-only, chain_id required.
-///
-/// `destructive_hint=true`: submits a `ChangeTrust` transaction on-chain.
-/// `read_only_hint=false`: signs and submits.
-/// `chain_id_required=true`: network passphrase required for signing.
-#[test]
-fn stellar_trustline_commit_annotations_correct() {
-    let reg = find_registration("stellar_trustline_commit")
-        .expect("stellar_trustline_commit McpToolRegistration not found");
-    assert!(
-        reg.destructive_hint,
-        "stellar_trustline_commit: destructive_hint must be true (submits on-chain ChangeTrust)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_trustline_commit: read_only_hint must be false (signs and submits)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_trustline_commit: chain_id_required must be true"
-    );
-}
-
-/// Verifies `stellar_claim` annotations: simulate step — not destructive, not
-/// read-only, chain_id required.
-///
-/// `destructive_hint=false`: does NOT submit a transaction (mints a nonce only).
-/// `read_only_hint=false`: mints a nonce (wallet state mutation).
-/// `chain_id_required=true`: CAIP-2 chain_id arg required.
-#[test]
-fn stellar_claim_annotations_correct() {
-    let reg =
-        find_registration("stellar_claim").expect("stellar_claim McpToolRegistration not found");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_claim: destructive_hint must be false (simulate step; does not submit)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_claim: read_only_hint must be false (mints a nonce)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_claim: chain_id_required must be true"
-    );
-}
-
-/// Verifies `stellar_claim_commit` annotations: commit step — destructive, not
-/// read-only, chain_id required.
-///
-/// `destructive_hint=true`: submits a `ClaimClaimableBalance` transaction.
-/// `read_only_hint=false`: signs and submits.
-/// `chain_id_required=true`: network passphrase required for signing.
-#[test]
-fn stellar_claim_commit_annotations_correct() {
-    let reg = find_registration("stellar_claim_commit")
-        .expect("stellar_claim_commit McpToolRegistration not found");
-    assert!(
-        reg.destructive_hint,
-        "stellar_claim_commit: destructive_hint must be true (submits on-chain ClaimClaimableBalance)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_claim_commit: read_only_hint must be false (signs and submits)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_claim_commit: chain_id_required must be true"
-    );
-}
-
 /// Verifies that `WalletServer::new` is `Ok` when the real production registry
 /// contains no duplicates — belt-and-braces against a regression where the
 /// production fns accidentally share a name.
@@ -1178,95 +928,6 @@ fn wallet_server_new_succeeds_with_production_registry() {
     assert!(
         WalletServer::new(profile).is_ok(),
         "WalletServer::new must succeed with the production registry (no duplicates expected)"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Rules-observability tool annotation tests
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies `stellar_rules_list` annotations: read-only, not destructive,
-/// chain_id required.
-#[test]
-fn stellar_rules_list_annotations_correct() {
-    let reg = find_registration("stellar_rules_list")
-        .expect("stellar_rules_list McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_rules_list: destructive_hint must be false (read-only enumeration)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_rules_list: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_rules_list: chain_id_required must be true"
-    );
-}
-
-/// Verifies `stellar_rules_get` annotations: read-only, not destructive,
-/// chain_id required.
-#[test]
-fn stellar_rules_get_annotations_correct() {
-    let reg = find_registration("stellar_rules_get")
-        .expect("stellar_rules_get McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_rules_get: destructive_hint must be false (read-only read)"
-    );
-    assert!(
-        reg.read_only_hint,
-        "stellar_rules_get: read_only_hint must be true (does not modify state)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_rules_get: chain_id_required must be true"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Agent-proposed context rules tool annotation tests (Package D, GH issue #8)
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Verifies `stellar_rule_create` annotations: not read-only (persists a
-/// pending approval), not destructive (does not install anything),
-/// chain_id required.
-#[test]
-fn stellar_rule_create_annotations_correct() {
-    let reg = find_registration("stellar_rule_create")
-        .expect("stellar_rule_create McpToolRegistration not found in inventory registry");
-    assert!(
-        !reg.destructive_hint,
-        "stellar_rule_create: destructive_hint must be false (simulate only, no install)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_rule_create: read_only_hint must be false (persists a pending-approval entry)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_rule_create: chain_id_required must be true"
-    );
-}
-
-/// Verifies `stellar_rule_create_commit` annotations: not read-only, IS
-/// destructive (installs a rule on-chain), chain_id required.
-#[test]
-fn stellar_rule_create_commit_annotations_correct() {
-    let reg = find_registration("stellar_rule_create_commit")
-        .expect("stellar_rule_create_commit McpToolRegistration not found in inventory registry");
-    assert!(
-        reg.destructive_hint,
-        "stellar_rule_create_commit: destructive_hint must be true (installs on-chain)"
-    );
-    assert!(
-        !reg.read_only_hint,
-        "stellar_rule_create_commit: read_only_hint must be false (signs and submits)"
-    );
-    assert!(
-        reg.chain_id_required,
-        "stellar_rule_create_commit: chain_id_required must be true"
     );
 }
 
@@ -1766,6 +1427,20 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "\"stellar_rule_create_commit\" =>",
         ],
     );
+    assert_calls_in_order(
+        "canonical_commit.rs",
+        include_str!("../../src/tools/canonical_commit.rs"),
+        "pub(crate) async fn canonical_commit(",
+        &[
+            "build_canonical_provisional(",
+            "mainnet_authority(",
+            "finalize_canonical(",
+            ".write_audit()",
+            "toolset_restriction(",
+            "commit_envelope_and_verify_nonce_with_candidate(",
+            "sign_and_submit_classic(",
+        ],
+    );
     let pay = include_str!("../../src/tools/pay.rs");
     for read in ["mainnet_authority(", "verify_attestation_gate("] {
         assert_called_between(
@@ -1777,11 +1452,25 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
             "sign_and_submit_classic(",
         );
     }
+    assert_called_between(
+        "pay.rs",
+        pay,
+        "pub(crate) async fn stellar_pay_commit_impl(",
+        ".write_audit()",
+        "toolset_restriction(",
+        "sign_and_submit_classic(",
+    );
     assert_calls_in_order(
         "submission_record.rs",
         include_str!("../../src/tools/submission_record.rs"),
         "pub(crate) async fn sign_and_submit_classic(",
-        &["audit.ok_or_else(", "mainnet_enrolled_signer("],
+        &[
+            "audit.ok_or_else(",
+            "mainnet_enrolled_signer(",
+            "resolve_canonical_tx_sign(",
+            "begin_canonical_attempt(",
+            "resolve_tx_sign(",
+        ],
     );
 }
 
@@ -1790,17 +1479,11 @@ fn the_toolset_commit_reaches_the_handler_that_acquires_the_writer_before_the_si
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Walks every production source file in this crate and asserts the
-/// `AuditWriterRegistry::get_or_open` discipline: the registry pins one
-/// `(path, hmac_key)` pair per profile name for the process lifetime, so for
-/// a REAL profile name every open must register the profile's configured
-/// `audit_log_path` (value_audit.rs) or route through the keyed
-/// `require_value_audit_writer` acquisition (rule_create.rs). The only
-/// permitted `default_audit_log_path_for` registration is rules.rs's
-/// reserved observability profile name, which can never collide with an
-/// operator profile's registration in the same process.
-///
-/// A new call site in any other file fails this test until it is added here
-/// with its discipline verified.
+/// `AuditWriterRegistry::get_or_open` discipline: real profile writers open
+/// through `stellar_agent_network::audit_acquisition`, never directly in this
+/// crate. The only permitted direct registry open is `tools/rules.rs`'s
+/// reserved observability profile name, which cannot collide with an operator
+/// profile's registration in the same process.
 #[test]
 fn every_audit_writer_open_registers_the_profile_keyed_pair() {
     fn walk(dir: &std::path::Path, hits: &mut Vec<(String, String)>) {
@@ -1823,33 +1506,33 @@ fn every_audit_writer_open_registers_the_profile_keyed_pair() {
 
     assert!(
         !hits.is_empty(),
-        "expected at least the value_audit.rs and rules.rs call sites"
+        "expected the tools/rules.rs observability call site"
     );
 
     for (path, source) in &hits {
         let production = production_half(source);
-        if path.ends_with("tools/rules.rs") {
-            assert!(
-                production.contains("RULES_OBSERVABILITY_PROFILE"),
-                "{path}: rules.rs must register only the reserved observability profile"
-            );
-            continue;
-        }
         assert!(
-            path.ends_with("tools/value_audit.rs"),
-            "{path}: unexpected AuditWriterRegistry::get_or_open call site — register the \
-             profile's configured audit_log_path (or route through \
-             require_value_audit_writer) and add the file to this test's allow-set"
+            std::path::Path::new(path).ends_with("tools/rules.rs"),
+            "{path}: unexpected AuditWriterRegistry::get_or_open call site; route profile \
+             writers through tools/value_audit.rs and stellar_agent_network::audit_acquisition"
         );
         assert!(
-            production.contains("&profile.audit_log_path"),
-            "{path}: value_audit.rs must register profile.audit_log_path"
-        );
-        assert!(
-            !production.contains("default_audit_log_path_for("),
-            "{path}: production code must not register a name-derived default path"
+            production.contains("RULES_OBSERVABILITY_PROFILE"),
+            "{path}: rules.rs must register only the reserved observability profile"
         );
     }
+
+    let value_audit = std::fs::read_to_string(src.join("tools/value_audit.rs"))
+        .expect("read tools/value_audit.rs");
+    let value_audit_prod = production_half(&value_audit);
+    assert!(
+        value_audit_prod.contains("audit_acquisition::"),
+        "tools/value_audit.rs must delegate to stellar_agent_network::audit_acquisition"
+    );
+    assert!(
+        !value_audit_prod.contains("AuditWriterRegistry::"),
+        "tools/value_audit.rs must not touch AuditWriterRegistry directly"
+    );
 }
 
 /// rule_create's audit-writer acquisition must route through the keyed
@@ -1889,6 +1572,45 @@ fn rule_create_audit_writer_routes_through_the_keyed_preflight() {
 /// counterparty between the two. Neither path builds a handle of its own.
 #[test]
 fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the_signer() {
+    let pay = include_str!("../../src/tools/pay.rs");
+    for (function, queue) in [
+        ("async fn queue_toolset_payment(", "PaymentQueue::Toolset"),
+        (
+            "pub(crate) async fn stellar_pay_impl(",
+            "PaymentQueue::Direct",
+        ),
+    ] {
+        assert_calls_in_order(
+            "pay.rs",
+            pay,
+            function,
+            &[queue, "payment_pending_approval("],
+        );
+    }
+    assert_called_between(
+        "rule_create.rs",
+        include_str!("../../src/tools/rule_create.rs"),
+        "async fn stellar_rule_create_commit_impl(",
+        "coordinate_rule_creation::<RuleCommitError>(",
+        "verify_rule_proposal_gate(",
+        "enrolled_keyring_signer(",
+    );
+    assert_called_between(
+        "rule_creation.rs",
+        include_str!("../../../stellar-agent-smart-account/src/managers/rule_creation.rs"),
+        "pub async fn coordinate_rule_creation<E>(",
+        ".check_install_rule_local(",
+        "store.record(",
+        "store.consume(",
+    );
+    assert_called_between(
+        "rule_creation.rs",
+        include_str!("../../../stellar-agent-smart-account/src/managers/rule_creation.rs"),
+        "pub async fn coordinate_rule_creation<E>(",
+        "store.consume(",
+        "drop(store)",
+        ".install_rule(",
+    );
     assert_called_between(
         "mpp.rs",
         include_str!("../../src/tools/mpp.rs"),
@@ -1900,7 +1622,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
     assert_called_between(
         "rule_create.rs",
         include_str!("../../src/tools/rule_create.rs"),
-        "pub(crate) async fn stellar_rule_create_commit_impl(",
+        "async fn stellar_rule_create_commit_impl(",
         "verify_rule_proposal_gate(",
         "require_value_audit_writer(",
         "enrolled_keyring_signer(",
@@ -1969,7 +1691,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "mainnet_authority(",
             "audit_readiness(",
             "x402_mainnet_signing_handle(",
-            "create_payment_authorized(",
+            "create_payment_with_timeout(",
         ],
     );
     assert_calls_in_order(
@@ -1981,7 +1703,7 @@ fn every_approval_consumer_acquires_the_writer_between_the_approval_read_and_the
             "audit_readiness(",
             ".verify_x402_counterparty_authorized(",
             "x402_mainnet_signing_handle(",
-            "create_payment_authorized(",
+            "create_payment_with_timeout(",
         ],
     );
     assert_calls_in_order(
@@ -2028,11 +1750,14 @@ fn every_mainnet_authority_wrapper_calls_its_subject_gate() {
     }
 }
 
-/// The intent inspection tool has no state-changing annotation.
 #[test]
-fn stellar_signed_intents_list_annotations_correct() {
-    let registration = find_registration("stellar_signed_intents_list").unwrap();
-    assert!(registration.read_only_hint);
-    assert!(!registration.destructive_hint);
-    assert!(!registration.chain_id_required);
+fn classic_floor_adapters_delegate_to_one_observed_owner() {
+    let body = stellar_agent_test_support::source_order::function_body(
+        "common.rs",
+        include_str!("../../src/tools/common.rs"),
+        "pub(crate) async fn classic_floor_source_requesting(",
+    );
+    assert!(body.contains("read_classic_floor(ClassicFloorRequest"));
+    assert!(!body.contains("floor_rule_matches("));
+    assert!(!body.contains("FloorSource::read_requesting("));
 }

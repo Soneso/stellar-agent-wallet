@@ -50,6 +50,14 @@ mod trusted_browser;
 struct NoDurableRecords;
 
 impl stellar_agent_approval_ui::decision::ConsentRecording for NoDurableRecords {
+    fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
+        Ok(())
+    }
+
+    fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
+        Ok(false)
+    }
+
     fn precheck(
         &self,
         _: &stellar_agent_core::approval::PendingApproval,
@@ -79,7 +87,7 @@ async fn text(page: &chromiumoxide::Page, expression: &str) -> String {
 }
 /// The page's refusal when the authenticator declines user verification: the
 /// browser rejects the assertion request and the page cancels the ceremony.
-const UV_OFF_REFUSAL: &str = "Mainnet consent is canceled; no approval is recorded.";
+const UV_OFF_REFUSAL: &str = "Protected consent is canceled; no approval is recorded.";
 
 /// Counts every WebAuthn assertion request and every POST the page sends.
 /// Installed before any navigation, so it wraps the page's own globals.

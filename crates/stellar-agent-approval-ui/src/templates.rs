@@ -13,8 +13,9 @@
 //! addresses) passes through [`escape_value`]: control and direction-override
 //! characters become visible escapes, then the text is HTML-escaped via
 //! [`html_escape`]. The data-island JSON is escaped via [`json_data_island`].
-//! A payment, claim, or trustline summary is decoded from the entry's
-//! envelope by [`PendingApprovalView`].
+//! Legacy payment, claim and trustline summaries decode the entry's envelope
+//! through [`PendingApprovalView`]. Canonical summaries render the stored intent;
+//! claim labels identify ledger-entry facts without another witness read at consent.
 //!
 //! # Presentation
 //!
@@ -392,7 +393,7 @@ pub(crate) fn render_detail_page(
 
 /// [`render_detail_page`] with the decision buttons offered only when
 /// `decisions` is set. A listener without decision routes, the single
-/// mainnet consent ceremony, renders the same card, notices and recorded
+/// protected consent ceremony, renders the same card, notices and recorded
 /// attestation with no action.
 #[must_use]
 #[allow(
@@ -519,7 +520,7 @@ pub(crate) fn render_detail_page_with(
     )
 }
 
-/// Which listener serves a mainnet consent page, and so which decisions the
+/// Which listener serves a protected consent page, and so which decisions the
 /// page offers beside the passkey approval.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConsentPageMode {
@@ -529,7 +530,7 @@ pub(crate) enum ConsentPageMode {
     OneShot,
 }
 
-/// Render the mainnet consent page of a pending entry.
+/// Render the protected consent page of a pending entry.
 ///
 /// The card is the detail page's: the kind pill, the serving profile, the
 /// server-rendered summary and deadline, under the same stylesheet.
@@ -572,12 +573,12 @@ pub(crate) fn render_mainnet_consent_page(
         ),
         ConsentPageMode::OneShot => (
             "",
-            "Mainnet consent",
+            "Protected consent",
             r#"<button class="btn reject" id="presence-cancel" type="button">Cancel</button>"#,
         ),
     };
     let data_island = json_data_island(data);
-    let title = identity.page_title("Mainnet consent");
+    let title = identity.page_title("Protected consent");
     let topbar = identity.topbar_html(topbar_label);
     format!(
         r#"<!DOCTYPE html>
@@ -958,11 +959,14 @@ pub(crate) fn render_intent_html(nonce: &str, intent: &IntentView) -> String {
         } => (
             "Claim",
             amount_headline(*amount_stroops, asset),
-            address_block("Balance id", balance_id_strkey),
+            address_block("Balance id (ledger entry)", balance_id_strkey),
             [
-                fact_row("Asset", asset),
-                fact_row("Amount (stroops)", &amount_stroops.to_string()),
-                fact_row("Claimant", claimant),
+                fact_row("Asset (ledger entry)", asset),
+                fact_row(
+                    "Amount (stroops, ledger entry)",
+                    &amount_stroops.to_string(),
+                ),
+                fact_row("Claimant (selected source in ledger entry)", claimant),
             ]
             .concat(),
         ),
@@ -1088,6 +1092,13 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
                 }
             }
             rows.push_str(&fact_row("Simulated seq num", &seq_num.to_string()));
+            if let Some(consent) = &view.sac_fee_consent {
+                rows.push_str(&fact_row(
+                    "Total fee cap (stroops)",
+                    &consent.total_cap_stroops.to_string(),
+                ));
+                rows.push_str(&fact_row("Fee cap origin", consent.origin));
+            }
             format!(
                 "{}{}{}{}",
                 amount_headline(*amount_stroops, asset),
@@ -1299,7 +1310,7 @@ pub fn render_summary_html(view: &PendingApprovalView) -> String {
     }
 }
 
-/// What a claim summary shows for the balance's asset and amount: the claim
+/// A legacy envelope-only claim summary's asset and amount note: the
 /// transaction names the balance by id only.
 const CLAIM_VALUE_NOTE: &str = "not part of the signed claim transaction";
 
@@ -1759,6 +1770,10 @@ mod tests {
             assert!(html.contains("<dt>Intent digest</dt><dd><code>ab12</code></dd>"));
             assert!(html.contains(r#"id="presence-approve""#));
             assert!(html.contains("Approve with passkey"));
+            assert!(html.contains("Protected consent"));
+            assert!(!html.contains("Mainnet consent"));
+            assert!(include_str!("web/mainnet-presence.js").contains("Protected consent"));
+            assert!(!include_str!("web/mainnet-presence.js").contains("Mainnet consent"));
             assert!(html.contains(&format!(r#"id="{present}""#)), "{mode:?}");
             assert!(!html.contains(&format!(r#"id="{absent}""#)), "{mode:?}");
             assert!(html.contains(
@@ -1818,6 +1833,45 @@ mod tests {
             assert!(html.contains(fact), "missing {fact}");
         }
         assert!(!html.contains("Fee bound"), "no fabricated cap");
+        assert!(!html.contains("Total fee cap"));
+        assert!(!html.contains("Fee cap origin"));
+        let bound = fixtures::sac_payment_intent(&entry, [0; 32], 1_000_000);
+        let bound_view = PendingApprovalView::sac_payment(
+            test_context().requirements(),
+            &entry,
+            &bound,
+            None,
+            entry.created_at_unix_ms,
+        )
+        .unwrap();
+        let rendered = render_summary_html(&bound_view);
+        assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>1000000</dd>"));
+        assert!(rendered.contains("<dt>Fee cap origin</dt><dd>testnet_default</dd>"));
+        let fixture =
+            stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                "contract-render",
+                Caip2::Testnet,
+            );
+        let body = fixture.policy_body(
+            2,
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+        );
+        fixture.write_signed(&format!(
+            "contract_transfer_max_fee_stroops = 700000\n{body}"
+        ));
+        let policy = fixture.current_policy();
+        let signed = fixtures::sac_payment_intent(&entry, policy.digest(), 900_000);
+        let signed_view = PendingApprovalView::sac_payment(
+            fixture.profile().protection_requirements(),
+            &entry,
+            &signed,
+            Some(&policy),
+            entry.created_at_unix_ms,
+        )
+        .unwrap();
+        let rendered = render_summary_html(&signed_view);
+        assert!(rendered.contains("<dt>Total fee cap (stroops)</dt><dd>700000</dd>"));
+        assert!(rendered.contains("<dt>Fee cap origin</dt><dd>signed_policy</dd>"));
         let intent = intent_of(
             serde_json::json!({"base": intent_base(&serde_json::json!("none")), "payload": {"contract_pay": {
                 "destination": "CABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAFNSZ", "asset": "native", "amount_stroops": "1", "explicit_inclusion_bid_stroops": "100"
@@ -2083,14 +2137,60 @@ mod tests {
         for expected in [
             "<dt>Kind</dt><dd>Claim</dd>",
             "<div class=\"addr\">BAAAWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWC4VWM</div>",
-            "<dt>Asset</dt><dd>USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5</dd>",
-            "<dt>Amount (stroops)</dt><dd>1</dd>",
-            "<dt>Claimant</dt><dd>GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY</dd>",
+            "<dt>Asset (ledger entry)</dt><dd>USDC:GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5</dd>",
+            "<dt>Amount (stroops, ledger entry)</dt><dd>1</dd>",
+            "<dt>Claimant (selected source in ledger entry)</dt><dd>GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY</dd>",
             "<dt>Memo</dt><dd>id 7</dd>",
         ] {
             assert!(html.contains(expected), "{expected}");
         }
         assert!(!html.contains("seq num"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn claim_consent_page_labels_ledger_facts() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = TempDir::new().unwrap();
+        let view = payment_view(&dir, false, NOW_MS);
+        let claimant = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        for (asset, text) in [
+            (serde_json::json!("native"), "XLM".to_owned()),
+            (
+                serde_json::json!({"issued": {"code": "USDC", "issuer": issuer}}),
+                format!("USDC:{issuer}"),
+            ),
+        ] {
+            let intent = intent_of(
+                serde_json::json!({"base": intent_base(&serde_json::json!("none")), "payload": {"claim": {"balance_id": format!("00000000{}", "0b".repeat(32)), "asset": asset, "amount_stroops": "71", "claimant": claimant}}}),
+            );
+            for mode in [ConsentPageMode::Inbox, ConsentPageMode::OneShot] {
+                let html = render_mainnet_consent_page(
+                    &view,
+                    &test_context(),
+                    &serde_json::json!({"nonce": view.approval_nonce}),
+                    Some("ab12"),
+                    Some(&stellar_agent_core::approval::IntentView::new(&intent)),
+                    mode,
+                    &neutral(),
+                );
+                for expected in [
+                    "Balance id (ledger entry)".to_owned(),
+                    "BAAAWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWCYLBMFQWC4VWM".to_owned(),
+                    format!("<dt>Asset (ledger entry)</dt><dd>{text}</dd>"),
+                    "<dt>Amount (stroops, ledger entry)</dt><dd>71</dd>".to_owned(),
+                    format!(
+                        "<dt>Claimant (selected source in ledger entry)</dt><dd>{claimant}</dd>"
+                    ),
+                    format!("<dt>Source</dt><dd>{claimant}</dd>"),
+                ] {
+                    assert!(html.contains(&expected), "{expected}");
+                }
+                assert!(!html.contains("second endpoint"));
+            }
+        }
     }
 
     #[test]
@@ -3633,7 +3733,7 @@ mod tests {
         assert!(html.contains("<dt>Signer</dt><dd>(not enrolled)</dd>"));
     }
 
-    /// A claim page shows the envelope's source and no stored summary field.
+    /// A legacy claim page shows the envelope's source and no stored summary field.
     #[test]
     #[serial_test::serial]
     fn detail_page_renders_the_decoded_claim_source() {

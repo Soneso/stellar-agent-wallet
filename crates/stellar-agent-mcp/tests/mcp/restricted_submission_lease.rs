@@ -1,10 +1,17 @@
-//! A restricted authorization's toolset lease through authorized submission.
+//! A Mainnet authorization's attached toolset lease through authorized
+//! submission.
 //!
-//! The authorization holds a real runtime lease. Grant insertion, grant
-//! revocation, and an install's exclusive root lock each meet their busy
-//! refusal, with the grant store and installation bytes unchanged, after the
-//! recorder consumes the authorization, during the send, and while the outcome
-//! is reported. Each succeeds once submission returns.
+//! The fixture attaches a real runtime lease to a minted Mainnet
+//! authorization, bypassing the resolver's restriction binding, so these
+//! tests cover detachment, lease lifetime and deferred approval completion in
+//! the submit workflow. Grant insertion, grant revocation, and an install's
+//! exclusive root lock each meet their busy refusal, with the grant store and
+//! installation bytes unchanged, after the recorder consumes the
+//! authorization, during the send, and at the outcome report's entry. Each
+//! succeeds once submission returns. The network crate's `submit::lease_tests`
+//! and `mainnet::restriction::tests` resolve the lease through the checked
+//! resolver on protected Testnet in both builds and on Mainnet, through the
+//! oracle reads and the end of the outcome report.
 
 #![cfg(feature = "mainnet-write")]
 #![allow(
@@ -22,12 +29,13 @@ use serde_json::json;
 use serial_test::serial;
 use stellar_agent_core::approval::{ApprovalError, AttestationBinding, ToolsetGrantStore};
 use stellar_agent_core::error::WalletError;
-use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+use stellar_agent_core::profile::ProtectionRequirements;
+use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_network::mainnet::consumed::AuthorizationConsumed;
 use stellar_agent_network::mainnet::restriction::ToolsetRestriction;
 use stellar_agent_network::mainnet::test_support::{AuthorizedSubmissionFixture, FixtureEnvelope};
 use stellar_agent_network::{
-    MainnetSubmitGrant, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, submit_authorized_transaction_and_wait,
 };
 use stellar_agent_test_support::SubmissionEchoResponder;
@@ -43,7 +51,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 const NOW: u64 = 1_800_000_000_000;
 const TIMEOUT: Duration = Duration::from_secs(10);
 const PROFILE: &str = "operator";
-const CHAIN: &str = "stellar:pubnet";
+const CHAIN: &str = "stellar:mainnet";
 const TOOLSET: &str = "pay-toolset";
 const ACTION: &str = "stellar_pay_commit";
 const INSTALL_ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -140,7 +148,7 @@ impl SubmissionRecorder for ProbingRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: stellar_agent_network::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         let consumed = self.inner.pre_send_authorized(intent, grant).await?;
         self.writers.attempt("consumed");
@@ -228,6 +236,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
     )
     .unwrap();
     let binding = AttestationBinding::new(PROFILE, CHAIN);
+    let requirements = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
     record_first_invoke_grant(
         PROFILE,
         TOOLSET,
@@ -253,6 +262,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
         profile_name: PROFILE,
         attestation_key: &KEY,
         attestation_binding: &binding,
+        requirements,
         authoritative_destination: DESTINATION,
         authoritative_asset: "XLM",
         authoritative_amount_stroops: 10,
@@ -274,6 +284,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
         profile_name: PROFILE,
         attestation_key: &KEY,
         attestation_binding: &binding,
+        requirements,
         authoritative_destination: DESTINATION,
         authoritative_asset: "XLM",
         authoritative_amount_stroops: 10,
@@ -287,7 +298,7 @@ fn leased_restriction(root: &Path, grants: &Path) -> ToolsetRestriction {
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
-async fn restricted_submission_holds_the_lease_until_it_returns() {
+async fn attached_restriction_holds_the_lease_until_submission_returns() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -424,7 +435,7 @@ impl SubmissionRecorder for ApprovalRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: stellar_agent_network::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         self.inner.pre_send_authorized(intent, grant).await
     }

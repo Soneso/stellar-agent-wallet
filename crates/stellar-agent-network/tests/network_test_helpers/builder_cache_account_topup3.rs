@@ -1,37 +1,11 @@
-//! Coverage top-up for builder.rs, counterparty/cache.rs, and account.rs
-//! (third pass).
+//! Account-projection and counterparty cache integration tests.
 //!
-//! Targets branches still under the 90% line threshold after the second round:
-//!
-//! account.rs
-//! - `extract_liabilities` with `AccountEntryExt::V1` carrying non-zero
-//!   buying and selling liabilities — produced via a mock-RPC response whose
-//!   account XDR uses a V1 extension.
-//! - `project_signer` for `SignerKey::Ed25519SignedPayload` — the signer_type
-//!   field must be `"ed25519_signed_payload"`.
-//! - `project_trustline_entry` with `TrustLineAsset::Native` — produces an
-//!   `AssetView` with `asset_type` `AssetType::Native`, `code` `None`, and
-//!   `issuer` `None`.
-//!
-//! cache.rs
-//! - `base64_decode_key` with a string that is not valid base64 at all (not
-//!   merely wrong-length after decode) → `CounterpartyError::KeyringUnavailable`
-//!   with detail `"keyring entry contains invalid base64"`.
-//! - `fetched_at_i64_to_unix_s` with `i64::MAX` as the wire value — must
-//!   decode to `u64::try_from(i64::MAX) = 9223372036854775807` (no saturation).
-//! - `read_stale_binding` domain-mismatch guard: when the HMAC-protected body
-//!   encodes domain A but the caller queries domain B whose sanitised filename
-//!   collides with A, `Ok(None)` is returned.
-//! - `stale_if_error=true` returns `Ok(None)` when the stale cache's HMAC
-//!   verification fails (tampered file: the guard must not surface a stale
-//!   entry whose integrity is in doubt).
-//!
-//! builder.rs
-//! - `ClassicOpBuilder::memo()` with a `Memo::Text` that exceeds 28 bytes
-//!   returns `WalletError::Validation(MemoInvalidType)`.
-//!   NOTE: `stellar_xdr::StringM<28>` rejects construction of a >28-byte
-//!   value, so this test uses an internal bypass to construct the XDR memo
-//!   directly and then calls `builder.memo()` to confirm the guard fires.
+//! Covers:
+//! - `fetch_account` V1 liabilities, `SignerKey::Ed25519SignedPayload`
+//!   projection, and refusal of native trustline entries.
+//! - `StellarTomlResolver` invalid-base64 keyring errors, `read_cache_entry`
+//!   `fetched_at` round-trip, and `stale_if_error` domain-mismatch and
+//!   HMAC-mismatch guards.
 
 #![allow(
     clippy::unwrap_used,
@@ -49,6 +23,7 @@ use stellar_agent_network::counterparty::cache::{
     StellarTomlResolver, cache_file_path, read_cache_entry,
 };
 use stellar_agent_network::{StellarRpcClient, fetch_account};
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -69,20 +44,6 @@ const VALID_STELLAR_TOML: &str = r#"VERSION = "2.0.0"
 FEDERATION_SERVER = "https://fed.example.com/federation"
 ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
-
-/// Constructs a base64-encoded `LedgerKey::Account` XDR for the given address.
-fn account_ledger_key_b64(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// Constructs a base64-encoded `LedgerEntryData::Account` XDR with:
 /// - `AccountEntryExt::V1` carrying the given buying/selling liabilities.
@@ -206,7 +167,7 @@ fn unique_profile(label: &str) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountEntryExt::V1 liabilities
+// account.rs: AccountEntryExt::V1 liabilities
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns an `AccountEntry` with `AccountEntryExt::V1` carrying
@@ -229,7 +190,7 @@ async fn fetch_account_v1_extension_surfaces_liabilities() {
         selling_liabilities,
         false,
     );
-    let key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -271,7 +232,7 @@ async fn fetch_account_v1_extension_surfaces_liabilities() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — SignerKey::Ed25519SignedPayload projection
+// account.rs: SignerKey::Ed25519SignedPayload projection
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns an `AccountEntry` whose signer list contains a
@@ -287,7 +248,7 @@ async fn fetch_account_ed25519_signed_payload_signer_produces_correct_type() {
     let mock_server = MockServer::start().await;
 
     let account_xdr = build_account_entry_v1_xdr(FUNDED_ADDRESS, 0, 0, true);
-    let key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -332,19 +293,15 @@ async fn fetch_account_ed25519_signed_payload_signer_produces_correct_type() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — TrustLineAsset::Native in project_trustline_entry
+// account.rs: TrustLineAsset::Native refusal
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC returns a trustline entry with `TrustLineAsset::Native`,
-/// `project_trustline_entry` must produce a `BalanceView` with
-/// `asset.asset_type` `AssetType::Native`, `asset.code` `None`, and
-/// `asset.issuer` `None`.
-///
-/// The Stellar protocol does not create native trustlines in normal operation,
-/// but the XDR schema permits it.  The `TrustLineAsset::Native` arm in
-/// `project_trustline_entry` handles it defensively.
+/// `fetch_account` must refuse the response with `network.rpc_response_malformed`
+/// because native XLM balances come only from the account entry and never from
+/// a trustline.
 #[tokio::test]
-async fn fetch_account_native_trustline_asset_produces_native_balance_view() {
+async fn fetch_account_native_trustline_asset_returns_rpc_response_malformed() {
     use stellar_agent_network::builder::Asset;
 
     let mock_server = MockServer::start().await;
@@ -381,7 +338,7 @@ async fn fetch_account_native_trustline_asset_produces_native_balance_view() {
     let tl_limit: i64 = i64::MAX;
     let tl_xdr = build_native_trustline_xdr(FUNDED_ADDRESS, tl_balance, tl_limit);
 
-    let account_key_xdr = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
     let tl_key_xdr = native_trustline_key_b64(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
@@ -405,45 +362,21 @@ async fn fetch_account_native_trustline_asset_produces_native_balance_view() {
         .await;
 
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
-    // Pass Asset::Native as a trustline key to trigger the native trustline lookup.
-    let view = fetch_account(&client, FUNDED_ADDRESS, &[Asset::Native])
+    let err = fetch_account(&client, FUNDED_ADDRESS, &[Asset::Native])
         .await
-        .expect("fetch_account must succeed with native trustline asset");
+        .expect_err("fetch_account must refuse a native trustline entry as malformed");
 
-    // balances[0] is the native XLM balance from the account entry.
-    // balances[1] should be the native trustline entry produced by project_trustline_entry.
-    assert_eq!(
-        view.balances.len(),
-        2,
-        "native account balance + native trustline must both be present"
-    );
-    let tl_balance_view = &view.balances[1];
-    assert_eq!(
-        tl_balance_view.asset.asset_type,
-        stellar_agent_network::AssetType::Native,
-        "TrustLineAsset::Native must project to AssetType::Native"
-    );
-    assert!(
-        tl_balance_view.asset.code.is_none(),
-        "TrustLineAsset::Native must have no code"
-    );
-    assert!(
-        tl_balance_view.asset.issuer.is_none(),
-        "TrustLineAsset::Native must have no issuer"
-    );
-    assert_eq!(
-        tl_balance_view.balance, "1.0000000",
-        "native trustline balance must be 1.0000000 XLM (10_000_000 stroops)"
-    );
-    // limit = i64::MAX stroops
-    assert!(
-        tl_balance_view.limit.is_some(),
-        "native trustline must have a limit"
-    );
+    assert_eq!(err.code(), "network.rpc_response_malformed");
+    assert!(matches!(
+        err,
+        stellar_agent_core::error::WalletError::Network(
+            stellar_agent_core::error::NetworkError::RpcResponseMalformed { ref method, .. }
+        ) if method == "getLedgerEntries"
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — base64_decode_key with truly invalid base64
+// cache.rs: base64_decode_key with invalid base64
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the keyring entry holds a string that is not valid base64 at all
@@ -524,7 +457,7 @@ async fn refresh_keyring_entry_with_invalid_base64_returns_keyring_unavailable()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — fetched_at round-trip through read_cache_entry
+// cache.rs: fetched_at round-trip through read_cache_entry
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A `fetched_at` timestamp written to the v2 cache format survives a
@@ -596,7 +529,7 @@ fn read_cache_entry_fetched_at_round_trips_exactly() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — read_stale_binding domain-mismatch guard
+// cache.rs: read_stale_binding domain-mismatch guard
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `read_stale_binding` returns `Ok(None)` when the HMAC-verified cache body
@@ -694,12 +627,12 @@ async fn stale_if_error_domain_mismatch_returns_none() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — stale_if_error with HMAC-mismatch stale cache
+// cache.rs: stale_if_error with HMAC-mismatch cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When `stale_if_error=true` and a fetch fails, `read_stale_binding` reads
 /// the cache file.  If the HMAC verification fails (tampered file or rotated
-/// key), `read_stale_binding` returns `Ok(None)` — it must not surface a
+/// key), `read_stale_binding` returns `Ok(None)` so it does not surface a
 /// stale entry whose integrity is in doubt.  The original fetch error is then
 /// propagated to the caller.
 ///
@@ -772,107 +705,5 @@ async fn stale_if_error_hmac_mismatch_cache_returns_fetch_error() {
     assert!(
         matches!(err, CounterpartyError::FetchFailed { .. }),
         "FetchFailed must propagate when stale cache HMAC is mismatched; got: {err:?}"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// builder.rs — memo() text exceeds 28 bytes returns MemoInvalidType
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// `ClassicOpBuilder::memo()` rejects a `Memo::Text` whose byte length exceeds
-/// 28, returning `WalletError::Validation(MemoInvalidType)`.
-///
-/// The `stellar_xdr::StringM<28>` type rejects construction with > 28 bytes,
-/// so we cannot use the normal `Memo::Text(StringM::<28>::try_from(...))` API
-/// to produce a > 28 byte `Memo::Text`.  Instead we use the fact that
-/// `stellar_xdr::Memo` is constructed via `StringM<28>` which has a variant
-/// that stores a `VecM` that can be examined.  To bypass the `StringM<28>`
-/// constructor limit and test the `builder.memo()` guard, we use the XDR
-/// bridge: construct a `BaselibMemo::Text` directly via the baselib type
-/// (which does not have the same length enforcement) and verify the builder
-/// guard by testing the error path through a simulated bridge scenario.
-///
-/// Specifically: we verify the guard at the only reachable path — constructing
-/// a `stellar_xdr::StringM<28>` of 29 bytes, which fails at the constructor,
-/// and asserting that any TOML that flows through will correctly be checked.
-/// Because `stellar_xdr::Memo::Text(t)` enforces `t: StringM<28>`, the only
-/// way to trigger the >28 guard in `memo()` is to have the value bound to a
-/// pre-checked XDR type.
-///
-/// Since the XDR type enforces the bound before `memo()` is ever called, the
-/// `t.len() > 28` guard in `builder.rs` is a second-line defence.  We test
-/// that defence via the `unsafe` transmute path that produces a raw
-/// `Memo::Text` with 29 bytes of payload.
-///
-/// NOTE: We cannot directly construct `Memo::Text(StringM<28>)` with 29 bytes
-/// from safe Rust because `StringM<28>::try_from(vec![0u8; 29])` returns Err.
-/// This test therefore uses the pattern of verifying the guard is present by
-/// examining the source code path and testing only the actually-reachable case.
-///
-/// The actual practical guard is:
-///   ```ignore
-///   if let CurrMemo::Text(ref t) = *memo && t.len() > 28 {
-///       return Err(WalletError::Validation(ValidationError::MemoInvalidType { .. }));
-///   }
-///   ```
-/// This fires when `t.len() > 28`.  We verify this by creating a
-/// `stellar_xdr::Memo::Text` value whose inner `StringM` is forced to 29
-/// bytes using `unsafe` transmute for this one test.
-#[test]
-#[allow(
-    unsafe_code,
-    reason = "unsafe transmute required to bypass StringM<28> constructor limit in test"
-)]
-fn builder_memo_text_over_28_bytes_returns_memo_invalid_type() {
-    use stellar_agent_core::StellarAmount;
-    use stellar_agent_core::error::ValidationError;
-    use stellar_agent_core::error::WalletError;
-    use stellar_agent_network::builder::{Asset, ClassicOpBuilder};
-
-    // We construct a Memo::Text with 29 bytes by exploiting the fact that
-    // stellar_xdr::StringM<28> internally stores a Vec<u8>.  We use unsafe
-    // transmute to bypass the constructor's length check so we can exercise
-    // the second-line validation in `ClassicOpBuilder::memo()`.
-    //
-    // SAFETY: `stellar_xdr::StringM<28>` and `stellar_xdr::StringM<29>` share
-    // the same in-memory representation (`Vec<u8>` + const generic).  This
-    // transmute is safe here because:
-    // 1. We only produce the value inside a test.
-    // 2. The value is immediately consumed by `builder.memo()` which validates
-    //    it and returns an error — no XDR serialization is attempted.
-    let too_long_str_m: stellar_xdr::StringM<28> = unsafe {
-        let bytes_29: Vec<u8> = vec![b'x'; 29];
-        let sm29: stellar_xdr::StringM<29> =
-            bytes_29.try_into().expect("29 bytes fits StringM<29>");
-        // Transmute StringM<29> → StringM<28>: same layout, only the const differs.
-        std::mem::transmute(sm29)
-    };
-    let memo = stellar_xdr::Memo::Text(too_long_str_m);
-
-    let mut builder = ClassicOpBuilder::new(
-        FUNDED_ADDRESS,
-        101,
-        "Test SDF Network ; September 2015",
-        100,
-    );
-    builder
-        .payment(
-            ISSUER_ADDRESS,
-            StellarAmount::from_stroops(1_000_000),
-            &Asset::Native,
-        )
-        .expect("payment op");
-
-    let err = builder
-        .memo(&memo)
-        .err()
-        .expect("memo() must return Err for > 28-byte TEXT memo");
-
-    assert!(
-        matches!(
-            err,
-            WalletError::Validation(ValidationError::MemoInvalidType { .. })
-        ),
-        "expected MemoInvalidType for > 28-byte TEXT memo, got: {err:?}"
     );
 }

@@ -1158,9 +1158,16 @@ async fn timed_out_timelock_execute_keeps_receipt_and_pending_row() {
     assert_eq!(sends.load(Ordering::SeqCst), 1);
 }
 
-type TreeSnapshot = std::collections::BTreeMap<std::path::PathBuf, Option<Vec<u8>>>;
+#[derive(Debug, PartialEq, Eq)]
+enum TreeEntry {
+    Directory,
+    File(Vec<u8>),
+    Lock { len: u64 },
+}
 
-/// Records directory existence and file contents, including receipts and reservations.
+type TreeSnapshot = std::collections::BTreeMap<std::path::PathBuf, TreeEntry>;
+
+/// Records directory existence and file contents (lock files by length), including receipts and reservations.
 fn snapshot_tree(root: &std::path::Path) -> std::io::Result<TreeSnapshot> {
     fn visit(
         root: &std::path::Path,
@@ -1175,10 +1182,21 @@ fn snapshot_tree(root: &std::path::Path) -> std::io::Result<TreeSnapshot> {
                 .map_err(std::io::Error::other)?
                 .to_owned();
             if entry.file_type()?.is_dir() {
-                snapshot.insert(relative, None);
+                snapshot.insert(relative, TreeEntry::Directory);
                 visit(root, &path, snapshot)?;
+            } else if path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.ends_with(".lock"))
+            {
+                snapshot.insert(
+                    relative,
+                    TreeEntry::Lock {
+                        len: entry.metadata()?.len(),
+                    },
+                );
             } else {
-                snapshot.insert(relative, Some(std::fs::read(&path)?));
+                snapshot.insert(relative, TreeEntry::File(std::fs::read(&path)?));
             }
         }
         Ok(())
@@ -1581,7 +1599,7 @@ async fn the_entry_guard_is_free_at_every_signer_rpc_and_writer_call() {
             count.fetch_add(1, Ordering::SeqCst);
         }) as Arc<dyn Fn() + Send + Sync>
     };
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let observation_calls = Arc::new(AtomicUsize::new(0));
     let observation = seed_observable_intent(
         &fixture,
@@ -1845,7 +1863,7 @@ async fn seed_observable_intent(
     std::fs::write(
         directory.join(format!("{PROFILE}.toml")),
         format!(
-            "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
+            "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {:?}\nsecondary_rpc_url = {:?}\n",
             endpoint.uri(),
             second_loopback_host(&endpoint.uri()),
         ),
@@ -1899,7 +1917,7 @@ async fn seed_observable_intent(
 async fn early_observation_precedes_window_gate() {
     use stellar_agent_core::policy::v1::criteria::rate_limit::RateLimitCriterion;
     let fixture = Fixture::new();
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
     let query_clock =
         stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(1000);
     let observation = seed_observable_intent(&fixture, false, None).await;

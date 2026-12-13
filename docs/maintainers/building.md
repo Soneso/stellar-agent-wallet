@@ -1,5 +1,8 @@
 # Building and testing
 
+The build and CI recipes below describe the `next` integration checkout.
+Use that checkout for contribution checks; `main` can have different toolchain and workflow definitions.
+
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
@@ -19,17 +22,14 @@ The toolchain is pinned in `rust-toolchain.toml`:
 
 ```toml
 [toolchain]
-channel = "stable"
+channel = "1.100.0"
 components = ["rustfmt", "clippy"]
 profile = "minimal"
 ```
 
-The channel is `stable` (not a fixed version). With `rustup` installed and the
-`stable` channel not yet installed, the first build in the workspace installs the
-pinned channel with the `rustfmt` and `clippy` components. A `stable` toolchain
-that already exists without them needs `rustup component add rustfmt clippy`.
-Run `rustup update stable` before a gate pass so `clippy` matches the latest
-stable lints.
+With `rustup` installed, the first build in the workspace installs Rust 1.100.0
+and the `rustfmt` and `clippy` components from `rust-toolchain.toml`.
+Local gates and workflow jobs use this same pinned version.
 
 When the `sh.rustup.rs` bootstrap script fails at `mktemp -d`, as it does in a
 sandbox that denies the system temporary directory, run the platform
@@ -42,7 +42,7 @@ uses the target `aarch64-apple-darwin`. On Windows the file is `rustup-init.exe`
 ```bash
 curl --proto '=https' --tlsv1.2 -sSfO https://static.rust-lang.org/rustup/dist/aarch64-apple-darwin/rustup-init
 chmod +x rustup-init
-./rustup-init -y --no-modify-path --profile minimal --default-toolchain stable \
+./rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.100.0 \
   --component rustfmt --component clippy
 export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
 ```
@@ -53,18 +53,20 @@ The workspace targets Rust edition 2024.
 
 ### Gate tools
 
-The gate suite uses three auxiliary Cargo subcommands. Install them with:
+The gate suite uses four auxiliary Cargo subcommands. Install them with:
 
 ```bash
 cargo install --locked cargo-llvm-cov --version 0.8.7
 cargo install --locked cargo-machete --version 0.9.2
 cargo install --locked cargo-deny --version 0.19.9
+cargo install --locked cargo-nextest --version 0.9.152
 ```
 
 `cargo-llvm-cov` uses the reference pins in `.github/workflows/coverage.yml`,
 one for each coverage measurement job.
-`cargo-machete` and `cargo-deny` use the reference pins in
-`.github/workflows/ci.yml`. The `Install surface` workflow checks this guide
+`cargo-machete`, `cargo-deny`, and `cargo-nextest` use the reference pins in
+`.github/workflows/ci.yml`. Both test matrices pin `cargo-nextest` at the same
+version, and both coverage measurement jobs install it at that version too. The `Install surface` workflow checks this guide
 against those pins with `.github/scripts/check-gate-tool-versions.sh`.
 
 `cargo-llvm-cov` also needs the `llvm-tools-preview` rustup component:
@@ -102,6 +104,13 @@ cargo build --release
 A release build without `--all-targets` surfaces dead code that a test-targets
 build can mask.
 
+MCP integration tests start the CLI executable as a server child.
+Build both packages with the feature flags used by the test invocation:
+
+```bash
+cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-run
+```
+
 ### Platform note: `windows-identity`
 
 `stellar-agent-windows-identity` reads the process-token user SID to bind approval
@@ -125,6 +134,11 @@ Dev-profile build and check loops remain incremental unless configuration or
 environment overrides them. Debug assertions stay enabled. Panic behavior,
 optimization levels, and release profiles retain their defaults.
 Distinct feature and profile builds can retain multiple artifact variants.
+
+The CI `test` and `feature-on-test` shards and the three Windows jobs set
+`CARGO_PROFILE_TEST_DEBUG: "0"` for the whole job, so their test builds also
+drop the workspace line tables. That setting changes no optimization,
+assertion, or other profile setting, and no step overrides it.
 
 For full debugging, remove conflicting profile or debug overrides and append
 these options to the selected offline test command:
@@ -176,8 +190,8 @@ earlier CLI runs. The consolidated full-suite run reported
 same Python checks that need PyYAML and build nothing: `workflow-invariants` and
 the `test-check-workflow-invariants.py`, `test-sync-labels.py`,
 `test-take-workflow.py`, and `test-triage-workflow.py` self-tests.
-These figures record the runs at the named commits. Seven gates of the current
-`--full` registry need PyYAML, and `--full --list` names the set.
+These figures record the runs at the named commits. Eight gates of the current
+`--full` registry need PyYAML; `--full --list` names the set.
 The docs-only run selected no Cargo gate, so its target directory stayed empty. The
 earlier coverage-alone run shared the machine with three unrelated builds, so
 its elapsed time is not comparable. The consolidated coverage-alone run executed
@@ -246,15 +260,34 @@ separate `llvm-cov-target` subtree.
 
 Start local verification with `bash .github/scripts/preflight.sh` and run the
 issue-specific acceptance commands. `bash .github/scripts/preflight.sh --full`
-runs the complete local registry, including coverage.
+runs the complete local registry, including coverage, except the two doctest rows.
+`bash .github/scripts/preflight.sh --quick` runs ten workspace checks without
+resolving a merge base or selecting changed paths.
+`--no-suites` keeps every other selected gate, runs the doctests in place of the
+test suites, and skips the Friendbot unit tests and coverage; CI runs the suites.
 
-CI runs the offline gates on every pull request to `main` or
-`mainnet-write`. Pull-request
-coverage requires the `coverage` label; live acceptance uses its separate
-workflow. A pull request into `mainnet-write` that changes only documentation,
+CI classifies changes as documentation-only, no Rust input, or full.
+The `ci-result` check validates the required results for each class.
+Opening, pushing to, or reopening a pull request evaluates coverage.
+The Coverage workflow emits the `coverage` result on every triggered event on both branches.
+Branch protection requires `coverage` on `main` only; on `next` it requires
+`ci-result (next)`, `changelog`, `install surface`, and `vendored-wasm`.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
+Editing or labeling a pull request starts no Coverage run.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
+Live acceptance uses its separate workflow. A pull request or unforced push into `next` that changes only documentation,
 as `.github/scripts/classify-docs-only.py` decides, skips the `ci.yml` build
 and test jobs and runs `docs-tests`: the tests that `.github/docs-tests.tsv`
 lists, which `.github/scripts/check-docs-reads.py` keeps complete.
+The classifier accepts `docs/**/*.md`, root `*.md`, `changelog.d/*.md`,
+`skills/stellar-agent-wallet/**/*.md`, and exactly `.github/PULL_REQUEST_TEMPLATE.md`.
+No other `.github/` path qualifies as documentation-only. The read checker covers the first four
+path patterns; the template exception applies only to classification.
 The check counts as a documentation read an `include_str!` or `include_bytes!`
 of a documentation path, in an attribute too, and a crate-level inner
 `#![doc = include_str!(..)]`.
@@ -268,21 +301,106 @@ crate-level doc include takes a `doc` row.
 The check does not see a test that walks the repository root, a helper in
 another package that holds the documentation path, an include whose file name
 arrives as a macro argument, a proc macro that reads a documentation file, or
-an embedding crate that takes a directory; review such code by hand.
-The full suite still covers them: every pull request into `main` runs the full
-`ci.yml` suite, every push to `mainnet-write` or `main` runs the workspace
-tests of `coverage.yml`, and a push that changes a path other than Markdown,
-`LICENSE`, or `.claude-plugin/**` runs `ci.yml`. A path under `skills/` counts,
-Markdown included.
-A push that changes only Markdown outside `skills/` skips `ci.yml`.
-A pull request retargeted to `main` runs the full set only after a new push.
-Local coverage, `cargo machete`, and `cargo deny check` are optional
-reproductions. See the build-gate dimension of the
+an embedding crate that takes a directory. Register those tests with an immediately preceding
+`# manual: <nonempty reason>` comment. Review the declaration against the source and verify the exact target and test with Cargo listing.
+Each declaration covers one following row. Empty, orphaned, and ambiguous declarations fail.
+Every other row must name a scanned read. Duplicate rows fail with their TSV line number.
+Shared reads accept any one matching target; all legitimate target variants remain valid rows.
+Suggested rows are unique in first-seen order; unreachable or untested shared reads name every affected package in sorted order.
+The conservative string-literal rule includes the recovery display-hint test.
+The unconditional `release-contracts` job runs the documentation-read check and its self-test.
+The `docs-tests` job compiles all targets and executes registered tests in both feature states.
+The full suite still covers them: every pull request into `main` and push to
+`main` runs the full `ci.yml` suite and coverage. A push to `next` skips
+coverage measurement only for a proven documentation-only change;
+CI still runs the documentation tests and the
+`coverage` job passes without measuring. On a pull request into `next`
+without the `coverage` label, an uncertain classification defers measurement to
+the merge, and a failed classification fails the `coverage` check. On a push to
+`next`, either a failed or uncertain classification attempts measurement.
+A failed classifier still fails the final `coverage` result because the `changes`
+job did not succeed.
+
+For pull requests and unforced pushes into `next`, the classifier also emits `rust_inputs` from the same changed paths.
+Documentation paths, every `changelog.d/` path, and `.github/scripts/` paths outside `RUST_INPUT_SCRIPTS` qualify as having no Rust input.
+The exceptions name scripts and data consumed by the skipped jobs or crates, plus the classifier, its helpers, and `ci-result.py`.
+They include `classify-self-tests.py`, `install-packages.sh`, `check-production-surface.py`, and `check-test-results.py`.
+Renames count both paths, and deletions count as changes.
+Unknown paths, empty or unreadable diffs, forced pushes, `main`, schedules, and dispatches require Rust jobs.
+Documentation-only events also have `rust_inputs=false` and retain their documentation tests.
+Otherwise, `rust_inputs=false` skips `fmt`, `clippy`, `doc`, `test`, `test-extra`, `feature-on-clippy`, `feature-on-doc`, `feature-on-test`, `feature-on-test-extra`, `windows-storage`, `windows-libraries`, `windows-console`, `platform-keyring`, and `machete`.
+The `docs-tests` job runs unless cancelled when `docs_only=true` or `rust_inputs=false`.
+This covers mixed documentation and script changes. Every other job keeps its existing condition.
+Outside documentation-only mode, missing or malformed `rust_inputs` runs the fourteen jobs.
+The `ci-result` check rejects either classifier output unless it is `true` or `false`.
+It also rejects the contradictory pair `DOCS_ONLY=true` and `RUST_INPUTS=true`.
+In the no-Rust class, the aggregate requires those fourteen jobs to skip and every other job, including `docs-tests`, to succeed.
+Each accepted Rust job skip prints `skipped: ok: no Rust input in this change`.
+The workflow invariant check pins the job conditions, the classifier output, and the aggregate environment.
+Every CI job whose condition reads a `changes` output must need `changes`.
+These CI classes do not change Coverage rules or branch protection.
+
+After retargeting a pull request, push or reopen it so CI and coverage run for
+the new base.
+For `main`, this runs the full CI set and install surface.
+It also produces the required `ci-result (main)` check.
+
+`ci.yml` also runs on `workflow_dispatch`, which takes no inputs. A dispatched
+run is a full run. For any event other than a pull request or an unforced push into
+`next`, `classify-docs-only.py` prints `docs_only=false`, `rust_inputs=true`, and
+`classify-self-tests.py` selects every self-test group. Every job then runs
+except `docs-tests`, which runs for either reduced class. A dispatch on `main` or
+on a tag also checks the skill archive, as a push to `main` does. Its result
+check is `ci-result (<ref name>)`.
+The `ci-triggers` rule of `check-workflow-invariants.py` requires this trigger
+and refuses every other new event. The release preflight accepts a successful
+dispatched run on `main` or on the tag in place of a missing or failed `ci.yml`
+push run of the tagged commit; the `release-ci-evidence` rule pins that check.
+See [What the release preflight refuses](releasing.md#what-the-release-preflight-refuses).
+
+The `feature-discipline`, `release-contracts`, `workflow-selftests`, and `install-surface` jobs keep
+checks unconditional, with the skill archive exception below.
+On pull requests into or pushes to `next`,
+`classify-self-tests.py` selects self-tests by changed inputs; every other event
+and any uncertain diff selects all groups. Missing outputs also run the steps.
+The same classifier exposes `deploy_macos` through the `changes` job.
+It is `false` only for a proven pull request into `next` with no changed or deleted
+deploy input: `scripts/deploy/**`, `.github/workflows/ci.yml`,
+`.github/scripts/classify-self-tests.py`, or `.github/scripts/changed_paths.py`.
+Every push, pull request into `main`, dispatch, and uncertain diff selects macOS.
+Missing or unexpected output also selects macOS.
+All groups include `.github/**`, every `Cargo.toml` and `Cargo.lock`, the root
+`rust-toolchain.toml`, `Cross.toml`, `deny.toml`, `scripts/**`, and `contracts/**`.
+The `scripts` group also includes `.config/nextest.toml` for the workflow
+invariant self-test, and any deletion or rename source for CODEOWNERS.
+The `rust` group includes `crates/**`, every `build.rs`, and this building guide.
+The `docs` group includes every Markdown file, `skills/**`, and `.claude-plugin/**`.
+It also declares `crates/stellar-agent-mcp/src/tools/transaction_status.rs` and
+`crates/stellar-agent-approval-remote/Cargo.toml` as maintenance documentation inputs. The
+`preflight` group includes changelog files, `CONTRIBUTING.md`, this guide,
+`skills/**`, the smart-account vendor reference, and the sep7, sep5,
+windows-identity, test-support, mpp, and x402 `src/lib.rs` files. Both rename endpoints
+count. Outside `--quick`, local preflight retains its self-tests and runs the full registry, except
+the two doctest rows, with `--full`.
+Local coverage and `cargo deny check` are optional reproductions; preflight
+runs `cargo machete` for every Rust change. See the build-gate dimension of the
 [review checklist](review-checklist.md#8-build-gates).
 
 CI also checks the skill archive.
-CI skips this check for pull requests into and pushes to the `mainnet-write` integration branch.
+CI skips this check for pull requests into and pushes to the `next` integration branch.
 The pull request that merges that branch into `main` runs the check.
+
+### Skill source and line endings
+
+The [release procedure](releasing.md#cut-a-release-tag) owns skill archive preparation and validation.
+The integration checkout's packaging script refuses skill source containing CR bytes.
+Its `.gitattributes` selects LF line endings for `skills/stellar-agent-wallet/` on every platform.
+For an existing CRLF checkout, commit or stash changes in that folder first.
+Rewrite that folder with LF line endings:
+
+```bash
+git -c core.autocrlf=false archive HEAD skills/stellar-agent-wallet/ | tar -xf -
+```
 
 ### Preflight
 
@@ -295,10 +413,23 @@ bash .github/scripts/preflight.sh
 ```
 
 - `--base <ref>` compares the branch with its merge base with `<ref>`. The
-  default is `upstream/main`, or `origin/main` when `upstream/main` is missing
-  or an ancestor of `origin/main`, or `main` when neither exists.
+  default is `upstream/next`, or `origin/next` when `upstream/next` is missing
+  or an ancestor of `origin/next`, or `next` when neither exists.
 - `--full` runs every gate in the registry, with workspace Cargo commands.
-  It includes coverage and its floor check.
+  It includes coverage and its floor check, and leaves out the `doctest` and
+  `feature-on:doctest` rows unless you pass `--no-suites`.
+- `--quick` runs exactly `docs-style`, `install-surface`, `docs-reads`,
+  `changelog`, `feature-discipline`, `fmt`, `clippy`, `rustdoc`,
+  `feature-on:clippy`, and `feature-on:doc`, in registry order.
+  It keeps workspace commands, ignores changed paths and package narrowing,
+  and resolves no merge base. It cannot combine with `--full` or `--base`.
+  `--quick --list` prints those ten rows and runs nothing.
+- `--no-suites` selects `doctest` and `feature-on:doctest` in place of `test`
+  and `feature-on:test`, and neither when no selected package has a library
+  target. It never selects
+  `test-support-friendbot`, `coverage`, `coverage-floors`,
+  `coverage:feature-on`, or `coverage-floors:feature-on`. Every other gate runs
+  as without the option. It combines with every other option.
 - `--list` prints the selected gates, one `<id><TAB><command>` line each in
   registry order, and runs nothing.
 
@@ -316,9 +447,9 @@ command that the preflight prints when PyYAML is missing:
 python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH
 ```
 
-The changed set is the union of the paths that differ from the merge base and
+Outside `--quick`, the changed set is the union of the paths that differ from the merge base and
 the paths that `git status` lists. It includes untracked and deleted files.
-Every run includes the four always gates: `docs-style`, `install-surface`,
+Every run except `--quick` includes the four always gates: `docs-style`, `install-surface`,
 `gate-tool-versions`, and `docs-reads`. Each path selects the gates of every scope class it
 matches:
 
@@ -329,25 +460,34 @@ matches:
   scopes also apply to Markdown files.
 - A fragment under `changelog.d/`, the changelog utility, or its test selects
   `changelog` and `self-test:test-changelog.py`.
-  The changelog workflow selects both workflow invariant gates.
-- A workflow under `.github/workflows/`, a file under `.github/actions/`, or
-  `.github/labels.yml` selects `actionlint`.
+- Any `.yml` or `.yaml` workflow under `.github/workflows/`, or a file under
+  `.github/actions/`, selects `actionlint` and both workflow invariant gates.
+  `rust-toolchain.toml` and `.config/nextest.toml` also select both workflow invariant gates;
+  `.github/labels.yml` also selects `actionlint`.
 - A file under `.github/scripts/` selects the self-test of the script it
   changes, and a changed shell script also selects shellcheck.
-- A file under `skills/` or `.claude-plugin/` selects the skill archive check.
+  For deleted self-test files, `select_self_tests` selects no rows, and
+  `shellcheck-changed` excludes the deleted paths. Other selectors can still select their rows.
+  A change to `package-skill.sh` selects `test-preflight.sh`, which exercises it.
+- A file under `skills/` or `.claude-plugin/`, including deletion or rename,
+  selects source validation with `package-skill.sh --check-source`.
+  Archive comparison is selected only by `--full`, which also validates source.
 - A file under `crates/`, `tests/`, or `examples/`, or a root `Cargo.toml`,
   `Cargo.lock`, `rust-toolchain.toml`, `rustfmt.toml`, `Cross.toml`, or
-  `deny.toml`, selects the Rust gates.
+  `deny.toml`, selects the Rust gates, `machete` included, as CI runs its
+  `machete` job for every change with Rust inputs.
 - A file under `interop/` adds no gate of its own, since the interop
   harnesses run under `--full`.
 
-Clippy, rustdoc, and tests select the packages that own the changed Rust
+Without `--full` or `--quick`, clippy, rustdoc, and tests select the packages that own the changed Rust
 paths, in path order, followed by their direct dependents, sorted by name.
 A selection that holds `stellar-agent-mcp` also takes `stellar-agent-cli`,
 whose executable the MCP tests start.
 Cargo builds the required dependency closures. A dependent names an owner by
 `path`, directly or through `workspace = true`, in `[dependencies]`,
-`[dev-dependencies]`, or a target-specific dependency table.
+`[dev-dependencies]`, `[build-dependencies]`, or any of their target-specific tables.
+Renamed dependencies count too. Each selected package appears once; transitive-only
+dependents are not added.
 
 Clippy and rustdoc use the same `-p` list as tests, with every declared feature
 except `default` and `mainnet-write`. Clippy, rustdoc, and tests pass
@@ -356,6 +496,12 @@ except `default` and `mainnet-write`. Clippy, rustdoc, and tests pass
 Tests use the offline features that at least one selected package declares:
 `test-helpers`, `test-hooks`, `test-loopback`, and `verifier-registry`, in that
 order.
+The doctest rows list only the selected packages with a library target: a
+`[lib]` table, or a `src/lib.rs` when the package does not set `autolib = false`.
+They take the offline features, and `mainnet-write` for `feature-on:doctest`,
+from those packages alone. A selection without a library target, such as
+`stellar-agent-cli` alone, selects no doctest row. Workspace commands keep
+`--workspace`, which skips packages without a library as CI does.
 
 A Rust path outside every member selects workspace commands. This includes
 root manifests, the lockfile, the toolchain, paths under `tests/`, and deleted
@@ -389,12 +535,14 @@ without `--full`, and so do the coverage floors when the coverage run failed or
 was unavailable. The script exits 0 when no gate failed and none was
 unavailable, and 1 otherwise. It exits 2 for a usage error, a missing
 prerequisite, a base without a merge base, an unreadable workspace manifest,
-or, without `--full`, an install surface check that Python cannot load.
+or, without `--full` or `--quick`, an install surface check that Python cannot load.
 
 The registry, in run order, with what selects each gate. `--full` selects every
-gate except `shellcheck-changed`, which needs a changed shell script.
+gate except `shellcheck-changed`, which needs a changed shell script, and the
+two doctest rows, which need `--no-suites`.
+`--quick` selects only the ten rows listed above, independently of these triggers.
 
-1. `docs-style`, `install-surface`, `gate-tool-versions`, and `docs-reads`: every run.
+1. `docs-style`, `install-surface`, `gate-tool-versions`, and `docs-reads`: every run except `--quick`.
    `changelog` and its self-test `test-changelog.py`: a change under
    `changelog.d/` or to `changelog.py`. A change to the self-test also runs
    `changelog`.
@@ -402,105 +550,157 @@ gate except `shellcheck-changed`, which needs a changed shell script.
 3. `feature-discipline` and its self-test: a change to a manifest, the
    lockfile, a workflow, a composite action, a file under `.github/scripts/`,
    `Cross.toml`, a cargo config path, a build script, a Rust source under
-   `crates/`, or this guide. The checker fetches the locked graph, then
-   checks the topology, the workflow commands, and the resolved features
-   offline.
+   `crates/`, `tests/`, or `examples/`, or this guide. Preflight runs the checker alone, using cached
+   locked dependencies to check the topology, workflow commands, and resolved
+   features offline. CI keeps its separate fetch step. The same changes
+   select `consolidation`, which runs `check-consolidation.py base` with the
+   preflight base, and its self-test `test-check-consolidation.py --mutations`.
+   They also select `serial-order` and its normal and `--mutations` self-tests.
+   In each test binary, shared serial keys follow `keyring` > `mainnet_clock` > `default`.
+   Every test body naming `ClassicRun` holds `mainnet_clock`; comments and literals do not count.
+   Other named keys retain a consistent order within the binary.
+   The checker also requires `mint_tests.rs` and both named mint tests, each holding `mainnet_clock`.
 4. Three self-tests, each on a change to itself or to a file in its list:
    - `test-check-binary-marker.sh`: `check-binary-marker.sh`
    - `test-release-checks.sh`: `check-binary-marker.sh`,
-     `check-packaged-markers.sh`, `release/verify-*.sh`, or `release/sodium.sh`.
-     It also tests `release/check-host.sh` and `derive-alias.sh`; a change to
-     those selects it only under `--full`.
+     `check-packaged-markers.sh`, `release/verify-*.sh`, `release/check-host.sh`,
+     or `release/sodium.sh`. It also tests `derive-alias.sh`; a change to
+     that script selects it only under `--full`.
    - `test-check-provenance.py`: `check-provenance.py` or a provenance fixture
-5. `workflow-invariants`: a change to `release.yml`, `publish.yml`,
-   `notarize-smoke.yml`, `labels.yml`, `stale.yml`, `triage.yml`,
-   `triage-review.yml`, `triage-sweep.yml`, `welcome.yml`, `coverage.yml`,
-   `release-rehearsal.yml`, `ci.yml`, `vendored-wasm.yml`, or `changelog.yml`
-   under `.github/workflows/`, to
-   `.github/actions/`, or to a file under `.github/scripts/` that one of them
-   names.
+5. `workflow-invariants`: a change to `rust-toolchain.toml` or `.config/nextest.toml`,
+   any `.yml` or `.yaml` file under `.github/workflows/`, or any file under
+   `.github/actions/`. A file under `.github/scripts/` also selects this gate
+   when a workflow in `preflight.sh`'s `INVARIANT_WORKFLOWS` list or a file under
+   `.github/actions/` names it.
+   The workflow list includes `changelog`, so changes to `changelog.py` and
+   `test-changelog.py` select both invariant gates.
    `triage.yml` handles item events; `triage-review.yml` starts `triage-sweep.yml`
    after a submitted review, with a schedule as the fallback; an approving review
    leaves the labels alone.
-6. The other self-tests, in filename order. Each runs when the file it
-   tests or the self-test itself changes:
+6. The other self-tests, in registry order. Each runs when the file it tests
+   changes, or when the self-test itself changes and still exists:
    - `test-check-coverage.py`: `check-coverage.py`
    - `test-check-crates-exist.sh`: `check-crates-exist.sh`
-   - `test-check-docs-reads.py`: `check-docs-reads.py`
-   - `test-check-docs-style.py`: `check-docs-style.py`
+   - `test-install-packages.py`: `install-packages.sh`, or any workflow that calls it
+   - `test-check-production-surface.py`: `check-production-surface.py`
+   - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
+   - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
+   - `test-maintenance-docs.py`: `README.md`, this guide, `docs/mcp.md`, the skill's
+     `troubleshooting.md` and `mcp-tools.md`, and the maintenance validation fragment.
+     Its inputs also include MCP's `transaction_status.rs` and approval-remote's `Cargo.toml`.
+   - `test-check-docs-style.py` and its separate `--mutations` row:
+     `check-docs-style.py`
    - `test-check-gate-tool-versions.sh`: `check-gate-tool-versions.sh`
-   - `test-check-install-surface.py`: `check-install-surface.py`, or a file
-     that check reads
+   - `test-check-install-surface.py` and its separate `--mutations` row:
+     `check-install-surface.py`. Changes to other files that check reads select
+     only the main self-test.
    - `test-check-no-direct-sasignersetbaselined-emit.sh`:
      `check-no-direct-sasignersetbaselined-emit.sh`
    - `test-check-proof-matrix.py`: `check-proof-matrix.py`
    - `test-check-ref-on-main.sh`: `check-ref-on-main.sh`
-   - `test-check-workflow-invariants.py`: `check-workflow-invariants.py`, or
-     any change that selects `workflow-invariants`, because the self-test
+   - `test-check-run-evidence.py`: `check-run-evidence.py`
+   - `test-check-workflow-invariants.py`: `check-workflow-invariants.py`,
+     `rust-toolchain.toml`, `.config/nextest.toml`, or any other change that
+     selects `workflow-invariants`, because the self-test
      runs that check on copies of the same files
-   - `test-classify-docs-only.py`: `classify-docs-only.py`
+   - `test-classify-docs-only.py`: `classify-docs-only.py`, `changed_paths.py`, or
+     `docs_paths.py`
+   - `test-classify-self-tests.py`: `classify-self-tests.py` or `changed_paths.py`
+   - `test-ci-result.py` and its separate `--mutations` row: `ci-result.py`
    - `test-compare-crate-sums.py`: `compare-crate-sums.py`
-   - `test-preflight.sh`: `preflight.sh`
+   - `test-preflight.sh`: `preflight.sh` or `package-skill.sh`
    - `test-publish-crates-check.sh`: `publish-crates.sh`
    - `test-publish-crates-verify.sh`: `publish-crates.sh`
-   - `test-rebuild-vendored-wasm.sh`: `rebuild-vendored-wasm.sh`
-   - `test-run-testnet-acceptance.sh`: `run-testnet-acceptance.sh`
+   - `test-publish-release-evidence.py`: `.github/workflows/publish.yml`,
+     `check-provenance.py`, `fixtures/SHA256SUMS`, or the provenance fixture
+     in `fixtures/`. Its registry row requires `jq`; CI and preflight each run
+     it in its own step.
+   - `test-rebuild-vendored-wasm.sh` and its separate `--mutations` row:
+     `rebuild-vendored-wasm.sh`
+   - `test-run-testnet-acceptance.sh`: `run-testnet-acceptance.sh` or
+     `check-payment-evidence.py`
    - `test-sync-labels.py`: `sync-labels.py`, `.github/labels.yml`, or
      `.github/workflows/labels.yml`
-   - `test-take-workflow.py`: `.github/workflows/take.yml`
+   - `test-shell-exit-sentinels.py`: the eight cleanup targets in its `TARGETS` table,
+     or `test-rebuild-vendored-wasm.sh`. Deleted self-tests select no sentinel row.
+     The vendored-wasm self-test runs this probe once per parent invocation with its selected Bash,
+     including Bash 3.2 in the portability job.
+   - `test-take-workflow.py` and its separate `--mutations` row:
+     `.github/workflows/take.yml` or the existing self-test. Both rows require PyYAML and `jq`.
    - `test-triage-workflow.py`: `.github/workflows/triage.yml` for item events,
      `.github/workflows/triage-review.yml` for submitted reviews, and
      `.github/workflows/triage-sweep.yml` for the sweep that follows each review,
      with a schedule as the fallback
    - `test-validate-unsigned-archive.py`: `validate-unsigned-archive.py`
-   - `test-welcome-workflow.py`: `.github/workflows/welcome.yml`
+   - `test-welcome-workflow.py` and its separate `--mutations` row:
+     `.github/workflows/welcome.yml` or the self-test itself while that file exists
 7. `shellcheck-preflight`: a change to `preflight.sh` or `test-preflight.sh`.
 8. `shellcheck-changed`: any other changed shell script under
    `.github/scripts/` or `.github/actions/` that still exists, under `--full`
    too.
    `deploy-shellcheck` and `deploy-harness`: a change under `scripts/deploy/`.
-9. `package-skill`: a change under `skills/` or `.claude-plugin/`.
+9. `skill-source`: a change under `skills/` or `.claude-plugin/`, including deletion or rename.
+   This local gate first requires the skill source directory, then validates symlinks,
+   platform junk, CR bytes, and relative links without archive tools or staging.
+   `package-skill`: archive comparison, selected only by `--full`.
+   The CI archive step checks the release pull request into `main` and skips `next`.
 10. `vendored-tree-check`: a change under `crates/stellar-agent-smart-account/`
     or `contracts/`, or to `rebuild-vendored-wasm.sh`.
 11. `publish-check` and `baseline-gate`: `--full` only.
-12. `fmt`, `clippy`, `rustdoc`, and `test`: a Rust change. `proof-matrix`: a
+12. `fmt`, `clippy`, `rustdoc`, and `test`: a Rust change. `doctest`: in
+    place of `test` with `--no-suites`. `proof-matrix`: a
     change under a crate's `src/` or `tests/`, or to `proof-matrix.toml` or
     `check-proof-matrix.py`.
 13. `feature-on:clippy`, `feature-on:doc`, `feature-on:test`, and
-    `feature-on:network`: a Rust change. `feature-on:network` checks the
+    `feature-on:network`: a Rust change. `feature-on:doctest`: in place of
+    `feature-on:test` with `--no-suites`. `feature-on:network` checks the
     forwarding of the network crate without the CLI or MCP feature
     unification. `proof-matrix:feature-on`: the changes that select
     `proof-matrix`.
 14. `release-shape`: `--full` only. It needs libudev on Linux; see
     [Feature discipline and release markers](#feature-discipline-and-release-markers).
 15. `test-support-friendbot`: a Rust change whose test packages include
-    `stellar-agent-test-support`, or that selects the workspace command.
-16. `test-vendored-release-cfg`: a Rust change whose test packages include
-    `stellar-agent-smart-account`, or that selects the workspace command.
-17. `test-policy-pin-release-cfg`: a Rust change whose test packages include
-    `stellar-agent-core`, or that selects the workspace command.
-18. `machete`, `deny`, `coverage`, `coverage-floors`, `coverage:feature-on`,
-    and `coverage-floors:feature-on`: `--full` only. Each floor check
+    `stellar-agent-test-support`, or that selects the workspace command,
+    without `--no-suites`.
+16. `production-surface`: a change to `check-production-surface.py`, or a Rust
+    change whose planned packages include `stellar-agent-core` or
+    `stellar-agent-smart-account`, including workspace selections. It needs Cargo
+    and libudev on Linux and runs in full mode.
+17. `machete`: a Rust change. `deny`, `coverage`, `coverage-floors`,
+    `coverage:feature-on`, and `coverage-floors:feature-on`: `--full` only,
+    and the four coverage rows never with `--no-suites`. Each floor check
     requires its own successful measurement in the current run.
-19. `inbox-js` and `mainnet-presence-js`: a change under
+18. `inbox-js` and `mainnet-presence-js`: a change under
     `crates/stellar-agent-approval-ui/src/web/` or
     `crates/stellar-agent-approval-ui/src/operator_enroll/web/`. `inbox-js`
-    also runs on a change under `crates/stellar-agent-webauthn-bridge/src/web/`.
-20. `interop:mpp` and `interop:sdk-v17`: `--full` only.
+    also runs on a change under `crates/stellar-agent-webauthn-bridge/src/web/`
+    or `crates/stellar-agent-approval-remote/src/web/`, including deletions.
+    Those two paths do not select `mainnet-presence-js`.
+19. `interop:mpp` and `interop:sdk-v17`: `--full` only.
 
-`package-skill.sh`, `release-preflight-version-check.sh`, `run-docs-tests.py`,
-and `check-payment-evidence.py` have no self-test.
+`test-preflight.sh` exercises the source and archive modes of `package-skill.sh`.
+`release-preflight-version-check.sh` and `run-docs-tests.py` have no self-test.
 The preflight runs the workflow checks with `python3`, which needs PyYAML importable, for example from
 the `.venv` virtual environment of the PyYAML install command.
 
-The preflight does not carry these CI checks: the `windows-storage` and
+The preflight does not carry these CI checks: the `windows-storage`,
+`windows-libraries`, `windows-console`, and
 `platform-keyring` jobs, the `stellar-agent-test-support` feature matrix of the
-`test` job, the setup steps, and the virtual environment of the workflow checks.
-It also omits the integration changelog guard of `changelog.yml`, the
+`test-extra` job, the setup steps, the disk reports of the coverage jobs, and the virtual environment of the workflow checks.
+The nextest shards run in CI. Both local test rows run unsharded Cargo
+commands, which include doctests and need no nextest. The `doctest` and
+`feature-on:doctest` rows mirror the separate doctest steps of CI and run only
+with `--no-suites`.
+Both coverage rows run instrumented nextest and need `cargo-nextest`; without
+it they are unavailable and neither floor runs.
+It also omits the integration changelog guard of `changelog.yml`, which
+protects `CHANGELOG.md`, existing unreleased fragments, and the fragment README.
+Other omissions include the
 measurement and cancellation checks of the `coverage` job, and the Python 3.11
-repeat of the Python self-tests. Nor does it carry the
+repeat of the Python self-tests, or the CI self-test selector step. Nor does it carry the
 rebuild of the `vendored-wasm` workflow: its two stellar-cli build jobs, its
-`rebuild` and `vendored-wasm` jobs, and the rebuild decision of its `check` job.
+`macos-portability`, `rebuild`, and `vendored-wasm` jobs, and the rebuild
+decision of its `check` job.
 
 Each registry entry names the workflow, job, and step of the CI step it
 mirrors, and the self-test checks those names against the workflows. Every
@@ -513,9 +713,9 @@ Package-scoped tests use the offline features the selected packages declare.
 
 ### Full suite
 
-`bash .github/scripts/preflight.sh --full` runs the complete local registry.
-The commands below reproduce its workspace Rust checks individually.
-Coverage, machete, and deny remain optional local reproductions.
+`bash .github/scripts/preflight.sh --full` runs the complete local registry
+except the two doctest rows. The commands below reproduce its workspace Rust checks individually.
+Coverage and deny remain optional local reproductions.
 
 #### Format
 
@@ -559,14 +759,62 @@ cargo check -p stellar-agent-network --features mainnet-write
 This runs the offline unit, integration, and doc-tests. Live acceptance uses
 its separate workflow and feature selections; see [Test tiers](#test-tiers).
 
+The `test` and `feature-on-test` jobs each partition the workspace into three
+nextest shards, with matrix fail-fast disabled. The offline shards disable
+default features; the feature-on shards enable `mainnet-write`.
+`test-extra` runs offline doctests, the feature-off proof matrix, Friendbot
+unit tests, the production test-helper boundary proof, and the
+test-support feature sets. `feature-on-test-extra` runs feature-on doctests,
+the isolated network check, and the feature-on proof matrix.
+Each proof matrix requires nonempty row, claim, and cell arrays and at least
+one applicable claim/row pair for the requested configuration. Excluded and
+delivery arrays may be absent or empty. Pending and not-applicable cells remain legal.
+An empty reference set needs an explicit listing file or workspace listing;
+otherwise validation fails before Cargo can select an unrestricted workspace.
+
+The offline shards and `test-extra` share the `test` cache that `docs-tests`
+restores. Only offline shard 1 saves it, on pushes; `test-extra` only restores.
+All feature-on build jobs share the `feature-on` cache. Only feature-on shard 1
+saves it, on pushes; the feature-on clippy, rustdoc, and extra jobs only restore.
+Release-shape uses its own `release-shape` prefix and shared key. Pull requests
+restore it; only pushes to `next` save it. Release and rehearsal remain cache-free.
+Plan for roughly 2 GiB per retained release-shape key, including release and debug artifacts.
+This is an unmeasured allowance, not a limit. Additional keys consume repository
+capacity and can evict `test` and `feature-on` caches. Record the first archive
+and target sizes, total occupancy, configured budget, and restore/save behavior.
+
+Reproduce shard 1 locally in either feature state (use 2 or 3 for the other shards):
+
+```bash
+cargo nextest run --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --partition count:1/3 --profile ci
+cargo nextest run --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --partition count:1/3 --profile ci
+```
+
+The CI profile disables fail-fast and retries. The job timeout is the only
+timeout. The empty `test-groups` table retains the comment explaining how tests
+that share a file path or port join a group with `max-threads = 1`.
+The local preflight's test rows run the unsharded Cargo commands above and need
+no nextest; its coverage rows need it. With `--no-suites`, it runs only the
+doctests of those commands.
+
 #### Coverage
 
 ```bash
-cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json
+cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json
 python3 .github/scripts/check-coverage.py cov-feature-off.json --configuration feature-off
-cargo llvm-cov --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-on.json
+cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json
 python3 .github/scripts/check-coverage.py cov-feature-on.json --configuration feature-on
 ```
+
+Each measurement runs instrumented nextest over the whole workspace selection,
+unpartitioned, under the CI profile of `.config/nextest.toml`: no fail-fast, no
+retries, and no test groups. Nextest runs each test in its own process. The
+measurement passes no `--doctests` flag, so doctests stay unmeasured. The
+report is a summary export: each file entry keeps its `filename` and its
+`summary` counts, which hold the line covered and count values the floors read,
+and drops the detailed segment, function, and branch arrays.
+Local measurement needs `cargo-llvm-cov`, its `llvm-tools-preview` component,
+and `cargo-nextest` from [Gate tools](#gate-tools).
 
 Coverage enforces the per-crate floors in `.github/scripts/check-coverage.py`.
 The default floor is 85% offline line coverage. Explicit lower floors cover
@@ -578,27 +826,63 @@ The floors form a regression ratchet, set a few points below each crate's
 current offline coverage. The aspirational target for new code is 90% per
 crate. Coverage measures feature-off and feature-on independently. Two
 parallel report-only checks, `coverage (feature-off)` and
-`coverage (feature-on)`, each write one report. The required check `coverage`
-checks both job results and enforces both floors on the reports of the same
-run. Each run resets its instrumentation data, writes a separate report and
-uses the selected configuration's floors. Live tiers that attempt RPC and
+`coverage (feature-on)`, each write one report. The `coverage` check, required on `main`,
+checks both job results and, when measurement is required, enforces both floors
+on the reports of the same run. Each measuring run resets its instrumentation
+data, writes a separate report and uses the selected configuration's floors.
+Live tiers that attempt RPC and
 Friendbot access remain disabled.
 
-CI runs this gate in the Coverage workflow. A push to `mainnet-write` or
-`main` runs it and seeds the coverage caches. It also runs weekly on main, on a
-pull request that carries the `coverage` label, and on demand through
-`workflow_dispatch`. A failed, canceled, or skipped measurement fails
-`coverage`. A maintainer adds the label to a pull request that changes Rust
-code. Local reproduction is optional.
+CI runs the `coverage` job on every triggered event.
+All Coverage jobs have constant names.
+An unlabeled pull request into `next` defers measurement to its push after merge.
+The `coverage` label requires both measurements and floors, including docs-only changes.
+A skipped run requires successful classification and both measuring jobs
+skipped.
+Only a measured run checks out source, downloads reports and enforces floors.
+Pushes to `main` always measure.
+Pushes to `next` skip measurement only for proven docs-only changes.
+Those docs-only pushes pass `coverage` without measuring.
+Measuring pushes seed the coverage caches.
+The gate also runs weekly on main and on demand through `workflow_dispatch`.
+A failed, canceled, or unexpectedly skipped measurement fails `coverage`.
+A known red coverage floor on a push to `next` stops further merges into `next`.
+The corrective fix may merge to restore the floors.
+Ordinary integration resumes when that fix's push coverage is green.
+Merges need not wait for every pending coverage push; the stop applies when a failure is known.
+The pull request into `main` still requires both coverage floors.
+Local reproduction is optional.
 
-Each report artifact carries the run attempt in its name, so `coverage` reads
-only the reports of its own attempt. A rerun of the gate alone, or of one
-measurement job, finds no report of its attempt and fails. After a failed
+Opening, pushing to, or reopening a pull request evaluates coverage.
+The `coverage` label takes effect on the next push or reopen.
+After retargeting a pull request, push or reopen it so CI and coverage run for
+the new base.
+Editing or labeling a pull request starts no Coverage run.
+Removing a label starts no Coverage run.
+Pull request runs cancel their predecessors.
+Push, schedule, and dispatch runs each have their own group.
+
+Each report artifact carries the run attempt in its name, so a measuring
+`coverage` run reads only the reports of its own attempt. When measurement is
+required, a rerun of the gate alone or of one measurement job finds no report of
+its attempt and fails. After a failed
 download, a maintainer reruns all jobs.
 
 Rust caches in `ci.yml` and `coverage.yml` save on push runs only. A pull
 request restores matching entries from its base branch and the default branch,
 subject to eviction.
+Each coverage measurement job has exactly one rust-cache step, with the
+`coverage` prefix and the push-only save, and no `shared-key` or `key` input.
+The action adds the job ID to the key, so each feature state has one cache
+writer per branch and run. Pull requests restore only. Static ownership does
+not rule out same-key reservations by concurrent runs, and a missing cache
+never fails a measurement.
+
+Each coverage measurement job frees the directories of the test shards'
+cleanup in its `Free disk space` step and prints the free space before and
+after. After the measurement, also when it fails, a disk report step prints
+the free space and the count and total size of the raw `*.profraw` profiles
+under `target/`.
 
 #### Unused dependencies
 
@@ -621,8 +905,10 @@ See [Licenses](#licenses) for the allow-list posture.
 ```bash
 python3 .github/scripts/check-install-surface.py
 python3 .github/scripts/test-check-install-surface.py
+python3 .github/scripts/test-check-install-surface.py --mutations
 python3 .github/scripts/check-docs-style.py
 python3 .github/scripts/test-check-docs-style.py
+python3 .github/scripts/test-check-docs-style.py --mutations
 bash .github/scripts/check-gate-tool-versions.sh
 bash .github/scripts/test-check-gate-tool-versions.sh
 actionlint
@@ -632,35 +918,103 @@ The install surface check covers the documented install commands, version
 pins, and secret-seed procedures, the binstall metadata of the CLI crate, and
 the library-only shape of the MCP crate, which names no executable target and
 no binstall table and is never an install target; its header defines each
-rule. Its self-test runs the check on copies of
-the tree, with one violation injected per case. The docs style check applies
-the writing rules of CONTRIBUTING.md to the tracked Markdown files; its header
-defines each rule and the baseline. The Python scripts need Python 3.11 or
-later.
+rule. Its self-test runs the check on copies of the tree, with one violation
+injected per case. It also runs 9 mutation controls. Each control changes one
+refusal in a temporary checker copy and requires its pinning case to fail. The
+docs style self-test also runs 15 mutation controls. Each control changes one
+rule regex or checker guard in a temporary checker copy and requires its
+pinning case to fail. The docs style check applies the writing rules of
+CONTRIBUTING.md to the tracked Markdown files; its header defines each rule
+and the baseline. The Python scripts need Python 3.11 or later.
+
+The install surface control names, and `all` for every control, are the values
+accepted by `--mutations <control>`. For every row, the pinning case passes on
+the original checker and must break on the mutant:
+
+| Control | Pinning case | Mutation in the checker copy | Expected break |
+| --- | --- | --- | --- |
+| `library-package` | rule 1: install of the MCP package | Disable the library-package refusal | Checker reports no violation |
+| `install-locked` | rule 1: unlocked install | Disable the cargo install lock requirement | Checker reports no violation |
+| `binstall-locked` | rule 1: unlocked binstall | Disable the binstall lock requirement | Checker reports no violation |
+| `binstall-strategies` | rule 1: binstall without --disable-strategies | Disable the required-strategies check | Checker reports no violation |
+| `build-locked` | rule 1: clone block cargo build without --locked | Disable the cargo build lock requirement | Checker reports no violation |
+| `version-pins` | rule 2: doc pin differs | Omit `check_rule_2` | Checker reports no violation |
+| `seed-literals` | rule 3: quoted export | Omit `check_rule_3` | Checker reports no violation |
+| `seed-unset` | rule 3b: missing unset | Omit `check_rule_3b` | Checker reports no violation |
+| `package-metadata` | rule 4: changed pkg-url | Omit `check_rule_4` | Checker reports no violation |
+
+The docs style control names, and `all` for every control, are the values
+accepted by `--mutations <control>`. For every row, the pinning case passes on
+the original checker and must break on the mutant:
+
+| Control | Pinning case | Mutation in the checker copy | Expected break |
+| --- | --- | --- | --- |
+| `em-dash` | em dash | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `en-dash` | joined en dash | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `curly-quotes` | left single quote | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `filler` | lowercase filler | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `emoji` | face emoji | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-initialis` | initialization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-serialis` | serialization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-recognis` | recognition stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-authoris` | authorization stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-behaviour` | behavior stem | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `british-licence` | license noun | Rule regex replaced with a never matching pattern | Checker reports no violation |
+| `inline-mask` | inline span | Remove inline masking from the prose masker | All 11 rules reported inside one code span |
+| `link-mask` | link license destination | Remove link masking from the prose masker | `british-licence` reported in a link destination |
+| `allowance-boundary` | em-dash equals allowance | Change `count > allowed` to `count >= allowed` | One hit reported against an allowance of one |
+| `duplicate-key` | duplicate path | Remove the duplicate baseline key guard | Duplicate JSON keys accepted without an input error |
 
 The gate tool check compares the versions in [Gate tools](#gate-tools), in the
 other workflows, and in the composite actions with each tool's reference
 workflow pin: `coverage.yml` for `cargo-llvm-cov`, `ci.yml` for
-`cargo-machete` and `cargo-deny`. `coverage.yml` holds two `cargo-llvm-cov`
-pins at one version; the first is the reference pin. Its header defines the
+`cargo-machete`, `cargo-deny`, and `cargo-nextest`. `coverage.yml` holds two `cargo-llvm-cov`
+pins at one version; `ci.yml` holds two `cargo-nextest` pins at one version.
+The two `cargo-nextest` pins of `coverage.yml` are not reference pins; the
+check compares each with the reference version.
+The first pin of each tool is its reference pin. The check's header defines the
 accepted line shapes, and its self-test runs it on fixture trees with one drift
 form per case.
 
 ### Windows storage regression (CI-only)
 
-CI runs a `windows-storage` job on a Windows runner covering the storage
-behaviors that differ on Windows and cannot be exercised locally on
-macOS/Linux: the audit-log module (including the writer's sidecar-lock
-semantics, where `LockFileEx` on the log file itself would block readers) and
-the approval / toolset-grant store persistence tests, scoped to
-`stellar-agent-core`. The job also tests the headless keyring, Windows
-identity, DPAPI, the MPP store, the smart-account crate, the MCP rule tools,
-and the MCP console events with the feature off and on. There is no local
-equivalent off Windows; changes to
-`audit_log`, the approval store, or file-locking behavior should expect this
-job to be the deciding signal.
+CI runs three parallel jobs on Windows runners covering the behaviors that
+differ on Windows and cannot be exercised locally on macOS/Linux. There is no
+local equivalent off Windows.
 
-### Platform keyring and deployment scripts (CI-only)
+- `windows-storage` tests the audit-log module (including the writer's
+  sidecar-lock semantics, where `LockFileEx` on the log file itself would block
+  readers) and the approval / toolset-grant store persistence tests, scoped to
+  `stellar-agent-core`, plus the headless keyring, Windows identity, DPAPI, and
+  the MPP store. Changes to `audit_log`, the approval store, or file-locking
+  behavior should expect this job to be the deciding signal.
+- `windows-libraries` runs the smart-account library suite and the MCP rule
+  tools.
+- `windows-console` tests the MCP console events with the feature off, then on.
+
+Together they hold eight prebuilds and eleven timed commands: storage four and
+five, libraries two and two, console two and four. Each execution uses the
+package selection, features, and host target of its preceding prebuild in the
+same job; no job reuses another job's build. The two core regression steps
+share one prebuild; the other package selections each have their own.
+The storage library suites pass `--no-default-features`, and the
+console-event suites use paired feature-off and feature-on builds.
+The log checks require one DPAPI pass, three shutdown passes, and four
+driver passes.
+The other six commands require positive totals for each named target and a
+passed test in every specified filter family. A positive aggregate cannot cover
+an empty target or filter. Each timed step runs under `set -euo pipefail`, so
+command failure and timeout fail the step before any log check.
+
+The three jobs share one setup: `windows-2025`, a 90-minute timeout, the same
+checkout, Rust toolchain, Python 3.13, and Strawberry Perl steps, and a
+rust-cache step with the `windows-storage` prefix, `cache-on-failure`, and the
+push-only save. The action adds the job ID to each cache key, so each job
+caches its own build. Each job sets `CARGO_PROFILE_TEST_DEBUG: "0"`.
+`ci-result` requires all three jobs, and the workflow invariant check pins each
+job's setup and its ordered steps.
+
+### Platform keyring (CI-only) and deployment scripts
 
 CI runs a `platform-keyring` job on an Ubuntu runner. It starts GNOME Keyring
 in a private D-Bus session and runs `keyring_platform_roundtrip` in
@@ -673,19 +1027,26 @@ local check only builds it:
 cargo test -p stellar-agent-network --features live-platform-keyring --test keyring_platform --no-run
 ```
 
-A `deploy-scripts` job runs on Ubuntu and on macOS. Its Linux leg runs
-shellcheck on the scripts in `scripts/deploy/`, and both legs run the
-deployment harness:
+The `deploy-scripts` Linux leg runs for every change that is not documentation only.
+Its macOS leg runs on every push, on pull requests into `main`, and on pull
+requests into `next` that change or delete a deploy input listed above.
+Dispatches and uncertain diffs also run macOS; documentation-only changes skip the job.
+The Linux leg runs shellcheck on `scripts/deploy/`, and each selected leg runs
+the deployment harness:
 
 ```sh
 bash scripts/deploy/test-deploy.sh
 ```
 
 The harness renders the wrapper and sudoers templates into a temporary root
-and runs them against logging stubs. It needs bash, python3, and perl, and no
-root, sudo, or network. Each host checks the wrappers against its own `stat`,
-`ls`, and `pgrep`. The preflight runs shellcheck and the harness when a file
-under `scripts/deploy/` changes.
+and runs them against logging stubs. It needs bash, python3, and perl with its
+`Digest::SHA` module, and no root, sudo, or network. On Linux it also needs
+`getfacl` and `setfacl` from the `acl` package, which the Linux leg installs:
+the Linux wrappers read ACLs with `getfacl`, and the harness builds Linux ACL
+fixtures with `setfacl`.
+Each host checks the wrappers against its own `stat`, `pgrep`, and ACL tool:
+`ls -lde` on macOS, `getfacl` on Linux. The preflight runs shellcheck and the
+harness when a file under `scripts/deploy/` changes.
 
 The `providers` form of `provision` reads a TOML fragment on standard input.
 It accepts `oracle_provider_url` only on one top-level line, in double quotes
@@ -701,9 +1062,11 @@ escape sequence. Both reasons say how to write the value.
 
 On macOS, `cli-launch keychain-access-lists` runs
 `security dump-keychain -a` on the wallet account's login keychain. It is a
-tier B form, which accepts the profile absent or account-owned, is exempt
-from the mainnet state check, and refuses any further token with exit 64. The command prints item attributes and access
-lists, never secret data.
+tier B form, which accepts an absent profile and requires a present one to
+be account-owned with mode 0600, no symlink, and no ACL entry that grants
+access, is exempt from the mainnet state check, and refuses any further
+token with exit 64. The command prints item attributes and access lists,
+never secret data.
 
 ## Test tiers
 
@@ -720,7 +1083,12 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `test-hooks`: test-only observation and fault-injection hooks in
   `stellar-agent-network`, `stellar-agent-nonce`, `stellar-agent-pool`, and
   `stellar-agent-smart-account`.
-- `test-loopback`: loopback-listener test surface in `stellar-agent-network`.
+- `test-loopback`: loopback test surface in `stellar-agent-network`
+  (`friendbot::fund_with_friendbot_allowing_loopback`,
+  `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+  counterparty fetch address check) and the
+  `accounts create --fund-with-friendbot` hook in `stellar-agent-cli` (active
+  only with `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1`).
 - `testnet-helpers`: keypair generation, Friendbot HTTP, and live-network client
   helpers in `stellar-agent-test-support`. Pulled in transitively by the
   `testnet-acceptance` feature of the crates that submit on-chain.
@@ -729,8 +1097,19 @@ declared on individual crates (and on `stellar-agent-test-support`), are:
 - `wiremock-helpers`: `wiremock`-based HTTP doubles in
   `stellar-agent-test-support`.
 
-The CI `test (offline)` job and the Coverage workflow run the offline tier
+The CI `test` shards and `test-extra` job and the Coverage workflow run the offline tier
 with `--features test-helpers,test-hooks,test-loopback,verifier-registry`.
+
+The mainnet toolset test
+`tools::toolsets_mainnet_tests::public_late_toolset_commit_signs_fresh_bounded_approved_intent`
+commits twelve payments through one run and its durable history. Its first case
+waits on real clocks until approval creation plus 50,000 and plus 61,000
+milliseconds. The other eleven cases move one virtual clock, installed through
+`install_wall_clock`, to the same boundaries: core, policy, server, and nonce
+time read it on the test thread, and the mounted RPC responders read it through
+the fixture slot. At each virtual boundary the test checks that every clock
+shows the exact timestamp. Network deadlines keep Tokio's real timer. The test
+needs `mainnet-write`; a feature-off run selects none of it.
 
 MPP changes can reproduce their focused protocol and security checks and
 both binary adapters with:
@@ -742,10 +1121,14 @@ cargo test -p stellar-agent-core -p stellar-agent-approval-ui \
 cargo test -p stellar-agent-cli -p stellar-agent-mcp
 bash .github/scripts/publish-crates.sh --check
 bash .github/scripts/test-publish-crates-check.sh
-bash .github/scripts/package-skill.sh --check
+bash .github/scripts/package-skill.sh --check-source
 bash .github/scripts/check-no-direct-sasignersetbaselined-emit.sh
 bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh
 ```
+
+Release preparation rebuilds the skill archive with `bash .github/scripts/package-skill.sh`,
+verifies it with `bash .github/scripts/package-skill.sh --check`, and runs `bash .github/scripts/preflight.sh --full`.
+A pull request into `next` leaves the archive for release preparation.
 
 Release preparation must bump the workspace and every internal dependency pin
 to the next unpublished version before verifying the packaged MPP crate with
@@ -801,7 +1184,8 @@ cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features \
 ```
 
 ```bash
-cargo test -p stellar-agent-network --no-default-features --features testnet-acceptance
+cargo test -p stellar-agent-network --no-default-features \
+  --features testnet-acceptance,test-hooks --test oracle_outcome_testnet_acceptance
 ```
 
 The `testnet-acceptance` feature is dev- and CI-only and must not be enabled in any
@@ -818,15 +1202,287 @@ WebAuthn bridge, or the SEP-48, DeFi, DeFindex, and soroban-spec-tools
 crates, so a test build of `stellar-agent-smart-account` alone compiles none
 of them.
 
-These tests require network reachability to testnet RPC and Friendbot. Testnet is
-the default network; Friendbot funding is testnet-only. Live acceptance runs
-with `mainnet-write` off by default: the runner passes `--no-default-features`
-to every suite. With `MAINNET_WRITE=on`, each suite of a crate that declares a
+Transaction suites require network reachability to testnet RPC and Friendbot.
+The provider preflight below uses only RPC `getNetwork` requests. Testnet is
+the default network; Friendbot funding is testnet-only. The local driver defaults
+to `MAINNET_WRITE=off`; workflow dispatch defaults to `mainnet_write=true`.
+The driver passes `--no-default-features` to every suite.
+With `MAINNET_WRITE=on`, each suite of a crate that declares a
 `mainnet-write` feature also enables that feature, which is the build the
 binaries ship by default. A crate without the feature builds as with
 `MAINNET_WRITE=off`. Any other value fails the run before the first suite.
 Either way the suites run against testnet, so these tests establish no
 live-mainnet acceptance.
+
+#### Three-provider preflight
+
+`provider_preflight_testnet_acceptance` in `stellar-agent-cli` checks three
+configured providers using protected Stellar Testnet identity rules. Each role
+must report the actual Testnet passphrase and a supported protocol version.
+Only `getNetwork` is called. Successful responses cannot establish independent
+administration: the acceptance operator attests that all three operators are
+independent. All three normalized hosts and operators must differ, including
+the secondary/oracle pair. Missing prerequisites fail the test.
+
+Supply `STELLAR_AGENT_ACCEPTANCE_PROVIDERS` as inline TOML text, never a filename.
+It has no profile defaults or overlays. Schema version 1 requires these fields:
+
+| Table | Required fields |
+| --- | --- |
+| Root | `schema = 1`, `environment`, `configuration`, `chain = "stellar:testnet"`, `pairwise_independent = true` |
+| `primary`, `secondary`, `oracle` | Credential-free `url`, matching `host`, nonempty administering `operator`, and an `authentication` table |
+| `secondary`, `oracle` | `independent_of_primary = true` |
+| `platform` | Public `reference`, explicit `no_secret`, and `secret_refs` array |
+| `remote` | Public `origin`, `rp`, `reference`, and `tls` table |
+| `remote.tls` | Public `reference`, explicit `no_secret`, and `secret_refs` array |
+
+The `environment` and `configuration` identifiers contain 1–128 ASCII letters,
+digits, underscores, dots or hyphens. `STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT`
+must equal the manifest's environment. Every setup reference is nonempty;
+`no_secret = true` requires an empty `secret_refs` array, while false requires
+nonempty reference strings. These are public provisioning references, not
+wallet readiness or signed-origin/TLS proof. This stage opens no wallet keyring
+or TLS key. Unknown fields, including secret-value fields, are refused.
+
+Each role's authentication is explicit: `mode = "public"` permits no secret
+reference, placement or injected slot. `mode = "credential"` requires
+`secret_ref` and an existing RPC credential `placement` table (header, query or
+path, as described in [Provider credentials](../profiles.md#provider-credentials)).
+All placements and URL compatibility are validated before credentials resolve.
+Use these fixed per-role process environment slots:
+
+| Role | Selected reference | Secret value |
+| --- | --- | --- |
+| Primary | `STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL` |
+| Secondary | `STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL` |
+| Oracle | `STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF` | `STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL` |
+
+The selected reference must equal that role's `secret_ref`. Values stay in the
+process environment and zeroizing memory, never the manifest or attempt logs.
+All credentials must resolve before the first request. No role borrows another
+role's credential, retries anonymously, or switches endpoints. Do not put
+secrets in provider URLs, including arbitrary path segments.
+
+Run the direct CLI integration target with `--no-default-features --features
+testnet-acceptance --test provider_preflight_testnet_acceptance`, then repeat
+with `--features mainnet-write,testnet-acceptance`. Alternatively select
+`FILTER=provider_preflight_testnet_acceptance` through the serialized driver,
+with `MAINNET_WRITE=off` and `on`. This target needs no keyring. Its registry
+index is 59, so it belongs to `SHARE=2/2`; an unset share selects it too.
+A complete result records the configuration identifier, actual chain, compiled
+build capability and each role's authority/protocol observations. Every invocation
+revalidates configuration and probes again using one bounded deadline.
+
+CI obtains the maintained environment name from repository configuration
+`TESTNET_ACCEPTANCE_ENVIRONMENT`, validates it in the uncredentialed config job,
+and uses the output to select the credentialed execution environment.
+`TESTNET_ACCEPTANCE_PROVIDERS_V2` and the three `TESTNET_ACCEPTANCE_<ROLE>_SECRET_REF`
+variables are repository variables. The roles are PRIMARY, SECONDARY and ORACLE.
+The secrets they name remain acceptance environment secrets. Each attempt
+generates its own TLS, owner and signer material, so no workflow step maps such
+a secret.
+The config job refuses the release-signing environment and references beginning
+with `APPLE_`, ignoring ASCII case. It also refuses malformed secret names.
+It hands the checked references to the execution jobs. Each execution job stops
+before its script runs when a reference differs from the checked value.
+The workflow maps these values to the fixed process slots above. Empty CI role
+bindings are unset; nonempty public-role bindings are refused.
+
+The uncredentialed `provider-build` job compiles only the selected preflight
+target without running it. The credentialed `provider-execution` job installs
+and compiles nothing. It downloads this run's artifact beneath `runner.temp`
+and verifies revision, target, feature state, share and filter metadata before
+executing the binary. Missing or mismatched artifacts fail without rebuilding.
+The runner requires `PROVIDER_ARTIFACT` and `TESTNET_ATTEMPT_DIR` before work.
+It also requires `FILTER` to be set; an empty value selects preflight.
+The build driver and runner resolve relative artifact and attempt paths from the caller's working directory.
+Temporary output lives in the attempt directory and is removed on exit;
+retained attempt logs, statuses and metrics remain available.
+Both legacy shares explicitly delegate the provider, oracle outcome, platform and
+browser targets; the final workflow result requires both legacy shares, all three
+separate execution jobs and their four uncredentialed builds.
+Local driver execution still runs the target directly. Both paths reuse
+cargo-free attempt handling and retain first failures even after diagnostic
+retry success. The existing suites keep their uncredentialed route.
+
+#### Oracle outcome verifier
+
+`oracle_outcome_testnet_acceptance` in `stellar-agent-network` drives the submit
+path's oracle verifier through its `test-hooks` entry against the manifest's
+oracle. It funds an ephemeral account through Friendbot and submits two ordinary
+payments through the manifest's primary: one applies, one fails on chain.
+The failed hash must return the code of the primary's own answer. The applied
+hash and a hash that names no transaction must confirm nothing.
+It validates the complete provider manifest before resolving credentials or
+building clients, including when a filter selects only this target.
+It reads the primary and oracle roles and their credential slots as above, uses
+no keyring and unlocks no protected route. Its evidence names only the oracle
+URL's redacted authority.
+Run the direct target with `--no-default-features --features
+testnet-acceptance,test-hooks --test oracle_outcome_testnet_acceptance`, then
+add `mainnet-write`. Its registry index is 62, so it belongs to `SHARE=1/2`; an
+unset share selects it too.
+In CI the uncredentialed `oracle-build` job builds it without a share pin, and
+the credentialed `provider-execution` job runs the prebuilt binary through
+`run-oracle-outcome.sh` after the provider preflight. That runner checks the
+artifact metadata as the provider runner does, with an empty share.
+
+Provider acceptance requires successful observations in both feature states.
+The helper labels injected adapters with `evidence = "provider-preflight-offline"`.
+Only successful execution through the live adapter emits
+`evidence = "provider-preflight-complete"`. This check
+does not establish platform readiness, signed provisioning, witness freshness,
+signed fee authority, consent, payment or runtime activation. Later acceptance
+stages must revalidate their consumed configuration and satisfy those checks.
+
+#### Protected platform provisioning
+
+`platform_provisioning_testnet_acceptance` requires a real Linux Secret Service
+store and the same three-provider configuration. Its exact live test is
+`protected_testnet_platform_provisioning_is_ready`. A successful provider
+preflight or backend label alone is insufficient. Every invocation validates
+public inputs and references, resolves all values, and probes the three actual
+Testnet endpoints before creating wallet state or opening the native store.
+
+Supply `STELLAR_AGENT_ACCEPTANCE_PLATFORM` as inline TOML with schema 2 and no
+unknown or duplicate fields. These public fields are required:
+
+| Fields | Meaning |
+| --- | --- |
+| `schema`, `environment`, `configuration` | Version 2 and the same provider-manifest identity |
+| `setup`, `no_unlock_secret` | `linux-secret-service-session-v1` and `true` |
+| `prefix` | ASCII profile-name prefix beginning `acceptance-`, at most 48 bytes |
+| `approval_export` | TOML string containing the existing public enrollment JSON export |
+| `rp_id`, `origin_mode` | Explicit RP and `local` or `signed` mode |
+| `preset`, `asset` | Existing spending preset and `XLM` or Testnet `USDC` |
+| `unlisted_budget`, `total_budget` | Explicit boolean preset settings |
+| `classic_max_fee_per_op_stroops`, `contract_transfer_max_fee_stroops` | Nonzero signed fee caps |
+
+`tolerated_loss` and `typical_payment` are amount strings required by the chosen
+preset. Signed origin mode requires `approval_origin` alone. The parent
+generates a leaf for that origin's host in memory, keeps its SPKI pin and drops
+the key and CA; the existing origin/pin validators apply to that pin. A record
+that still carries `owner_secret_ref`, `signer_secret_ref` or
+`approval_cert_spki_sha256` refuses, as does schema 1. Local mode uses the
+existing `localhost` RP and has no origin. Only credential ID
+and public key are consumed from the export. Its profile, RP, fingerprint and
+rendered policy entry supply no binding authority. The owner signs the
+credential in this attempt's policy. Obtain a genuine public export from the
+existing enrollment ceremony; this harness does not exercise its authenticator.
+
+The provider manifest's `platform.reference` must equal the fixed setup above,
+with `no_secret = true` and `secret_refs = []`. There is no keyring-unlock
+reference or secret-value slot. Each attempt, including a diagnostic retry,
+starts a dedicated D-Bus session and a foreground GNOME Keyring daemon with `--unlock` and
+private temporary data and runtime directories. A fresh random unlock value is
+generated inside that execution step, retained in memory and sent through
+the owned daemon's stdin, which Python closes after writing. It is never a command argument, file or log.
+The Python session process owns a foreground `dbus-daemon` with its socket inside the attempt's mode-0700 directory.
+On TERM, INT, or HUP, it terminates and waits for the worker while the keyring daemon and bus still run.
+Teardown stops the worker, keyring daemon, and bus daemon in that order. It
+removes session directories only after every process terminates and cleanup
+succeeds. A teardown failure fails the attempt, retains its root and remaining
+state, and preserves the primary error. A keyring daemon or bus that exited
+before teardown began is a primary failure: teardown still removes the session
+directories. Only a daemon or bus that fails or exits abnormally in response to
+teardown is a teardown failure. Operators supply package/service
+availability and session permissions.
+
+The `fresh-owned-home` worker generates the owner and the signer seed once, in
+memory, from the OS random source after its own input checks. They must derive
+distinct identities. Each seed goes only to its explicit seed ceremony through
+that command's environment; no file, log or other process receives it. The
+parent, the session and the `validate-only` worker generate and read no seed.
+The parent passes the generated pin to the session and both worker modes in the
+internal `ACCEPTANCE_APPROVAL_PIN` slot; it is the only generated value that
+crosses a process boundary. The slots `STELLAR_AGENT_ACCEPTANCE_OWNER_SECRET_REF`,
+`STELLAR_AGENT_ACCEPTANCE_OWNER_SEED`, `STELLAR_AGENT_ACCEPTANCE_SIGNER_SECRET_REF`,
+`STELLAR_AGENT_ACCEPTANCE_SIGNER_SEED`, `STELLAR_AGENT_ACCEPTANCE_TLS_SECRET_REF`
+and `STELLAR_AGENT_ACCEPTANCE_TLS_BUNDLE` are retired: a present one refuses
+before any generation, in the harness and in the prebuilt entrances.
+Provider reference/value slots remain those listed above; credential-mode values
+are enrolled via stdin with their exact role placement. Public roles create no
+credential entry. Actual repository secret names are operator configuration,
+not defaults supplied by the harness.
+
+Set `EXPECTED_REVISION` to the checked-out 40-character lowercase commit SHA.
+Direct execution and platform bundle creation compare it with the checkout before
+reading provider credential values or compiling the bundle.
+For direct Cargo execution, set `STELLAR_AGENT_TEST_KEYRING=platform` and
+`STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring`, and unset both
+`STELLAR_AGENT_KEYRING_BACKEND` and `STELLAR_AGENT_HEADLESS_KEYRING_KEY`. Run from
+the checkout with all required operator inputs:
+
+```bash
+cargo test -p stellar-agent-cli --no-default-features \
+  --features testnet-acceptance,live-platform-keyring \
+  --test platform_provisioning_testnet_acceptance \
+  protected_testnet_platform_provisioning_is_ready -- --exact --nocapture
+```
+
+Repeat with `mainnet-write,testnet-acceptance,live-platform-keyring`. Both legs
+contact actual Testnet and must pass at the same source/configuration revision.
+Through the driver, select `FILTER=platform_provisioning_testnet_acceptance`,
+`STELLAR_AGENT_TEST_KEYRING=platform` and `MAINNET_WRITE=off`, then `on`.
+The driver clears headless selectors on explicit platform selection; direct
+execution refuses contradictions. Index 60 belongs to share `1/2` and
+`browser_origin_testnet_acceptance` at index 61 belongs to share `2/2` in the
+65-suite registry (33/32). An unfiltered local headless run now fails before
+building. Unrelated headless legacy filters remain supported.
+
+CI keeps legacy storage selection separate. `platform-build` installs only
+`libudev-dev pkg-config` and performs one integration-only `cargo test --no-run
+--message-format=json` invocation per selected feature leg. The artifact records
+must identify exactly one non-test `stellar-agent` binary and one test harness,
+with matching features. `platform-execution` installs `gnome-keyring dbus`, uses
+the maintained environment and executes no Cargo, compiler, toolchain or cache.
+It consumes `TESTNET_ACCEPTANCE_PLATFORM_V2` and the provider inputs. The shared
+`run-testnet-attempt.sh --platform-prebuilt` entrance requires
+`STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `TESTNET_ATTEMPT_DIR`, `EXPECTED_REVISION`,
+`MAINNET_WRITE`, `SHARE` and `FILTER`. The last two must be set; empty values
+select all shares and targets. It verifies
+current-run metadata and digests, then sets `STELLAR_AGENT_ACCEPTANCE_CLI` to the
+verified sibling executable. A prebuilt run never falls back to
+`CARGO_BIN_EXE_stellar-agent` or searches PATH. Missing or stale artifacts fail
+without rebuilding. Runtime libraries must be installed on the execution host.
+Local attempts remove their temporary build bundle on exit, including build
+failures. Temporary platform output logs are removed on exit; retained attempt
+logs, statuses and metrics remain in the attempts directory.
+
+Each attempt creates a fresh nondefault profile and marked `home/` inside an
+owned attempt root. Session and temporary directories are siblings of that
+home, so session startup preserves the worker's fresh-home check.
+After protected V1 init and oracle authoring, it losslessly edits only the
+configured secondary URL and provider fields, preserving other profile bytes,
+then uses the ordinary profile loader with no overlays. All three persisted
+role records must match the manifest before audit creation or enrollment.
+Equivalent quoted values keep their original bytes.
+Audit-key creation precedes owner enrollment, signer enrollment/binding and key
+ceremonies. Initial owner signing, enablement, re-signing, a verified production
+policy load and two compare-only enablement checks must all succeed.
+Each check compares the owned files and provisioned keyring coordinates before
+and after the call and refuses any change.
+`--state` reports nonce presence; `--check` verifies the installation. Live
+readiness additionally requires current keyed/anchored audit facts and the
+primary endpoint's identity, health and ledger time under one bounded deadline.
+
+Owned keyring coordinates are registered before creation, including audit
+companions and window generation. Explicit cleanup verifies absence and fails
+the attempt on removal failure, preserving any earlier error.
+Cancellation signals the Python session process, which terminates the worker and waits for its cleanup with both services available.
+Cancellation
+observed after worker exit also refuses success. Abrupt process or host loss
+cannot guarantee cleanup: identify residual temporary directories by the
+`platform-session-` prefix and the dedicated attempt profile namespace. With
+all attempt processes stopped, operators remove only that attempt's session,
+home and helper-derived coordinates; never enumerate/delete an unrelated store.
+No wallet-home archive or raw child transcript is retained. Successful evidence
+contains source/build/configuration/setup identity, public verification results,
+audit count/digest/time and readiness time, and is complete only after cleanup.
+Offline fixtures cannot emit the live completion label. Neither this result nor
+provider preflight authorizes a later transaction. Browser consent, payments,
+transaction-time witnesses and runtime activation require their own evidence;
+protected runtime writes remain latched.
 
 The MPP acceptance target also requires Node.js and pnpm for the pinned released
 `@stellar/mpp` server harness. Its package and lock files must contain the exact
@@ -854,11 +1510,15 @@ no evidence.
 To run the full live leg, use the serialized driver, which paces the suites so
 Friendbot and the RPC load balancer are not hit back-to-back:
 
+The full selection and both shares require only the provider and platform inputs
+listed above. No stored TLS, owner or signer slot may be present. Set
+`EXPECTED_REVISION` to the checkout's full commit hash.
+
 ```bash
-.github/scripts/run-testnet-acceptance.sh                # everything
+STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # everything
 FILTER=stellar-agent-dex .github/scripts/run-testnet-acceptance.sh   # one crate
-SHARE=1/2 .github/scripts/run-testnet-acceptance.sh          # first share
-MAINNET_WRITE=on .github/scripts/run-testnet-acceptance.sh   # mainnet-write build
+SHARE=1/2 STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # first share
+MAINNET_WRITE=on STELLAR_AGENT_TEST_KEYRING=platform .github/scripts/run-testnet-acceptance.sh # mainnet-write build
 ```
 
 `SHARE=k/N` selects zero-based registry indices `i` where `i % N == k - 1`, preserving registry order. Unset or empty `SHARE` selects all suites. Other values require positive decimal integers with `k <= N`; invalid values refuse before any build.
@@ -866,19 +1526,58 @@ MAINNET_WRITE=on .github/scripts/run-testnet-acceptance.sh   # mainnet-write bui
 `FILTER` applies inside the selected share. A filter matching no registered suite refuses in every share. A share with no matching entries reports zero selected suites and succeeds.
 
 The driver enforces a completeness guard: it fails the run if any
-`tests/*testnet*.rs` or `tests/*_browser_acceptance.rs` file on disk is missing
-from its suite list, so a new live suite must be added to `SUITES` in
+`tests/*testnet*.rs` or `tests/*_browser_acceptance.rs` file outside paths containing
+`fixtures` is missing from its suite list, so a new live suite must be added to `SUITES` in
 `.github/scripts/run-testnet-acceptance.sh`. The self-test
 `.github/scripts/test-run-testnet-acceptance.sh` checks the suite list against
 the files in both directions, the browser suite list, the feature selection,
 and the refusal of an unknown `MAINNET_WRITE` value. The `release contracts` CI
-job runs it with a 20-minute job timeout. The budget covers the signer-set
+job runs it with a 30-minute job timeout. The budget covers the signer-set
 baseline self-test, workflow invariant cases and mutation controls, and the
 other release contract checks.
 
-Each result line carries the wall seconds of the attempt that produced the
-result. A retried suite also carries the seconds of all its attempts, as in
-`pass (retry, 412 s, 830 s total)`. Console and workflow summary headers name
+A share with locally selected legacy suites first builds their isolated CLI.
+A failed build stops the share before any suite. The protected platform and
+browser targets each build their own matching harness and CLI bundle as
+described above. The legacy feature-off command is:
+
+```bash
+cargo build --locked --release -p stellar-agent-cli --bin stellar-agent \
+  --no-default-features --features test-helpers \
+  --features stellar-agent-network/test-helpers
+```
+
+The on state replaces `test-helpers` in the first feature argument with
+`mainnet-write,test-helpers`. Dependency helpers isolate keyring and storage
+paths as in the CLI child tests. Product features and release builds keep
+their definitions. The five caps, list-rules, and horizon CLI tests fail
+before network access if the binary is missing, unreadable, or lacks isolation.
+Each child uses a marked `StateSandbox` through `cli_child::cli_command`.
+
+A first failed attempt keeps the suite and share failed. Ordinary test
+failures get one diagnostic retry after 60 seconds; browser suites can get
+a third attempt after 90 seconds. A build error, zero-test pass, or record setup
+failure gets no retry.
+Each attempt retains `<suite>.attempt-<n>.log` and
+`<suite>.attempt-<n>.status` under the repository's `target/tmp/testnet-attempts/`.
+Output streams live to the job log. A `.metrics` sidecar retains elapsed seconds
+and the skip count across the logging pipeline. A directory or record reservation
+failure fails the share with its own note in the summary.
+`TESTNET_ATTEMPT_DIR` overrides that directory. Existing records are never
+replaced or deleted; another invocation continues the numbering.
+Sourcing the driver preserves the caller's working directory.
+The driver resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, `PROVIDER_ARTIFACT`, `TESTNET_ATTEMPT_DIR`, `GITHUB_STEP_SUMMARY`, and `STELLAR_AGENT_PAYMENT_EVIDENCE_DIR` paths from the caller's working directory.
+The attempt runner resolves relative `STELLAR_AGENT_ACCEPTANCE_BUNDLE`, `STELLAR_AGENT_ACCEPTANCE_CLI`, and `TESTNET_ATTEMPT_DIR` paths from the caller's working directory.
+`main` then changes to the repository root before running Cargo or the harness, and `--platform-once` and `--browser-once` create a missing attempt directory before writing temporary logs.
+The driver locates its own repository files through a single repository root.
+Suite discovery matches paths relative to the repository root, so checkout directory names do not affect the inventory.
+If changing to that root or listing suite files fails, the driver reports the failure on stderr and refuses the run.
+A successful empty listing remains valid.
+The summary lists every attempt status for each suite whose first attempt failed.
+
+Each result line carries the wall seconds of the last attempt.
+A retried suite also carries the seconds of all its attempts.
+Console and workflow summary headers name
 the share, selected suite count and build, `mainnet-write off` or `mainnet-write on`.
 The summary closes with the leg's wall time. In a workflow run the step summary table has a `seconds`
 column with each suite's seconds across its attempts.
@@ -887,18 +1586,44 @@ The same script backs the `Testnet acceptance` workflow
 (`.github/workflows/testnet.yml`), which runs on manual dispatch and on a
 weekly schedule; it is deliberately not part of per-push CI. A dispatch takes
 an optional suite filter input, a `keyring` choice of `headless` (the default)
-or `platform` for native-capable suites, and the boolean `mainnet_write` input, which
-runs every suite against the build with `mainnet-write` on. A scheduled run
-builds with `mainnet-write` off.
+or `platform` for legacy native-capable suites, and the boolean `mainnet_write` input,
+which defaults to `true`. The boolean `full_run` defaults to `false` and controls
+continuation after failure; it never changes the selection.
+
+The checkout-free `config` job chooses the feature state once.
+A schedule computes `floor((epoch_seconds - 345600) / 604800)` at job start:
+even weeks use on, odd weeks use off. Weeks begin Monday at 00:00 UTC.
+Rerunning failed jobs retains the config output; a full rerun within the same
+Monday-to-Sunday week computes the same state.
 
 The workflow chains `acceptance-1` with `SHARE=1/2` and `acceptance-2` with
 `SHARE=2/2`. Each job has a 360-minute limit. The second job waits for the first
-and runs after failure unless the workflow is canceled. Both jobs honor
-`TESTNET_SCHEDULE=off` on scheduled events. Workflow concurrency serializes runs,
+and requires successful config and either successful share 1, or failed share 1
+with `full_run=true`. A canceled workflow never starts share 2.
+Scheduled jobs require `refs/heads/main` and honor `TESTNET_SCHEDULE=off`.
+The completion job uses the same schedule guard with `always()`.
+For enabled runs it fails if any required job fails or is skipped.
+Manual dispatch bypasses the schedule switch. Workflow concurrency serializes runs,
 and each driver serializes its selected suites. Both jobs use the filter,
 build selection, browser setup, and secondary RPC environment. Each job then
-checks its payment evidence with `check-payment-evidence.py` and uploads it as
-an artifact, also after a failed run.
+checks its payment evidence with `check-payment-evidence.py`.
+Both jobs explicitly check out `github.sha` and verify HEAD before the driver.
+Every evidence row must match that revision and the config feature state.
+The checker requires all selected payment tests, including the full filtered
+registry when live execution has no share. Local fixture selection stays separate.
+Validation also runs with Python optimization enabled. Missing fields name their
+row and key. Schema, ledger, and send/debit counts require integers excluding
+booleans; amounts reject booleans before conversion. File-level errors retain
+the filename followed immediately by the original matrix or zero-case diagnostic.
+The offline self-test accepts no arguments or exactly `--case` with `payment`,
+`workflow`, `binary`, `records`, `attempts`, or `parser`. Other arguments exit 2
+with usage before checks. The parser case verifies routing with stub check bodies.
+Each legacy share uploads evidence and attempt records on every outcome; its
+artifact names include the feature state and `github.run_attempt`.
+Both shares keep the cache prefix `testnet` and share `testnet-on` or
+`testnet-off` through the config output. No artifacts transfer between the two
+legacy shares. Separate provider, platform and browser builds transfer their
+current-run artifacts to the corresponding credentialed execution jobs.
 
 The browser suites need a Chromium binary on `PATH` (or the `CHROME` env var).
 Among them, the mainnet consent browser suite
@@ -942,15 +1667,213 @@ suite `stellar-agent-cli` / `smart_account_multicall_cli_testnet_acceptance`
 (feature `testnet-acceptance`) provisions a signed V1 policy on the headless
 keyring, registers a freshly deployed router, and submits a bundle through the
 test-built binary.
-Every live suite that signs a smart-account authorization reads
-`STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL`: a testnet Soroban RPC endpoint on a
-host other than the primary's, for the ledger witness and the cross-RPC check.
-A suite fails when the variable is unset or does not parse. CI sets it from the
-repository variable `TESTNET_SECONDARY_RPC_URL`. Different hosts alone do not
-establish separate administration, so choose a separately administered provider
-to exercise independence.
+Every live suite that signs a smart-account authorization takes its second
+Soroban RPC endpoint from `secondary.url` in `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`.
+The endpoint must sit on a host other than the suites' primary for the ledger
+witness and cross-RPC check. The helper reads only `schema` and `secondary.url`.
+A local legacy run accepts a minimal inline TOML manifest with `schema = 1`
+and a `[secondary]` table containing `url`. Provider preflight requires the full manifest.
+A suite fails when the variable is unset or the manifest does not parse or validate.
+CI sets it from repository variable `TESTNET_ACCEPTANCE_PROVIDERS_V2` in both legacy share jobs.
+Different hosts alone do not establish separate administration, so choose a
+separately administered provider to exercise independence.
 The library suite also reads `STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS`,
 which names a deployed router. An override that does not parse fails the suite.
+
+#### Protected browser-origin acceptance
+
+`browser_origin_testnet_acceptance` proves protected Testnet browser enrollment,
+signed-origin consent, authenticated consent delivery and mandatory rejection
+paths on a real Linux platform keyring with real Chromium WebAuthn. Its sole
+test is `protected_testnet_browser_origin_delivers_consent`. It runs with a
+fresh CDP **virtual** authenticator (labeled `virtual`) over the runner-local
+configured-origin route (`runner-local-configured-origin`). Missing browser,
+NSS, CA, keyring or origin prerequisites fail the run; nothing skips.
+
+This target inherits the provider manifest (`STELLAR_AGENT_ACCEPTANCE_PROVIDERS`),
+the signed-mode platform manifest (`STELLAR_AGENT_ACCEPTANCE_PLATFORM`) and the
+provider slots. It reads no TLS, owner or signer secret: every attempt
+generates its own approval-origin TLS material and identities.
+
+The manifest must set `remote.reference = "runner-loopback-v1"`, an HTTPS
+`remote.origin` with an explicit port from 1024 through 65535, and `remote.rp`
+equal to that origin's host. `remote.tls.reference` must be
+`generated-per-run-v1`, `remote.tls.no_secret` must be true, and
+`remote.tls.secret_refs` must be empty; `pem-bundle-v1` refuses. The platform
+manifest must use `origin_mode = "signed"` with the matching origin and RP.
+
+The parent parses the public records and refuses a retired slot. It checks the
+signed origin mode and declared TLS mode before generation. It then
+generates, once and in memory, a fresh ECDSA P-256 CA and a leaf for the
+route's host, both valid for at most two days, and takes the pin as the SHA-256
+of the leaf's SubjectPublicKeyInfo. Pin-bound validation follows: the origin and
+pin pair, the policy body, the route, the pair and pin
+check with the signed listener's owners, a strict check of the generated CA,
+the provider preflight and host prerequisites. The `validate-only` worker reads
+inputs, validates the route and opens the TLS files before provider preflight.
+A refusal up to here leaves no attempt root. Parent
+setup then creates an owned attempt root (`sa-att-*`) containing
+`home/`, `tls/`, `runtime/`, and session state, writing fresh mode-0700
+directories and mode-0600 PEM files inside `tls/` while refusing existing files
+and symlinks. The policy body holds the generated pin before the first owner
+signature. The readiness child refuses the pin slot. Browser profiles, NSS databases, generated control keys, session
+directories, and non-Chromium temporary files live under that root. On Unix,
+the parent also creates a private mode-0700 `/tmp/sa-<12 hex>` directory for
+Chromium's `TMPDIR`. Its short path keeps Chromium's `SingletonSocket` below
+the 107-byte Unix socket pathname limit, even with a long attempt root.
+The parent passes it through `ACCEPTANCE_BROWSER_CHROMIUM_TMP`; it is not
+workflow configuration, including workflow or job environments and shell steps.
+Only the browser worker receives this variable. Before inspecting the directory,
+the worker requires the exact path string `/tmp/sa-` plus 12 lowercase hex digits,
+with no trailing slash. It refuses symbolic links, foreign owners, and permissions
+other than `0700`. NSS preparation and launcher scripts
+stay in `runtime/tmp` inside the root; no credentials enter the short directory.
+The session
+launcher refuses missing roots, system temporary roots, and home or TLS paths
+outside the root. CLI children use their owned home as their default temporary
+directory; session children receive an owned temporary subdirectory.
+Every spawned executable (shell utilities, the session coordinator, private session daemons, worker,
+readiness child, Chromium version probe, `certutil`, Chromium via an
+attempt-owned `env -i` launcher, and CLI consent children) starts from a
+cleared environment plus a role-specific allowlist so the generated TLS key,
+the generated owner and signer seeds, and the provider credentials reach only
+the process that needs them.
+
+Host prerequisites require Linux, `certutil` from `libnss3-tools`, a Chromium
+binary (`CHROMIUM`, `CHROME` or `PATH`) and a usable CA trust bundle. The peer
+helper loads `SSL_CERT_FILE` when set, otherwise
+`/etc/ssl/certs/ca-certificates.crt`. An invalid override never falls back. At
+least one OS root must be usable; every optional CA certificate must be usable,
+and an optional CA cannot rescue an unusable OS bundle. Combined CA PEM bundles
+are split and validated certificate-by-certificate before each certificate is
+imported into both NSS databases with its own `certutil -A` invocation. Both
+browser certificate validation and direct peer SPKI verification remain
+mandatory.
+
+The route maps only the configured origin host to `127.0.0.1` and binds the
+configured port, preserving URL, SNI, `Host`, RP and SPKI pin. A port collision
+refuses. Peer probes support separate dial host/port, SNI and HTTP `Host`
+authority. Direct probes against the live listener verify the served leaf SPKI
+and confirm HTTP 421 on foreign `Host`, HTTP 403 on foreign `Origin` and HTTP
+421 on forwarded headers. The positive browser trusts the generated CA and no
+other added issuer. The untrusted-issuer control serves a leaf from a separate
+issuer that is absent from that browser, with a wallet pin that matches the
+leaf, so the listener starts and the browser still refuses the connection. The
+wrong-pin control flips one pin byte and requires the signed enrollment to fail
+before any browser starts. Local generated-trust negative controls run in
+separate Chromium and NSS profiles and an isolated protected Testnet control
+profile inside the worker's existing native keyring and attempt home (never
+replacing global native keyring or storage selection) so control roots
+never enter the positive browser profile. The foreign-origin control uses its
+own control listener, enrolled passkey and same-origin positive check before
+producing a foreign-origin assertion, kept distinct from a foreign-RP
+`SecurityError`.
+
+The harness drives three distinct public surfaces without CLI TTY automation:
+
+- **Library enrollment**: `start_mainnet_approval_enroll` (local control) and
+  `start_signed_enrollment` (signed remote origin) enroll fresh passkeys before
+  initial owner signing; local or preexisting credential substitution refuses.
+  Enrollment failure controls exercise cancellation, code exhaustion, expired
+  and reused bootstrap codes, mismatched confirmation codes, and authenticated
+  registration rejections for wrong challenge, wrong origin, wrong RP, and
+  missing UV (`400 registration_invalid`).
+  Before positive signed enrollment, the harness closes the failure-control
+  browser and creates a fresh profile and virtual authenticator. This removes
+  the unlisted resident passkey left by the wrong-confirmation control, so it
+  cannot be selected by later discoverable signed login.
+- **Short-lived readiness child**: immediately before every consent child
+  starts (local inbox and one-shot, signed inbox and one-shot, fresh one-shot
+  ceremonies after UV-off cancellation, queued recovery, reject/cancel, `--yes` refusal,
+  assertion reuse, and both initial and restarted stale-listener children), the
+  worker re-executes the single live test binary with an internal readiness
+  marker, verifies current audit and endpoint readiness and exits so the parent
+  retains no process-cached audit writer lock.
+- **Separate real CLI consent children**: pending Payment subjects are seeded
+  with an unregistered keyed anchored writer that initializes authenticated
+  evidence and drops all handles before consent. Real CLI children then serve
+  `approve serve` (local and signed inbox) and `approve --id` (local and signed
+  one-shot) for canonical intent and envelope subjects, plus `--yes` refusal.
+  Consent verification binds to each consent child's actual handoff origin and
+  compares the rendered detail page's nonce, source, destination, decimal
+  amount, and stroop count against the authoritative pending state. Cancelling
+  a one-shot ceremony with UV off completes that command with
+  `approval.presence_canceled` so it cannot yield consent, after which a fresh
+  readiness-checked one-shot ceremony completes UV-on approval.
+
+Delivery checks distinguish queued CLI persistence (`audit.outbox_queued`) from
+verified delivered consent. Direct delivery confirms the reopened durable record
+and anchored audit row. For queued recovery, the harness acquires its readiness
+check before holding an unregistered keyed anchored writer (`has_tip_anchor()`)
+across one-shot consent, verifies post-verification delivery refusal while held,
+releases the holder and verifies once-only drain and repeat identity match.
+Mandatory live rejection controls also cover authenticated reject, one-shot
+cancel, UV-false refusal, assertion reuse across same/other approvals (while
+sign-counter replay is pinned by the mapped owner suite
+`signed_origin_listener::sign_counter_create_check_update_matrix`), stale
+listener refusal after re-sign requiring a readiness-checked restart, and policy
+expiry stopping later stages.
+
+For direct Cargo execution on Linux with all required operator inputs and
+`EXPECTED_REVISION` set, run:
+
+```bash
+STELLAR_AGENT_TEST_KEYRING=platform \
+STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring \
+cargo test -p stellar-agent-cli --no-default-features \
+  --features testnet-acceptance,live-platform-keyring \
+  --test browser_origin_testnet_acceptance \
+  protected_testnet_browser_origin_delivers_consent -- --exact --nocapture
+```
+
+Repeat with `mainnet-write,testnet-acceptance,live-platform-keyring`. Through
+the serialized driver, run `FILTER=browser_origin_testnet_acceptance
+STELLAR_AGENT_TEST_KEYRING=platform MAINNET_WRITE=off` and `on`. In CI,
+uncredentialed `browser-build` installs `libudev-dev pkg-config` and compiles
+the matching `stellar-agent` CLI and `browser-origin` harness for `SHARE=2/2`
+with every `STELLAR_AGENT_ACCEPTANCE_*` slot unset. Credentialed
+`browser-execution` installs `libnss3-tools gnome-keyring dbus`, downloads the
+current-run bundle beneath `runner.temp` and runs
+`run-testnet-attempt.sh --browser-prebuilt` without Cargo. It verifies manifest
+digests, runs up to three attempts (60 s then 90 s cooldowns) and retains the
+first failure even if a diagnostic retry passes.
+
+The harness owns Chromium's OS process before awaiting its connection
+handshake, and that connection keeps certificate errors fatal. A launch timeout
+terminates and reaps that process. A stage panic is a primary failure, not a
+cleanup failure: the attempt still stops everything and removes owned state
+when that cleanup succeeds. Every attempt stops, waits on, and joins Chromium,
+listeners, and child processes. It propagates close, kill, wait, and join failures.
+After every child terminates, successful cleanup removes owned keyring entries,
+TLS material, browser runtime directories, the short Chromium directory, and the attempt root.
+Before removing the short directory, Unix cleanup rechecks its device, inode,
+owner and private mode and refuses a symbolic link. An already absent directory
+counts as removed. Explicit cleanup and automatic cleanup both record failures
+in the attempt's shared state.
+Any teardown failure retains
+the remaining state, including after successful fallback termination. The
+session launcher disarms automatic directory deletion before finalization.
+Cleanup failure preserves any primary failure
+and prevents the live completion label
+`protected-testnet-browser-origin-delivered`. After an abrupt host crash or
+unconfirmed termination, remove that attempt's residual `sa-att-*` root,
+short `/tmp/sa-*` directory, and dedicated profile coordinates only.
+Enrollment-failure, trust-and-admission, reject-and-cancel, stale-listener and
+assertion-reuse reports identify their first false check in field order using
+a fixed refusal code. Only that check's name leaves the report; no observed
+values are printed. The stale-listener check
+`changed_pin_returned_redacted_404` uses
+`changed_pin_returned_redacted_not_found` to fit the lowercase-letter and
+underscore diagnostic boundary.
+Browser string waits, including login redirects and presence readiness, report
+a distinct fixed code for each call site with field `browser`. The code names
+the step; page expressions and observed values stay out of the refusal.
+The offline `browser_origin` target tests
+orchestration, route/TLS validation, seeding, redaction and cleanup without
+Chromium or a native keyring. Neither offline checks nor runner-local
+virtual-authenticator evidence establishes public reachability, physical
+authenticator guarantees, payment execution or runtime activation; protected
+runtime writes remain latched.
 
 #### CAP-85 external-reference suites
 
@@ -1054,7 +1977,7 @@ The `vendored-wasm` workflow (`.github/workflows/vendored-wasm.yml`) runs
 `.github/scripts/rebuild-vendored-wasm.sh`, which holds the manifest of
 rebuildable files, the exception list, and every pinned version. Tag runs
 happen inside the release through its local reusable workflow call. Crate
-publication calls it for the verified commit of the tag.
+publication verifies that Release run's evidence for the tag and commit.
 
 - The tree check runs on pull requests to `main`, pushes to `main`, tags, crate
   publication, twice a week, and on dispatch. It fails unless every tracked Wasm file is a
@@ -1090,12 +2013,17 @@ publication calls it for the verified commit of the tag.
   or the workflow, and on every tag, scheduled, or dispatched run, two macOS
   jobs provide the pinned stellar-cli binaries. The stellar-cli caches restore
   on pull request, `main`, scheduled, and dispatched runs. Only push and
-  schedule runs save missing entries. A tag or crate
-  publication run builds both binaries from source. Each job packs its install
+  schedule runs save missing entries. A tag run builds both binaries from
+  source. Each job packs its install
   root as a tar artifact to preserve executable permissions. The `rebuild` job
   reads those artifacts from the same run and uses no cache. It rebuilds every
   manifest file from its pinned source with its pinned toolchain and fails
   unless the rebuilt bytes equal the vendored file.
+  When a rebuild is needed, `macos-portability` runs after `check`, in parallel
+  with the stellar-cli jobs and `rebuild`. The rebuild waits for both CLI jobs.
+  Portability has a 60-minute timeout on `macos-26` and uses no cache.
+  It runs the rebuild script's self-test with `/bin/bash` for Bash 3.2 and BSD tools, using the
+  default shell and no workflow, job, or step environment overrides.
 - The unit tests in `src/vendored_wasm_tests.rs` and the integration target
   `tests/vendored_wasm_release_cfg.rs` bind the table, embedded constants,
   digest constants, and three allowlists to vendored files. The integration
@@ -1104,24 +2032,104 @@ publication calls it for the verified commit of the tag.
   Both paths are relative to `crates/stellar-agent-smart-account/`.
   The integration target links the library compiled without `cfg(test)`.
   Its `test-helpers` and `deploy-cli` assertions run when those features are
-  enabled. Its fixture-exclusion test runs without `test-helpers`.
-  The ordinary `ci.yml` test job runs both feature selections.
+  enabled. These commands exercise positive identity and fixture-presence checks.
+  The `ci.yml` test shards retain both feature selections.
 - The exception list is empty, so the `rebuild` job rebuilds every vendored
   file. An exception is a vendored file that no pinned source rebuilds; the
   tree check holds its bytes at one frozen digest.
 
-The `vendored-wasm` job reads every job result. On a tag or crate publication
-run it passes only after a rebuild. Release signing, provenance, and
-publication wait for the rebuild of the tagged commit, and crate publication
-waits for the rebuild of the verified commit.
+The `vendored-wasm` job passes every job result to one gate command.
+Rebuild, macOS portability, and both CLI jobs must succeed when a rebuild is
+needed and must be skipped otherwise. Every gate message names the portability
+result. On a tag run the gate requires a rebuild.
+Apple signing and notarization, hashing, cosign signing, provenance, and
+publication wait for the rebuild and portability checks of the tagged commit.
+Crate publication checks that run's latest successful attempt,
+published signatures, provenance bound to the run, tag and commit, and the
+tagged tree offline. Its `release-evidence` job compiles nothing and runs
+even with `verify_only=true`.
 
-Run the identity and deployment gates locally with:
+The `publish-release-evidence` invariant accepts that job's steps only when they
+equal `PUBLISH_EVIDENCE_TEMPLATE` in `.github/scripts/check-workflow-invariants.py`.
+The count, order, keys, and values must match exactly.
+Run blocks split on newline characters, trim spaces and tabs, and drop empty
+lines. Carriage returns, Unicode line separators, and no-break spaces differ
+from the template. Comments remain part of the comparison.
+Any other step, key, environment entry, comment, or run line fails.
+The report names the first differing step and field.
+Change the job and its template in the same commit.
+Job settings and credential expressions have separate checks.
+The step template does not pin inherited defaults or noncredential workflow
+environment variables.
+Job `defaults`, `strategy`, `container`, and `services` are unpinned.
+Trimming and dropping empty lines ignores `\` continuations.
+The `apt-bounds` check joins lines after an inline comment ending in `\`.
+The template does not judge the contents of pinned scripts, action behavior,
+downloaded artifacts, or runtime GitHub evidence.
+Runtime checks validate the artifacts and evidence.
+
+Every workflow package installation calls `install-packages.sh` with a five-minute step limit.
+Each root-owned timeout bounds update and install together to 120 seconds, with a five-second termination grace.
+The helper makes at most two attempts and waits five seconds between failures.
+Each apt call retains three retries and 30-second HTTP and HTTPS timeouts.
+An update failure prevents installation. Success ends retries; exhaustion names
+the `package mirror wait`, attempt count, and last status.
+Platform-keyring merges libudev, pkg-config, gnome-keyring, and dbus in one call.
+Each legacy testnet acceptance job also includes libnss3-tools. Provider
+and platform builds install only libudev-dev and pkg-config. Provider execution
+installs no packages; protected platform execution installs gnome-keyring and dbus.
+Publish uses the helper from its `wf` checkout. The invariant rejects direct apt-get calls in every workflow extension.
+
+`check-production-surface.py` builds core and smart-account libraries together,
+with locked dependencies, no default features, and helper-owned dev debug level zero.
+It selects both rlibs and dependency directories from that invocation's Cargo JSON.
+It rejects test profiles, foreign package identities, helper-enabled features,
+and missing or ambiguous artifacts, including on warm-cache builds.
+An external metadata-only library consumer const-checks every verifier hash against the test fixture.
+A second consumer must fail with E0432 at the exact `write_for_test` import.
+Successful writer compilation or any unrelated compiler failure fails the proof.
+Diagnostic and writer paths resolve symlinks before matching.
+Temporary consumers under `target/tmp/production-surface/` are removed on success or failure.
+Neither consumer links or executes. Reproduce the proof with:
+
+```sh
+CARGO_NET_OFFLINE=true python3 .github/scripts/check-production-surface.py
+```
+
+The release rehearsal runs the optimized Wasm identity and deployment security
+probes on its Linux x86_64 build, immediately after building the binaries.
+A failed probe fails the build job. The `rehearsal-security-probes` invariant
+requires exactly one probe step on the x86_64 Linux leg, with the exact
+`cargo test --release` command and filters below, and no failure suppression.
+CI adds `--locked` and `--target x86_64-unknown-linux-gnu`.
+It captures both output streams with pipefail and validates the named library
+and integration results. Every original filter family must contain a passed test
+in its own target, including weighted and unweighted threshold filters separately.
+Each result must report a positive passed count and zero failed tests.
+The checker reads UTF-8 logs and accepts passing `should panic` test lines.
+Library results require a `Running unittests src/lib.rs` header.
+The `windows-storage` job uses `check-test-results.py` for identity,
+audit-log, persistence, and MPP. The `windows-libraries` job uses it for
+smart-account and the MCP rule tools. `windows-storage` checks the DPAPI
+command with grep. `windows-console` checks four console commands with grep and test, two per
+feature state. Each compile step precedes its timed execution and result
+check in the same job.
+Its checker uses pinned Python 3.13 and normalizes ANSI color and Windows paths.
+Duplicate, missing, foreign, malformed, zero-test, or extra results fail.
+The probe, job, and workflow environments leave `CARGO_BUILD_JOBS`, `RUSTFLAGS`,
+`CARGO_ENCODED_RUSTFLAGS`, and every `CARGO_PROFILE_*` variable unset.
+Earlier build steps cannot write these variables to `$GITHUB_ENV`.
+The checker identifies probes by name or a normalized `cargo test` command
+naming `vendored_wasm_release_cfg`; comments and blank lines do not count.
+The Linux guard also accepts the `${{ ... }}` expression wrapper.
+Reproduce the identity and deployment gates locally with:
 
 ```sh
 CARGO_BUILD_JOBS=6 cargo test -p stellar-agent-smart-account \
   --features test-helpers,deploy-cli
 CARGO_BUILD_JOBS=6 cargo test -p stellar-agent-smart-account \
   --test vendored_wasm_release_cfg
+set -euo pipefail
 CARGO_BUILD_JOBS=6 cargo test --release -p stellar-agent-smart-account \
   --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \
   vendored_wasm_tests deployment::deploy::tests:: \
@@ -1129,7 +2137,8 @@ CARGO_BUILD_JOBS=6 cargo test --release -p stellar-agent-smart-account \
   verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \
   deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \
   deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \
-  deploy_timelock_controller_dry_run deploy_policy_dry_run
+  deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log
+python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg --require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run
 ```
 
 ### Run the rebuild locally
@@ -1198,6 +2207,49 @@ global or system configuration and a placeholder identity, and sets
 `CARGO_HOME` to an empty scratch directory, so the host's settings never reach
 its cases.
 
+The self-test's `--mutations` mode runs 28 controls. Each control compares the original
+checker with a one-string mutant using scratch fixtures. Some controls reuse
+a fixture; full rebuild controls use separate scratch repositories.
+The replacement must match exactly once. Each control checks exit codes and
+the relevant diagnostics, table columns, or command environment on each side.
+A control passes only when it observes the declared change. Run all controls with
+`bash .github/scripts/test-rebuild-vendored-wasm.sh --mutations`, or one with
+`--mutations <control>`. An unknown or empty name prints the list and exits 2. The full
+mode runs each control in its own process and, on failure, names every failed
+control before exiting 1. The `vendored-wasm` workflow runs the full control set
+in its own step.
+
+| Control | Clause under test | Fixture result |
+| --- | --- | --- |
+| `row_output_deletion` | Each row deletes its build output before writing | Stale output masks a missing build |
+| `rustup_auto_install` | `--exec` sets `RUSTUP_AUTO_INSTALL=0` | The command loses that variable |
+| `refused_rustflags` | `^(RUSTFLAGS\|` | `RUSTFLAGS` is no longer refused |
+| `refused_cargo_encoded_rustflags` | `\|CARGO_ENCODED_RUSTFLAGS` | That variable is no longer refused |
+| `refused_cargo_build_rustflags` | `\|CARGO_BUILD_RUSTFLAGS` | That variable is no longer refused |
+| `refused_target_rustflags` | `\|TARGET_[^=]*_RUSTFLAGS` | Target flags are no longer refused |
+| `refused_cargo_target_rustflags` | `\|CARGO_TARGET_[^=]*_RUSTFLAGS` | Target flags are no longer refused |
+| `refused_rustc` | `\|RUSTC\|` | `RUSTC` is no longer refused |
+| `refused_rustc_wrapper` | `\|RUSTC_WRAPPER\|` | `RUSTC_WRAPPER` is no longer refused |
+| `refused_rustc_workspace_wrapper` | `\|RUSTC_WORKSPACE_WRAPPER\|` | That wrapper is no longer refused |
+| `refused_cargo_build_rustc` | `\|CARGO_BUILD_RUSTC[^=]*\|` | Build rustc overrides are no longer refused |
+| `refused_cargo_profile` | `\|CARGO_PROFILE_[^=]*` | Profile overrides are no longer refused |
+| `vendored_digest` | End-of-run comparison of vendored digests | The vendored-file failure disappears |
+| `gate_cli25_success` | The Stellar CLI 25 success predicate in `--gate` | A failed job no longer fails the gate |
+| `gate_portability_success` | Portability must succeed when a rebuild is needed | Canceled portability passes the gate |
+| `gate_portability_skipped` | Portability must be skipped when no rebuild is needed | Successful portability passes the gate |
+| `gate_unknown_ref_type` | Unknown ref-type rejection | An unknown ref type passes the gate |
+| `gate_tag_rebuild` | A tag must rebuild | A skipped rebuild passes the gate |
+| `rebuild_needed_event` | Only pull requests and pushes compare commits | Another event reports `false` |
+| `rebuild_needed_no_renames` | `--rebuild-needed` disables rename detection | A rename reports `false` |
+| `non_literal_includes` | The smart-account include argument check | A non-literal include passes |
+| `initializer_direct_value` | Direct-value check for watched initializers | An identifier initializer passes |
+| `known_macro_name` | Added macros are matched by name | A renamed macro passes |
+| `known_macro_file` | Added macros are matched by file | A macro in another file passes |
+| `known_macro_body` | Known macro bodies are compared | A changed body passes |
+| `known_macro_owner_scope` | A known macro must end inside its owner | A file-scope macro passes |
+| `inner_cfg` | Inner cfg attributes are rejected in watched files | An inner attribute passes |
+| `literal_audit_status` | Audit statuses use literal fields | An identifier status passes |
+
 ### Add or re-vendor a file
 
 Adding a vendored file takes, in one change:
@@ -1222,8 +2274,8 @@ and every constant and allowlist entry that pins it in the same change.
 ### Limits and maintainer actions
 
 - The `vendored-wasm` job blocks a merge only when it is a required check, and
-  the identity tests block only when the `ci.yml` test job is required. With a
-  merge queue, the workflow needs a `merge_group` trigger.
+  the identity tests block only when the `ci.yml` test shards and the `test-extra` job are required.
+  With a merge queue, the workflow needs a `merge_group` trigger.
 - A pull request that changes the script or the workflow together with the
   bytes passes. So does one that points an embedded constant at another
   vendored file and edits both identity-test mappings to match. Review of
@@ -1249,7 +2301,7 @@ and every constant and allowlist entry that pins it in the same change.
   `contracts/multicall-router/`), the rebuild proves the bytes match the
   committed source; review of the source diff remains the defense. A
   compromise of an upstream source at its pinned commit is outside this check.
-- On runs other than tag and crate publication runs, two checks test a cached
+- On runs other than tag runs, two checks test a cached
   stellar-cli binary: its version line and the byte comparison of its output.
   A binary that writes the vendored bytes whatever its input passes both.
   Every workflow of a branch shares the cache. Code that runs in any job on
@@ -1260,12 +2312,14 @@ and every constant and allowlist entry that pins it in the same change.
   the scripts.
 - Cache saves serve future runs that restore the cache. The current rebuild
   consumes the install-root artifacts produced by its own stellar-cli jobs.
-  Tag and crate publication runs build both binaries from source and gate
-  release signing, provenance, and publication.
-- Pull-request CI does not run the release-profile tests. The deploy's digest
-  check runs in every profile; review and the release-profile test run keep it
-  out of a `debug_assertions` gate. The local release gate also checks the
-  integration target against the library compiled in the release profile.
+  Tag runs build both binaries from source. They gate
+  Apple signing and notarization, hashing, cosign signing, provenance, and
+  release and crate publication.
+- The release rehearsal runs the release-profile probes on its x86_64 Linux
+  build. The deploy's digest check runs in every profile; review and these
+  probes keep it out of a `debug_assertions` gate. The rehearsal also checks
+  the integration target against the library compiled in the release profile.
+  Use the local `cargo test --release` command above to reproduce these probes.
 - GitHub disables scheduled runs of a public repository after 60 days without
   repository activity.
 - The first workflow run proves what a local run cannot: the runner image's C++
@@ -1302,17 +2356,23 @@ See [../../CONTRIBUTING.md](../../CONTRIBUTING.md) for the contribution workflow
 exception allows `LGPL-3.0-or-later` for `nacl`, a wasm32-only transitive of
 `stellar-baselib` that is never compiled into the native binaries this project
 builds. The advisories section denies yanked crates and active security
-advisories. `deny.toml` ignores five advisories, each with its rationale:
+advisories. `deny.toml` ignores four advisories, each with its rationale:
 RUSTSEC-2024-0436 on `paste`, RUSTSEC-2026-0387 on `crypto-bigint`,
-RUSTSEC-2026-0462 on `rmcp`, RUSTSEC-2026-0543 on `chrono`, and
-RUSTSEC-2026-0620 on `curve25519-dalek`. The lockfile
+RUSTSEC-2026-0462 on `rmcp`, and RUSTSEC-2026-0543 on `chrono`. The lockfile
 resolves `zip` 9.5.1, and `deny.toml` accepts no advisory on `zip`. Unknown
 registries and unknown git sources are denied.
 
 ### Feature discipline and release markers
 
+Prepare the locked dependencies online when the Cargo cache needs them:
+
 ```bash
 cargo fetch --locked
+```
+
+Run the checks with the populated cache:
+
+```bash
 python3 .github/scripts/check-feature-discipline.py
 python3 .github/scripts/test-check-feature-discipline.py --mutations
 bash .github/scripts/test-check-binary-marker.sh
@@ -1322,6 +2382,10 @@ bash .github/scripts/release/check-host.sh
 ```
 
 The checker reads metadata and Cargo trees with `--locked --offline`.
+Preflight runs it without fetching. A cold or incomplete cache fails visibly;
+populate the cache with the explicit preparation command above before retrying.
+The reviewed rehearsal probe invocation has five matrix rows because the
+inventory ignores step conditions, including the probe's Linux x86_64 guard.
 Each resolving inventory row uses its explicit target, or the runner's
 triple from `RUNNER_TARGETS` in the checker:
 
@@ -1367,8 +2431,22 @@ Each error message names its rule:
   `mainnet-write` in the state its record relies on. The only executable
   target of the queried packages is `stellar-agent` of the CLI package, and
   the metadata must list exactly that one; its graph view includes the MCP
-  closure. The paired CLI and MCP prebuild of the testnet driver has one
-  reviewed record per job and feature state. A record relies on the
+  closure. The paired CLI and MCP prebuild and the isolated CLI build of the
+  testnet driver each have one reviewed record per share and feature state.
+  The isolated build's function, call count, and feature lists are pinned. The
+  separate provider target has two build-only records, one per feature state,
+  selected from share 2/2; it is not the paired CLI/MCP prebuild.
+  Nextest `run` resolves dev-dependencies; each shard matrix expands into three
+  invocations. Accepted flags are `--workspace`, `--no-default-features`,
+  `--features`, `--partition count:1/3` (or 2/3 or 3/3), and `--profile ci`.
+  Both partition and profile are required. Other modes and unknown flags fail.
+  Instrumented nextest (`cargo llvm-cov nextest`) also resolves
+  dev-dependencies. It accepts `--workspace`, `--no-default-features`,
+  `--features`, `--profile ci`, `--json`, `--summary-only`, and
+  `--output-path`; the CI profile is required, and a partition, a test filter,
+  and every other flag fail. The `run`, `test`, `report`, `clean`, and
+  `show-env` modes of `cargo llvm-cov` fail.
+  A record relies on the
   feature when its feature list names `mainnet-write`, or when it keeps the
   default features and selects the workspace, the CLI package, or the MCP
   package. A
@@ -1430,8 +2508,9 @@ Each error message names its rule:
   check, including `printf`, `tee`, `Set-Content`, multiline entries, options
   other than `-Path` and `-Value`, arrays, and reads. In a named Python
   script no line may hold `GITHUB_ENV` in any case, apart from the two
-  workflow invariants files, which spell the toolchain pin as text they
-  compare. The scanner does not read the value of a referenced variable: a
+  workflow invariants files. These read environment-file writes for the
+  `release-toolchain` and `rehearsal-security-probes` rules.
+  The scanner does not read the value of a referenced variable: a
   variable whose value holds a line break, or backslashes under a shell
   whose `echo` expands them, writes more than one entry. The `echo` form
   admits references because the toolchain pins need them. A function or
@@ -1444,9 +2523,15 @@ Each error message names its rule:
   Rustflags and rustdocflags inputs that contain `--cfg` also fail.
   The invocation inventory refuses a compiler argument that passes `--cfg`.
 - D8: no workflow, named script, or this guide enables every feature.
-- D9: only the CI feature-on jobs and the feature-on coverage job name
-  `mainnet-write` in a feature list; release-shaped builds activate it through the binary
-  defaults.
+- D9: `feature-on-clippy`, `feature-on-doc`, `feature-on-test`,
+  and `feature-on-test-extra` in CI, and
+  `coverage-on` in coverage, may name `mainnet-write` in feature lists. The testnet driver's resolved suite lists
+  and exact isolated on-state build run in its two legacy acceptance jobs. The
+  separate `provider-build` and `platform-build` jobs permit only their reviewed
+  build entries and exact target commands; credentialed execution activates no
+  feature. The platform integration-only no-run invocation also builds its
+  matching non-test CLI executable.
+  Release-shaped builds activate the feature through the binary defaults.
 - D10: the feature list of `ci.yml` and the list in this guide equal the
   declared features except `default` and `mainnet-write`.
 - D11: the release, publish, and rehearsal workflows expect the marker on.
@@ -1464,9 +2549,10 @@ Each error message names its rule:
 
 Release builds refuse compiler overrides and cargo configuration files
 through the checker's `--env-guard` mode, which `build.sh` runs on its own
-checkout. `check-binary-marker.sh <binary> <on|off>` checks the second version
-line, the embedded expected marker, and the absence of the opposite marker
-and test-override literals.
+checkout. `check-binary-marker.sh <binary> <on|off> <expected-line-1>` checks
+the exact name and version on line 1, removing a trailing carriage return.
+It also checks line 2, the embedded expected marker, and the absence of the
+opposite marker and test-override literals.
 
 The [release provenance boundary](releasing.md#feature-state-checks) combines
 statement-content validation, workflow guards and resolved graphs, and packaged
@@ -1475,10 +2561,11 @@ their packaged or registry source graphs are outside this check.
 
 `check-host.sh` builds the release executable for the host target through
 `build.sh`, which copies it to `stellar-agent-mcp`, compares the two files and
-checks both markers. It then builds the CLI package alone with
+checks both names, workspace versions, and markers. It then builds the CLI package alone with
 `cargo build --locked -p stellar-agent-cli`, copies the debug executable to
 `target/tmp/host-alias/stellar-agent-mcp`, compares the bytes and checks the
-marker under both names; the preflight row `release-shape` runs it.
+name, workspace version, and marker under both names.
+The preflight row `release-shape` runs it.
 It installs nothing, and it stops in these cases:
 
 - On Linux without libudev, it prints the install command and exits 2. The
@@ -1491,8 +2578,137 @@ It installs nothing, and it stops in these cases:
   engine.
 
 The release rehearsal checks both executable names from every packed archive on a
-native runner, including Rosetta for the Intel macOS archive. Its crate job
-packages with the publish toolchain and checks fresh package-verification
-outputs. Live acceptance builds with `mainnet-write` off by default: the runner
-passes `--no-default-features` to every suite. `MAINNET_WRITE=on` adds the
+native runner, including Rosetta for the Intel macOS archive. Its Linux x86_64
+build also runs the optimized Wasm identity and deployment security probes above.
+Its crate job packages with the publish toolchain and checks fresh package-verification
+outputs. Dispatch acceptance defaults to `mainnet_write=true`; the local driver
+defaults to off, and schedules alternate at Monday 00:00 UTC.
+The driver passes `--no-default-features` to every suite. `MAINNET_WRITE=on` adds the
 feature to each suite whose crate declares it.
+
+#### Consolidation inventory
+
+`check-consolidation.py` keeps the `mainnet-write` gates of the workspace
+from growing. `feature-gates.toml` records the measured gate count of every
+member per class: `positive`, `negative`, `mixed`, `cfg_attr`, `cfg_macro`,
+`required_features`, and `doctest`. Its `unassigned` count holds the
+production sites that no owner row, retained row or moved destination covers.
+`consolidation-donors.toml` records the baseline commit, the change keys
+with their dependencies, the landed keys, the donor rows, and the
+source-scanning suites.
+Keep `landed` as a sorted TOML array with one key per line and a trailing
+comma, so independent additions can merge on separate lines.
+
+```bash
+python3 .github/scripts/check-consolidation.py tree
+python3 .github/scripts/check-consolidation.py base origin/next
+python3 .github/scripts/test-check-consolidation.py --mutations
+```
+
+`tree` checks the working tree: recorded counts equal measured counts, each
+owner span lies in its baseline file and covers a gate site there, and no
+unrecognized use of the feature exists. Once `adapter-removal-donor-closure`
+lands, every `unassigned` count must be 0. `base` also checks every
+first-parent pair from the merge base to `HEAD`, then `HEAD` against a dirty
+tree. In a pair, no count except `doctest` rises. The pair rules cover the
+members of both trees, so a member that leaves the workspace or is renamed
+falls to zero in every class and keeps an all-zero row. A named identity that
+loses its last gate needs an `ungated` row or a `moved` row from it. A
+non-doctest gate on an ungated identity, or inside one, fails. A newly gated
+identity needs a
+`retained` row, added in that pair, of any change that the pair lands,
+unless a `moved` row names it as its target. A member's `doctest` count
+may fall only when the changes the pair lands declare
+`doctests_removed = { "<member>" = N }` with their total N equal to the number removed.
+A fall without declarations, a different total, and declarations for a
+member whose count did not fall each fail, naming the member, both counts,
+and the commit. N must be a positive integer for a member that
+`feature-gates.toml` lists.
+
+A gate site is test-only when a route reaches its file and every route from a
+production target (lib, main, bin, `build.rs`) passes a test-gated declaration.
+The check resolves file-level `mod` lines by Rust's default path, file-level
+`#[path]` modules, and `include!` with a string literal. Any other form, such
+as a `cfg_attr` carrying `path`, a non-literal `include!`, or a `mod` line
+inside an inline module, fails as an "unresolved module form". The check finds
+candidates in every member file, reached or not: each out-of-line `mod` item,
+each `path` or `cfg_attr` attribute, and each `include` macro, whatever the
+spacing or delimiter. A `use` item that imports `include`, `include_str`, or
+`include_bytes`, renamed or not, is an unresolved form too. A `cfg_attr`
+carrying `path` makes its `mod` item
+unresolved in any attribute order. A file that a production target names
+stays production when a test target names it too. A `module_form` row in
+`consolidation-donors.toml` declares an unresolved form with its target file
+and its class, `test` or `production`. It names the form by `file` and `line`.
+For a plain `mod` item, one without a `path` or `cfg_attr` path attribute whose
+enclosing blocks are all inline modules, it may use `file` and `module`
+instead, so the row survives line shifts. The module path joins the inline
+module names from the file root and the declared name with `::`, such as
+`tests::durable::publication`. A row holds exactly one of `line` and `module`
+and matches exactly one unresolved form. Two forms of one module path need
+`line` rows. A `line` row refuses two forms on one line; plain `mod` items
+there can use `module` rows, and other forms need separate lines. Each unresolved
+form needs a row, two rows for one form both fail, and each row is checked
+before any row classifies a file. An attribute name written as a raw
+identifier, such as `r#path`, counts as its plain spelling.
+
+The
+`feature-discipline` CI job runs `check-consolidation.py event` on a
+full-history checkout. A pull request into `next` checks its merge result
+against its base. It compares the landed keys at the merge base of
+`BASE_SHA` and `HEAD_SHA` with those at `HEAD_SHA`.
+When they differ, it checks every first-parent pair from that merge base to
+`HEAD_SHA`. An unforced
+push into `next` checks every first-parent pair it adds. Every other event checks the
+checked-out tree alone.
+
+#### Donor manifest
+
+Each `[[donor]]` row of `consolidation-donors.toml` names a duplicated body
+at the baseline commit: its `spans`, the `symbols` it reserves, its `owner`
+change, the change that `deletes` it, and its `kind`, `remove` or `retain`.
+A `retain` row also names its `retain` adapters, the body they
+`delegates_to`, and a `reason`. `check-consolidation.py tree` refuses
+unknown or duplicate keys, an unknown owner or deleting change, a span
+outside its baseline file or overlapping another row's span, a symbol in two
+rows, and a `pending_expansion` after its owner lands.
+
+Production code is every file that a production route reaches, including a
+`#[path]` target outside `src/`. Comments, strings, test items, and test
+files do not count. The checks match tokens, so whitespace and line breaks
+do not matter: `fn` and its name on two lines, or `canonical_commit :: x`,
+still match. A pattern that holds a comment or a numeric literal is refused,
+naming its row. The source lexer reads the pattern, so `//` inside a string
+literal is no comment. Once the deleting change of a `remove`
+row lands, no `absent` pattern stays in the production code of its `scope`.
+Once its owner lands, `single` has exactly one definition in that code,
+counting `fn`, `const`, `static`, `static mut`, `struct`, `enum`, `union`,
+`type`, `trait`, `mod`, and `macro_rules!` items. No other production
+function body of the scope holds a `sequences` entry in order. Each
+retained adapter exists, and its body names `delegates_to`. A function body
+is the first `{` group after its name at depth zero of parentheses,
+brackets, and angle brackets, where the `>` of `->` closes nothing.
+Parenthesized and bracketed groups, and brace groups inside angle brackets,
+are skipped whole, so `[u8; {1}]` in a signature is never the body. The body
+excludes the `fn` items nested in it. The same span decides the function
+that keys a scanner allowlist. A function whose signature holds a macro
+invocation, such as `-> ty!{()}`, is refused as a "macro in a function
+signature", naming the file and the function.
+
+In a pair, a donor row is never removed. A pair may land several change keys.
+A row changes, or is added, only when its owner or deleting change is among
+those keys, and never after its deleting change landed.
+The pair that adds the first donor rows adds them freely.
+
+Each `[[scanner]]` row names a member `src/` or `tests/` file that reads Rust
+source, and no two rows name the same suite. A row lists the files the suite
+reads and its allowlist constants with their element counts. A constant
+inside a function is keyed `function::NAME`, by its innermost enclosing
+function. When two functions of one name in a suite declare the same
+constant, the suite fails as ambiguous, naming both lines. A read is an
+`include_str!` of one string literal naming a `.rs`
+file, with any spacing around the `!`, or a string literal naming a `.rs`
+path with a slash outside a `path` attribute. An `include_str!` of any other
+argument fails as an "unresolved source read". The rows must equal the
+measured suites, and no allowlist count rises in a pair. A suite that the
+parent commit lacks, such as a renamed one, counts from an empty allowlist.

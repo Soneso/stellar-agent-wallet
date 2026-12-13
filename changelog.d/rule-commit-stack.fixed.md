@@ -1,0 +1,1 @@
+- A toolset rule commit through the MCP server stays within the 2 MiB thread stack of a Windows debug build. The rule commit handler and the gated tool route box their futures and the coordinator's check and commit calls.

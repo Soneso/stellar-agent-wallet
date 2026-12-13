@@ -1,9 +1,7 @@
-//! Signature-network binding at the submit layer.
+//! Signature-network binding through mocked submit endpoints.
 //!
-//! Every test drives `submit_transaction_and_wait` against a wiremock server
-//! that answers `getNetwork`, `getLedgerEntries`, `sendTransaction` and
-//! `getTransaction`, so the assertions cover the production call order rather
-//! than the verification helper in isolation.
+//! Tests drive `submit_transaction_and_wait` through successful responses,
+//! binding refusals and endpoint errors.
 //!
 //! Mocks share one endpoint and are disambiguated by JSON-RPC method via
 //! `body_partial_json`; an unmatched method returns HTTP 404.
@@ -26,6 +24,7 @@ use stellar_agent_test_support::signed_envelope::{
     MAINNET_PASSPHRASE, SignedTestEnvelope, TESTNET_PASSPHRASE, account_id_for_seed,
     get_network_result, public_key_for_seed,
 };
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -41,7 +40,7 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(10);
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Mounts a full happy-path RPC surface for `envelope`: the endpoint reports
-/// `server_passphrase`, the ledger reports the envelope's accounts, and the
+/// `passphrase`, the ledger reports the envelope's accounts, and the
 /// transaction lands in a ledger.
 async fn mount_full_surface(server: &MockServer, envelope: &SignedTestEnvelope, passphrase: &str) {
     mount_method(
@@ -141,22 +140,6 @@ async fn received_methods(server: &MockServer) -> Vec<String> {
 // ─────────────────────────────────────────────────────────────────────────────
 // Binding: the passing shape
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// An envelope signed by its own source account under the endpoint's network
-/// is submitted.
-#[tokio::test]
-async fn signed_by_source_under_endpoint_network_submits() {
-    let envelope = SignedTestEnvelope::for_source(SOURCE_SEED);
-    let server = MockServer::start().await;
-    mount_full_surface(&server, &envelope, TESTNET_PASSPHRASE).await;
-
-    let result = submit(&server, &envelope).await;
-
-    assert!(
-        result.is_ok(),
-        "an envelope bound to the endpoint's network must submit: {result:?}"
-    );
-}
 
 /// A successful submit issues exactly `getNetwork`, `getLedgerEntries`,
 /// `sendTransaction`, `getTransaction`, in that order.
@@ -280,8 +263,8 @@ async fn fee_bump_outer_signed_for_mainnet_refuses() {
 // Binding: unverifiable and unsigned refusals
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A signature by a key that is not a signer of any source account is refused
-/// as unverifiable, and the reported hint is that signature's own.
+/// A signature from an unknown source-account signer is refused as unverifiable.
+/// The error message and debug output do not disclose the signature hint.
 #[tokio::test]
 async fn signature_by_unknown_key_refuses_unverifiable() {
     let envelope = SignedTestEnvelope::builder(SOURCE_SEED)
@@ -348,9 +331,8 @@ async fn hash_x_signer_cannot_verify_a_signature_bearing_its_hint() {
     let source = account_id_for_seed(SOURCE_SEED);
     let outsider = public_key_for_seed(OUTSIDER_SEED);
 
-    // The hash-x signer's key bytes are the outsider's public key, so the
-    // outsider's signature carries a hint that matches a signer the account
-    // really reports — one that no ed25519 verification can use.
+    // Matching hint bytes identify a hash-x signer, which supplies no
+    // eligible ed25519 key for the outsider's signature.
     let envelope = SignedTestEnvelope::builder(SOURCE_SEED)
         .hash_x_signer(&source, outsider)
         .sign(OUTSIDER_SEED, TESTNET_PASSPHRASE)
@@ -607,21 +589,6 @@ async fn requested_ledger_keys(server: &MockServer) -> Vec<String> {
         .collect()
 }
 
-/// The base64 `LedgerKey::Account` XDR for `account_id`.
-fn account_ledger_key_b64(account_id: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let bytes = stellar_strkey::ed25519::PublicKey::from_string(account_id)
-        .unwrap()
-        .0;
-    LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes))),
-    })
-    .to_xdr_base64(Limits::none())
-    .unwrap()
-}
-
 /// An operation source the same transaction creates is verified against its own
 /// master key, without being demanded from the ledger.
 ///
@@ -698,11 +665,11 @@ async fn operation_source_created_by_the_transaction_verifies_against_its_master
     );
     let requested = requested_ledger_keys(&server).await;
     assert!(
-        requested.contains(&account_ledger_key_b64(&funder)),
+        requested.contains(&account_ledger_key_xdr(&funder)),
         "the funder's signer set is read from the ledger"
     );
     assert!(
-        !requested.contains(&account_ledger_key_b64(&created)),
+        !requested.contains(&account_ledger_key_xdr(&created)),
         "an account the transaction creates must not be demanded from the ledger"
     );
 }
@@ -922,7 +889,7 @@ async fn operation_source_created_by_a_later_operation_is_not_treated_as_created
     assert!(
         requested_ledger_keys(&server)
             .await
-            .contains(&account_ledger_key_b64(&account_id_for_seed(
+            .contains(&account_ledger_key_xdr(&account_id_for_seed(
                 OP_SOURCE_SEED
             ))),
         "an account created only by a later operation must still be demanded \

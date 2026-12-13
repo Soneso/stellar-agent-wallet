@@ -23,3 +23,19 @@ pub(crate) async fn assert_answer_wins_at_deadline() {
         "a request ready on the deadline tick completes through timeout_at"
     );
 }
+
+/// Returns the JSON-RPC `"method"` names received by `server`, in order.
+pub(crate) async fn rpc_methods(server: &wiremock::MockServer) -> Vec<String> {
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|request| {
+            serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}

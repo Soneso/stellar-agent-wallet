@@ -142,6 +142,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 #[path = "common/trusted_browser.rs"]
 mod trusted_browser;
 
+#[path = "../../stellar-agent-mcp/tests/common/consent_record.rs"]
+mod consent_record;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // RAII guards
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1115,11 +1118,9 @@ async fn cross_port_cookie_does_not_authorize_decision() {
         .insert(entry, timefmt::now_unix_ms().expect("clock"))
         .expect("entry inserted");
 
+    let profile = Profile::builder_testnet("svc", "default", "nonce", "default").build();
     let ctx = DecisionContext::new(
-        ApprovalContext::from_profile(
-            "cross-port-test",
-            &Profile::builder_testnet("svc", "default", "nonce", "default").build(),
-        ),
+        ApprovalContext::from_profile("cross-port-test", &profile),
         store_path.clone(),
         KeyringEntryRef::new(service, "default"),
         OwnerKeyContext::for_profile_name("cross-port-test"),
@@ -1127,7 +1128,11 @@ async fn cross_port_cookie_does_not_authorize_decision() {
             AuditWriter::open(audit_path.clone(), None).expect("audit writer"),
         )),
         None,
-    );
+    )
+    .with_consent_recording(Arc::new(consent_record::TestConsents::new(
+        "cross-port-test",
+        &profile,
+    )));
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     let serve = start_serve(ServeConfig::new(
         SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -1403,8 +1408,9 @@ async fn signed_origin_enrollment_browser_exports_policy_credential() {
     );
     assert!(!counters.exists(), "enrollment writes no credential store");
     assert_eq!(std::fs::read(fixture.policy_path()).unwrap(), policy);
+    let tasks = handle.listener_tasks();
     handle.shutdown().await.expect("enrollment listener stops");
-    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    assert!(tasks[0].is_finished(), "listener stopped after shutdown");
 
     trusted_browser::sign_origin_policy(
         &fixture,

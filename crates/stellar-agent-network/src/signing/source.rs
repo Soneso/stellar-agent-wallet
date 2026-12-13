@@ -1,39 +1,18 @@
-//! Shared signer-resolution helpers — software and hardware.
+//! Shared signer-resolution helpers for software and hardware.
 //!
-//! Centralises the seed-zeroisation discipline for both signing paths.
 //! [`signer_from_env`] and [`signer_from_ledger`] resolve a signer
-//! and check its key.
-//! [`require_signer_key`] checks the key
-//! for a caller that opens the device itself.
+//! and verify its public key against `expected_source_g` before returning.
+//! A mismatch returns [`AuthError::SignerKeyMismatch`].
+//! [`require_signer_key`] provides the same comparison for callers that open
+//! the device themselves.
 //!
-//! # Seed-zeroisation invariant
+//! # Software seed custody
 //!
-//! `signer_from_env` performs the full zeroisation sequence:
-//!
-//! 1. `std::env::var` result immediately wrapped in `Zeroizing<String>`.
-//! 2. `stellar_strkey::ed25519::PrivateKey::from_string` parses the S-strkey.
-//! 3. Seed bytes copied into `Zeroizing<[u8; 32]>`.
-//! 4. `zeroize::Zeroize::zeroize(&mut private_key.0)`: explicit zeroisation
-//!    of the `Copy` residue in the `PrivateKey` stack local.
-//! 5. `Zeroizing<String>` holding the S-strkey dropped before
-//!    `SoftwareSigningKey` is returned.
-//! 6. `SoftwareSigningKey::new_from_zeroizing` moves the seed into a
-//!    `SecretBox`, whose `Drop` impl zeroes the heap allocation.
-//!
-//! # stellar-strkey upstream gap
-//!
-//! `stellar_strkey::ed25519::PrivateKey` is `Copy` and has no `Drop`/`Zeroize`
-//! impl. Step 4 above patches the gap explicitly. When stellar-strkey adds
-//! `Drop+Zeroize` to `PrivateKey`, remove the explicit
-//! `zeroize::Zeroize::zeroize` call.
-//!
-//! # Public key verification before use
-//!
-//! `signer_from_env` and `signer_from_ledger` derive or fetch the public key
-//! from the signer and compare it
-//! against the `expected_source_g` argument BEFORE returning. Any mismatch
-//! returns `AuthError::SignerKeyMismatch`, ensuring no RPC or network call
-//! proceeds if the key doesn't match the claimed source.
+//! [`signer_from_env`] and keyring handle construction share `signer_from_s_strkey_sync`.
+//! The parser copies the seed into `Zeroizing<[u8; 32]>`, explicitly erases
+//! the `PrivateKey` stack residue, and drops the zeroizing S-strkey string.
+//! [`SoftwareSigningKey::new_from_zeroizing`] owns the resulting boxed-seed
+//! custody contract.
 
 use stellar_agent_core::error::{AuthError, KeyringMissingCause, ValidationError, WalletError};
 use zeroize::Zeroizing;
@@ -42,31 +21,20 @@ use crate::signing::Signer;
 use crate::signing::hardware::HardwareSigningKey;
 use crate::signing::software::SoftwareSigningKey;
 
-/// Identifies where a to-be-parsed S-strkey originates, so a parse failure is
-/// classified into its true failure domain instead of a generic
-/// keyring-not-found.
+/// Distinguishes environment input from keyring contents for parse failures.
 ///
-/// The two production callers of [`signer_from_s_strkey`] read the secret from
-/// different places and require different failure codes: an unset-or-malformed
-/// environment variable is an input-validation failure, while a keyring entry
-/// holding an unparseable value is a genuine keyring-content condition. This
-/// descriptor lets the inner helper construct the correct typed error directly,
-/// removing the fragile "match on a magic error string" rewrap each caller used
-/// to apply.
+/// See `signer_from_s_strkey_sync` for the failure contract.
+#[derive(Clone, Copy)]
 pub(crate) enum SecretStrkeySource {
-    /// The S-strkey was read from the named environment variable. A parse
-    /// failure classifies as [`ValidationError::SecretEnvInvalid`].
+    /// S-strkey input from an environment variable.
     EnvVar,
-    /// The S-strkey was read from a keyring entry. A parse failure classifies
-    /// as [`AuthError::KeyringNotFound`] with
-    /// [`KeyringMissingCause::InvalidSecret`]: the keyring stored an
-    /// unparseable value.
+    /// S-strkey contents from a keyring entry.
     KeyringEntry,
 }
 
 impl SecretStrkeySource {
     /// Builds the classification error for an S-strkey that failed to parse.
-    fn invalid_strkey_error(&self) -> WalletError {
+    fn invalid_strkey_error(self) -> WalletError {
         match self {
             Self::EnvVar => WalletError::Validation(ValidationError::SecretEnvInvalid),
             Self::KeyringEntry => WalletError::Auth(AuthError::KeyringNotFound {
@@ -76,73 +44,63 @@ impl SecretStrkeySource {
     }
 }
 
-/// Inner helper: construct a `SoftwareSigningKey` from a raw S-strkey string
-/// with full zeroisation discipline, then verify the public key.
+/// Parses an S-strkey and verifies its derived public key before returning.
 ///
-/// This function is `pub(crate)` so that tests can exercise the parse + verify
-/// logic directly without manipulating environment variables (which requires
-/// `unsafe` in Rust 2024 edition, conflicting with `#![forbid(unsafe_code)]`
-/// on the library root).
-///
-/// `source` identifies where `s_strkey` came from so a parse failure is
-/// classified into the correct failure domain. Its two production callers are
-/// [`signer_from_env`] (environment variable) and
-/// [`crate::keyring::signer_from_keyring`] (keyring entry).
+/// See the [module custody contract](crate::signing::source) for seed handling.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Validation`] wrapping [`ValidationError::SecretEnvInvalid`]
-///   when `source` is [`SecretStrkeySource::EnvVar`] and `s_strkey` cannot be
-///   parsed; [`WalletError::Auth`] wrapping [`AuthError::KeyringNotFound`] when
-///   `source` is [`SecretStrkeySource::KeyringEntry`]. In either case the error
-///   names only the source coordinate, never the value.
+///   when `source` is `SecretStrkeySource::EnvVar` and parsing fails.
+/// - [`WalletError::Auth`] wrapping [`AuthError::KeyringNotFound`] with
+///   [`KeyringMissingCause::InvalidSecret`] when `source` is
+///   `SecretStrkeySource::KeyringEntry` and parsing fails.
 /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] on
-///   public-key mismatch.
-pub(crate) async fn signer_from_s_strkey(
+///   mismatch with `expected_source_g`, carrying the expected and derived addresses.
+pub(crate) fn signer_from_s_strkey_sync(
     s_strkey: Zeroizing<String>,
     expected_source_g: &str,
     source: SecretStrkeySource,
 ) -> Result<SoftwareSigningKey, WalletError> {
-    // stellar_strkey::ed25519::PrivateKey is Copy and has no Drop/Zeroize.
-    // Parse the S-strkey, immediately copy the 32-byte seed into a Zeroizing
-    // wrapper, then explicitly zeroize the original local before it drops.
-    // stellar-strkey's PrivateKey is Copy with no Drop/Zeroize, so the residue is
-    // zeroized explicitly here.
     let mut private_key = stellar_strkey::ed25519::PrivateKey::from_string(&s_strkey)
         .map_err(|_| source.invalid_strkey_error())?;
     let seed_bytes: Zeroizing<[u8; 32]> = Zeroizing::new(private_key.0);
-    // Two copies of the seed exist: `seed_bytes` (Zeroizing) and
-    // `private_key.0` (plain [u8; 32]). Explicitly zeroize the latter.
+    // `PrivateKey` is `Copy` without `Drop`/`Zeroize`, so erase the stack residue explicitly.
     zeroize::Zeroize::zeroize(&mut private_key.0);
-    // Release the heap String holding the raw S-strkey now that the seed
-    // has been captured in `seed_bytes`.
     drop(s_strkey);
 
     let signer = SoftwareSigningKey::new_from_zeroizing(seed_bytes);
 
-    // Derive public key and compare to expected_source_g BEFORE any RPC call.
-    // A key mismatch exits here — the signer is never returned.
-    let signer_pk: stellar_strkey::ed25519::PublicKey = signer.public_key().await?;
+    // A key mismatch prevents this helper from returning the signer.
+    let signer_pk = signer.public_key_sync();
     require_signer_key(signer_pk, expected_source_g, "the expected signing account")?;
 
     Ok(signer)
 }
 
+/// Synchronous parse-verify-zeroise path wrapped as an async helper for callers
+/// already inside async signing flows.
+async fn signer_from_s_strkey(
+    s_strkey: Zeroizing<String>,
+    expected_source_g: &str,
+    source: SecretStrkeySource,
+) -> Result<SoftwareSigningKey, WalletError> {
+    signer_from_s_strkey_sync(s_strkey, expected_source_g, source)
+}
+
 /// Resolves a software signing key from a named environment variable.
 ///
-/// Reads the S-strkey from `var_name`, applies the full seed-zeroisation
-/// discipline, constructs a [`SoftwareSigningKey`], derives the public key,
-/// and verifies it matches `expected_source_g` before returning.
+/// Verifies the derived public key matches `expected_source_g` before returning.
+/// See the [module custody contract](crate::signing::source) for seed handling.
 ///
 /// # Errors
 ///
 /// - [`WalletError::Validation`] wrapping [`ValidationError::SecretEnvNotSet`]
-///   if the environment variable is not set, or
+///   if the environment variable is unset or not readable as Unicode, or
 ///   [`ValidationError::SecretEnvInvalid`] if it holds a value that is not a
-///   valid S-strkey. Both name only the variable, never its value.
+///   valid S-strkey.
 /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
-///   derived public key does not match `expected_source_g`.
-/// - Propagates any error from `signer.public_key()`.
+///   derived public key differs from `expected_source_g`, carrying both addresses.
 ///
 /// # Panics
 ///
@@ -189,7 +147,8 @@ pub async fn signer_from_env(
 ///
 /// # Errors
 ///
-/// - [`WalletError::WalletState`] — device not connected, wrong app, timeout.
+/// - [`WalletError::WalletState`] for device connection or lookup failures,
+///   including an unavailable device, wrong app, or timeout.
 /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKeyMismatch`] if the
 ///   device public key does not match `expected_source_g`.
 /// - Propagates any error from `hw_key.public_key()`.
@@ -300,19 +259,14 @@ mod tests {
         )
     }
 
-    // Note: tests for `signer_from_env` (the env-var wrapper) are not included
-    // here because `std::env::set_var` / `remove_var` are `unsafe` in Rust 2024
-    // edition, and this library crate carries `#![forbid(unsafe_code)]`. The env
-    // wrapper is a thin adapter over `signer_from_s_strkey`; all logic lives in
-    // that inner function, which IS tested below. The env integration is covered
-    // by the CLI-layer integration tests in `stellar-agent-cli` where the test
-    // binary does not carry `forbid(unsafe_code)`.
+    // Tests that mutate process environment live in the CLI test layer because
+    // `std::env::set_var` / `remove_var` are `unsafe` in Rust 2024 and this
+    // library crate carries `#![forbid(unsafe_code)]`. The unset-variable test
+    // and synchronous parse tests live below.
 
     #[tokio::test]
     async fn env_source_invalid_sstrkey_returns_secret_env_invalid() {
-        // "not-a-valid-strkey" is not a valid S-strkey. With the env-var source,
-        // the parse failure classifies directly as the typed
-        // validation.secret_env_invalid — no magic-string rewrap in the caller.
+        // Environment parse failures belong to the validation category.
         let bad = Zeroizing::new("not-a-valid-strkey".to_owned());
         let result = signer_from_s_strkey(bad, "GDUMMY", SecretStrkeySource::EnvVar).await;
         assert!(result.is_err(), "invalid S-strkey must fail");
@@ -408,12 +362,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial]
     async fn signer_from_env_missing_var_returns_secret_env_not_set() {
-        // A var name that is guaranteed to be unset in CI. No set_var needed.
         let var = "STELLAR_AGENT_SOURCE_MISSING_VAR_ABCDEFGH12345";
-        // The variable should not be set; if somehow it is, the test may give
-        // a different error. This variable name is chosen to be distinctive
-        // enough to not collide with real env vars.
+        let _guard = stellar_agent_test_support::env_guard::ScopedEnvVar::new(var, None);
         let result = signer_from_env(var, "GDUMMY").await;
         assert!(result.is_err(), "unset env var must fail");
         // Extract the WalletError via explicit match to avoid the Debug
@@ -423,10 +375,7 @@ mod tests {
             Err(e) => e,
             Ok(_) => panic!("expected Err for unset env var"),
         };
-        // If the var happens to be set in the environment with invalid content,
-        // the error is a validation.secret_env_* code either way (not-set OR
-        // invalid-strkey).
-        // A valid S-strkey that matches GDUMMY is astronomically unlikely.
         assert_eq!(err.category(), ErrorCategory::Validation);
+        assert_eq!(err.code(), "validation.secret_env_not_set");
     }
 }

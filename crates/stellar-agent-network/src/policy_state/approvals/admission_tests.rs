@@ -25,7 +25,7 @@ use super::super::store::commit_faults::{
 };
 use super::tests::{Fx, Rows};
 use super::*;
-use crate::mainnet::clock::set_now_ms_for_test;
+use crate::clock::set_now_ms_for_test;
 use crate::operation_entry::{
     ConsentAdmission, commit_consent, consent_completion, operation_refusal, publication_completion,
 };
@@ -660,7 +660,7 @@ fn reserve_before_request_and_without_window_lock() {
             .reserve_consent_evidence(fx.operation, &fx.facts, &evidence.outbox)
             .unwrap_err()
             .code(),
-        "audit.outbox_evidence_unusable"
+        "approval.expired"
     );
 }
 
@@ -993,8 +993,16 @@ fn publication_protocol_documents_commit_points() {
         "Every inbox response that shows a value attestation verifies the handoff under policy admission and shows it only after the window commit.",
         "When enabled, an MCP producer opens or selects the committed record and reserves before it stores the inbox entry or returns an approval block.",
         "The x402 payment capability is enabled, so both x402 tools reserve, publish, and consume through the integrated route.",
-        "A retry reacquires the committed record's slot before it returns the linked approval block, so a full scope still answers the retry.",
+        "A retry validates the retained winner before reacquiring the committed record's slot and returning the linked approval block, so a full scope still answers a valid retry.",
         "A crash between the reservation and the inbox insert leaves a reserved record without an entry, and a retry refuses with `approval.not_found`.",
+        concat!(
+            "After authenticated status and recovery identity checks, a missing or collected\n",
+            "linked payload returns `approval.not_found`, including after its waiting expiry.",
+        ),
+        concat!(
+            "Within the same invocation, only its original complete candidate can fill\n",
+            "that gap, and only if its facts match the authenticated record.",
+        ),
     ] {
         assert_eq!(recovery.matches(sentence).count(), 1, "{sentence}");
         assert!(sentence.split_whitespace().count() < 35, "{sentence}");
@@ -1017,4 +1025,31 @@ fn publication_protocol_documents_commit_points() {
         internals
             .contains("enabled producer reserves the committed record's slot before it stores")
     );
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn reacquire_missing_record_is_unexpected_state() {
+    let fx = Fx::new(300_000);
+    let mut evidence = evidence(&fx, "missing-record.log");
+    evidence.writer.initialize_consent_evidence().unwrap();
+    let before = evidence.outbox.evidence().unwrap();
+    let window = fx.bytes();
+    let error = ConsentAdmission::reacquire(
+        &fx.store,
+        fx.fixture.profile(),
+        fx.operation,
+        &fx.facts,
+        &evidence.outbox,
+    )
+    .unwrap_err();
+    assert_eq!(error.code(), "internal.unexpected_state");
+    assert!(
+        error
+            .to_string()
+            .contains("the approval record to reacquire is missing")
+    );
+    assert_eq!(evidence.outbox.evidence().unwrap(), before);
+    assert_eq!(fx.bytes(), window);
 }

@@ -33,7 +33,7 @@ pub enum TxSubcommand {
     ///
     /// Asks the endpoint what became of `<HASH>` and records a reported
     /// success on the receipt, unless the receipt of an untimed hold already
-    /// records another network answer. A reported success writes no submitted
+    /// records another outcome. A reported success writes no submitted
     /// row. A reported failure preserves the existing receipt status, and so
     /// does a missing transaction while the endpoint retains the submission's
     /// ledger. Beyond that retention, a missing transaction marks a pending or

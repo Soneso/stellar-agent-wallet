@@ -22,8 +22,8 @@ use stellar_agent_network::keyring::{
 /// Service of the test entry; no wallet profile uses it.
 const SERVICE: &str = "stellar-agent-platform-keyring-check";
 
-/// Deletes the test entry when the test ends, also after a failed assertion,
-/// so a failed run leaves nothing in the keyring.
+/// Attempts to delete the test entry on drop, including during assertion unwinding.
+/// Deletion errors are ignored.
 struct EntryCleanup<'a>(&'a Entry);
 
 impl Drop for EntryCleanup<'_> {

@@ -78,7 +78,7 @@ fn the_claim_records_every_destination_shape() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use crate::submit::destination_tests::*;
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     for (envelope, expected) in [
         (differing_envelope(), destination_provenance()),
         (
@@ -136,7 +136,7 @@ async fn an_unusable_destination_is_recorded_as_absent() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let clock = crate::clock::set_now_ms_for_test(1000);
     let fixture = DestinationRecorderFixture::new();
     let mut intent =
         DestinationRecorderFixture::intent(PaymentDestinations::Single("invalid".to_owned()));
@@ -216,7 +216,7 @@ async fn a_crash_between_receipt_and_reservation_keeps_the_destination() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(1000);
+    let _clock = crate::clock::set_now_ms_for_test(1000);
     for cut in [1, 2] {
         let fixture = DestinationRecorderFixture::new();
         let intent = DestinationRecorderFixture::intent(

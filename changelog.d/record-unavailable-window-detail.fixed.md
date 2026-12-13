@@ -1,0 +1,1 @@
+- A `submission.record_unavailable` refusal after a failed spending-window write states the store error as text. It previously showed the error's debug form.

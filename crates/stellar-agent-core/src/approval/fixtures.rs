@@ -341,6 +341,40 @@ pub fn sac_payment_pending(
         .expect("fixture contract payment")
 }
 
+/// Canonical intent matching the SAC fixture with the supplied policy binding.
+///
+/// # Panics
+/// Panics when `entry` is not a valid contextual contract payment.
+#[must_use]
+pub fn sac_payment_intent(
+    entry: &PendingApproval,
+    policy_digest: [u8; 32],
+    cap: u32,
+) -> super::ClassicIntent {
+    let super::ApprovalKind::PaymentSimulated {
+        envelope_xdr_b64,
+        sac_payment_context: Some(context),
+        ..
+    } = &entry.kind
+    else {
+        panic!("contract fixture required");
+    };
+    let payment =
+        crate::sac_payment::verify_sac_payment(envelope_xdr_b64, context).expect("fixture payment");
+    super::ClassicIntent::new(
+        super::IntentBase::new(
+            context.chain().to_string(),
+            payment.summary().source,
+            policy_digest,
+            cap,
+            super::MemoFact::None,
+        )
+        .expect("fixture base"),
+        payment.intent_payload(Some(100)),
+    )
+    .expect("fixture intent")
+}
+
 /// The canonical 72-hex id and the `B...` strkey of the balance whose hash is
 /// `balance_hash`.
 #[must_use]

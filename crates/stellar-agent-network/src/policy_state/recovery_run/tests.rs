@@ -6,7 +6,7 @@ use crate::policy_state::operations::{
     EvidenceInput, OperationStatus, RecoveryAttempt, RecoveryUpdate,
 };
 use crate::policy_state::store::{
-    WIRE_VERSION_NATIVE_COVERAGE, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
+    WIRE_VERSION_PAIR_OWNERSHIP, WIRE_VERSION_RECOVERY_RUN, WireFile, generation_entry_ref,
     select_wire_version, strip_native_coverage_for_test,
 };
 use serde_json::{Value, json};
@@ -14,6 +14,16 @@ use serial_test::serial;
 use stellar_agent_core::policy::state_lock::WindowStoreLock;
 
 const SOURCE: &str = "GAAQEAYEAUDAOCAJBIFQYDIOB4IBCEQTCQKRMFYYDENBWHA5DYPSABGM";
+
+/// Expected exponential backoff schedule in milliseconds (30 s doubling up to 1 h).
+pub(in crate::policy_state) const BACKOFF_SCHEDULE_MS: [u64; 8] = [
+    30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
+];
+
+/// Expected backoff delay in milliseconds for `prior_stops` stops.
+pub(in crate::policy_state) fn expected_backoff_ms(prior_stops: u8) -> u64 {
+    BACKOFF_SCHEDULE_MS[usize::from(prior_stops).min(BACKOFF_SCHEDULE_MS.len() - 1)]
+}
 
 #[test]
 #[serial]
@@ -114,6 +124,7 @@ fn scan_record_v2_validation_and_size() {
         ("/scan/end", json!([15])),
         ("/scan/end", json!([15, 0])),
         ("/scan/configuration", json!("bad")),
+        ("/scan/configuration", json!("A".repeat(64))),
         ("/scan/digest", json!("A".repeat(64))),
         ("/version", json!(1)),
     ] {
@@ -236,7 +247,7 @@ fn run_wire_and_exposure() {
     .id();
     let attempt = fx.record(id).attempts[0].clone();
     let before = std::fs::read(fx.store.path()).unwrap();
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     let view = OperationStatus::new(&fx.store, &fx.profile)
         .recovery_run_view(id, 1, 0)
         .unwrap()
@@ -248,20 +259,33 @@ fn run_wire_and_exposure() {
     let unmarked = |fx: &Fx| {
         let mut wire = fx.wire();
         strip_native_coverage_for_test(&mut wire);
+        for auth in &mut wire.authorizations {
+            auth.pair_owned = false;
+            if let crate::policy_state::DomainBinding::Transaction { max_time, .. } =
+                &mut auth.binding
+            {
+                *max_time = None;
+            }
+        }
+        if let Some(section) = wire.operations.as_mut() {
+            for record in &mut section.records {
+                record.provenance = None;
+            }
+        }
         wire
     };
     fx.rewrite(|wire| install(wire, id, &raw));
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,
-        "a recovery run selects version 13"
+        "a legacy operation with a recovery run selects version 13"
     );
     assert!(selected(&fx).recovery_run.unwrap().record().is_some());
     fx.rewrite(|wire| wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run = None);
     assert_eq!(
         fx.wire().version,
-        WIRE_VERSION_NATIVE_COVERAGE,
+        WIRE_VERSION_PAIR_OWNERSHIP,
         "the committed floor survives removal"
     );
     assert_eq!(
@@ -283,7 +307,7 @@ fn run_wire_and_exposure() {
     let mut future = running(id, &attempt);
     future["version"] = json!(2);
     fx.rewrite(|wire| install(wire, id, &future.to_string()));
-    assert_eq!(fx.wire().version, WIRE_VERSION_NATIVE_COVERAGE);
+    assert_eq!(fx.wire().version, WIRE_VERSION_PAIR_OWNERSHIP);
     assert_eq!(
         select_wire_version(&unmarked(&fx), None),
         WIRE_VERSION_RECOVERY_RUN,
@@ -651,8 +675,10 @@ fn checked_schedule_arithmetic() {
     }
     assert_eq!(recovery_deadline(u64::MAX - 20000).unwrap(), u64::MAX);
     assert_eq!(recovery_retry_time(u64::MAX - 30000, 0).unwrap(), u64::MAX);
-    assert_eq!(recovery_backoff(0), 30000);
-    assert_eq!(recovery_backoff(16), 3600000);
+    for (stops, expected) in BACKOFF_SCHEDULE_MS.iter().enumerate() {
+        assert_eq!(recovery_backoff(u8::try_from(stops).unwrap()), *expected);
+    }
+    assert_eq!(recovery_backoff(16), *BACKOFF_SCHEDULE_MS.last().unwrap());
     for max_time in [0, u64::MAX, u64::MAX - 1, u64::MAX / 1000] {
         assert_eq!(recovery_expiry(max_time), None);
         assert_eq!(
@@ -724,6 +750,21 @@ fn lease_and_clock_view() {
     let view = normalize_recovery_run(Some(&snapshot), 10, 0, false, 999);
     assert_eq!(view.earliest_retry_ms, Some(31000));
     assert_eq!(view.effective_stops, 1);
+    let mut later_stop = stopped(id, &attempt);
+    later_stop["stop"]["stopped_at_ms"] = json!(1500);
+    later_stop["stop"]["earliest_retry_ms"] = json!(31500);
+    let later_snapshot = read(id, &attempt, &later_stop.to_string());
+    let later_view = normalize_recovery_run(Some(&later_snapshot), 10, 0, false, 1499);
+    assert_eq!(
+        later_view.state,
+        RecoveryRunState::Stopped(RecoveryStopReason::ClockRegression)
+    );
+    assert!(explicit_retry_refused(Some(&later_snapshot), 1499));
+    assert!(!explicit_retry_eligible(
+        &later_view,
+        Some(&later_snapshot),
+        1499
+    ));
 }
 
 #[test]
@@ -852,7 +893,7 @@ fn run_decisions_preserve_bytes_and_win_over_spent_runs() {
                 .remove(0);
             let decision = decide(
                 &snapshot,
-                crate::policy_state::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
+                crate::policy_state::recovery::DecidedTransition::Succeeded(agreed(1, "SUCCESS")),
             );
             let first = fx.recorder().commit_decision(&decision).unwrap();
             assert_eq!(fx.recorder().commit_decision(&decision).unwrap(), first);
@@ -904,6 +945,27 @@ fn run_decisions_preserve_bytes_and_win_over_spent_runs() {
     }
 }
 
+fn run_commit_fault_seam(fx: &Fx, id: OperationId, old: &str, new: &str, seam: u8) {
+    use crate::policy_state::store::{COMMIT_FAULT_COMPACTION, arm_accounting_fault};
+    fx.rewrite(|wire| install(wire, id, old));
+    let lock =
+        WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
+            .unwrap();
+    let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
+    let original = fx.wire();
+    let mut next = original.clone();
+    install(&mut next, id, new);
+    let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
+    let fault = arm_accounting_fault(seam);
+    let result =
+        fx.store
+            .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
+    drop(fault);
+    drop(write_fault);
+    drop(lock);
+    assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+}
+
 #[test]
 #[serial(mainnet_clock)]
 #[serial]
@@ -913,7 +975,6 @@ fn opaque_generation_and_stale_snapshot() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use crate::policy_state::store::{
         COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION,
-        arm_accounting_fault,
     };
     for seam in [
         0,
@@ -925,23 +986,7 @@ fn opaque_generation_and_stale_snapshot() {
         let other = unknown_with(&mut fx, 2, 10, vec![]).id();
         let old = "{ \"version\" : 99, \"duplicate\": 1, \"duplicate\":2 }";
         let new = "{  \"version\" : 98, \"duplicate\": 1, \"duplicate\":2 }";
-        fx.rewrite(|wire| install(wire, id, old));
-        let lock =
-            WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
-                .unwrap();
-        let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-        let original = fx.wire();
-        let mut next = original.clone();
-        install(&mut next, id, new);
-        let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
-        let fault = arm_accounting_fault(seam);
-        let result =
-            fx.store
-                .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
-        drop(fault);
-        drop(write_fault);
-        drop(lock);
-        assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+        run_commit_fault_seam(&fx, id, old, new, seam);
         let expected = if seam == 0 || seam == COMMIT_FAULT_AFTER_PREPARED {
             old
         } else {
@@ -1301,7 +1346,6 @@ fn valid_run_generation_seams() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use crate::policy_state::store::{
         COMMIT_FAULT_AFTER_COUNTER, COMMIT_FAULT_AFTER_PREPARED, COMMIT_FAULT_COMPACTION,
-        arm_accounting_fault,
     };
     for seam in [
         0,
@@ -1315,23 +1359,7 @@ fn valid_run_generation_seams() {
         candidate["automatic_runs"] = json!(2);
         candidate["consecutive_stops"] = json!(1);
         let new = candidate.to_string();
-        fx.rewrite(|wire| install(wire, id, &old));
-        let lock =
-            WindowStoreLock::acquire_for(fx.store.path(), &fx.profile.policy_window_state_key_id)
-                .unwrap();
-        let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-        let original = fx.wire();
-        let mut next = original.clone();
-        install(&mut next, id, &new);
-        let write_fault = (seam == 0).then(crate::policy_state::store::fail_store_writes);
-        let fault = arm_accounting_fault(seam);
-        let result =
-            fx.store
-                .commit_generation(&key, &generation_entry_ref(&fx.profile), original, next);
-        drop(fault);
-        drop(write_fault);
-        drop(lock);
-        assert_eq!(result.is_ok(), seam == COMMIT_FAULT_COMPACTION);
+        run_commit_fault_seam(&fx, id, &old, &new, seam);
         let committed = seam == COMMIT_FAULT_AFTER_COUNTER || seam == COMMIT_FAULT_COMPACTION;
         let expected = if committed { &new } else { &old };
         for _ in 0..2 {
@@ -1374,7 +1402,7 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
     let raw = "{ \"version\":99,\"automatic_runs\":2 }";
     fx.rewrite(|wire| install(wire, id, raw));
     let auth_id = fx.record(id).attempts[0].authorization_id;
-    let later = crate::mainnet::clock::now_ms().unwrap() + 8 * 86400000;
+    let later = crate::clock::now_ms().unwrap() + 8 * 86400000;
     fx.clock.set(later);
     fx.recorder().expire_due(later).unwrap();
     assert_eq!(fx.record(id).state, OperationState::SentOutcomeUnknown);
@@ -1437,6 +1465,59 @@ fn isolated_run_preserves_expiry_and_clear_lifecycle() {
         raw
     );
     fx.clock.set(later + 8 * 86400000);
+    fx.store.record_and_persist(&fx.profile, &[]).unwrap();
+    // An operator-cleared classic exposure without a checked decision remains
+    // retained for recovery past terminal retention.
+    assert!(
+        fx.wire()
+            .operations
+            .as_ref()
+            .unwrap()
+            .records
+            .iter()
+            .any(|record| record.id == id)
+    );
+    assert_eq!(
+        fx.record(id).attempts[0]
+            .recovery_run
+            .as_ref()
+            .unwrap()
+            .0
+            .get(),
+        raw
+    );
+    // Once checked recovery settles the cleared attempt and projection is
+    // acknowledged, terminal retention compacts the record.
+    fx.recorder()
+        .record_evidence(
+            id,
+            1,
+            &EvidenceInput {
+                sequence_released: Some(crate::policy_state::operations::SequenceReleaseInput {
+                    primary_ledger: 300,
+                    witness_ledger: 300,
+                    min_close_time_ms: later,
+                }),
+                ..EvidenceInput::default()
+            },
+        )
+        .unwrap();
+    let attempt = OperationStatus::new(&fx.store, &fx.profile)
+        .outcome_snapshot(None)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.operation_id == id)
+        .unwrap();
+    let commit = fx
+        .recorder()
+        .commit_decision(&crate::policy_state::operations::tests::decide(
+            &attempt,
+            crate::policy_state::recovery::DecidedTransition::NotIncluded(
+                crate::policy_state::operations::tests::not_included_proof(),
+            ),
+        ))
+        .unwrap();
+    fx.recorder().acknowledge_projection(id, 1, commit).unwrap();
     fx.store.record_and_persist(&fx.profile, &[]).unwrap();
     assert!(
         fx.wire()

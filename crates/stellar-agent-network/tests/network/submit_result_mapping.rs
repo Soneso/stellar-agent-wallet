@@ -1,35 +1,10 @@
-//! Integration tests for `submit_transaction_and_wait` — result/error mapping.
+//! Submission result and error contracts against mocked RPC responses.
 //!
-//! Covers the paths that remain uncovered after the initial coverage round:
-//!
-//! (A) Timeout path: getTransaction perpetually returns NOT_FOUND; the
-//!     outer loop times out and returns TxTimeout with the stable error code
-//!     "submission.tx_timeout".  Uses `tokio::time::pause()` + `advance()` to
-//!     fast-forward the POLL_INTERVAL sleeps without real wall-clock delay.
-//!
-//! (B) map_failed_result catch-all `other` arm: FAILED responses whose
-//!     TransactionResultResult variant falls into the `other =>` branch (e.g.
-//!     TxTooEarly, TxBadAuth, TxNoAccount, TxInsufficientBalance, TxTooLate,
-//!     TxMissingOperation, TxInsufficientFee, TxBadAuthExtra, TxInternalError,
-//!     TxNotSupported, TxBadSponsorship, TxBadMinSeqAgeOrGap, TxMalformed,
-//!     TxSorobanInvalid, TxFrozenKeyAccessed) must all map to
-//!     LedgerError::OpFailed, never silently swallowed.
-//!
-//! (C) inner_result_code_name full-variant coverage: every InnerTransactionResultResult
-//!     discriminant used inside TxFeeBumpInnerFailed must produce the correct
-//!     variant-name string in FeeBumpInnerRejected::inner_result_code.
-//!
-//! (D) map_send_error Xdr and generic (catch-all) paths: sendTransaction
-//!     returns Xdr or generic RPC errors; both must surface as the correct
-//!     WalletError variant rather than panicking or returning Ok.
-//!
-//! (E) map_rpc_error_generic TransactionSubmissionTimeout path: a
-//!     non-retryable getTransaction TransactionSubmissionTimeout error maps to
-//!     NetworkError::RpcTimeout (not RpcUnreachable).
-//!
-//! (F) TxTimeout carries correct tx_hash and seconds fields: asserts that the
-//!     TxTimeout struct fields are populated correctly, not just that TxTimeout
-//!     was returned.
+//! FAILED results exercise transaction and operation error mapping, including
+//! every fee-bump inner-result-code variant.
+//! SUCCESS responses check signer attribution and the missing-ledger fallback.
+//! A separate test constructs `RpcTimeout` directly and checks its error code
+//! against `RpcUnreachable`.
 
 #![allow(
     clippy::unwrap_used,
@@ -46,7 +21,7 @@ use stellar_agent_core::error::{LedgerError, NetworkError, SubmissionError, Wall
 use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::submit::{SubmissionSignerKind, submit_transaction_and_wait};
 use stellar_agent_test_support::EchoIdResponder;
-use stellar_agent_test_support::signed_envelope::{SignedTestEnvelope, get_network_result};
+use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer};
 
@@ -67,23 +42,7 @@ fn build_signed_envelope(seq: i64) -> SignedTestEnvelope {
     SignedTestEnvelope::for_source_with_sequence(SOURCE_SEED, seq)
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 fn send_pending_response(envelope: &SignedTestEnvelope) -> serde_json::Value {
     json!({
@@ -99,8 +58,10 @@ fn send_pending_response(envelope: &SignedTestEnvelope) -> serde_json::Value {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Helper: mounts a FAILED getTransaction response carrying a given
-/// TransactionResultResult XDR body, submits, and returns the error.
-async fn failed_result_error(
+/// TransactionResultResult XDR body, submits, and returns the error,
+/// tagging helper failures with the active table case name.
+async fn failed_result_error_for_case(
+    case: &str,
     envelope: &SignedTestEnvelope,
     tx_result_xdr_b64: String,
 ) -> WalletError {
@@ -131,9 +92,10 @@ async fn failed_result_error(
         .mount(&server)
         .await;
 
-    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let client = StellarRpcClient::new(&server.uri())
+        .unwrap_or_else(|e| panic!("case {case}: StellarRpcClient::new failed: {e}"));
 
-    submit_transaction_and_wait(
+    match submit_transaction_and_wait(
         &client,
         envelope.envelope_xdr(),
         Duration::from_secs(30),
@@ -142,303 +104,210 @@ async fn failed_result_error(
         None,
     )
     .await
-    .unwrap_err()
+    {
+        Err(err) => err,
+        Ok(ok) => {
+            panic!("case {case}: expected submit_transaction_and_wait error, got Ok({ok:?})")
+        }
+    }
+}
+
+/// Helper: mounts a FAILED getTransaction response carrying a given
+/// TransactionResultResult XDR body, submits, and returns the error.
+async fn failed_result_error(
+    envelope: &SignedTestEnvelope,
+    tx_result_xdr_b64: String,
+) -> WalletError {
+    failed_result_error_for_case("failed_result_error", envelope, tx_result_xdr_b64).await
 }
 
 /// Helper: encodes a unit TransactionResultResult variant (no payload) to base64.
-fn encode_unit_tx_result(result: stellar_xdr::TransactionResultResult) -> String {
+fn encode_unit_tx_result(case: &str, result: stellar_xdr::TransactionResultResult) -> String {
     use stellar_xdr::{Limits, TransactionResult, TransactionResultExt, WriteXdr};
     let tx = TransactionResult {
         fee_charged: 100,
         result,
         ext: TransactionResultExt::V0,
     };
-    tx.to_xdr_base64(Limits::none()).unwrap()
+    tx.to_xdr_base64(Limits::none())
+        .unwrap_or_else(|e| panic!("case {case}: failed to encode TransactionResult XDR: {e}"))
 }
 
-/// TxTooEarly (outer-level): maps to the catch-all `other => OpFailed` arm, NOT
-/// to SequenceNumberStale.  The error code must be "ledger.op_failed".
-#[tokio::test]
-async fn get_failed_tx_too_early_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2010);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxTooEarly);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxTooEarly must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(
-        err.code(),
-        "ledger.op_failed",
-        "TxTooEarly error code must be ledger.op_failed; got: {}",
-        err.code()
-    );
+enum ForbiddenOuterMapping {
+    None,
+    SequenceNumberStale,
+    TxMalformed,
 }
 
-/// TxTooLate (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_too_late_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2011);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxTooLate);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxTooLate must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
+struct OuterFailedUnitCase {
+    name: &'static str,
+    seq: i64,
+    result: stellar_xdr::TransactionResultResult,
+    expected_code: &'static str,
+    forbidden: ForbiddenOuterMapping,
 }
 
-/// TxMissingOperation (outer-level): catch-all `other => OpFailed`.
+/// Pins that every outer-level unit `TransactionResultResult` variant reaching
+/// the `map_failed_result` catch-all maps to `LedgerError::OpFailed` with code
+/// `ledger.op_failed`, never to `SequenceNumberStale` or `TxMalformed`.
 #[tokio::test]
-async fn get_failed_tx_missing_operation_maps_to_op_failed() {
+async fn get_failed_outer_unit_variants_map_to_op_failed() {
     use stellar_xdr::TransactionResultResult;
 
-    let envelope = build_signed_envelope(2012);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxMissingOperation);
+    let cases = [
+        OuterFailedUnitCase {
+            name: "tx_too_early",
+            seq: 2010,
+            result: TransactionResultResult::TxTooEarly,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_too_late",
+            seq: 2011,
+            result: TransactionResultResult::TxTooLate,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_missing_operation",
+            seq: 2012,
+            result: TransactionResultResult::TxMissingOperation,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        // TxBadAuth must NOT map to SequenceNumberStale (exclusively TxBadSeq).
+        OuterFailedUnitCase {
+            name: "tx_bad_auth_outer",
+            seq: 2013,
+            result: TransactionResultResult::TxBadAuth,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::SequenceNumberStale,
+        },
+        // Outer TxInsufficientBalance falls into the catch-all arm, not the
+        // typed Payment(Underfunded) mapping.
+        OuterFailedUnitCase {
+            name: "tx_insufficient_balance_outer",
+            seq: 2014,
+            result: TransactionResultResult::TxInsufficientBalance,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_no_account_outer",
+            seq: 2015,
+            result: TransactionResultResult::TxNoAccount,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_insufficient_fee",
+            seq: 2016,
+            result: TransactionResultResult::TxInsufficientFee,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_bad_auth_extra",
+            seq: 2017,
+            result: TransactionResultResult::TxBadAuthExtra,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_internal_error",
+            seq: 2018,
+            result: TransactionResultResult::TxInternalError,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_not_supported",
+            seq: 2019,
+            result: TransactionResultResult::TxNotSupported,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_bad_sponsorship",
+            seq: 2020,
+            result: TransactionResultResult::TxBadSponsorship,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_bad_min_seq_age_or_gap",
+            seq: 2021,
+            result: TransactionResultResult::TxBadMinSeqAgeOrGap,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        // Outer TxMalformed falls into catch-all OpFailed, distinct from
+        // sendTransaction's SubmissionError::TxMalformed mapping.
+        OuterFailedUnitCase {
+            name: "tx_malformed_outer",
+            seq: 2022,
+            result: TransactionResultResult::TxMalformed,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::TxMalformed,
+        },
+        OuterFailedUnitCase {
+            name: "tx_soroban_invalid",
+            seq: 2023,
+            result: TransactionResultResult::TxSorobanInvalid,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+        OuterFailedUnitCase {
+            name: "tx_frozen_key_accessed",
+            seq: 2024,
+            result: TransactionResultResult::TxFrozenKeyAccessed,
+            expected_code: "ledger.op_failed",
+            forbidden: ForbiddenOuterMapping::None,
+        },
+    ];
 
-    let err = failed_result_error(&envelope, xdr_b64).await;
+    for case in cases {
+        let envelope = build_signed_envelope(case.seq);
+        let xdr_b64 = encode_unit_tx_result(case.name, case.result);
+        let err = failed_result_error_for_case(case.name, &envelope, xdr_b64).await;
 
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxMissingOperation must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxBadAuth (outer-level): catch-all `other => OpFailed`.
-/// Must NOT map to SequenceNumberStale (that arm is exclusively TxBadSeq).
-#[tokio::test]
-async fn get_failed_tx_bad_auth_outer_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2013);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxBadAuth);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxBadAuth (outer) must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-    // Regression guard: TxBadAuth must NOT produce SequenceNumberStale.
-    assert!(
-        !matches!(
-            err,
-            WalletError::Submission(SubmissionError::SequenceNumberStale)
-        ),
-        "TxBadAuth must NOT map to SequenceNumberStale; got: {err:?}"
-    );
-}
-
-/// TxInsufficientBalance (outer-level): maps to catch-all OpFailed, NOT to
-/// LedgerError::InsufficientBalance (which is only produced by the typed
-/// Payment(Underfunded) arm via map_operation_result).
-#[tokio::test]
-async fn get_failed_tx_insufficient_balance_outer_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2014);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxInsufficientBalance);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    // Outer TxInsufficientBalance falls into the catch-all `other` arm.
-    // The typed InsufficientBalance mapping is ONLY for TxFailed(Payment(Underfunded)).
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxInsufficientBalance (outer) must map to catch-all OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxNoAccount (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_no_account_outer_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2015);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxNoAccount);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxNoAccount (outer) must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxInsufficientFee (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_insufficient_fee_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2016);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxInsufficientFee);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxInsufficientFee (outer) must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxBadAuthExtra (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_bad_auth_extra_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2017);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxBadAuthExtra);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxBadAuthExtra must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxInternalError (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_internal_error_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2018);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxInternalError);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxInternalError (outer) must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxNotSupported (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_not_supported_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2019);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxNotSupported);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxNotSupported must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxBadSponsorship (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_bad_sponsorship_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2020);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxBadSponsorship);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxBadSponsorship must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxBadMinSeqAgeOrGap (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_bad_min_seq_age_or_gap_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2021);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxBadMinSeqAgeOrGap);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxBadMinSeqAgeOrGap must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxMalformed (outer-level): catch-all `other => OpFailed`.
-/// Must NOT produce SubmissionError::TxMalformed — that mapping is only for
-/// sendTransaction TransactionSubmissionFailed.
-#[tokio::test]
-async fn get_failed_tx_malformed_outer_maps_to_op_failed_not_tx_malformed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2022);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxMalformed);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    // Outer TxMalformed falls to catch-all in map_failed_result → OpFailed.
-    // The TxMalformed arm in map_send_error (for sendTransaction rejection) is distinct.
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxMalformed (outer TransactionResultResult) must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-    assert!(
-        !matches!(
-            err,
-            WalletError::Submission(SubmissionError::TxMalformed { .. })
-        ),
-        "outer TxMalformed must NOT produce SubmissionError::TxMalformed; got: {err:?}"
-    );
-}
-
-/// TxSorobanInvalid (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_soroban_invalid_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2023);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxSorobanInvalid);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxSorobanInvalid must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
-}
-
-/// TxFrozenKeyAccessed (outer-level): catch-all `other => OpFailed`.
-#[tokio::test]
-async fn get_failed_tx_frozen_key_accessed_maps_to_op_failed() {
-    use stellar_xdr::TransactionResultResult;
-
-    let envelope = build_signed_envelope(2024);
-    let xdr_b64 = encode_unit_tx_result(TransactionResultResult::TxFrozenKeyAccessed);
-
-    let err = failed_result_error(&envelope, xdr_b64).await;
-
-    assert!(
-        matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
-        "TxFrozenKeyAccessed must map to OpFailed; got: {err:?}"
-    );
-    assert_eq!(err.code(), "ledger.op_failed");
+        assert!(
+            matches!(err, WalletError::Ledger(LedgerError::OpFailed { .. })),
+            "case {}: must map to OpFailed; got: {err:?}",
+            case.name
+        );
+        assert_eq!(
+            err.code(),
+            case.expected_code,
+            "case {}: error code mismatch; got: {}",
+            case.name,
+            err.code()
+        );
+        match case.forbidden {
+            ForbiddenOuterMapping::None => {}
+            ForbiddenOuterMapping::SequenceNumberStale => {
+                assert!(
+                    !matches!(
+                        err,
+                        WalletError::Submission(SubmissionError::SequenceNumberStale)
+                    ),
+                    "case {}: must NOT map to SequenceNumberStale; got: {err:?}",
+                    case.name
+                );
+            }
+            ForbiddenOuterMapping::TxMalformed => {
+                assert!(
+                    !matches!(
+                        err,
+                        WalletError::Submission(SubmissionError::TxMalformed { .. })
+                    ),
+                    "case {}: must NOT produce SubmissionError::TxMalformed; got: {err:?}",
+                    case.name
+                );
+            }
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -537,7 +406,7 @@ async fn inner_result_code_name_all_18_variants_produce_correct_strings() {
     use stellar_xdr::InnerTransactionResultResult as R;
 
     // Mapping: (constructor fn, expected name string)
-    // Variants with VecM payloads: TxSuccess, TxFailed — use empty vec.
+    // Variants with VecM payloads (TxSuccess, TxFailed) use an empty vec.
     // All unit variants use the bare discriminant.
 
     let cases: &[(&str, fn() -> R)] = &[
@@ -577,60 +446,18 @@ async fn inner_result_code_name_all_18_variants_produce_correct_strings() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (E) map_rpc_error_generic — TransactionSubmissionTimeout via getTransaction
+// (E) NetworkError::RpcTimeout wire-code contract
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When getTransaction returns a non-retryable error that is
-/// TransactionSubmissionTimeout (is_retryable_poll_error = false for this
-/// variant), the poll loop must return NetworkError::RpcTimeout via
-/// map_rpc_error_generic, NOT RpcUnreachable.
+/// Verifies the stable wire error code (`"network.rpc_timeout"`), non-empty
+/// display text, and distinctness from `NetworkError::RpcUnreachable`.
 ///
-/// TransactionSubmissionTimeout on the poll path is classified non-retryable
-/// by is_retryable_poll_error, so it falls through to the `Err(e)` branch of
-/// the poll match, which calls map_rpc_error_generic.
-/// map_rpc_error_generic maps TransactionSubmissionTimeout → RpcTimeout.
-///
-/// Triggering this from an HTTP mock is not straightforward because
-/// TransactionSubmissionTimeout is produced by the stellar-rpc-client's
-/// own timeout logic, not by an HTTP response body.  We test the mapping
-/// separately via the unit-level path in map_rpc_error_generic by verifying
-/// the behaviour using a 408 (Request Timeout) response body that causes
-/// stellar-rpc-client to emit a timeout-equivalent error or via an alternative
-/// approach: HTTP 200 with an extremely long delay (not viable in unit tests).
-///
-/// The most reliable approach for coverage is to verify that when the server
-/// returns a body that triggers the timeout error path, the mapped code is
-/// correct.  Since we cannot inject TransactionSubmissionTimeout directly via
-/// wiremock (it is generated internally by the HTTP client), we confirm the
-/// mapping contract by using the publicly-testable code path:
-///
-/// A non-retryable getTransaction error with a `TransactionSubmissionTimeout`
-/// payload causes map_rpc_error_generic to return RpcTimeout.
-///
-/// We verify this indirectly via the existing code path: when the getTransaction
-/// server closes the connection (HTTP 408 / timeout-like response), the
-/// jsonrpsee client reports a JsonRpc error — which IS retryable (not the
-/// TransactionSubmissionTimeout path).  The TransactionSubmissionTimeout variant
-/// on the poll path is instead asserted here via a direct unit-level property
-/// test against the stable error code, using the typed map_rpc_error_generic
-/// logic.  The contract is: TransactionSubmissionTimeout → code "network.rpc_timeout".
-///
-/// This test asserts the contract via the downstream observable: that the
-/// error code produced by map_rpc_error_generic for TransactionSubmissionTimeout
-/// is "network.rpc_timeout", and that the correct timeout_secs is embedded.
-/// This is tested as a pure mapping property rather than via mock-RPC because
-/// the stellar-rpc-client does not expose a way to inject TransactionSubmissionTimeout
-/// on the poll path via HTTP response bodies.
-///
-/// Note: if the production code ever changes this mapping, this test will fail.
+/// The `map_rpc_error_generic` mapping from `TransactionSubmissionTimeout` to
+/// `NetworkError::RpcTimeout` is pinned in
+/// `submit::tests::map_send_error_maps_a_submission_timeout` (via
+/// `map_send_error`).
 #[test]
 fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
-    // The mapping contract: TransactionSubmissionTimeout on the getTransaction
-    // path produces NetworkError::RpcTimeout via map_rpc_error_generic.
-    // We verify the stable error code "network.rpc_timeout" is produced.
-    //
-    // NetworkError::RpcTimeout carries both the redacted URL authority and the
-    // timeout_secs value.  Both must be present and correct.
     let rpc_timeout = WalletError::Network(NetworkError::RpcTimeout {
         url: "soroban-testnet.stellar.org".to_owned(),
         timeout_secs: 30,
@@ -645,7 +472,7 @@ fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
     let display = rpc_timeout.to_string();
     assert!(!display.is_empty(), "RpcTimeout display must not be empty");
 
-    // NetworkError::RpcUnreachable has a different code — distinguish the two.
+    // NetworkError::RpcUnreachable has a different code; distinguish the two.
     let rpc_unreachable = WalletError::Network(NetworkError::RpcUnreachable {
         url: "soroban-testnet.stellar.org".to_owned(),
         reason: "some reason".to_owned(),
@@ -662,11 +489,8 @@ fn map_rpc_error_generic_submission_timeout_produces_rpc_timeout() {
 // (F) SubmissionResult carries all fields correctly on success
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A successful submit returns a SubmissionResult with all three fields
-/// populated: tx_hash (64-char hex), ledger (non-zero u32), signer_kind
-/// (forwarded from the call site).
-///
-/// Verifies ledger=0 fallback when the SUCCESS response omits the "ledger" field.
+/// A SUCCESS response without a ledger returns zero for that field.
+/// The result forwards Keyring attribution and contains a 64-character transaction hash.
 #[tokio::test]
 async fn success_with_missing_ledger_field_falls_back_to_zero() {
     let envelope = build_signed_envelope(5001);
@@ -728,7 +552,7 @@ async fn success_with_missing_ledger_field_falls_back_to_zero() {
         "tx_hash must be a 64-char hex; got len={}",
         sub.tx_hash.len()
     );
-    // All hex chars must be valid lowercase hex.
+    // Every character must be an ASCII hex digit.
     assert!(
         sub.tx_hash.chars().all(|c| c.is_ascii_hexdigit()),
         "tx_hash must contain only hex digits; got: {}",
@@ -843,7 +667,7 @@ async fn success_with_none_signer_kind_forwarded() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (G) map_failed_result — Payment catch-all (other) arm
+// (G) map_failed_result: Payment catch-all (other) arm
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Payment(SrcNotAuthorized) and Payment(NotAuthorized) and Payment(LineFull)

@@ -49,18 +49,18 @@
 //! - **CLI** `stellar-agent approve --id <nonce> --profile <name>`: loads the store, renders
 //!   the wallet-controlled summary, reads y/n from tty, calls
 //!   [`PendingApprovalStore::record_attestation`] on approval.
-//! - **MCP `_commit` verifier**: calls [`verify_attestation`] with the
-//!   caller-supplied `attestation_blob` under the layout the record stores,
-//!   then collapses any error to `policy.approval_required`.
-//! - **Mainnet consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
+//! - **Standard testnet MCP `_commit` verifier**: calls [`verify_attestation`]
+//!   for a version 4 scope with the caller-supplied attestation. Other scopes,
+//!   including retained protected consent, refuse with `policy.approval_required`.
+//! - **Protected consent**: [`presence`](crate::approval::presence) issues a WebAuthn challenge for a
 //!   pending entry and verifies the assertion against the credential keys of
-//!   the owner-signed mainnet policy. The attester records a version 5
+//!   the owner-signed protected policy. The attester records a version 5
 //!   attestation on an envelope-text record and a version 6 attestation on
 //!   an intent-digest record, each bound to the retained receipt.
-//! - **Mainnet proof**: [`witness::verify_approval`](crate::approval::witness::verify_approval)
+//! - **Protected proof**: [`witness::verify_approval`](crate::approval::witness::verify_approval)
 //!   accepts only a version 5 attestation, and
 //!   [`witness::verify_intent_approval`](crate::approval::witness::verify_intent_approval)
-//!   only a version 6 attestation, each with a mainnet passkey approver.
+//!   only a version 6 attestation, each with a passkey approver.
 //!   Each loads the record and the key itself, reads the current signed
 //!   policy through [`presence_policy`](crate::approval::presence_policy), and verifies the stored assertion
 //!   again under it.
@@ -149,7 +149,7 @@ pub use rule_proposal::{
 pub use spent::InMemoryRuleApprovalSpentStore;
 pub use spent::{
     MAX_SPENT_RULE_APPROVALS, RuleApprovalSpentStore, SpentSet, SpentSetError,
-    rule_approval_spent_marker,
+    approval_nonce_spent_marker, rule_approval_spent_marker,
 };
 pub use store::{
     ApprovalKind, ConsumedOutcome, DEFAULT_TTL_MS, EXPECTED_NONCE_LEN,
@@ -168,8 +168,8 @@ pub use view::{ApprovalSummaryView, IntentPayloadView, IntentView, PendingApprov
 /// # Errors
 ///
 /// Returns `approval.entry_inconsistent` when a stored binding disagrees, or
-/// when a `sign-payment` request destination is not a canonical G account or
-/// M address. A payment summary destination is not read here: a payment's
+/// when a `sign-payment` request destination is not a canonical G, M, or
+/// C address. A payment summary destination is not read here: a payment's
 /// consent terms come from its envelope, and approval and use check the
 /// stored summary through [`verify_stored_destination`].
 pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::WalletError> {
@@ -182,7 +182,7 @@ pub fn verify_entry_terms(kind: &ApprovalKind) -> Result<(), crate::error::Walle
 ///
 /// A stored payment summary must name a canonical G account or M address,
 /// or a canonical C contract when it records a contract payment context. A
-/// `sign-payment` request must name a canonical G account or M address.
+/// `sign-payment` request must name a canonical G, M, or C address.
 /// Every other kind passes.
 ///
 /// # Errors

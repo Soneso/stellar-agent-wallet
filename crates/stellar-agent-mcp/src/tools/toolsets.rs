@@ -40,7 +40,6 @@ use rmcp::{
     schemars, serde, tool, tool_router,
 };
 use serde_json::json;
-use stellar_agent_core::profile::schema::KeyringEntryRef;
 use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_toolsets_runtime::{
     GatedInvokeParams, GatedResolveOutcome, PinKey, list_pinned_toolsets,
@@ -104,7 +103,7 @@ pub struct StellarToolsetInvokeArgs {
     /// Tool-specific arguments forwarded to the routed tool.
     ///
     /// The structure of this object depends on the specific tool being invoked.
-    /// For `stellar_balances` this must include `account_id` (G-strkey).
+    /// For `stellar_balances` this must include `account_id` (G-strkey or M-strkey).
     /// For `stellar_pay` this must include the payment parameters.
     #[serde(default)]
     pub args: serde_json::Value,
@@ -268,10 +267,7 @@ impl WalletServer {
             return e.into_result();
         }
 
-        let toolsets_root =
-            stellar_agent_core::profile::schema::default_toolsets_dir().map_err(|e| {
-                rmcp::ErrorData::internal_error(format!("toolset.toolsets_dir_error: {e}"), None)
-            })?;
+        let toolsets_root = self.toolsets_root()?;
 
         let pin_key = self.toolset_pin_key()?;
         let entries = list_pinned_toolsets(&toolsets_root, pin_key.as_ref()).map_err(|e| {
@@ -326,8 +322,8 @@ impl WalletServer {
     /// # Errors
     ///
     /// - `profile.halted` or `profile.halt_unreadable`: the action names a tool
-    ///   that is not read-only and the profile is halted, answered before any
-    ///   other step.
+    ///   that is not read-only and the profile is halted, after the two payment
+    ///   actions' applicable build refusal and before dispatch effects.
     /// - `network.mainnet_write_forbidden`: mainnet payment setup is incomplete,
     ///   or a mainnet action has no admitted route. Rule creation stays excluded.
     /// - `policy.engine_required` and the other dispatch-gate refusals: a non-signing
@@ -354,7 +350,10 @@ impl WalletServer {
                        tools behind a first-invoke grant. Payment consent follows the \
                        composed policies; rule creation requires per-action approval. On \
                        mainnet only the exact stellar_pay and stellar_pay_commit actions run, \
-                       after setup; every other action refuses. A toolset adds these gates; \
+                       after setup; every other action refuses. Payment commits exclude an \
+                       unresolved source and sequence before signing. ok:true describes the \
+                       primary endpoint observation; checked stellar_transaction_status recovery \
+                       establishes mainnet receipt finality. A toolset adds these gates; \
                        it does not restrict the native tools this server also exposes.",
         annotations(read_only_hint = false, destructive_hint = true)
     )]
@@ -370,11 +369,11 @@ impl WalletServer {
         let toolset_name = args.toolset.clone();
         let action = args.action.clone();
 
-        // Halt check for the routed tool, repeated from the server's entry
+        // Build and halt checks, repeated from the server's entry
         // check: the action names the tool whose handler runs in this
         // process, and that tool's descriptor decides, before any gate,
         // store, keyring, or network access of the call.
-        if let Some(refusal) = self.halt_refusal_for_tool(&action) {
+        if let Some(refusal) = self.write_entry_refusal("stellar_toolset_invoke", Some(&action)) {
             return Ok(refusal);
         }
 
@@ -532,7 +531,9 @@ impl WalletServer {
         // from ALL_MATRIX_TOOL_NAMES can appear here.
         //
         // The routed handler evaluates its tool-specific arguments and live
-        // account views. Its strict decision and approval govern submission.
+        // account views, and evaluates the outer rule strictly in the same
+        // frame. Those strict decisions and approvals, bounded by the early
+        // outer outcome carried here, govern submission.
         let preparation =
             (tool_name == "stellar_pay").then_some(super::pay::ToolsetPreparationContext {
                 toolset: toolset_name,
@@ -588,6 +589,24 @@ fn toolset_contract_refusal(
     )
 }
 
+/// Keeps lease clock failures on the wallet error channel.
+fn grant_lease_error_result(
+    error: stellar_agent_toolsets_runtime::ToolsetRuntimeError,
+) -> CallToolResult {
+    match error {
+        stellar_agent_toolsets_runtime::ToolsetRuntimeError::Clock(error) => {
+            super::common::policy_clock_result(&error)
+        }
+        error => {
+            let text = error.to_string();
+            let (code, message) = text
+                .split_once(": ")
+                .unwrap_or(("toolset.enforcement_error", text.as_str()));
+            crate::tools::common::business_error_result(code, message)
+        }
+    }
+}
+
 /// Payment fields shared by preparation and sign-payment routes.
 /// Both routes use the payment parser before deriving or signing an amount.
 #[derive(serde::Deserialize)]
@@ -605,8 +624,11 @@ impl WalletServer {
     /// over its raw toolset and action names.
     ///
     /// Payment effects come from the envelope or the routed arguments, and
-    /// only without a mainnet context. The routed gate enforces approval and
-    /// reads live account state.
+    /// only without a mainnet context. Off mainnet this early gate evaluates
+    /// provisionally, deferring `minimum_reserve` and `balance_floor`; the
+    /// routed stage then evaluates the same outer rule strictly over the
+    /// authoritative payment facts and the same raw names, and keeps this
+    /// outcome as a constraint.
     pub(crate) async fn toolset_outer_gate(
         &self,
         toolset: &str,
@@ -631,26 +653,28 @@ impl WalletServer {
         }
     }
 
-    /// The root directory of installed toolsets.
+    /// The root directory of installed toolsets, for listing and invocation
+    /// alike.
     fn toolsets_root(&self) -> Result<std::path::PathBuf, rmcp::ErrorData> {
         #[cfg(any(test, feature = "test-helpers"))]
-        if let Some(ref override_root) = self.toolsets_root_override {
-            return Ok(override_root.clone());
-        }
-        stellar_agent_core::profile::schema::default_toolsets_dir().map_err(|e| {
+        let override_root = self.toolsets_root_override.as_deref();
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let override_root = None;
+        stellar_agent_toolsets_runtime::resolve_toolsets_root(override_root).map_err(|e| {
             rmcp::ErrorData::internal_error(format!("toolset.toolsets_dir_error: {e}"), None)
         })
     }
 
     /// Acquires the lease on the grant `context` holds for the payment that
-    /// `authoritative` describes, the decoded envelope of the commit.
+    /// `authoritative` describes, decoded from the candidate to be signed.
     ///
     /// # Errors
     ///
     /// The runtime's refusal under its own wire code, such as
     /// `toolset.grant_changed`, `toolset.grant_expired`,
     /// `toolset.grant_invocation_mismatch`, or `toolset.coordination_busy`;
-    /// `policy.approval_required` without the attestation key.
+    /// `policy.approval_required` without the attestation key. An unreadable
+    /// lease clock returns `wallet.clock_error` before a lease is acquired.
     pub(crate) fn lease_toolset_grant(
         &self,
         context: &super::pay::ToolsetPaymentContext,
@@ -672,6 +696,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -680,13 +705,7 @@ impl WalletServer {
             grant_store_path_override: self.grant_store_path_override.clone(),
         };
         stellar_agent_toolsets_runtime::acquire_toolset_grant_lease(&context.grant, &params)
-            .map_err(|error| {
-                let text = error.to_string();
-                let (code, message) = text
-                    .split_once(": ")
-                    .unwrap_or(("toolset.enforcement_error", text.as_str()));
-                crate::tools::common::business_error_result(code, message)
-            })
+            .map_err(grant_lease_error_result)
     }
 
     /// The restriction that owns `lease` for one payment commit.
@@ -718,7 +737,7 @@ impl WalletServer {
         if let Some(key) = &self.toolset_pin_key_override {
             return Ok(Some(key.clone()));
         }
-        stellar_agent_network::keyring::read_secret_32(&KeyringEntryRef::toolset_pin_key())
+        stellar_agent_network::keyring::read_toolset_pin_key()
             .map(|key| key.map(PinKey::from_bytes))
             .map_err(|e| {
                 rmcp::ErrorData::internal_error(
@@ -818,8 +837,9 @@ impl WalletServer {
         // ── Decode authoritative params from envelope_xdr ─────────────────────
         //
         // The args object MUST contain `envelope_xdr` (produced by stellar_pay).
-        // This is the SINGLE authoritative decode — no TOCTOU between gate and
-        // commit since both decode the same bytes.
+        // Envelope-only commits sign these bytes after rebuilding and comparing.
+        // Canonical commits bind the original invocation here, then rebuild and
+        // independently match the signing candidate to the stored intent.
         let tool_args_obj = match &toolset_args.args {
             serde_json::Value::Object(m) => m,
             serde_json::Value::Null => {
@@ -925,8 +945,10 @@ impl WalletServer {
         let process_uid = process_uid_for_attestation().map_err(|e| {
             rmcp::ErrorData::internal_error(format!("approval.uid_unavailable: {e}"), None)
         })?;
-        let now_unix_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
 
         let (attestation_key, attestation_binding) =
             match self.load_gated_attestation_key(&profile_name) {
@@ -943,6 +965,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -958,6 +981,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &destination,
             authoritative_asset: &asset,
             authoritative_amount_stroops: amount_stroops,
@@ -1127,7 +1151,9 @@ impl WalletServer {
     ///   `RuleProposalSimulated` entry.
     /// - `policy.approval_consumed` (a business result): `args.approval_nonce`
     ///   resolves to an unexpired rule-proposal approval a commit already
-    ///   spent.
+    ///   spent, or has a matching protected nonce marker.
+    /// - `policy.approval_required`: the protected clock floor lapses the entry.
+    /// - `approval.spent_record_unavailable`: protected evidence cannot be used.
     /// - `toolset.first_invoke_approval_required`: gate fired, approval queued.
     /// - All `stellar_rule_create_commit` errors (policy, attestation, chain, etc.).
     pub(crate) async fn route_to_gated_resolver_rule_create(
@@ -1170,6 +1196,14 @@ impl WalletServer {
             rmcp::ErrorData::internal_error(format!("approval.dir_error: {e}"), None)
         })?;
         let store_path = approvals_dir.join(format!("{}.toml", self.profile_name_for_approval()));
+        // Read protected evidence before opening pending, in the commit's lock order.
+        // A matching nonce also refuses replay while a consuming writer holds pending.
+        let spent = match self.lock_approval_spent(&approval_nonce) {
+            Ok(spent) => spent,
+            Err(error) => {
+                return Ok(error.into_result(crate::tools::common::rule_proposal_consumed_error));
+            }
+        };
         // The store holds its writer lock while this handle lives. The handle closes
         // at the end of this block, before the gated resolver or the commit opens the same store.
         // The commit rereads the entry under its own lock and verifies its digest and attestation.
@@ -1191,8 +1225,14 @@ impl WalletServer {
                 None,
             )
         })?;
-        let now_unix_ms = stellar_agent_core::timefmt::now_unix_ms()
-            .map_err(|e| rmcp::ErrorData::internal_error(format!("clock_error: {e}"), None))?;
+        if let Err(result) = spent.check_expiry(entry.expires_at_unix_ms) {
+            return Ok(result);
+        }
+        drop(spent);
+        let now_unix_ms = match stellar_agent_core::timefmt::now_unix_ms() {
+            Ok(now) => now,
+            Err(error) => return Ok(super::common::policy_clock_result(&error)),
+        };
         let smart_account = match &entry.kind {
             ApprovalKind::RuleProposalSimulated { smart_account, .. } => smart_account.clone(),
             // The commit spends a rule-proposal approval before its install
@@ -1237,6 +1277,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &smart_account,
             authoritative_asset:
                 stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
@@ -1254,6 +1295,7 @@ impl WalletServer {
             profile_name: &profile_name,
             attestation_key: &attestation_key,
             attestation_binding: &attestation_binding,
+            requirements: self.security_profile().protection_requirements(),
             authoritative_destination: &smart_account,
             authoritative_asset:
                 stellar_agent_toolsets_runtime::matrix::SIGN_RULE_CREATE_ASSET_SENTINEL,
@@ -1267,6 +1309,10 @@ impl WalletServer {
         };
 
         match resolve_toolset_sign_payment_gated(&gated_params) {
+            Err(ToolsetRuntimeError::CoordinationBusy) => Ok(super::common::business_error_result(
+                "toolset.coordination_busy",
+                "a toolset writer is active; retry this invocation",
+            )),
             Err(e) => {
                 let err = match e {
                     ToolsetRuntimeError::ToolsetNotInstalled
@@ -1364,44 +1410,48 @@ impl WalletServer {
         args: serde_json::Value,
         context: Option<super::pay::ToolsetPaymentContext>,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        match tool_name {
-            "stellar_pay_commit" => {
-                let typed: super::pay::StellarPayCommitArgs = serde_json::from_value(args)
-                    .map_err(|e| {
-                        rmcp::ErrorData::invalid_params(
-                            format!(
-                                "toolset.gated_args_deserialise: stellar_pay_commit: {}",
-                                describe_args_error(&e)
-                            ),
-                            None,
-                        )
-                    })?;
-                self.stellar_pay_commit_impl(typed, context).await
+        // Keep signing state machines out of enclosing toolset routing futures.
+        Box::pin(async move {
+            match tool_name {
+                "stellar_pay_commit" => {
+                    let typed: super::pay::StellarPayCommitArgs = serde_json::from_value(args)
+                        .map_err(|e| {
+                            rmcp::ErrorData::invalid_params(
+                                format!(
+                                    "toolset.gated_args_deserialise: stellar_pay_commit: {}",
+                                    describe_args_error(&e)
+                                ),
+                                None,
+                            )
+                        })?;
+                    self.stellar_pay_commit_impl(typed, context).await
+                }
+                "stellar_rule_create_commit" => {
+                    let typed: super::rule_create::StellarRuleCreateCommitArgs =
+                        serde_json::from_value(args).map_err(|e| {
+                            rmcp::ErrorData::invalid_params(
+                                format!(
+                                    "toolset.gated_args_deserialise: stellar_rule_create_commit: {}",
+                                    describe_args_error(&e)
+                                ),
+                                None,
+                            )
+                        })?;
+                    // Route via invoke_stellar_rule_create_commit_toolset_gated
+                    // which forces RequireApproval unconditionally.
+                    self.invoke_stellar_rule_create_commit_toolset_gated(typed)
+                        .await
+                }
+                other => Err(rmcp::ErrorData::internal_error(
+                    format!(
+                        "toolset.gated_route_missing: no gated routing arm for tool '{other}'; \
+                         binary may be outdated relative to toolset-runtime gated matrix"
+                    ),
+                    None,
+                )),
             }
-            "stellar_rule_create_commit" => {
-                let typed: super::rule_create::StellarRuleCreateCommitArgs =
-                    serde_json::from_value(args).map_err(|e| {
-                        rmcp::ErrorData::invalid_params(
-                            format!(
-                                "toolset.gated_args_deserialise: stellar_rule_create_commit: {}",
-                                describe_args_error(&e)
-                            ),
-                            None,
-                        )
-                    })?;
-                // Route via invoke_stellar_rule_create_commit_toolset_gated
-                // which forces RequireApproval unconditionally.
-                self.invoke_stellar_rule_create_commit_toolset_gated(typed)
-                    .await
-            }
-            other => Err(rmcp::ErrorData::internal_error(
-                format!(
-                    "toolset.gated_route_missing: no gated routing arm for tool '{other}'; \
-                     binary may be outdated relative to toolset-runtime gated matrix"
-                ),
-                None,
-            )),
-        }
+        })
+        .await
     }
 }
 
@@ -1610,6 +1660,10 @@ impl stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence for Probed
     fn facts(&self) -> stellar_agent_core::mainnet::toolset_grant::ToolsetGrantFacts<'_> {
         stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::facts(&self.lease)
     }
+
+    fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+        stellar_agent_core::mainnet::toolset_grant::ToolsetGrantEvidence::requirements(&self.lease)
+    }
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -1637,6 +1691,68 @@ mod tests {
 
     use super::StellarToolsetInvokeArgs;
     use crate::server::WalletServer;
+
+    #[test]
+    fn lease_clock_error_keeps_the_wallet_envelope() {
+        let result = super::grant_lease_error_result(
+            stellar_agent_toolsets_runtime::ToolsetRuntimeError::Clock(
+                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                    detail: "scripted clock failure".to_owned(),
+                    source: None,
+                },
+            ),
+        );
+        assert_eq!(result.is_error, Some(true));
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.meta, None);
+        let body: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert!(body["request_id"].as_str().is_some_and(|id| !id.is_empty()));
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "ok": false,
+                "request_id": body["request_id"],
+                "error": {
+                    "code": "wallet.clock_error",
+                    "message": "system clock error: wallet clock error: scripted clock failure"
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn lease_non_clock_errors_keep_the_runtime_code() {
+        use stellar_agent_toolsets_runtime::ToolsetRuntimeError;
+        for (error, code, message) in [
+            (
+                ToolsetRuntimeError::GrantChanged,
+                "toolset.grant_changed",
+                "the verified grant or its installation changed; resolve the invocation again",
+            ),
+            (
+                ToolsetRuntimeError::GrantExpired,
+                "toolset.grant_expired",
+                "the verified grant has expired; the first-invoke approval is required again",
+            ),
+            (
+                ToolsetRuntimeError::Io("clock_unavailable".to_owned()),
+                "toolset.io_error",
+                "clock_unavailable",
+            ),
+        ] {
+            let result = super::grant_lease_error_result(error);
+            assert_eq!(result.is_error, Some(true));
+            let body: serde_json::Value =
+                serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+            assert_eq!(body["ok"], false);
+            assert_eq!(
+                body["error"],
+                serde_json::json!({"code": code, "message": message})
+            );
+        }
+    }
 
     #[test]
     fn raw_payment_facts_are_provisional_only_off_mainnet() {
@@ -1676,6 +1792,101 @@ mod tests {
 
     fn pin_key(byte: u8) -> PinKey {
         PinKey::from_bytes(zeroize::Zeroizing::new([byte; 32]))
+    }
+
+    /// Writes a `read-balance` toolset named `package` into `root`.
+    fn write_reporter(root: &std::path::Path, package: &str, key: &PinKey) {
+        std::fs::create_dir_all(root).unwrap();
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root,
+            package,
+            &["read-balance"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            key,
+        )
+        .unwrap();
+    }
+
+    /// The bare array `stellar_toolset_list` returns, and its text.
+    async fn list_toolsets(server: &WalletServer) -> (serde_json::Value, String) {
+        let result = server
+            .stellar_toolset_list(rmcp::handler::server::wrapper::Parameters(
+                super::StellarToolsetListArgs {},
+            ))
+            .await
+            .unwrap();
+        let text = result.content[0].as_text().unwrap().text.clone();
+        (serde_json::from_str(&text).unwrap(), text)
+    }
+
+    /// The list tool reads the same root as invocation: with a root override
+    /// it lists only the override's toolsets, never those of the default
+    /// root, with the key override and with the key read from the keyring.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn toolset_list_uses_the_invocation_root() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let override_root = tempfile::TempDir::new().unwrap();
+        let default_root = stellar_agent_core::profile::schema::default_toolsets_dir().unwrap();
+        let profile = Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+            .with_noop_engine()
+            .build();
+
+        let key = pin_key(0x5a);
+        write_reporter(override_root.path(), "override-reporter", &key);
+        write_reporter(&default_root, "default-reporter", &key);
+        let mut server = WalletServer::new(profile.clone()).unwrap();
+        server.set_toolsets_root_for_test(override_root.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(pin_key(0x5a));
+        let (listed, text) = list_toolsets(&server).await;
+        let expected =
+            stellar_agent_toolsets_runtime::list_pinned_toolsets(override_root.path(), Some(&key))
+                .unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(listed, serde_json::to_value(&expected).unwrap());
+        assert_eq!(listed[0]["name"], "override-reporter");
+        assert!(
+            !listed[0]["actions"].as_array().unwrap().is_empty(),
+            "{text}"
+        );
+
+        // Without the key override the key comes from the keyring.
+        let minted = PinKey::from_bytes(
+            stellar_agent_network::keyring::load_or_mint_secret_32(
+                &stellar_agent_core::profile::schema::KeyringEntryRef::toolset_pin_key(),
+            )
+            .unwrap(),
+        );
+        write_reporter(override_root.path(), "override-minted", &minted);
+        write_reporter(&default_root, "default-minted", &minted);
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_toolsets_root_for_test(override_root.path().to_path_buf());
+        let (listed, text) = list_toolsets(&server).await;
+        let names: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["override-minted"], "{text}");
+        assert!(
+            !listed[0]["actions"].as_array().unwrap().is_empty(),
+            "{text}"
+        );
+        for hidden in [
+            "default-reporter",
+            "default-minted",
+            default_root.to_str().unwrap(),
+            override_root.path().to_str().unwrap(),
+        ] {
+            assert!(!text.contains(hidden), "{text} names {hidden}");
+        }
     }
 
     fn balances_invoke(toolset: &str) -> StellarToolsetInvokeArgs {
@@ -2237,6 +2448,382 @@ mod tests {
             "no network request may be sent for W destination"
         );
     }
+
+    /// Rules 1, 6, 8 toolset matrix (both builds): both toolset pay preparation
+    /// and routed pay commit (`stellar_toolset_invoke`) enforce the shared
+    /// operational readiness gate against unhealthy and healthy-but-stale
+    /// primaries before account reads, signing, or sending, and succeed against
+    /// a ready control.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn toolset_pay_commit_readiness_matrix() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use stellar_agent_core::approval::user_id::process_uid_for_attestation;
+        use stellar_agent_core::approval::{
+            AttestationBinding, TOOLSET_GRANT_DEFAULT_TTL_MS, ToolsetGrantStore,
+            build_attested_grant,
+        };
+        use stellar_agent_core::profile::schema::Profile;
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct ToolsetRpc {
+            source_key: String,
+            source_xdr: String,
+            dest_key: String,
+            dest_xdr: String,
+            unhealthy: Arc<AtomicBool>,
+            stale_age_secs: Arc<AtomicU64>,
+        }
+
+        impl Respond for ToolsetRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let id = body["id"].clone();
+                let m = body["method"].as_str().unwrap_or("");
+                let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+                let result = match m {
+                    "getNetwork" => serde_json::json!({
+                        "friendbotUrl": "https://friendbot.stellar.org",
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": 23,
+                    }),
+                    "getHealth" => serde_json::json!({
+                        "status": if self.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 17_280,
+                    }),
+                    "getLedgers" => {
+                        let close =
+                            now_s.saturating_sub(self.stale_age_secs.load(Ordering::SeqCst));
+                        serde_json::json!({
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close.to_string(),
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": "2000",
+                            "ledgers": [],
+                        })
+                    }
+                    "getFeeStats" => serde_json::json!({
+                        "sorobanInclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "inclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "latestLedger": 2000,
+                    }),
+                    "getLedgerEntries" => {
+                        let keys = body["params"]["keys"].as_array().unwrap();
+                        let mut entries = Vec::new();
+                        if keys.iter().any(|k| k.as_str() == Some(&self.source_key)) {
+                            entries.push(serde_json::json!({
+                                "key": self.source_key,
+                                "xdr": self.source_xdr,
+                                "lastModifiedLedgerSeq": 2000,
+                            }));
+                        }
+                        if keys.iter().any(|k| k.as_str() == Some(&self.dest_key)) {
+                            entries.push(serde_json::json!({
+                                "key": self.dest_key,
+                                "xdr": self.dest_xdr,
+                                "lastModifiedLedgerSeq": 2000,
+                            }));
+                        }
+                        serde_json::json!({ "entries": entries, "latestLedger": 2000 })
+                    }
+                    "sendTransaction" => {
+                        let hash = stellar_agent_test_support::send_transaction_hash_hex(
+                            &body,
+                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        );
+                        serde_json::json!({
+                            "status": "PENDING",
+                            "hash": hash,
+                            "latestLedger": 2000,
+                            "latestLedgerCloseTime": now_s.to_string(),
+                        })
+                    }
+                    "getTransaction" => serde_json::json!({
+                        "status": "SUCCESS",
+                        "ledger": 2001,
+                        "txHash": body["params"]["hash"],
+                        "createdAt": now_s.to_string(),
+                    }),
+                    #[allow(clippy::panic, reason = "test mock refuses unexpected RPC methods")]
+                    other => panic!("unexpected RPC method in toolset matrix: {other}"),
+                };
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result,
+                    }))
+                    .insert_header("content-type", "application/json")
+            }
+        }
+
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home_guard = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let seed = [0x61; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x62; 32]);
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let stale_age_secs = Arc::new(AtomicU64::new(0));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ToolsetRpc {
+                source_key: account_ledger_key_xdr(&source),
+                source_xdr: account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
+                dest_key: account_ledger_key_xdr(&dest),
+                dest_xdr: account_entry_xdr_with_seq(&dest, 100_000_000_000, 0, 50),
+                unhealthy: Arc::clone(&unhealthy),
+                stale_age_secs: Arc::clone(&stale_age_secs),
+            })
+            .mount(&rpc)
+            .await;
+
+        let profile_name = "ts-readiness-matrix";
+        let mut profile = Profile::builder_testnet_named(
+            profile_name,
+            "ts-readiness-svc",
+            &source,
+            "ts-readiness-nonce",
+            profile_name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.audit_log_path = home.path().join("ts-readiness.audit.jsonl");
+
+        // Seed signer secret, signer identity, nonce key, audit key, and attestation key.
+        use base64::Engine as _;
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let record = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            profile_name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &record.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("ts-readiness-nonce", profile_name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x41; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x42; 32]))
+        .unwrap();
+        let att_key = [0x43; 32];
+        keyring_core::Entry::new(
+            &profile.attestation_key_id.service,
+            &profile.attestation_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(att_key))
+        .unwrap();
+
+        let root = tempfile::tempdir().unwrap();
+        let grant_path = root.path().join("grants.toml");
+        let approval_dir = root.path().join("approvals");
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_toolsets_root_for_test(root.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(pin_key(0x5b));
+        server.set_approval_dir_for_test(approval_dir);
+        server.set_grant_store_path_for_test(grant_path.clone());
+        stellar_agent_toolsets_install::write_toolset_for_test(
+            root.path(),
+            "pay-tools",
+            &["propose-transaction", "sign-payment"],
+            &[],
+            "2026-06-02T00:00:00Z",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &pin_key(0x5b),
+        )
+        .unwrap();
+
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let grant = build_attested_grant(
+            "pay-tools".to_owned(),
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
+            "1.0.0".to_owned(),
+            "0000000000000000000000000000000000000000000000000000000000000000".to_owned(),
+            "sign-payment".to_owned(),
+            dest.clone(),
+            "XLM".to_owned(),
+            0,
+            10_000_000,
+            process_uid_for_attestation().unwrap(),
+            now,
+            TOOLSET_GRANT_DEFAULT_TTL_MS,
+            &att_key,
+            &AttestationBinding::new(profile_name, "stellar:testnet"),
+        )
+        .unwrap();
+        ToolsetGrantStore::open(grant_path, now)
+            .unwrap()
+            .insert(grant)
+            .unwrap();
+
+        async fn received_since(server_rpc: &MockServer, start: usize) -> Vec<String> {
+            server_rpc.received_requests().await.unwrap()[start..]
+                .iter()
+                .map(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned()
+                })
+                .collect::<Vec<_>>()
+        }
+
+        // 1. Toolset pay prepare refuses unhealthy and stale primary before account reads.
+        for mode in ["unhealthy", "stale"] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age_secs.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            let before = rpc.received_requests().await.unwrap().len();
+            let res = server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: "pay-tools".to_owned(),
+                    action: "stellar_pay".to_owned(),
+                    chain_id: Some("stellar:testnet".to_owned()),
+                    args: serde_json::json!({
+                        "source": source,
+                        "destination": dest,
+                        "amount": "1 XLM",
+                        "asset": "native",
+                    }),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&res);
+            assert_eq!(code, "network.endpoint_not_ready", "prepare {mode}: {text}");
+            let methods = received_since(&rpc, before).await;
+            assert!(methods.iter().any(|m| m == "getHealth"), "{methods:?}");
+            assert!(
+                !methods.iter().any(|m| m == "getLedgerEntries"),
+                "prepare {mode} must stop before account reads: {methods:?}"
+            );
+        }
+
+        // 2. Ready toolset pay prepare succeeds and gives envelope + nonce.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age_secs.store(0, Ordering::SeqCst);
+        let prepared = server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: "pay-tools".to_owned(),
+                action: "stellar_pay".to_owned(),
+                chain_id: Some("stellar:testnet".to_owned()),
+                args: serde_json::json!({
+                    "source": source,
+                    "destination": dest,
+                    "amount": "1 XLM",
+                    "asset": "native",
+                }),
+            })
+            .await
+            .unwrap();
+        assert_ne!(prepared.is_error, Some(true), "{prepared:?}");
+        let prep_json: serde_json::Value =
+            serde_json::from_str(&prepared.content[0].as_text().unwrap().text).unwrap();
+        let envelope_xdr = prep_json["data"]["envelope_xdr"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let nonce = prep_json["data"]["nonce"].as_str().unwrap().to_owned();
+        let expires_at = prep_json["data"]["expires_at_unix_ms"].as_u64().unwrap();
+
+        // 3. Routed pay commit refuses unhealthy and stale primary before account reads/signing/send.
+        for mode in ["unhealthy", "stale"] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age_secs.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            let before = rpc.received_requests().await.unwrap().len();
+            let res = server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: "pay-tools".to_owned(),
+                    action: "stellar_pay_commit".to_owned(),
+                    chain_id: Some("stellar:testnet".to_owned()),
+                    args: serde_json::json!({
+                        "source": source,
+                        "destination": dest,
+                        "amount": "1 XLM",
+                        "asset": "native",
+                        "envelope_xdr": envelope_xdr,
+                        "nonce": nonce,
+                        "expires_at_unix_ms": expires_at,
+                    }),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = crate::tools::common::assert_business_envelope(&res);
+            assert_eq!(code, "network.endpoint_not_ready", "commit {mode}: {text}");
+            let methods = received_since(&rpc, before).await;
+            assert!(methods.iter().any(|m| m == "getHealth"), "{methods:?}");
+            assert!(
+                !methods
+                    .iter()
+                    .any(|m| m == "getLedgerEntries" || m == "sendTransaction"),
+                "commit {mode} must stop before account reads and sends: {methods:?}"
+            );
+        }
+
+        // 4. Ready routed pay commit succeeds and submits.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age_secs.store(0, Ordering::SeqCst);
+        let before = rpc.received_requests().await.unwrap().len();
+        let committed = server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: "pay-tools".to_owned(),
+                action: "stellar_pay_commit".to_owned(),
+                chain_id: Some("stellar:testnet".to_owned()),
+                args: serde_json::json!({
+                    "source": source,
+                    "destination": dest,
+                    "amount": "1 XLM",
+                    "asset": "native",
+                    "envelope_xdr": envelope_xdr,
+                    "nonce": nonce,
+                    "expires_at_unix_ms": expires_at,
+                }),
+            })
+            .await
+            .unwrap();
+        assert_ne!(committed.is_error, Some(true), "{committed:?}");
+        let methods = received_since(&rpc, before).await;
+        assert!(
+            methods.iter().any(|m| m == "getHealth")
+                && methods.iter().any(|m| m == "getLedgers")
+                && methods.iter().any(|m| m == "sendTransaction"),
+            "ready commit must check readiness and submit: {methods:?}"
+        );
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(profile_name);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2268,7 +2855,9 @@ impl WalletServer {
 
     /// Builds the toolset context of a payment commit for `invoke` from the
     /// gated resolver's `resolved` outcome. Without a mainnet context it runs
-    /// the invocation's outer gate and carries its outcome.
+    /// the invocation's early outer gate and carries its outcome; the commit
+    /// then evaluates the outer rule strictly in its routed frame and keeps
+    /// the carried outcome as a constraint.
     ///
     /// # Errors
     ///

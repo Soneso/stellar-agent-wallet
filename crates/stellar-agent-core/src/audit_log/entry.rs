@@ -2682,7 +2682,7 @@ impl AuditEntry {
     /// clear replaced, and `reservation_released` records whether a spending-window reservation
     /// was released with it. `evidence` is the wire code of the accounting disposition the receipt
     /// carries, or of the endpoint's current answer where the receipt of an untimed hold keeps its
-    /// recorded network answer, and `None` otherwise. `unbounded_exposure` records that the
+    /// recorded outcome, and `None` otherwise. `unbounded_exposure` records that the
     /// operator acknowledged untimed bytes that can still apply after their spend stops counting.
     /// `transaction_hash_redacted` MUST be pre-redacted to first-8-last-8 at the call site;
     /// `envelope_hash` carries the full envelope hash the operator addressed.

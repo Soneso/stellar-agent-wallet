@@ -5,36 +5,12 @@ use stellar_agent_core::audit_log::PolicyDecision;
 
 /// Serializes inbox orphan cleanup and durable record opening across producers.
 /// The guard precedes the inbox, audit writer and window locks. Consent paths
-/// never acquire it. Both binaries use the inbox path with extension `producer.lock`.
+/// never acquire it. `path` is the inbox path; the shared guard derives its lock identity.
 ///
 /// # Errors
 /// Returns `approval.writer_locked` for contention and typed inbox I/O errors.
-pub fn approval_producer_lock(
-    path: &std::path::Path,
-) -> Result<stellar_agent_core::file_lock::HeldFileLock, WalletError> {
-    let io_error = |error: std::io::Error| {
-        stellar_agent_core::approval::attest::record_error(
-            &stellar_agent_core::approval::ApprovalError::Io {
-                kind: error.kind(),
-                source: error,
-            },
-        )
-    };
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).read(true).write(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let file = options.open(path).map_err(io_error)?;
-    stellar_agent_core::file_lock::HeldFileLock::try_lock(file).map_err(|error| match error {
-        std::fs::TryLockError::WouldBlock => WalletError::Approval(ApprovalFailure::WriterLocked {
-            detail: "another preparation is opening an approval; retry the same business id"
-                .to_owned(),
-        }),
-        std::fs::TryLockError::Error(error) => io_error(error),
-    })
+pub fn approval_producer_lock(path: &std::path::Path) -> Result<ApprovalProducer, WalletError> {
+    ApprovalProducer::acquire(path, ProducerWait::Once)
 }
 
 /// The binding selected by a classic producer before opening its record.
@@ -94,6 +70,29 @@ pub fn preparation_intent(
     .map_err(|_| conflict())
 }
 
+/// Checks that any canonical claim intent retained on `handle` agrees with the
+/// record owned by `witness`.
+///
+/// Envelope records carry no canonical intent and pass without reading `witness`.
+///
+/// # Errors
+///
+/// Returns the validation errors of [`preparation_intent`],
+/// `network.witness_unavailable` when bound claim evidence is absent, and
+/// `simulation.divergence` when the retained claim facts differ from the
+/// witnessed record.
+pub fn require_retained_witnessed_claim(
+    handle: &OperationHandle,
+    profile: &Profile,
+    policy: &VerifiedPolicy,
+    witness: Option<&crate::cross_check::CrossCheckWitness>,
+) -> Result<(), WalletError> {
+    let Some(intent) = preparation_intent(handle, profile, policy)? else {
+        return Ok(());
+    };
+    crate::mainnet::canonical::require_witnessed_claim(&intent, witness)
+}
+
 /// Tags a newly constructed pending entry before insertion and checks its clock arithmetic.
 /// Explicit deadline clipping may shorten the signed interval, but overflow refuses.
 ///
@@ -123,6 +122,7 @@ impl Preparation {
     ///
     /// # Errors
     /// Refuses a conflicting business id, an invalid stored intent or a store error.
+    #[cfg(any(test, feature = "test-helpers"))]
     pub fn lookup(
         &self,
         recorder: &mut OperationRecorder<'_>,
@@ -179,7 +179,7 @@ impl Preparation {
             ),
         };
         let request = OpenRequest {
-            business_id,
+            business_id: Some(business_id),
             tool,
             kind,
             intent: slot,
@@ -206,9 +206,9 @@ impl Preparation {
 /// Looks up canonical lasting facts, filling a partial claim only from a retained slot.
 /// A compacted partial claim refuses because its asset and amount are no longer stored.
 /// No ledger client is needed, including after the balance or its predicate expires.
-/// An envelope record of the same identity answers as [`lookup_classic`] does: the
-/// caller signs its stored envelope or replays it, and the record stays an envelope
-/// record, so a rebuilt envelope with a fresh sequence refuses at its attempt.
+/// An envelope record of the same identity answers `Resume` or `Replay`. The caller
+/// signs its stored envelope or replays it. The record stays an envelope record, so
+/// a rebuilt envelope with a fresh sequence refuses at its attempt.
 ///
 /// # Errors
 /// Returns `operation.business_id_conflict` for another binding or invalid intent,
@@ -292,7 +292,7 @@ pub fn lookup_canonical(
 /// # Errors
 /// Returns `approval.wrong_kind` for inconsistent bindings or malformed intent,
 /// `approval.revoked` for revocation, and the store's typed refusals.
-pub fn intent_for_consent(
+pub(crate) fn intent_for_consent(
     store: &PersistedWindowStore,
     profile: &Profile,
     entry: &PendingApproval,

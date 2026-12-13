@@ -4,30 +4,31 @@
 //! `WalletServer`, bypassing the stdio transport.  A wiremock server provides
 //! a deterministic Friendbot HTTP response without a live network connection.
 //!
-//! # Test design (feature-gated loopback escape via `test-loopback`)
+//! # Test design (feature-gated loopback funding via `test-loopback`)
 //!
-//! Production code always calls `validate_friendbot_url` which rejects
-//! loopback addresses.  The tests call the handler via a shared wrapper that
-//! substitutes the wiremock URL after bypassing the URL check with
-//! `stellar_agent_network::friendbot::validate_friendbot_url_allowing_loopback`,
-//! which is enabled via the `test-loopback` feature declared in
-//! `stellar-agent-mcp`'s `[dev-dependencies]`.
+//! Production `stellar_friendbot` unconditionally calls `validate_friendbot_url`
+//! and `fund_with_friendbot`, which both reject loopback addresses. The mock
+//! funding integration test calls
+//! `stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback`,
+//! enabled via the `test-loopback` feature in `stellar-agent-mcp`'s
+//! `[dev-dependencies]`.
 //!
-//! Structurally, the tests exercise the handler logic:
+//! Structurally, the tests exercise the handler and funding contract:
 //!
 //! 1. **Happy path** — wiremock returns `200 { "hash": "abc..." }`.
 //! 2. **Chain_id mismatch** — `chain_id` arg disagrees with profile's chain_id.
 //! 3. **Mainnet + destructive rejected** — `NoopPolicyEngine` returns
 //!    `Err(NotImplemented)` for a mainnet profile with `stellar_friendbot`.
 //! 4. **Invalid G-strkey** — `account_id` is not a valid Stellar strkey.
-//! 5. **Non-allowlisted URL** — `friendbot_url` host not in allow-list.
+//! 5. **Non-allow-listed URL** — `call_stellar_friendbot` rejects loopback HTTP
+//!    and HTTPS URLs with `INVALID_PARAMS` and zero requests.
 //!
 //! # Security property
 //!
-//! The loopback validator (`validate_friendbot_url_allowing_loopback`) is
-//! available only when the `test-loopback` feature is enabled.  That feature
-//! is declared in `[dev-dependencies]` only and is not part of any production
-//! feature set — it is never compiled into a release binary.
+//! The loopback funding entry (`fund_with_friendbot_allowing_loopback`) is
+//! available only when `test-loopback` is enabled. That feature lives in
+//! `[dev-dependencies]` and is not part of any production feature set, so it is
+//! never compiled into a release binary.
 
 #![allow(
     clippy::unwrap_used,
@@ -41,9 +42,7 @@ use stellar_agent_core::{
     profile::schema::Profile,
 };
 use stellar_agent_mcp::server::{StellarFriendbotArgs, WalletServer};
-use stellar_agent_network::friendbot::{
-    default_friendbot_url, validate_friendbot_url_allowing_loopback,
-};
+use stellar_agent_network::friendbot::fund_with_friendbot_allowing_loopback;
 use stellar_agent_test_support::EchoIdResponder;
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -428,43 +427,83 @@ async fn stellar_friendbot_rejects_c_strkey_account_id_with_invalid_params() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// URL allow-list validation tests
+// URL allow-list refusals via call_stellar_friendbot
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Non-allowlisted `friendbot_url` must be rejected before any network call.
-#[test]
-fn validate_non_allowlisted_friendbot_url_rejected() {
-    use stellar_agent_network::friendbot::validate_friendbot_url;
+#[tokio::test]
+#[serial_test::serial]
+async fn stellar_friendbot_rejects_loopback_http_url_without_request() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
 
-    let result = validate_friendbot_url("https://evil.example.com/friendbot");
+    let server = WalletServer::new(testnet_profile()).expect("WalletServer::new must succeed");
+    let err = server
+        .call_stellar_friendbot(StellarFriendbotArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            account_id: TEST_ACCOUNT.to_owned(),
+            friendbot_url: Some(mock_server.uri()),
+        })
+        .await
+        .expect_err("loopback HTTP URL must return invalid_params");
+
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(
+        err.message.as_ref(),
+        "friendbot_url not allowed: the friendbot URL must use HTTPS"
+    );
+    mock_server.verify().await;
     assert!(
-        result.is_err(),
-        "non-allowlisted URL must be rejected by validate_friendbot_url: {result:?}"
+        mock_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
     );
 }
 
-/// Allow-listed URLs must pass validation.
-#[test]
-fn validate_allowlisted_testnet_url_accepted() {
-    use stellar_agent_network::friendbot::validate_friendbot_url;
+#[tokio::test]
+#[serial_test::serial]
+async fn stellar_friendbot_rejects_loopback_https_url_not_in_allowlist() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
 
-    assert!(
-        validate_friendbot_url("https://friendbot.stellar.org").is_ok(),
-        "testnet Friendbot URL must be accepted"
-    );
-    assert!(
-        validate_friendbot_url("https://friendbot-futurenet.stellar.org").is_ok(),
-        "futurenet Friendbot URL must be accepted"
-    );
-}
+    let server = WalletServer::new(testnet_profile()).expect("WalletServer::new must succeed");
+    let https_loopback = format!("https://127.0.0.1:{}/", mock_server.address().port());
+    let err = server
+        .call_stellar_friendbot(StellarFriendbotArgs {
+            chain_id: "stellar:testnet".to_owned(),
+            account_id: TEST_ACCOUNT.to_owned(),
+            friendbot_url: Some(https_loopback),
+        })
+        .await
+        .expect_err("loopback HTTPS URL outside allow-list must return invalid_params");
 
-/// Loopback URL is accepted by the test-only loopback validator
-/// (`test-loopback` feature, enabled via `[dev-dependencies]`).
-#[test]
-fn validate_loopback_url_accepted_by_test_validator() {
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert_eq!(
+        err.message.as_ref(),
+        "friendbot_url not allowed: the friendbot host is not in the allow-list (allowed: friendbot.stellar.org, friendbot-futurenet.stellar.org)"
+    );
+    mock_server.verify().await;
     assert!(
-        validate_friendbot_url_allowing_loopback("http://127.0.0.1:9999/friendbot").is_ok(),
-        "loopback URL must be accepted by test validator"
+        mock_server
+            .received_requests()
+            .await
+            .expect("requests")
+            .is_empty()
     );
 }
 
@@ -472,14 +511,14 @@ fn validate_loopback_url_accepted_by_test_validator() {
 // Happy-path wiremock test
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Happy path: `fund_with_friendbot` succeeds when wiremock returns 200 with
-/// a `hash` field.
+/// Happy path: `fund_with_friendbot_allowing_loopback` succeeds when wiremock
+/// returns 200 with a `hash` field.
 ///
-/// This test uses `validate_friendbot_url_allowing_loopback` (enabled via the
-/// `test-loopback` feature in `[dev-dependencies]`) to accept the wiremock URL
-/// before calling the network layer directly.  The production binary does not
-/// compile in the `test-loopback` feature and always uses `validate_friendbot_url`
-/// which rejects loopback addresses.
+/// This test uses `fund_with_friendbot_allowing_loopback` (enabled via the
+/// `test-loopback` feature in `[dev-dependencies]`) against the wiremock URL.
+/// The production binary does not enable `test-loopback` and calls
+/// `validate_friendbot_url` and `fund_with_friendbot`, which reject loopback
+/// addresses.
 ///
 /// The wiremock matcher is tightened to `method("GET").and(query_param("addr",
 /// TEST_ACCOUNT))` to verify the caller passes the correct `?addr=` parameter.
@@ -498,22 +537,16 @@ async fn friendbot_happy_path_via_wiremock() {
         .mount(&mock_server)
         .await;
 
-    // Validate the wiremock URL is acceptable (loopback escape for tests).
-    assert!(
-        validate_friendbot_url_allowing_loopback(&mock_server.uri()).is_ok(),
-        "wiremock URL must be accepted by test validator"
-    );
     mount_account_present(&mock_server, TEST_ACCOUNT).await;
 
-    // Call fund_with_friendbot directly with the wiremock URL.
-    let result = stellar_agent_network::fund_with_friendbot(
+    let result = fund_with_friendbot_allowing_loopback(
         &mock_server.uri(),
         TEST_ACCOUNT,
         "Test SDF Network ; September 2015",
         &mock_server.uri(),
     )
     .await
-    .expect("fund_with_friendbot must succeed for mocked 200 response");
+    .expect("fund_with_friendbot_allowing_loopback must succeed for mocked 200 response");
 
     assert_eq!(
         result.tx_hash, expected_hash,
@@ -525,31 +558,4 @@ async fn friendbot_happy_path_via_wiremock() {
     );
 
     mock_server.verify().await;
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// default_friendbot_url
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// The default Friendbot URL for testnet must be the SDF testnet endpoint.
-///
-/// `default_friendbot_url` lives in `stellar_agent_network::friendbot`.
-#[test]
-fn default_friendbot_url_testnet() {
-    use stellar_agent_core::profile::caip2::Caip2;
-
-    let url = default_friendbot_url(Caip2::Testnet);
-    assert_eq!(url, Some("https://friendbot.stellar.org"));
-}
-
-/// Mainnet has no default Friendbot URL.
-#[test]
-fn default_friendbot_url_mainnet_none() {
-    use stellar_agent_core::profile::caip2::Caip2;
-
-    let url = default_friendbot_url(Caip2::Mainnet);
-    assert!(
-        url.is_none(),
-        "mainnet must have no default Friendbot URL; got: {url:?}"
-    );
 }

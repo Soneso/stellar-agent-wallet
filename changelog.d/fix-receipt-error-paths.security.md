@@ -1,0 +1,1 @@
+- Keep wallet paths and raw I/O details out of receipt errors in CLI output, MCP results, reconciliation reports, and operator logs.

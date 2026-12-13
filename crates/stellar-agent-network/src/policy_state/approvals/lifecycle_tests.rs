@@ -14,14 +14,9 @@ use serial_test::serial;
 use stellar_agent_core::audit_log::{AuditEntry, AuditWriter, outbox::outbox_path};
 use stellar_agent_core::policy::state_lock::{WindowStoreLock, lock_requests};
 
-use super::super::ledger::{
-    ClaimExpect, ConsumeExpect, ConsumptionBinding, DomainBinding, MintedRecord,
-};
-use super::super::operations::{
-    AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, LookupOutcome,
-    OperationRecorder, OperationState, WireTombstone,
-};
-use super::tests::{Fx, Rows};
+use super::super::ledger::{ClaimExpect, DomainBinding, MintedRecord};
+use super::super::operations::{BusinessId, OperationRecorder, OperationState, WireTombstone};
+use super::tests::Fx;
 use super::*;
 use crate::mainnet::MainnetConsumer;
 use crate::operation_entry::ConsentAdmission;
@@ -114,6 +109,74 @@ pub(super) fn publish(
     reference
 }
 
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn shared_delivery_requires_the_full_queued_reference() {
+    for field in ["g", "s", "digest"] {
+        let mut fx = Fx::new(300_000);
+        let name = fx.fixture.name().to_owned();
+        let (mut writer, outbox) = keyed_evidence(fx.fixture.profile(), &name);
+        let reference = publish(&mut fx, &mut writer, &outbox, true).unwrap();
+        let _enabled = ConsentEvidenceEnforcementGuard::new(&name, fx.witness.kind());
+        assert!(matches!(
+            ApprovalStatus::new(&fx.store, fx.fixture.profile())
+                .consent_delivery(&fx.witness)
+                .unwrap(),
+            VerifiedConsentDelivery::Queued { .. }
+        ));
+        let writer = Arc::new(Mutex::new(writer));
+        crate::operation_entry::require_consent_delivery(
+            &fx.store,
+            fx.fixture.profile(),
+            &name,
+            &fx.witness,
+            || Ok((writer.clone(), ())),
+        )
+        .unwrap();
+        let mut changed = serde_json::to_value(reference).unwrap();
+        changed[field] = match field {
+            "g" => (reference.generation() + 1).into(),
+            "s" => (reference.sequence() + 1).into(),
+            "digest" => format!("sha256:{}", "00".repeat(32)).into(),
+            _ => unreachable!(),
+        };
+        fx.edit(|wire| {
+            wire.approvals.as_mut().unwrap().records[0]
+                .consent
+                .as_mut()
+                .unwrap()
+                .payload
+                .as_mut()
+                .unwrap()
+                .outbox_row = Some(serde_json::from_value(changed).unwrap());
+        });
+        let delivery = ApprovalStatus::new(&fx.store, fx.fixture.profile())
+            .consent_delivery(&fx.witness)
+            .unwrap();
+        match delivery {
+            VerifiedConsentDelivery::Queued {
+                reference: altered, ..
+            } => {
+                assert_ne!(altered, reference, "{field}");
+            }
+            other => panic!("expected queued consent, got {other:?}"),
+        }
+        let checked = crate::operation_entry::require_consent_delivery(
+            &fx.store,
+            fx.fixture.profile(),
+            &name,
+            &fx.witness,
+            || Ok((writer.clone(), ())),
+        );
+        assert_eq!(
+            checked.unwrap_err().code(),
+            "approval.consent_undelivered",
+            "{field}"
+        );
+    }
+}
+
 fn holds(outbox: &AuditOutbox, id: &[u8; 32]) -> bool {
     outbox.evidence().unwrap().unwrap().holds_record(id)
 }
@@ -130,29 +193,10 @@ fn refused(result: Result<impl std::fmt::Debug, WindowStoreError>) -> MainnetPre
 pub(super) fn attempt(fx: &mut Fx, end: Option<OperationState>) {
     let request = fx.mint_request();
     let operation = fx.operation;
-    let mut recorder =
-        OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt");
-    let Some(LookupOutcome::Resumable(handle)) = recorder
-        .lookup(&BusinessId::parse("order-1").unwrap())
-        .unwrap()
-    else {
-        panic!("live operation");
-    };
-    recorder
-        .begin_attempt(
-            &handle,
-            &AttemptRequest {
-                envelope: Some(AttemptEnvelope {
-                    xdr: "AAAA".to_owned(),
-                    unsigned_envelope_sha256: [1; 32],
-                }),
-                authorization: AttemptAuthorization::Mint(Box::new(request)),
-                send_by_ms: u64::MAX,
-            },
-        )
-        .unwrap();
+    let handle = super::tests::approval_handle(fx);
+    super::tests::begin_step_mint(fx, &handle, request).unwrap();
     if let Some(state) = end {
-        recorder
+        OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "attempt")
             .transition(
                 operation,
                 Some(1),
@@ -172,6 +216,7 @@ fn tombstone(fx: &mut Fx) {
         section.tombstones.push(WireTombstone {
             id: op.id,
             business_id: op.business_id,
+            provenance: op.provenance,
             state: OperationState::NotSent,
             result: op.result,
             intent_digest: op.intent.intent_digest(),
@@ -182,6 +227,7 @@ fn tombstone(fx: &mut Fx) {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn release_authority_follows_terminal_operation_states() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -219,6 +265,7 @@ fn release_authority_follows_terminal_operation_states() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn terminal_release_requires_committed_authority() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -294,6 +341,7 @@ fn terminal_release_requires_committed_authority() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn failed_release_keeps_the_committed_revocation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -318,11 +366,16 @@ fn failed_release_keeps_the_committed_revocation() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn release_retries_after_terminal_commit() {
-    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
-    for queued in [false, true] {
+    use super::super::operations::{
+        IntentSlot, OpenOutcome, OpenRequest, OperationKind, OperationTool,
+    };
+
+    for (queued, admission) in [(false, false), (true, false), (false, true), (true, true)] {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let mut fx = Fx::new(300_000);
         let name = fx.fixture.name().to_owned();
         let _enabled = ConsentEvidenceEnforcementGuard::new(&name, ApprovedKind::Payment);
@@ -340,6 +393,30 @@ fn release_retries_after_terminal_commit() {
         // The process ends after the terminal commit and before any release.
         fx.recorder().revoke(id).unwrap();
         assert!(holds(&outbox, &id), "the terminal commit alone keeps proof");
+        let mut live_facts = fx.facts.clone();
+        live_facts.nonce = "live-admission".to_owned();
+        let OpenOutcome::New(live) =
+            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "live")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("order-2").unwrap()),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Envelope {
+                        intent_digest: live_facts.intent_digest,
+                        unsigned_envelope_sha256: [1; 32],
+                        max_time: 0,
+                    },
+                    envelope_xdr: Some("AAAA".to_owned()),
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(live_facts.rule_ttl_ms),
+                })
+                .unwrap()
+        else {
+            panic!("a new live operation");
+        };
+        fx.recorder()
+            .open_pending(live.id(), &live_facts, PolicyDecision::RequireApproval)
+            .unwrap();
         let held = WindowStoreLock::acquire_for(
             fx.store.path(),
             &fx.fixture.profile().policy_window_state_key_id,
@@ -363,21 +440,39 @@ fn release_retries_after_terminal_commit() {
             |_, _| panic!("the committed record is reused"),
             |_, _| Ok(()),
         );
-        drop(observed);
-        drop(held);
         assert_eq!(
             admitted.unwrap_err().code(),
-            "internal.unexpected_state",
+            "approval.revoked",
             "a revoked record admits no new request"
         );
-        assert_eq!(
-            *requests.lock().unwrap(),
-            0,
-            "release takes no window lock while another holder owns it"
+        assert!(
+            holds(&outbox, &id),
+            "refused admission leaves evidence unchanged"
         );
+        if admission {
+            ConsentAdmission {
+                store: &fx.store,
+                profile: fx.fixture.profile(),
+                writer: &mut writer,
+                outbox: &outbox,
+            }
+            .admit(
+                live.id(),
+                &live_facts,
+                |_, _| panic!("the live committed record is reused"),
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        } else {
+            assert_eq!(
+                consent_evidence_maintenance(&fx.store, fx.fixture.profile()).unwrap(),
+                1,
+                "maintenance retries release after the terminal commit"
+            );
+        }
         assert!(
             !holds(&outbox, &id),
-            "the next admission releases the ended identity"
+            "admission or maintenance releases the ended identity"
         );
         assert!(
             holds(&outbox, &other),
@@ -388,10 +483,18 @@ fn release_retries_after_terminal_commit() {
             0,
             "a repeated sweep has nothing left to release"
         );
+        assert_eq!(
+            *requests.lock().unwrap(),
+            0,
+            "release takes no window lock while another holder owns it"
+        );
+        drop(observed);
+        drop(held);
     }
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -452,6 +555,7 @@ fn maintenance_keeps_live_outcomes_and_reads_nothing_unenforced() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn consent_floor_uses_current_authenticated_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -513,6 +617,7 @@ fn consent_floor_uses_current_authenticated_scope() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn mint_refreshes_floor_after_validation() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -540,15 +645,7 @@ fn mint_refreshes_floor_after_validation() {
         fx.clock.set(fx.witness.consent_at_ms());
         let request = fx.mint_request();
         let public = fx.store.mint_authorization(fx.fixture.profile(), &request);
-        let mut rows = Rows::default();
-        let mut recorder =
-            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut rows, "held");
-        let Some(LookupOutcome::Resumable(handle)) = recorder
-            .lookup(&BusinessId::parse("order-1").unwrap())
-            .unwrap()
-        else {
-            panic!("live operation");
-        };
+        let handle = super::tests::approval_handle(&mut fx);
         let mut held_request = request.clone();
         // The attempt carries the operation's signed envelope.
         held_request.binding = DomainBinding::Transaction {
@@ -556,18 +653,9 @@ fn mint_refreshes_floor_after_validation() {
             tx_hash: [4; 32],
             source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
             sequence: 2,
+            max_time: None,
         };
-        let held = recorder.begin_attempt(
-            &handle,
-            &AttemptRequest {
-                envelope: Some(AttemptEnvelope {
-                    xdr: "AAAA".to_owned(),
-                    unsigned_envelope_sha256: [1; 32],
-                }),
-                authorization: AttemptAuthorization::Mint(Box::new(held_request)),
-                send_by_ms: u64::MAX,
-            },
-        );
+        let held = super::tests::begin_step_mint(&mut fx, &handle, held_request);
         if mints {
             public.unwrap();
             held.unwrap();
@@ -602,6 +690,7 @@ fn mint_refreshes_floor_after_validation() {
                 tx_hash: [5; 32],
                 source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
                 sequence: 3,
+                max_time: None,
             };
             policy.authority = super::super::ledger::MintAuthority::Policy(
                 super::super::ledger::PolicyAuthorityBinding {
@@ -649,7 +738,6 @@ fn mint_refreshes_floor_after_validation() {
 /// actor moves the floor to the record cap plus `offset`, with the wall
 /// clock at consent time.
 fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreError> {
-    use crate::mainnet::{AuditFacts, RecomputedFacts};
     let mut fx = Fx::x402(300_000);
     let name = fx.fixture.name().to_owned();
     let _enabled = ConsentEvidenceEnforcementGuard::new(&name, ApprovedKind::X402Payment);
@@ -660,42 +748,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
     request.binding = DomainBinding::Soroban {
         intent_digest: fx.facts.intent_digest,
     };
-    let parent = fx
-        .store
-        .mint_authorization(fx.fixture.profile(), &request)
-        .unwrap();
-    let audit = AuditFacts {
-        log_path_digest: [1; 32],
-        segment: [2; 32],
-        anchored_count: 1,
-    };
-    let expect = ConsumeExpect::new(
-        name.clone(),
-        request.chain,
-        request.consumer,
-        request.binding.clone(),
-        request.policy_sequence,
-        request.policy_digest,
-        request.authority.clone(),
-        None,
-        parent.bindings_digest,
-        audit,
-        &RecomputedFacts {
-            content_digest: request.binding.content_digest(),
-            entries_digest: crate::mainnet::digest::entries_digest(&[]),
-            audit,
-        },
-    );
-    fx.store
-        .consume_authorization(
-            fx.fixture.profile(),
-            parent.id,
-            &expect,
-            &ConsumptionBinding::RetainedIntent {
-                intent_digest: fx.facts.intent_digest,
-            },
-        )
-        .unwrap();
+    let request = super::tests::x402_child_request(&fx, request);
     let cap = record_cap(&fx.wire().approvals, &fx.facts.nonce).unwrap();
     advance_floor(
         fx.fixture.profile(),
@@ -703,12 +756,6 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
         cap.checked_add_signed(offset).unwrap(),
     );
     fx.clock.set(fx.witness.consent_at_ms());
-    request.parent = Some(parent.id);
-    request.operation = None;
-    request.binding = DomainBinding::X402Submit {
-        final_envelope_sha256: [8; 32],
-        root_invocation_digest: [9; 32],
-    };
     let before = fx.bytes();
     let minted = fx.store.mint_authorization(fx.fixture.profile(), &request);
     if minted.is_err() {
@@ -726,6 +773,7 @@ fn continuation_after_floor(offset: i64) -> Result<MintedRecord, WindowStoreErro
 /// on a record of that kind decides at a floor above wall time, and
 /// maintenance reads the evidence.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn every_enforced_kind_reads_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -749,7 +797,6 @@ fn every_enforced_kind_reads_the_floor() {
             "{kind:?}: the kind is listed"
         );
         assert!(enforces_any_kind(&name), "{kind:?}");
-        #[cfg(feature = "mainnet-write")]
         assert_eq!(
             fx.store
                 .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now)
@@ -757,15 +804,214 @@ fn every_enforced_kind_reads_the_floor() {
             now + 1_000,
             "{kind:?}: the header decides at the floor"
         );
+        for wall in [now + 999, now + 1_000, now + 1_001] {
+            assert_eq!(
+                fx.store
+                    .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, wall)
+                    .unwrap(),
+                wall.max(now + 1_000),
+                "{kind:?}: wall and evidence use the later time"
+            );
+        }
+        advance_floor(fx.fixture.profile(), &name, now + 2_000);
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now)
+                .unwrap(),
+            now + 2_000,
+            "{kind:?}: each call reads the new floor"
+        );
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), "another-nonce", now)
+                .unwrap(),
+            now,
+            "{kind:?}: unrelated approvals do not select a floor"
+        );
         corrupt_evidence(fx.fixture.profile());
         assert!(
-            consent_evidence_maintenance(&fx.store, fx.fixture.profile()).is_err(),
+            matches!(
+                fx.store
+                    .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, now),
+                Err(WindowStoreError::Keyring { .. })
+            ),
+            "{kind:?}: corrupt evidence remains a storage refusal"
+        );
+        assert_eq!(
+            consent_evidence_maintenance(&fx.store, fx.fixture.profile())
+                .unwrap_err()
+                .code(),
+            "audit.outbox_evidence_unusable",
             "{kind:?}: maintenance reads the evidence"
         );
     }
     for &kind in ENFORCED_KINDS {
         assert!(consent_evidence_enforced(kind));
         assert!(enforces_any_kind("unguarded"), "{kind:?}");
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn decision_time_selects_the_records_enforced_kind() {
+    for kind in ENFORCED_KINDS {
+        let mut fx = Fx::new(300_000);
+        fx.unpublished = None;
+        fx.open();
+        fx.edit(|wire| wire.approvals.as_mut().unwrap().records[0].kind = *kind);
+        let name = fx.fixture.name();
+        let _evidence = keyed_evidence(fx.fixture.profile(), name);
+        corrupt_evidence(fx.fixture.profile());
+        let _disabled = ConsentEvidenceDisableGuard::every_kind(name);
+        let other = if *kind == ApprovedKind::Payment {
+            ApprovedKind::Claim
+        } else {
+            ApprovedKind::Payment
+        };
+        let _enabled = ConsentEvidenceEnforcementGuard::new(name, other);
+        assert!(enforces_any_kind(name));
+        assert_eq!(
+            fx.store
+                .approval_decision_time(fx.fixture.profile(), &fx.facts.nonce, 123)
+                .unwrap(),
+            123
+        );
+    }
+}
+
+#[test]
+#[serial(mainnet_clock)]
+#[serial]
+fn decision_time_reads_protected_storage_and_absent_ownership() {
+    use super::super::operations::OperationProvenance;
+    use super::super::store::ChainScope;
+    use stellar_agent_core::audit_log::TipAnchorStore;
+    use stellar_agent_core::profile::{ProtectionSetting, caip2::Caip2};
+    for protected_testnet in [false, true] {
+        let mut fx = Fx::new(300_000);
+        fx.unpublished = None;
+        fx.open();
+        let mut profile = if protected_testnet {
+            Profile::builder_testnet_named(
+                fx.fixture.name(),
+                "stellar-agent-signer-approvals",
+                "acct",
+                "nonce",
+                "acct",
+            )
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build()
+        } else {
+            fx.fixture.profile().clone()
+        };
+        profile.policy_window_state_key_id =
+            fx.fixture.profile().policy_window_state_key_id.clone();
+        profile.audit_log_path = fx.fixture.profile().audit_log_path.clone();
+        profile.audit_log_hash_chain_key_id =
+            fx.fixture.profile().audit_log_hash_chain_key_id.clone();
+        let name = fx.fixture.name();
+        let empty_profile = Profile::builder_testnet_named(
+            "empty-decision",
+            "empty-decision",
+            "acct",
+            "nonce",
+            "acct",
+        )
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .build();
+        let empty = PersistedWindowStore::for_profile("empty-decision");
+        assert_eq!(
+            empty
+                .approval_decision_time(&empty_profile, "absent", 123)
+                .unwrap(),
+            123
+        );
+        assert!(!empty.path().exists(), "an absent image remains absent");
+        let mut wire = fx.wire();
+        if protected_testnet {
+            let origin = OperationProvenance::for_requirements(profile.protection_requirements());
+            wire.chain_scope = Some(ChainScope::for_chain(Caip2::Testnet));
+            wire.approvals.as_mut().unwrap().records[0].provenance = Some(origin);
+            let operation = &mut wire.operations.as_mut().unwrap().records[0];
+            operation.chain_id = Caip2::Testnet;
+            operation.provenance = Some(origin);
+        }
+        store_audit_key(&profile);
+        let access =
+            crate::keyring::keyed_audit_access(&profile, name, BindingCheck::Enforce).unwrap();
+        let _writer = AuditWriter::open(profile.audit_log_path.clone(), Some(access)).unwrap();
+        let now = fx.witness.consent_at_ms();
+        for kind in ENFORCED_KINDS {
+            wire.approvals.as_mut().unwrap().records[0].kind = *kind;
+            fx.store.seal_unchecked_for_test(&profile, &wire);
+            assert!(fx.store.read_for_inspection(&profile).unwrap().is_some());
+            assert_eq!(
+                fx.store
+                    .approval_decision_time(&profile, &fx.facts.nonce, now)
+                    .unwrap(),
+                now
+            );
+        }
+        let anchors = crate::keyring::KeyringTipAnchorStore::new(
+            &profile.audit_log_hash_chain_key_id,
+            &profile.audit_log_path,
+        );
+        anchors
+            .store_outbox_owner_state(
+                1,
+                &stellar_agent_core::audit_log::outbox::test_seam::owner_value(1, None),
+            )
+            .unwrap();
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now)
+                .unwrap(),
+            now
+        );
+        for slot in [0, 1] {
+            let mut path = outbox_path(&profile.audit_log_path).into_os_string();
+            path.push(format!(".evidence.{slot}"));
+            std::fs::write(&path, b"orphan slot").unwrap();
+            assert!(matches!(
+                fx.store
+                    .approval_decision_time(&profile, &fx.facts.nonce, now),
+                Err(WindowStoreError::Keyring { .. })
+            ));
+            std::fs::remove_file(path).unwrap();
+        }
+        let queue = outbox_path(&profile.audit_log_path);
+        std::fs::write(
+            &queue,
+            stellar_agent_core::audit_log::outbox::test_seam::fence_line(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now),
+            Err(WindowStoreError::Keyring { .. })
+        ));
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, "missing-nonce", now)
+                .unwrap(),
+            now
+        );
+        std::fs::write(fx.store.path(), b"corrupt authenticated image").unwrap();
+        assert!(matches!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now),
+            Err(WindowStoreError::MainnetStateUnverifiable {
+                defect: crate::policy_state::StateDefect::Malformed
+            })
+        ));
+        let _disabled = ConsentEvidenceDisableGuard::every_kind(name);
+        assert_eq!(
+            fx.store
+                .approval_decision_time(&profile, &fx.facts.nonce, now)
+                .unwrap(),
+            now
+        );
     }
 }
 
@@ -841,39 +1087,7 @@ fn use_after_floor(
             )
             .map(|_| ())
     } else {
-        use crate::mainnet::{AuditFacts, RecomputedFacts};
-        let audit = AuditFacts {
-            log_path_digest: [1; 32],
-            segment: [2; 32],
-            anchored_count: 1,
-        };
-        let expect = ConsumeExpect::new(
-            name.clone(),
-            request.chain,
-            request.consumer,
-            request.binding.clone(),
-            request.policy_sequence,
-            request.policy_digest,
-            request.authority.clone(),
-            None,
-            minted.bindings_digest,
-            audit,
-            &RecomputedFacts {
-                content_digest: request.binding.content_digest(),
-                entries_digest: crate::mainnet::digest::entries_digest(&[]),
-                audit,
-            },
-        );
-        fx.store
-            .consume_authorization(
-                fx.fixture.profile(),
-                minted.id,
-                &expect,
-                &ConsumptionBinding::RetainedIntent {
-                    intent_digest: fx.facts.intent_digest,
-                },
-            )
-            .map(|_| ())
+        super::tests::consume_retained_intent(&fx, &request, &minted).map(|_| ())
     };
     if result.is_err() {
         assert_eq!(fx.bytes(), before, "a refused use writes nothing");
@@ -887,6 +1101,7 @@ fn use_after_floor(
 /// past the floor succeeds; X402Payment is listed, so that half covers the
 /// x402 fixture's test opt-out, not a production state.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn issued_authorization_cannot_outlive_the_floor() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

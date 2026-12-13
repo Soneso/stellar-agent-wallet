@@ -29,6 +29,12 @@ use crate::error::Sep7Error;
 /// Per `sep-0007.md`.
 const MSG_MAX_CHARS: usize = 300;
 
+/// Maximum `MEMO_TEXT` length in UTF-8 bytes, the size of the XDR memo text field.
+const MEMO_TEXT_MAX_BYTES: usize = 28;
+
+/// Decoded length in bytes of a `MEMO_HASH` or `MEMO_RETURN` value, the size of an XDR `Hash`.
+const MEMO_HASH_BYTES: usize = 32;
+
 /// Maximum allowed `chain` nesting depth.
 ///
 /// Per `sep-0007.md`.
@@ -52,8 +58,10 @@ pub struct Sep7TxParams {
     /// explicit operator approval step.
     pub xdr_canonical: String,
 
-    /// SEP-11 replacement field references, validated for identifier balance
-    /// (i.e. the identifiers on the left of `;` equal those on the right).
+    /// SEP-11 replacement field references with exactly one `;` separating two
+    /// nonempty sections of nonempty comma-separated entries. Each entry contains
+    /// `:`; field references and identifiers are nonempty. Both sections contain
+    /// the same identifier set.
     pub replace: Option<String>,
 
     /// Callback destination — parsed and surface the `url:` prefix stripped.
@@ -399,7 +407,11 @@ fn parse_pay_params(
     }
 
     // amount — optional; validate as numeric if present.
-    let amount = params.remove("amount").map(validate_amount).transpose()?;
+    let amount = params
+        .remove("amount")
+        .as_deref()
+        .map(validate_amount)
+        .transpose()?;
 
     // asset_code — optional; 1-12 alphanumeric chars.
     let asset_code = params
@@ -522,16 +534,67 @@ fn validate_transaction_envelope_xdr(raw: &str) -> Result<String, Sep7Error> {
     Ok(canonical)
 }
 
-/// Validates the SEP-11 `replace` field: identifiers on both sides of `;`
-/// must be balanced (the same set must appear on each side).
+#[derive(Clone, Copy)]
+enum ReplaceSection {
+    FieldRefs,
+    Hints,
+}
+
+/// Parses one comma-separated section of a SEP-11 `replace` value into its
+/// identifier set, rejecting empty sections, empty entries, missing colons, and
+/// empty field-reference or identifier parts.
+fn parse_replace_section(
+    section: &str,
+    kind: ReplaceSection,
+) -> Result<std::collections::HashSet<&str>, Sep7Error> {
+    if section.is_empty() {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "replace",
+            detail: "replace sections must not be empty".to_owned(),
+        });
+    }
+
+    let mut ids = std::collections::HashSet::new();
+    for entry in section.split(',') {
+        if entry.is_empty() {
+            return Err(Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "replace entries must not be empty".to_owned(),
+            });
+        }
+        let (lhs, rhs) = entry
+            .split_once(':')
+            .ok_or_else(|| Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "each replace entry must contain ':'".to_owned(),
+            })?;
+        let id = match kind {
+            ReplaceSection::FieldRefs => rhs,
+            ReplaceSection::Hints => lhs,
+        };
+        if lhs.is_empty() || id.is_empty() {
+            return Err(Sep7Error::InvalidParamValue {
+                param: "replace",
+                detail: "replace field references and identifiers must not be empty".to_owned(),
+            });
+        }
+        ids.insert(id);
+    }
+    Ok(ids)
+}
+
+/// Validates the SEP-11 `replace` field: exactly one `;` separates two nonempty
+/// sections of nonempty comma-separated entries. Each entry contains `:`;
+/// field references and identifiers are nonempty. Both sections contain the
+/// same identifier set.
 ///
 /// Per `sep-0007.md`.
 fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
     // Format: `field1:id1,field2:id2;id1:hint1,id2:hint2`
-    // Two sections separated by `;`.
+    // Two sections separated by exactly one `;`.
     let (fields_section, hints_section) = match replace.split_once(';') {
-        Some((l, r)) => (l, r),
-        None => {
+        Some((l, r)) if !r.contains(';') => (l, r),
+        _ => {
             return Err(Sep7Error::InvalidParamValue {
                 param: "replace",
                 detail: "must contain exactly one ';' separating field-refs from hints".to_owned(),
@@ -539,19 +602,8 @@ fn validate_replace_field(replace: String) -> Result<String, Sep7Error> {
         }
     };
 
-    // Extract identifiers from the left side (field:id pairs).
-    let left_ids: std::collections::HashSet<&str> = fields_section
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|pair| pair.split_once(':').map(|(_, id)| id))
-        .collect();
-
-    // Extract identifiers from the right side (id:hint pairs).
-    let right_ids: std::collections::HashSet<&str> = hints_section
-        .split(',')
-        .filter(|s| !s.is_empty())
-        .filter_map(|pair| pair.split_once(':').map(|(id, _)| id))
-        .collect();
+    let left_ids = parse_replace_section(fields_section, ReplaceSection::FieldRefs)?;
+    let right_ids = parse_replace_section(hints_section, ReplaceSection::Hints)?;
 
     if left_ids != right_ids {
         return Err(Sep7Error::InvalidParamValue {
@@ -759,8 +811,13 @@ fn validate_origin_domain_syntax(domain: String) -> Result<String, Sep7Error> {
     Ok(domain)
 }
 
-/// Validates an `amount` string as a positive decimal number.
-fn validate_amount(amount: String) -> Result<String, Sep7Error> {
+/// Validates an `amount` string as a positive decimal number with at most
+/// seven fractional digits and at most `i64::MAX` stroops, returning the
+/// trimmed spelling.
+fn validate_amount(amount: &str) -> Result<String, Sep7Error> {
+    const MAX_FRACTIONAL_DIGITS: usize = 7;
+    const STROOPS_PER_UNIT: i64 = 10_000_000;
+
     // Must be a valid positive decimal (e.g. "120.1234567", "1", "0.0000001").
     let trimmed = amount.trim();
     if trimmed.is_empty() {
@@ -792,7 +849,52 @@ fn validate_amount(amount: String) -> Result<String, Sep7Error> {
             }
         }
     }
-    Ok(amount)
+    if !trimmed.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must contain at least one digit".to_owned(),
+        });
+    }
+    let (whole_str, frac_str) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    if frac_str.len() > MAX_FRACTIONAL_DIGITS {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must have at most 7 fractional digits".to_owned(),
+        });
+    }
+    let mut whole: i64 = 0;
+    for b in whole_str.bytes() {
+        let digit = i64::from(b - b'0');
+        whole = whole
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(digit))
+            .ok_or_else(|| Sep7Error::InvalidParamValue {
+                param: "amount",
+                detail: "amount exceeds maximum representable stroops".to_owned(),
+            })?;
+    }
+    let mut frac: i64 = 0;
+    for b in frac_str.bytes() {
+        let digit = i64::from(b - b'0');
+        frac = frac * 10 + digit;
+    }
+    for _ in frac_str.len()..MAX_FRACTIONAL_DIGITS {
+        frac *= 10;
+    }
+    let stroops = whole
+        .checked_mul(STROOPS_PER_UNIT)
+        .and_then(|v| v.checked_add(frac))
+        .ok_or_else(|| Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount exceeds maximum representable stroops".to_owned(),
+        })?;
+    if stroops <= 0 {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "amount",
+            detail: "amount must be greater than zero".to_owned(),
+        });
+    }
+    Ok(trimmed.to_owned())
 }
 
 /// Validates an `asset_code`: 1–12 alphanumeric ASCII characters.
@@ -848,7 +950,8 @@ fn parse_memo_type(s: &str) -> Result<MemoType, Sep7Error> {
     }
 }
 
-/// Validates memo coherence: `memo_type` requires `memo`, and vice versa.
+/// Validates memo coherence (`memo_type` requires `memo`, and vice versa) and
+/// checks that the memo value matches the declared [`MemoType`].
 fn validate_memo_coherence(
     memo: Option<&str>,
     memo_type: Option<&MemoType>,
@@ -862,8 +965,69 @@ fn validate_memo_coherence(
             param: "memo",
             detail: "memo is required when memo_type is present".to_owned(),
         }),
-        _ => Ok(()),
+        (Some(value), Some(kind)) => validate_memo_value(value, kind),
+        (None, None) => Ok(()),
     }
+}
+
+/// Validates a SEP-7 `memo` value against its declared [`MemoType`].
+///
+/// Diagnostics never include the rejected value per [`Sep7Error::InvalidParamValue`].
+fn validate_memo_value(value: &str, memo_type: &MemoType) -> Result<(), Sep7Error> {
+    match memo_type {
+        MemoType::MemoText => {
+            if value.len() > MEMO_TEXT_MAX_BYTES {
+                return Err(Sep7Error::InvalidParamValue {
+                    param: "memo",
+                    detail: format!(
+                        "MEMO_TEXT length {} exceeds maximum of {MEMO_TEXT_MAX_BYTES} UTF-8 bytes",
+                        value.len()
+                    ),
+                });
+            }
+            Ok(())
+        }
+        MemoType::MemoId => {
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(Sep7Error::InvalidParamValue {
+                    param: "memo",
+                    detail: "MEMO_ID must be a non-empty unsigned ASCII decimal integer".to_owned(),
+                });
+            }
+            value
+                .parse::<u64>()
+                .map_err(|_| Sep7Error::InvalidParamValue {
+                    param: "memo",
+                    detail: "MEMO_ID exceeds maximum u64 value (18446744073709551615)".to_owned(),
+                })?;
+            Ok(())
+        }
+        MemoType::MemoHash => validate_memo_hash(value, "MEMO_HASH"),
+        MemoType::MemoReturn => validate_memo_hash(value, "MEMO_RETURN"),
+    }
+}
+
+/// Validates a base64 or base64url `MEMO_HASH` or `MEMO_RETURN` value; `label` names the memo type in the diagnostic.
+fn validate_memo_hash(value: &str, label: &str) -> Result<(), Sep7Error> {
+    use base64::Engine as _;
+
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value)
+        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(value))
+        .map_err(|_| Sep7Error::InvalidParamValue {
+            param: "memo",
+            detail: format!("{label} must be valid base64 or base64url"),
+        })?;
+    if bytes.len() != MEMO_HASH_BYTES {
+        return Err(Sep7Error::InvalidParamValue {
+            param: "memo",
+            detail: format!(
+                "{label} must decode to exactly {MEMO_HASH_BYTES} bytes; got {}",
+                bytes.len()
+            ),
+        });
+    }
+    Ok(())
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1567,6 +1731,92 @@ mod tests {
             ),
             "amount with two decimal points must fail, got: {err:?}"
         );
+    }
+
+    // validate_amount: requires a digit and a nonzero value
+    #[test]
+    fn pay_amount_requires_digits_and_positive_value() {
+        const DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+        for (bad, expected_detail) in [
+            (".", "amount must contain at least one digit"),
+            ("0", "amount must be greater than zero"),
+            ("00", "amount must be greater than zero"),
+            ("0.0000000", "amount must be greater than zero"),
+            (".0", "amount must be greater than zero"),
+            ("0.", "amount must be greater than zero"),
+        ] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
+            let result = parse_sep7_uri(&uri);
+            assert!(
+                matches!(
+                    result,
+                    Err(Sep7Error::InvalidParamValue {
+                        param: "amount",
+                        ref detail
+                    }) if detail == expected_detail
+                ),
+                "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
+            );
+        }
+        for good in ["1", "120.1234567", "0.0000001", ".5", "1.", "01"] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={good}");
+            match parse_sep7_uri(&uri).unwrap() {
+                Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some(good)),
+                Sep7Request::Tx(_) => panic!("expected Pay"),
+            }
+        }
+        // Surrounding whitespace is trimmed in the returned spelling.
+        let uri = format!("web+stellar:pay?destination={DEST}&amount=%20%2012.5%09");
+        match parse_sep7_uri(&uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some("12.5")),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
+        // Exact i64::MAX stroops is accepted.
+        let max_uri = format!("web+stellar:pay?destination={DEST}&amount=922337203685.4775807");
+        match parse_sep7_uri(&max_uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), Some("922337203685.4775807")),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
+        // Eighth fractional digit, one stroop beyond i64::MAX, and huge whole numbers fail.
+        for (bad, expected_detail) in [
+            ("0.00000001", "amount must have at most 7 fractional digits"),
+            ("1.12345678", "amount must have at most 7 fractional digits"),
+            ("0.00000000", "amount must have at most 7 fractional digits"),
+            (
+                "922337203685.4775808",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "922337203685.5",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "922337203686",
+                "amount exceeds maximum representable stroops",
+            ),
+            (
+                "99999999999999999999999999",
+                "amount exceeds maximum representable stroops",
+            ),
+        ] {
+            let uri = format!("web+stellar:pay?destination={DEST}&amount={bad}");
+            let result = parse_sep7_uri(&uri);
+            assert!(
+                matches!(
+                    result,
+                    Err(Sep7Error::InvalidParamValue {
+                        param: "amount",
+                        ref detail
+                    }) if detail == expected_detail
+                ),
+                "amount {bad:?} must fail with {expected_detail:?}, got: {result:?}"
+            );
+        }
+        let uri = format!("web+stellar:pay?destination={DEST}");
+        match parse_sep7_uri(&uri).unwrap() {
+            Sep7Request::Pay(p) => assert_eq!(p.amount.as_deref(), None),
+            Sep7Request::Tx(_) => panic!("expected Pay"),
+        }
     }
 
     // validate_asset_code: empty asset_code fails

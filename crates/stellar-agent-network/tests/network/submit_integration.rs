@@ -1,23 +1,12 @@
 //! Integration tests for `submit_transaction_and_wait`.
 //!
-//! Uses `wiremock` to serve deterministic JSON-RPC responses.  All mocks
-//! share one server endpoint disambiguated by JSON-RPC method via
-//! `body_partial_json`.
+//! Uses `wiremock` to serve deterministic JSON-RPC responses.
+//! Mocks share one endpoint and match method names with `body_partial_json`.
 //!
-//! # Coverage
-//!
-//! (a) Full success path: sendTransaction→PENDING → getTransaction→SUCCESS.
-//! (b) On-chain FAILED path: getTransaction→FAILED with result XDR; asserts
-//!     the typed WalletError variant and its stable error code.
-//! (c) Timeout path: getTransaction always returns NOT_FOUND; TxTimeout error.
-//! (d) Unexpected getTransaction status → RpcUnreachable.
-//! (e) Transient poll error (JsonRpc) treated as NOT_FOUND, not fatal.
-//! (f) Mainnet URL guard fires for known SDF mainnet hostnames.
-//! (g) map_send_error variants: TransactionSubmissionFailed, Xdr, generic.
-//! (h) map_operation_result: SrcNoTrust, NoDestination, OpBadAuth, OpNoAccount.
-//! (i) map_failed_result: TxSuccess arm, TxFailed empty ops, catch-all other.
-//! (j) inner_result_code_name: all 18 InnerTransactionResultResult discriminants.
-//! (k) bytes_to_hex: empty and known-value round-trip.
+//! Tests cover immediate and subsequent-poll success, typed FAILED errors,
+//! unexpected and transient poll responses, send refusal and endpoint guards.
+//! They also check hash redaction and signer attribution.
+//! `submit_result_mapping.rs` owns full inner-result-code coverage.
 
 #![allow(
     clippy::unwrap_used,
@@ -56,23 +45,7 @@ fn build_envelope(seq: i64) -> SignedTestEnvelope {
     SignedTestEnvelope::for_source_with_sequence(SOURCE_SEED, seq)
 }
 
-/// Mounts the two reads every submit performs before it sends: the endpoint
-/// identity probe and the signer-set fetch for the envelope's source accounts.
-async fn mount_probe_and_signers(server: &MockServer, envelope: &SignedTestEnvelope) {
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getNetwork"})))
-        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
-        .mount(server)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/"))
-        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
-        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
-        .mount(server)
-        .await;
-}
+use super::mount_probe_and_signers;
 
 fn send_pending_response(envelope: &SignedTestEnvelope) -> serde_json::Value {
     json!({
@@ -161,8 +134,8 @@ async fn send_pending_then_get_success_returns_ok_with_correct_ledger() {
         Some(SubmissionSignerKind::Software),
         "signer_kind must be forwarded unchanged"
     );
-    // tx_hash is the hex-encoded 32-byte SHA-256 that the RPC client decodes
-    // from the `hash` field in the sendTransaction response.
+    // `tx_hash` is the hex of the transaction hash the client computes locally
+    // from the network and the transaction.
     assert_eq!(
         sub.tx_hash.len(),
         64,
@@ -917,7 +890,7 @@ async fn transient_poll_error_falls_through_to_not_found_then_success() {
         .await;
 
     // First getTransaction poll: return HTTP 500 (maps to JsonRpc error in jsonrpsee).
-    // Transient — treated as NOT_FOUND by the poll loop.
+    // Transient: treated as NOT_FOUND by the poll loop.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "getTransaction"})))
@@ -960,14 +933,14 @@ async fn transient_poll_error_falls_through_to_not_found_then_success() {
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// A client URL containing "mainnet.stellar" is rejected even with a testnet
-/// passphrase (URL-heuristic defence-in-depth guard).
+/// passphrase (URL-heuristic defense-in-depth guard).
 ///
 /// Uses `is_mainnet_url`-triggering patterns from the production code.
 #[tokio::test]
 async fn mainnet_url_pattern_rejected_at_submit() {
     // Only the URL check applies; using testnet passphrase to isolate the guard.
-    // We point at a localhost server to avoid real network calls — the URL check
-    // fires before any XDR decode or RPC call.
+    // No network request is sent because the mainnet URL guard refuses before
+    // any XDR decode or RPC call.
     let client = StellarRpcClient::new("https://mainnet.stellar.org:8001/rpc").unwrap();
 
     let envelope = build_envelope(9999);
@@ -1032,11 +1005,8 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
     let server = MockServer::start().await;
     mount_probe_and_signers(&server, &envelope).await;
 
-    // Serve an empty JSON body — jsonrpsee will produce a deserialization error
-    // that maps to a JsonRpc client error, but we actually want to simulate
-    // TransactionSubmissionFailed, which requires the sendTransaction response
-    // to have `status: "ERROR"`.  The stellar-rpc-client maps status:ERROR to
-    // TransactionSubmissionFailed.
+    // `stellar-rpc-client` maps a `sendTransaction` response with
+    // `status: "ERROR"` to `TransactionSubmissionFailed`.
     Mock::given(method("POST"))
         .and(path("/"))
         .and(body_partial_json(json!({"method": "sendTransaction"})))
@@ -1078,17 +1048,14 @@ async fn send_transaction_submission_failed_returns_tx_malformed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (j) inner_result_code_name — via RPC-driven getTransaction FAILED path
+// (j) inner_result_code_name: via RPC-driven getTransaction FAILED path
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A fee-bump outer envelope submitted via mock RPC that returns FAILED with
-/// `TxFeeBumpInnerFailed(TxBadAuth)` XDR produces
-/// `SubmissionError::FeeBumpInnerRejected` with `inner_result_code="TxBadAuth"`.
+/// An ordinary Payment receives a mocked FAILED result shaped as
+/// `TxFeeBumpInnerFailed(TxBadAuth)`.
+/// The returned `FeeBumpInnerRejected` carries `TxBadAuth` and a redacted inner hash.
 ///
-/// The remaining inner_result_code_name variants are constructable XDR
-/// discriminants; TxBadAuth is representative of the mapping contract.
-/// The full 18-variant exhaustion is covered in the crate-internal unit tests
-/// (`src/submit.rs#[cfg(test)]`).
+/// `submit_result_mapping.rs` covers every inner-result-code variant.
 #[tokio::test]
 async fn get_failed_fee_bump_inner_rejected_carries_inner_result_code() {
     use stellar_xdr::{
@@ -1277,7 +1244,7 @@ async fn get_failed_fee_bump_inner_bad_seq_is_feebump_inner_rejected_not_stale()
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// (k) redact_tx_hash — via public API
+// (k) redact_tx_hash: via public API
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `redact_tx_hash` truncates a 64-char hash to first-8-last-8 with "..." separator.
@@ -1457,13 +1424,13 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
     )
     .await;
 
-    // Must return an error — no panic.
+    // Must return an error, without panicking.
     assert!(
         result.is_err(),
         "FAILED with null resultXdr must return Err; got: {result:?}"
     );
     let err = result.unwrap_err();
-    // Must NOT be a transport error (RpcUnreachable) — must be a ledger/submission code.
+    // Must NOT be a transport error (RpcUnreachable); it must be a ledger or submission code.
     assert_ne!(
         err.code(),
         "network.rpc_unreachable",
@@ -1476,9 +1443,9 @@ async fn get_failed_with_null_result_xdr_returns_typed_error_no_panic() {
 // SubmissionResult serde round-trip
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `SubmissionSignerKind` serialises to snake_case JSON and round-trips via
+/// `SubmissionSignerKind` serializes to snake_case JSON and round-trips via
 /// `serde_json`.  `SubmissionResult` is `#[non_exhaustive]` so it cannot be
-/// constructed outside the crate; we test `SubmissionSignerKind` serialisation
+/// constructed outside the crate; we test `SubmissionSignerKind` serialization
 /// directly via the Option<SubmissionSignerKind> round-trip.
 #[test]
 fn submission_signer_kind_serde_round_trip_all_variants() {

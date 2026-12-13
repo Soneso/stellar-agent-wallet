@@ -20,14 +20,14 @@ use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntr
 use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::mainnet::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::digest::BindingFacts;
 use stellar_agent_network::policy_state::ledger::MintAuthority;
 use stellar_agent_network::policy_state::*;
 use stellar_agent_test_support::signed_envelope::{account_id_for_seed, get_network_result};
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock, rpc_request_count};
-use stellar_xdr::WriteXdr;
+use stellar_xdr::{ReadXdr, WriteXdr};
 use wiremock::matchers::{body_partial_json, method};
 use wiremock::{Mock, MockServer};
 
@@ -36,12 +36,19 @@ const DUE: u64 = NOW + 3_606_000;
 
 /// A classic envelope with fee cap `fee`, as base64 XDR.
 fn envelope_text(fee: u32) -> String {
+    envelope_for(1, fee)
+}
+
+fn envelope_for(n: u8, fee: u32) -> String {
     stellar_xdr::TransactionEnvelope::Tx(stellar_xdr::TransactionV1Envelope {
         tx: stellar_xdr::Transaction {
             source_account: stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([1; 32])),
             fee,
-            seq_num: stellar_xdr::SequenceNumber(7),
-            cond: stellar_xdr::Preconditions::None,
+            seq_num: stellar_xdr::SequenceNumber(7 + i64::from(n)),
+            cond: stellar_xdr::Preconditions::Time(stellar_xdr::TimeBounds {
+                min_time: stellar_xdr::TimePoint(0),
+                max_time: stellar_xdr::TimePoint(NOW / 1_000 + 3_600),
+            }),
             memo: stellar_xdr::Memo::None,
             operations: stellar_xdr::VecM::default(),
             ext: stellar_xdr::TransactionExt::V0,
@@ -68,7 +75,16 @@ fn result_text(success: bool, fee: i64) -> String {
 
 /// The transaction hash of operation `n`'s exposed attempt.
 fn tx_hash(n: u8) -> [u8; 32] {
-    [n; 32]
+    let envelope = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+        envelope_for(n, 100),
+        stellar_xdr::Limits::none(),
+    )
+    .unwrap();
+    stellar_agent_core::hex::decode_hex32(
+        &stellar_agent_network::submit::compute_local_tx_hash_hex(&envelope, MAINNET_PASSPHRASE)
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 struct Fixture {
@@ -119,7 +135,7 @@ impl Fixture {
         for n in 1..=count {
             let opened = OperationRecorder::new(&window, &profile, &mut audit, "request")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(&format!("outcome-{n}")).unwrap(),
+                    business_id: Some(BusinessId::parse(&format!("outcome-{n}")).unwrap()),
                     tool: OperationTool::CliPay,
                     kind: OperationKind::Pay,
                     intent: IntentSlot::Canonical {
@@ -135,16 +151,18 @@ impl Fixture {
                 panic!("new operation required")
             };
             let mint = MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: Some(handle.intent().intent_digest()),
                 predecessor: None,
                 approval_operation: None,
                 chain: Caip2::Mainnet,
                 consumer: MainnetConsumer::CliPay,
                 binding: DomainBinding::Transaction {
-                    unsigned_envelope_sha256: [n; 32],
+                    unsigned_envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                     tx_hash: tx_hash(n),
                     source: source.clone(),
-                    sequence: 7,
+                    sequence: 7 + i64::from(n),
+                    max_time: Some(NOW / 1_000 + 3_600),
                 },
                 policy_sequence: 7,
                 policy_digest: [7; 32],
@@ -196,8 +214,8 @@ impl Fixture {
                     &handle,
                     &AttemptRequest {
                         envelope: Some(AttemptEnvelope {
-                            xdr: "AAAA".to_owned(),
-                            unsigned_envelope_sha256: [n; 32],
+                            xdr: envelope_for(n, 100),
+                            unsigned_envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                         }),
                         authorization: AttemptAuthorization::Mint(Box::new(mint.clone())),
                         send_by_ms: NOW + 100_000,
@@ -205,18 +223,22 @@ impl Fixture {
                 )
                 .unwrap();
             let minted = started.minted.unwrap();
-            recovery::claim_fixture_authorization(&window, &profile, &mint, &minted).unwrap();
+            window
+                .claim_minted_for_test(&profile, &mint, &minted)
+                .unwrap();
             let mut recorder = OperationRecorder::new(&window, &profile, &mut audit, "request");
             recorder
                 .expose(
                     handle.id(),
                     1,
                     &ExposureIdentity::Classic {
-                        envelope_sha256: Sha256::digest(envelope_text(100)).into(),
+                        envelope_sha256: Sha256::digest(envelope_for(n, 100)).into(),
                         tx_hash: tx_hash(n),
-                        sequence: 7,
+                        sequence: 7 + i64::from(n),
                         max_time: NOW / 1_000 + 3_600,
-                        receipt: format!("{n:02x}").repeat(32),
+                        receipt: stellar_agent_core::hex::encode(&Sha256::digest(envelope_for(
+                            n, 100,
+                        ))),
                     },
                     Some(1),
                 )
@@ -268,8 +290,9 @@ impl Fixture {
     }
 }
 
-/// An endpoint at `ledger` whose `getTransaction` answers `transaction`.
-async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
+/// Starts a mock endpoint at `ledger` with `getNetwork`, `getHealth`, and
+/// `getLedgers` responders mounted.
+async fn endpoint_prefix(ledger: u32) -> MockServer {
     let server = MockServer::start().await;
     let close = (DUE / 1_000).to_string();
     for (name, answer) in [
@@ -286,7 +309,6 @@ async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
                 "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
             }),
         ),
-        ("getTransaction", transaction),
     ] {
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method":name})))
@@ -294,6 +316,17 @@ async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
             .mount(&server)
             .await;
     }
+    server
+}
+
+/// An endpoint at `ledger` whose `getTransaction` answers `transaction`.
+async fn endpoint(ledger: u32, transaction: Value) -> MockServer {
+    let server = endpoint_prefix(ledger).await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getTransaction"})))
+        .respond_with(EchoIdResponder::new(transaction))
+        .mount(&server)
+        .await;
     server
 }
 
@@ -306,7 +339,13 @@ struct Inclusion {
 impl wiremock::Respond for Inclusion {
     fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let mut answer = included("SUCCESS", envelope_text(100), result_text(true, 70));
+        let n = (1..=u8::MAX)
+            .find(|n| {
+                stellar_agent_core::hex::encode(&tx_hash(*n))
+                    == body["params"]["hash"].as_str().unwrap()
+            })
+            .unwrap();
+        let mut answer = included("SUCCESS", envelope_for(n, 100), result_text(true, 70));
         answer["txHash"] = body["params"]["hash"].clone();
         wiremock::ResponseTemplate::new(200)
             .set_body_json(json!({"jsonrpc":"2.0","id":body["id"],"result":answer}))
@@ -317,29 +356,7 @@ impl wiremock::Respond for Inclusion {
 /// An endpoint at `ledger` that answers every transaction as included after
 /// `delay`.
 async fn including(ledger: u32, delay: std::time::Duration) -> MockServer {
-    let server = MockServer::start().await;
-    let close = (DUE / 1_000).to_string();
-    for (name, answer) in [
-        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
-        (
-            "getHealth",
-            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
-        ),
-        (
-            "getLedgers",
-            json!({
-                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
-                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
-                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
-            }),
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":name})))
-            .respond_with(EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
-    }
+    let server = endpoint_prefix(ledger).await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(Inclusion { delay })
@@ -348,32 +365,51 @@ async fn including(ledger: u32, delay: std::time::Duration) -> MockServer {
     server
 }
 
+/// Answers `getTransaction` with a valid success once its gate releases,
+/// recording each arrival before blocking so a held-clock driver can advance
+/// virtual time at exact request boundaries.
+struct GatedInclusion {
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    gates: Mutex<std::collections::VecDeque<std::sync::mpsc::Receiver<()>>>,
+}
+
+impl wiremock::Respond for GatedInclusion {
+    fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+        let gate = self.gates.lock().unwrap().pop_front();
+        self.arrived
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(rx) = gate {
+            let _ = rx.recv();
+        }
+        Inclusion {
+            delay: std::time::Duration::ZERO,
+        }
+        .respond(request)
+    }
+}
+
+/// An endpoint at `ledger` whose `getTransaction` calls block in turn on
+/// `gates` before answering as included.
+async fn including_gated(
+    ledger: u32,
+    arrived: Arc<std::sync::atomic::AtomicUsize>,
+    gates: Vec<std::sync::mpsc::Receiver<()>>,
+) -> MockServer {
+    let server = endpoint_prefix(ledger).await;
+    Mock::given(method("POST"))
+        .and(body_partial_json(json!({"method":"getTransaction"})))
+        .respond_with(GatedInclusion {
+            arrived,
+            gates: Mutex::new(gates.into()),
+        })
+        .mount(&server)
+        .await;
+    server
+}
+
 /// An endpoint at `ledger` whose transaction reads fail in transport.
 async fn transaction_unreachable(ledger: u32) -> MockServer {
-    let server = including(ledger, std::time::Duration::ZERO).await;
-    server.reset().await;
-    let close = (DUE / 1_000).to_string();
-    for (name, answer) in [
-        ("getNetwork", get_network_result(MAINNET_PASSPHRASE)),
-        (
-            "getHealth",
-            json!({"status":"healthy","latestLedger":ledger,"oldestLedger":1,"ledgerRetentionWindow":ledger,"latestLedgerCloseTime":close,"oldestLedgerCloseTime":1}),
-        ),
-        (
-            "getLedgers",
-            json!({
-                "latestLedger":ledger,"latestLedgerCloseTime":close,"oldestLedger":1,
-                "oldestLedgerCloseTime":1,"cursor":ledger.to_string(),
-                "ledgers":[{"sequence":ledger,"ledgerCloseTime":close,"hash":"00".repeat(32),"headerXdr":"","metadataXdr":""}],
-            }),
-        ),
-    ] {
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method":name})))
-            .respond_with(EchoIdResponder::new(answer))
-            .mount(&server)
-            .await;
-    }
+    let server = endpoint_prefix(ledger).await;
     Mock::given(method("POST"))
         .and(body_partial_json(json!({"method":"getTransaction"})))
         .respond_with(wiremock::ResponseTemplate::new(500))
@@ -556,33 +592,135 @@ async fn recovery_consumed_sequence_without_original_envelope_stays_unknown() {
 }
 
 /// Five eligible attempts take four slots; the pass stays within its
-/// separate 24 attempt and four shared requests and sends no transaction
-/// read twice.
-#[tokio::test]
+/// separate 24 attempt and four shared requests, sends no transaction
+/// read twice, and cuts off at its 20-second pass deadline.
+#[tokio::test(start_paused = true)]
 #[serial(mainnet_clock)]
 #[serial]
 async fn recovery_combined_pass_limits_attempts_requests_refresh_and_deadline() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use stellar_agent_test_support::timing::{ClockHold, drive_call, let_io_run, wait_until};
+
+    // The recovery pass ages its shared observations (5 s) and pass deadline
+    // (20 s) on the Tokio clock. Hold a paused clock across loopback I/O and
+    // durable writes so host load cannot expire the prefix between attempts,
+    // then drive virtual time across the 20-second pass cutoff.
+    let _clock_hold = ClockHold::new();
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(5);
-    let absent = json!({"status":"NOT_FOUND","latestLedger":60,"oldestLedger":1});
-    let primary = endpoint(60, absent.clone()).await;
-    let oracle = endpoint(61, absent).await;
-    let started = std::time::Instant::now();
-    let report = fx.run(&primary, Some(&oracle)).await;
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
-    assert_eq!(report.evaluated, 4);
-    assert!(report.requests.attempt <= 24, "{report:?}");
-    assert!(report.requests.shared <= 4, "{report:?}");
-    assert!(report.requests.attempt + report.requests.shared <= 28);
-    for server in [&primary, &oracle] {
-        assert_eq!(rpc_request_count(server, "getTransaction").await, 4);
-        assert_eq!(rpc_request_count(server, "getNetwork").await, 1);
+    {
+        let fx = Fixture::new(5);
+        let absent = json!({"status":"NOT_FOUND","latestLedger":60,"oldestLedger":1});
+        let primary = endpoint(60, absent.clone()).await;
+        let oracle = endpoint(61, absent).await;
+        let started = tokio::time::Instant::now();
+        let report = fx.run(&primary, Some(&oracle)).await;
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert_eq!(report.evaluated, 4);
+        assert!(report.requests.attempt <= 24, "{report:?}");
+        assert!(report.requests.shared <= 4, "{report:?}");
+        assert!(report.requests.attempt + report.requests.shared <= 28);
+        for server in [&primary, &oracle] {
+            assert_eq!(rpc_request_count(server, "getTransaction").await, 4);
+            assert_eq!(rpc_request_count(server, "getNetwork").await, 1);
+        }
+        let sent = primary.received_requests().await.unwrap().len()
+            + oracle.received_requests().await.unwrap().len();
+        assert_eq!(sent, report.requests.attempt + report.requests.shared);
     }
-    let sent = primary.received_requests().await.unwrap().len()
-        + oracle.received_requests().await.unwrap().len();
-    assert_eq!(sent, report.requests.attempt + report.requests.shared);
+
+    // Exercise the 20-second pass cutoff directly: advance 4 s during attempt 1
+    // (inside the 5 s observation-freshness window) so attempt 2 starts with
+    // 16 s left on the pass deadline against its own 20 s lease deadline, then
+    // probe 1 ms before and exactly at the 20-second pass boundary.
+    let cutoff_fx = Fixture::new(5);
+    let cutoff_primary = including(60, Duration::ZERO).await;
+    let oracle_arrived = Arc::new(AtomicUsize::new(0));
+    let (tx1, rx1) = std::sync::mpsc::channel();
+    let (tx2, rx2) = std::sync::mpsc::channel();
+    let cutoff_oracle = including_gated(61, Arc::clone(&oracle_arrived), vec![rx1, rx2]).await;
+    let pending_before_deadline = Arc::new(AtomicBool::new(false));
+    let ended_at_deadline = Arc::new(AtomicBool::new(false));
+    let pending_flag = Arc::clone(&pending_before_deadline);
+    let ended_flag = Arc::clone(&ended_at_deadline);
+    let cutoff_started = tokio::time::Instant::now();
+    let cutoff_report = drive_call(
+        cutoff_fx.run(&cutoff_primary, Some(&cutoff_oracle)),
+        move |probe| async move {
+            wait_until("attempt 1 reaches the oracle transaction read", || {
+                probe.finished() || (oracle_arrived.load(Ordering::SeqCst) == 1 && probe.parked())
+            })
+            .await;
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_secs(4)).await;
+            }
+            let _ = tx1.send(());
+            wait_until("attempt 2 reaches the oracle transaction read", || {
+                probe.finished() || (oracle_arrived.load(Ordering::SeqCst) == 2 && probe.parked())
+            })
+            .await;
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_millis(15_999)).await;
+                let_io_run(Duration::from_millis(20)).await;
+                wait_until("the pass settles 1 ms before its deadline", || {
+                    probe.finished() || probe.parked()
+                })
+                .await;
+                pending_flag.store(!probe.finished(), Ordering::SeqCst);
+            }
+            if !probe.finished() {
+                tokio::time::advance(Duration::from_millis(1)).await;
+                let_io_run(Duration::from_millis(20)).await;
+                wait_until("the pass settles at its 20-second deadline", || {
+                    probe.finished() || probe.parked()
+                })
+                .await;
+                ended_flag.store(probe.finished(), Ordering::SeqCst);
+            }
+            let _ = tx2.send(());
+        },
+    )
+    .await;
+    let cutoff_elapsed = cutoff_started.elapsed();
+    assert!(
+        pending_before_deadline.load(Ordering::SeqCst),
+        "the pass must remain live 1 ms before its 20-second deadline"
+    );
+    assert!(
+        ended_at_deadline.load(Ordering::SeqCst),
+        "the pass must end at its 20-second pass deadline, before attempt 2's 24-second lease deadline"
+    );
+    assert_eq!(cutoff_elapsed, Duration::from_secs(20));
+    assert_eq!(cutoff_report.evaluated, 2, "{cutoff_report:?}");
+    assert_eq!(
+        cutoff_report.missing.unwrap().reason,
+        recovery::RecoveryReason::Deadline
+    );
+    let after = cutoff_fx.records();
+    assert_eq!(after[0]["state"], "succeeded", "{}", after[0]);
+    assert_eq!(after[1]["state"], "sent_outcome_unknown", "{}", after[1]);
+    assert_eq!(
+        after[1]["attempts"][0]["recovery_run"]["stop"]["reason"],
+        "deadline"
+    );
+    assert!(after[2]["attempts"][0]["recovery_run"].is_null());
+    let unreached = cutoff_report
+        .attempts
+        .iter()
+        .find(|entry| entry.tx_hash == tx_hash(3))
+        .unwrap();
+    assert_eq!(
+        unreached.stop.as_ref().unwrap().reason,
+        RecoveryStopReason::Deadline,
+        "unreached attempt 3 must record the pass deadline: {unreached:?}"
+    );
+    assert_eq!(
+        rpc_request_count(&cutoff_primary, "getTransaction").await,
+        2
+    );
+    assert_eq!(rpc_request_count(&cutoff_oracle, "getTransaction").await, 2);
 }
 
 /// The mainnet legacy stage settles nothing on a primary success or any
@@ -715,4 +853,110 @@ async fn recovery_mainnet_legacy_stage_settles_nothing_and_testnet_is_unchanged(
     assert_eq!(report.confirmed, 1, "{report:?}");
     assert_eq!(report.rpc_calls, 1, "{report:?}");
     assert_eq!(rpc_request_count(&primary, "getTransaction").await, 1);
+}
+
+/// Minting a second independent operation at the same unresolved `(source, sequence)`
+/// pair refuses before signing with `DuplicateSequence` naming the blocking transaction.
+#[tokio::test]
+#[serial(mainnet_clock)]
+#[serial]
+async fn recovery_same_pair_mint_refuses_while_first_attempt_is_unresolved() {
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    let fx = Fixture::new(1);
+    let source = account_id_for_seed([1; 32]);
+    let mut audit = fx.writer.lock().unwrap();
+    let opened = OperationRecorder::new(&fx.window, &fx.profile, &mut *audit, "request-2")
+        .open(&OpenRequest {
+            business_id: Some(BusinessId::parse("outcome-same-pair").unwrap()),
+            tool: OperationTool::CliPay,
+            kind: OperationKind::Pay,
+            intent: IntentSlot::Canonical {
+                intent_digest: [99; 32],
+                intent: json!({"op":"pay","n":99}),
+            },
+            envelope_xdr: Some("AAAA".to_owned()),
+            prepared_decision: None,
+            rule_ttl_ms: None,
+        })
+        .unwrap();
+    let OpenOutcome::New(handle) = opened else {
+        panic!("new operation required")
+    };
+    let second_envelope = envelope_for(1, 101);
+    let second_tx = stellar_xdr::TransactionEnvelope::from_xdr_base64(
+        &second_envelope,
+        stellar_xdr::Limits::none(),
+    )
+    .unwrap();
+    let second_tx_hash = stellar_agent_core::hex::decode_hex32(
+        &stellar_agent_network::submit::compute_local_tx_hash_hex(&second_tx, MAINNET_PASSPHRASE)
+            .unwrap(),
+    )
+    .unwrap();
+    let mint = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+        intent_digest: Some(handle.intent().intent_digest()),
+        predecessor: None,
+        approval_operation: None,
+        chain: Caip2::Mainnet,
+        consumer: MainnetConsumer::CliPay,
+        binding: DomainBinding::Transaction {
+            unsigned_envelope_sha256: Sha256::digest(&second_envelope).into(),
+            tx_hash: second_tx_hash,
+            source,
+            sequence: 8,
+            max_time: Some(NOW / 1_000 + 3_600),
+        },
+        policy_sequence: 7,
+        policy_digest: [7; 32],
+        authority: MintAuthority::Policy(PolicyAuthorityBinding {
+            policy_digest: [7; 32],
+            policy_sequence: 7,
+            rule_index: 0,
+            evaluated_at_ms: DUE,
+            governing_until_ms: DUE + 600_000,
+            scope: AuthorityScope::Classic,
+        }),
+        chain_deadline_ms: None,
+        restriction_end_ms: None,
+        authorization_ttl_ms: 120_000,
+        bindings: BindingFacts {
+            endpoint: None,
+            signer: [2; 32],
+            policy: [3; 32],
+            enablement: [4; 32],
+            witness: None,
+            reservation: None,
+            authority: [7; 32],
+            audit: [8; 32],
+            restriction: None,
+        },
+        holds: Vec::new(),
+        parent: None,
+        operation: Some(stellar_agent_network::policy_state::OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        }),
+        floor: None,
+        native_reservation: None,
+    };
+    let err = OperationRecorder::new(&fx.window, &fx.profile, &mut *audit, "request-2")
+        .begin_attempt(
+            &handle,
+            &AttemptRequest {
+                envelope: Some(AttemptEnvelope {
+                    xdr: second_envelope.clone(),
+                    unsigned_envelope_sha256: Sha256::digest(&second_envelope).into(),
+                }),
+                authorization: AttemptAuthorization::Mint(Box::new(mint)),
+                send_by_ms: DUE + 100_000,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, WindowStoreError::DuplicateSequence { tx_hash: blocking } if blocking == tx_hash(1)),
+        "expected DuplicateSequence naming attempt 1, got: {err:?}"
+    );
 }

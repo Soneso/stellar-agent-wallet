@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "policy.deny.total_budget_exhausted",
+    "message": "policy denied this operation: {\"TotalBudgetExhausted\":{\"asset\":\"native\",\"max_stroops\":\"5000000\",\"remaining_stroops\":\"5000000\"}}"
+  },
+  "request_id": "REQUEST_ID"
+}

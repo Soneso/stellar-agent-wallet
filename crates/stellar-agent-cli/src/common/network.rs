@@ -1,6 +1,6 @@
 //! Network flags assert the chain of the loaded profile.
 //!
-//! Endpoint flags override testnet profiles and are refused on mainnet profiles.
+//! Endpoint flags override standard testnet profiles and refuse protected profiles.
 //! The context always starts with the loaded profile's chain and endpoints.
 //!
 //! # Two-layer mainnet defence
@@ -11,9 +11,10 @@
 //! writes, and multicall. They also cover `vault deposit`, `vault withdraw`,
 //! `trade`, and `pool init`. Each answers `network.mainnet_write_forbidden`
 //! with exit code 1. `pay` and `claim` refuse their staged modes the same
-//! way. Their full mode, sponsored `accounts create` and `trustline` build
-//! the mainnet write context, which refuses with that code in a build without
-//! mainnet writes. The submit layer also checks the endpoint and passphrase.
+//! way. Their full mode, sponsored `accounts create` and `trustline` refuse
+//! with that code in a build without mainnet writes, before endpoint flags
+//! and write halt admission. Network context construction follows the build check.
+//! The submit layer also checks the endpoint and passphrase.
 //! `rules verify-pins`, `signers list`, and `signers refresh` have no
 //! structural refusal: they load no signing key, sign nothing, and write
 //! nothing on chain.
@@ -127,7 +128,7 @@ pub(crate) fn network_context_for_command(
         }
         .into());
     }
-    if profile.chain_id.is_mainnet() {
+    if profile.protection_requirements().is_protected() {
         for (field, value) in [
             ("rpc_url", flags.rpc_url),
             ("secondary_rpc_url", flags.secondary_rpc_url),
@@ -137,7 +138,7 @@ pub(crate) fn network_context_for_command(
             }
         }
     }
-    let mut context = stellar_agent_network::NetworkContext::from_profile(profile);
+    let mut context = profile_network_context(profile);
     if let Some(url) = flags.rpc_url {
         context.rpc_url = url.to_owned();
     }
@@ -193,14 +194,12 @@ pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<Wall
 /// `--timeout-seconds` bounds only the send and the confirmation poll; `pool
 /// init` passes its own flag.
 ///
-/// On mainnet the check is the mainnet probe, which requires the mainnet
-/// passphrase and a supported protocol; on every other chain it is the
-/// endpoint identity of the context's passphrase.
+/// The probe requires the profile's actual chain and enforces the supported
+/// protocol range when its effective requirements are protected.
 ///
 /// # Errors
 ///
-/// Returns the refusal of [`StellarRpcClient::endpoint_identity`] or, on
-/// mainnet, of [`StellarRpcClient::check_mainnet_endpoint`]:
+/// Returns the refusal of [`StellarRpcClient::probe_endpoint`]:
 /// `network.endpoint_network_mismatch`, `network.mainnet_write_forbidden`,
 /// `network.endpoint_identity_unavailable`,
 /// `network.unsupported_protocol_version`, or
@@ -208,15 +207,12 @@ pub(crate) fn mainnet_mode_refusal(chain: Caip2, full_mode: bool) -> Option<Wall
 pub(crate) async fn check_endpoint_identity(
     client: &StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
     timeout: std::time::Duration,
 ) -> Result<(), WalletError> {
+    debug_assert_eq!(context.chain_id, requirements.chain());
     let deadline = tokio::time::Instant::now() + timeout;
-    if context.chain_id.is_mainnet() {
-        return client.check_mainnet_endpoint(deadline).await;
-    }
-    client
-        .endpoint_identity(context.network_passphrase(), deadline)
-        .await?;
+    client.probe_endpoint(requirements, deadline).await?;
     Ok(())
 }
 
@@ -226,9 +222,8 @@ pub(crate) async fn check_endpoint_identity(
 /// A value verb runs this check after [`check_endpoint_identity`] on the same
 /// client and before the first account read, on every network, so the
 /// sequence, the fee, and the policy views it signs against come from an
-/// endpoint whose latest ledger closed within
-/// [`stellar_agent_network::operational::MAX_LEDGER_CLOSE_LAG`] of the host
-/// clock. A mainnet build reads the account it signs against under the same
+/// endpoint whose latest ledger closed within 60 seconds of the host clock.
+/// A mainnet build reads the account it signs against under the same
 /// `deadline` through
 /// [`stellar_agent_network::operational::read_within_readiness_deadline`],
 /// and a mainnet write hands the report to its summary. The value verbs set
@@ -275,18 +270,8 @@ impl clap::builder::TypedValueParser for EndpointUrlFlag {
         arg: Option<&clap::Arg>,
         value: &std::ffi::OsStr,
     ) -> Result<String, clap::Error> {
-        use clap::error::{ContextKind, ContextValue, ErrorKind};
         let flag = arg.and_then(clap::Arg::get_long).unwrap_or("endpoint");
-        let refusal = |reason: String| {
-            let mut error = clap::Error::raw(ErrorKind::ValueValidation, reason);
-            if let Some(long) = arg.and_then(clap::Arg::get_long) {
-                error.insert(
-                    ContextKind::InvalidArg,
-                    ContextValue::String(format!("--{long}")),
-                );
-            }
-            error
-        };
+        let refusal = |reason: String| super::usage_refusal(reason, arg);
         let value = value
             .to_str()
             .ok_or_else(|| refusal(format!("`--{flag}`: invalid UTF-8")))?;
@@ -580,6 +565,52 @@ mod flag_rules_tests {
 
     #[test]
     #[serial_test::serial]
+    fn protected_endpoint_overrides_refuse_before_build_only_effects() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let p = stellar_agent_core::profile::Profile::builder_testnet_named(
+            "flags", "s", "a", "n", "a",
+        )
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://primary.example")
+        .build();
+        for (field, override_flags) in [
+            (
+                "rpc_url",
+                EndpointFlags {
+                    rpc_url: Some("https://override.example"),
+                    ..flags()
+                },
+            ),
+            (
+                "secondary_rpc_url",
+                EndpointFlags {
+                    secondary_rpc_url: Some("https://override.example"),
+                    ..flags()
+                },
+            ),
+        ] {
+            let error = network_context_for_command(&p, "flags", override_flags).unwrap_err();
+            assert_eq!(error.code(), "profile.non_overlayable_field");
+            assert!(error.to_string().contains(field));
+            let error = network_context_for_command(
+                &p,
+                "flags",
+                EndpointFlags {
+                    network: Some(TargetNetwork::Mainnet),
+                    ..override_flags
+                },
+            )
+            .unwrap_err();
+            assert_eq!(error.code(), "profile.network_flag_mismatch");
+        }
+        let context = network_context_for_command(&p, "flags", flags()).unwrap();
+        assert_eq!(context.chain_id, p.chain_id);
+        assert_eq!(context.rpc_url, p.rpc_url);
+    }
+
+    #[test]
+    #[serial_test::serial]
     fn mainnet_equal_secondary_flag_refuses() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -643,6 +674,99 @@ mod flag_rules_tests {
             assert!(!error.contains("loginsentinel"));
             assert!(!error.contains("secret"));
             assert!(error.contains("`--rpc-url` never carries credentials"));
+        }
+    }
+
+    #[tokio::test]
+    async fn check_endpoint_identity_preserves_protection_requirements() {
+        use stellar_agent_core::profile::{ProtectionRequirements, ProtectionSetting};
+        use wiremock::{Mock, MockServer, matchers::method};
+
+        let protected_testnet = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let standard_testnet =
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap();
+        let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+
+        for (requirements, version, expect_ok) in [
+            (protected_testnet, 28u32, false),
+            (protected_testnet, 29, true),
+            (protected_testnet, 30, true),
+            (protected_testnet, 31, false),
+            (standard_testnet, 31, true),
+        ] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = NetworkContext::new(Caip2::Testnet, "https://rpc.example".to_owned())
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let client = context.primary_client().unwrap();
+            let result = check_endpoint_identity(
+                &client,
+                &context,
+                requirements,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            if expect_ok {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.unsupported_protocol_version"
+                );
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        for version in [30u32, 31] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = NetworkContext::new(Caip2::Mainnet, "https://rpc.example".to_owned())
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let client = context.primary_client().unwrap();
+            let result = check_endpoint_identity(
+                &client,
+                &context,
+                mainnet,
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+            if !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.mainnet_write_forbidden"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 0);
+            } else if version == 30 {
+                result.unwrap();
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "network.unsupported_protocol_version"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            }
         }
     }
 }

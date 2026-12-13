@@ -1,0 +1,3 @@
+- Refuse any `--friendbot-url` outside the Friendbot host allow-list in `stellar-agent accounts create --fund-with-friendbot` with `network.rpc_unreachable`.
+- Validate the Friendbot URL against the host allow-list inside `stellar_agent_network::fund_with_friendbot` before any network request.
+- Add `stellar_agent_network::fund_with_friendbot_unchecked_development` for the CLI `friendbot --friendbot-url-unchecked` escape.

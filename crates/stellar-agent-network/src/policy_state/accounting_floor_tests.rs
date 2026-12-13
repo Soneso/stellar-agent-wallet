@@ -108,12 +108,14 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
         .unwrap();
     assert_eq!(evaluation.decision, Decision::Allow);
     let mut request = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         chain: f.profile.chain_id,
         binding: DomainBinding::Transaction {
             unsigned_envelope_sha256: [1; 32],
             tx_hash: [2; 32],
             source,
             sequence: 1,
+            max_time: None,
         },
         consumer: MainnetConsumer::CliPay,
         policy_sequence: f.policy.sequence(),
@@ -231,6 +233,7 @@ fn floor_checked_input_uses_verified_first_rule_and_operating_source() {
         tx_hash: [4; 32],
         source: view.account_id.clone(),
         sequence: 2,
+        max_time: None,
     };
     let next = f.approval(&f.envelope, f.now, 600_000);
     second.authority = MintAuthority::Approval {
@@ -319,7 +322,7 @@ fn floor_refusal_carriers_keep_codes() {
     ] {
         let code = reason.code();
         let error: stellar_agent_core::error::WalletError =
-            crate::mainnet::mint::store_error(WindowStoreError::PolicyDenied {
+            crate::mainnet::refusal::store_error(WindowStoreError::PolicyDenied {
                 reason: Box::new(reason),
             })
             .into();
@@ -337,7 +340,7 @@ fn floor_refusal_carriers_keep_codes() {
             "the policy accounting sum overflows; nothing was recorded",
         ),
     ] {
-        let refusal = crate::mainnet::mint::store_error(error);
+        let refusal = crate::mainnet::refusal::store_error(error);
         assert_eq!(
             refusal.to_string(),
             message,

@@ -4034,6 +4034,245 @@ mod tests {
                 assert_eq!(primary.sends().await, 0, "nothing is sent");
             }
 
+            #[tokio::test]
+            #[serial_test::serial]
+            async fn exposed_send_by_expiry_retains_records_with_or_without_intent_id() {
+                let storage_sandbox =
+                    stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _storage_home =
+                    stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+                use std::sync::{Arc, Mutex};
+                use stellar_agent_core::approval::{
+                    ApprovalKind, ConsumedOutcome, PendingApproval, PendingApprovalStore,
+                };
+                use stellar_agent_core::audit_log::AuditWriter;
+                use stellar_agent_core::audit_log::reader::{
+                    ValueActionSettlement, try_value_action_settlement,
+                };
+                use stellar_agent_core::audit_log::schema::EventKind;
+                use stellar_agent_core::audit_log::test_helpers::verified_audit_entries;
+                use stellar_agent_core::policy::v1::criteria::state_store::{
+                    StateKey, WindowEntry, WindowLimit,
+                };
+                use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
+                use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+                use stellar_agent_network::policy_state::PersistedWindowStore;
+                use stellar_agent_network::submission_record::WalletSubmissionRecorder;
+                use stellar_agent_network::{ApprovalTombstone, SigningAdmission};
+
+                struct AdvancingBoundRecorder<'a> {
+                    inner: WalletSubmissionRecorder<'a>,
+                    advance: Duration,
+                    seen: Mutex<Option<(String, String)>>,
+                }
+
+                #[async_trait]
+                impl stellar_agent_network::SubmissionRecorder for AdvancingBoundRecorder<'_> {
+                    async fn admit_signed_intent(
+                        &self,
+                        plan: &stellar_agent_network::SignedIntentPlan,
+                    ) -> Result<stellar_agent_network::IntentProof, WalletError>
+                    {
+                        self.inner.admit_signed_intent(plan).await
+                    }
+
+                    async fn cancel_unexposed(
+                        &self,
+                        proof: stellar_agent_network::IntentProof,
+                    ) -> Result<(), WalletError> {
+                        self.inner.cancel_unexposed(proof).await
+                    }
+
+                    async fn pre_send_bound(
+                        &self,
+                        intent: &stellar_agent_network::SubmissionIntent,
+                        binding: &stellar_agent_network::IntentBinding<'_>,
+                    ) -> Result<(), WalletError> {
+                        *self.seen.lock().unwrap() =
+                            Some((intent.tx_hash.clone(), intent.envelope_hash.clone()));
+                        self.inner.pre_send_bound(intent, binding).await?;
+                        tokio::time::pause();
+                        tokio::time::advance(self.advance).await;
+                        Ok(())
+                    }
+
+                    async fn pre_send(
+                        &self,
+                        intent: &stellar_agent_network::SubmissionIntent,
+                    ) -> Result<(), WalletError> {
+                        self.inner.pre_send(intent).await
+                    }
+
+                    async fn outcome(
+                        &self,
+                        intent: &stellar_agent_network::SubmissionIntent,
+                        outcome: &stellar_agent_network::SubmissionOutcome,
+                    ) {
+                        self.inner.outcome(intent, outcome).await;
+                    }
+                }
+
+                for bound in [true, false] {
+                    stellar_agent_test_support::keyring_mock::install().unwrap();
+                    let dir = tempfile::tempdir().unwrap();
+                    let mut profile =
+                        stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+                            "intent",
+                            "timelock-send-by-owner",
+                            "account",
+                            "timelock-send-by-nonce",
+                            "account",
+                        )
+                        .build();
+                    let audit_path = dir.path().join("audit.jsonl");
+                    profile.audit_log_path = audit_path.clone();
+                    let audit = Arc::new(Mutex::new(AuditWriter::open(audit_path, None).unwrap()));
+                    let receipts = ReceiptStore::open_at(dir.path(), "intent").unwrap();
+                    let store = PersistedWindowStore::at_path(dir.path().join("intent.window"));
+                    let approvals_dir = dir.path().join("approvals");
+                    let approval_path = approvals_dir.join("intent.toml");
+                    let approval_entry = PendingApproval::new_payment_pending(
+                        "b64xdr".to_owned(),
+                        b"timelock-send-by-approval",
+                        format!("{}", stellar_strkey::ed25519::PublicKey([0x32; 32])),
+                        1_000_000,
+                        "XLM".to_owned(),
+                        None,
+                        100,
+                        1,
+                        "1000".to_owned(),
+                        600_000,
+                    )
+                    .unwrap();
+                    let approval_nonce = approval_entry.approval_nonce.clone();
+                    {
+                        let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                        let created = approval_entry.created_at_unix_ms;
+                        inbox.insert(approval_entry, created).unwrap();
+                    }
+                    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let (entries, sizing) = if bound {
+                        let entries = vec![WindowEntry::new(
+                            StateKey::new("intent", 1, "rate_limit", 60),
+                            now,
+                            1,
+                            WindowLimit::Count {
+                                window: "1m".into(),
+                                max_calls: 1,
+                            },
+                        )];
+                        let sizing =
+                            CheckedSizing::for_test(SizingBasis::NoValue, entries.clone()).unwrap();
+                        (entries, sizing)
+                    } else {
+                        (
+                            Vec::new(),
+                            CheckedSizing::for_test(SizingBasis::NoApplicableLimit, Vec::new())
+                                .unwrap(),
+                        )
+                    };
+                    let recorder = AdvancingBoundRecorder {
+                        inner: WalletSubmissionRecorder::new(
+                            &profile,
+                            "intent",
+                            "timelock_test",
+                            Some("stellar:testnet".into()),
+                            stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+                            vec![],
+                            entries,
+                            receipts.clone(),
+                            store.clone(),
+                            Some(Arc::clone(&audit)),
+                            None,
+                            "timelock-send-by-fixture",
+                            now,
+                        )
+                        .with_signing_sizing(sizing)
+                        .with_approval(Some(ApprovalTombstone {
+                            store_dir: approvals_dir,
+                            profile_name: "intent".to_owned(),
+                            approval_nonce: approval_nonce.clone(),
+                        })),
+                        advance: Duration::from_secs(10),
+                        seen: Mutex::new(None),
+                    };
+                    let primary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let secondary = Endpoint::start(Chain::at(LEDGER)).await;
+                    let signer = super::AuthAndSourceSigner {
+                        auth: CountingSigner::new(SEED),
+                        source: CountingSigner::new(SEED),
+                    };
+                    let result = submit_timelock_invoke_with_g_key_auth(TimelockSubmitArgs {
+                        schedule_identity: None,
+                        host_function: HostFunction::InvokeContract(schedule()),
+                        signer: &signer,
+                        primary_rpc_url: &primary.uri(),
+                        secondary_rpc_url: &secondary.witness_uri(),
+                        network_passphrase: TESTNET_PASSPHRASE,
+                        timeout: Duration::from_secs(5),
+                        op_label: "schedule",
+                        admission: SigningAdmission::Recorded(&recorder),
+                    })
+                    .await;
+                    tokio::time::resume();
+
+                    match &result {
+                        Err(SaError::AuthEntryConstructionFailed {
+                            stage: "auth_payload",
+                            redacted_reason,
+                        }) => assert!(
+                            redacted_reason.starts_with(
+                                "send_transaction exceeded collective pre-submit budget"
+                            ),
+                            "bound={bound}: {redacted_reason}"
+                        ),
+                        other => panic!(
+                            "bound={bound}: expected send_transaction budget refusal, got {other:?}"
+                        ),
+                    }
+                    let (tx_hash, envelope_hash) = recorder.seen.lock().unwrap().clone().unwrap();
+                    assert_eq!(primary.sends().await, 0, "bound={bound}");
+                    let receipt = receipts.get(&envelope_hash).unwrap().unwrap();
+                    assert_eq!(receipt.tx_hash, tx_hash);
+                    assert_eq!(receipt.status, ReceiptStatus::Pending);
+                    assert!(receipt.submitted);
+                    assert!(receipt.approval_consumed);
+                    assert!(matches!(
+                        try_value_action_settlement(&audit.lock().unwrap(), &envelope_hash)
+                            .unwrap(),
+                        ValueActionSettlement::Owed(_)
+                    ));
+                    let kinds: Vec<EventKind> = verified_audit_entries(&audit)
+                        .into_iter()
+                        .filter(|row| row.envelope_hash.as_deref() == Some(envelope_hash.as_str()))
+                        .map(|row| row.event_kind)
+                        .collect();
+                    assert_eq!(kinds.len(), 1, "bound={bound}: {kinds:?}");
+                    assert!(matches!(kinds[0], EventKind::ValueActionPending { .. }));
+                    let inbox = PendingApprovalStore::open(approval_path).unwrap();
+                    assert!(matches!(
+                        &inbox.get(&approval_nonce).unwrap().kind,
+                        ApprovalKind::Consumed {
+                            tx_hash: consumed,
+                            outcome: ConsumedOutcome::Unknown,
+                            ..
+                        } if consumed == &tx_hash
+                    ));
+                    if bound {
+                        assert!(
+                            store
+                                .pending_reservations(&profile)
+                                .unwrap()
+                                .iter()
+                                .any(|r| r.id == envelope_hash)
+                        );
+                        let intents = store.signed_intents("intent", &profile).unwrap();
+                        assert_eq!(intents.len(), 1);
+                        assert_eq!(intents[0].status, "authorization exposed, submission bound");
+                    }
+                }
+            }
+
             /// The deadline of the source-account cases: long enough for a
             /// re-simulation that outlasts an observation.
             const SOURCE_ACCOUNT_DEADLINE: Duration = Duration::from_secs(30);

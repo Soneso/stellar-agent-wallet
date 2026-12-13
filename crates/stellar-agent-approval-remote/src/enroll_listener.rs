@@ -1,4 +1,4 @@
-//! The TLS listener of a mainnet approval credential enrollment at a signed
+//! The TLS listener of a protected approval credential enrollment at a signed
 //! origin.
 //!
 //! [`start_signed_enrollment`] serves the enrollment ceremony of
@@ -8,6 +8,10 @@
 //! module reads neither a signed policy nor any request header for them.
 //!
 //! Startup refuses before it binds, in this order:
+//!
+//! The profile name must reconcile (`profile.name_mismatch`), and its protected
+//! scope must agree with its passphrase (`approval.presence_policy_unavailable`).
+//! After these bootstrap scope checks:
 //!
 //! 1. The profile has no enabled `[remote_approval]` table:
 //!    `internal.unexpected_state` naming `approve.remote_not_configured`.
@@ -55,7 +59,7 @@ pub struct SignedEnrollmentConfig {
     /// The profile name, which also names the default TLS paths that a
     /// signed origin never uses.
     pub profile_name: String,
-    /// The persisted mainnet profile with its `[remote_approval]` table.
+    /// The protected profile with its `[remote_approval]` table.
     pub profile: Profile,
     /// The validated `approval_origin` of the unsigned policy body.
     pub origin: ApprovalOrigin,
@@ -138,6 +142,13 @@ impl std::fmt::Debug for SignedEnrollmentHandle {
 }
 
 impl SignedEnrollmentHandle {
+    /// Observes the listener task; completion means its listener was dropped.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[must_use]
+    pub fn listener_tasks(&self) -> [tokio::task::AbortHandle; 1] {
+        [self.server_join.abort_handle()]
+    }
+
     /// The bound backend socket.
     #[must_use]
     pub fn local_addr(&self) -> SocketAddr {
@@ -221,6 +232,22 @@ pub async fn start_signed_enrollment(
     config: SignedEnrollmentConfig,
     on_code: impl FnOnce(&str),
 ) -> Result<SignedEnrollmentHandle, RemoteServeStartError> {
+    if let Some(error) = stellar_agent_core::profile::name::profile_name_mismatch_refusal(
+        &config.profile,
+        &config.profile_name,
+    ) {
+        return Err(WalletError::Validation(
+            stellar_agent_core::error::ValidationError::ProfileNameMismatch {
+                detail: error.to_string(),
+            },
+        )
+        .into());
+    }
+    if !config.profile.protection_requirements().is_protected()
+        || config.profile.network_passphrase != config.profile.chain_id.network_passphrase()
+    {
+        return Err(WalletError::Approval(ApprovalFailure::PresencePolicyUnavailable).into());
+    }
     let remote = config
         .profile
         .remote_approval
@@ -329,6 +356,67 @@ mod tests {
         _files: tempfile::TempDir,
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn signed_enrollment_scope_errors_precede_remote_configuration() {
+        use stellar_agent_core::profile::ProtectionSetting;
+        let mut fixture = MainnetConsentFixture::on_chain(
+            "bootstrap",
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        fixture.sign_signed_origin_policy(
+            &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            &[7; 32],
+        );
+        let origin = fixture
+            .current_policy()
+            .mainnet()
+            .unwrap()
+            .approval_origin
+            .clone()
+            .unwrap();
+        for defect in ["name", "standard", "passphrase", "valid"] {
+            let builder = Profile::builder_testnet_named("bootstrap", "s", "a", "n", "a");
+            let mut profile = if defect == "standard" {
+                builder.build()
+            } else {
+                builder
+                    .protections(ProtectionSetting::MainnetEquivalent)
+                    .build()
+            };
+            if defect == "passphrase" {
+                profile.network_passphrase = "other network".into();
+            }
+            let name = if defect == "name" {
+                "other"
+            } else {
+                "bootstrap"
+            };
+            let error = start_signed_enrollment(
+                SignedEnrollmentConfig::new(
+                    name,
+                    profile,
+                    origin.clone(),
+                    [7; 32],
+                    Duration::from_secs(30),
+                ),
+                |_| panic!("scope/configuration refusal released a code"),
+            )
+            .await
+            .unwrap_err()
+            .into_wallet_error();
+            assert_eq!(
+                error.code(),
+                match defect {
+                    "name" => "profile.name_mismatch",
+                    "standard" | "passphrase" => "approval.presence_policy_unavailable",
+                    _ => "internal.unexpected_state",
+                },
+                "{defect}: {error}"
+            );
+        }
+    }
+
     impl Setup {
         fn new() -> Self {
             let files = tempfile::tempdir().unwrap();
@@ -416,6 +504,44 @@ mod tests {
 
     fn socket_is_free(addr: SocketAddr) -> bool {
         std::net::TcpListener::bind(addr).is_ok()
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn signed_enrollment_checks_bootstrap_scope_before_tls_or_bind() {
+        let setup = Setup::new();
+        let _held = std::net::TcpListener::bind(setup.bind).unwrap();
+        for defect in ["name", "standard", "passphrase", "rp"] {
+            let mut config = setup.config([0; 32]);
+            let expected = match defect {
+                "name" => {
+                    config.profile_name = "another-profile".into();
+                    "profile.name_mismatch"
+                }
+                "standard" => {
+                    config.profile.chain_id = stellar_agent_core::profile::caip2::Caip2::Testnet;
+                    config.profile.network_passphrase =
+                        config.profile.chain_id.network_passphrase().into();
+                    "approval.presence_policy_unavailable"
+                }
+                "passphrase" => {
+                    config.profile.network_passphrase = "wrong network".into();
+                    "approval.presence_policy_unavailable"
+                }
+                _ => {
+                    config.profile.remote_approval.as_mut().unwrap().rp_id =
+                        "other.example.invalid".into();
+                    "approval.origin_profile_mismatch"
+                }
+            };
+            let mut delivered = false;
+            let error = start_signed_enrollment(config, |_| delivered = true)
+                .await
+                .unwrap_err()
+                .into_wallet_error();
+            assert_eq!(error.code(), expected, "{defect}: {error}");
+            assert!(!delivered);
+        }
     }
 
     /// A leaf whose key differs from the pin refuses with the pin code
@@ -666,15 +792,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending.label(), "phone");
+        let tasks = handle.listener_tasks();
         handle.shutdown().await.unwrap();
-        assert!(socket_is_free(setup.bind), "shutdown releases the socket");
+        assert!(tasks[0].is_finished(), "listener stopped after shutdown");
     }
 
-    /// Waits until a new bind on `addr` succeeds, for at most five seconds.
-    async fn released_within_bound(addr: SocketAddr) -> bool {
+    /// Waits for the listener task to finish, for at most five seconds.
+    async fn released_within_bound(tasks: &[tokio::task::AbortHandle]) -> bool {
+        assert_eq!(tasks.len(), 1, "one enrollment listener task");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while tokio::time::Instant::now() < deadline {
-            if socket_is_free(addr) {
+            if tasks.iter().all(tokio::task::AbortHandle::is_finished) {
                 return true;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -689,28 +817,36 @@ mod tests {
     #[serial_test::serial]
     async fn signed_enrollment_handle_drop_and_abort_release_the_socket() {
         let setup = Setup::new();
-        let handle = setup.start().await;
-        assert!(!socket_is_free(setup.bind));
+        let config = || {
+            let mut config = setup.config(setup.leaf.pin);
+            config.profile.remote_approval.as_mut().unwrap().bind = "127.0.0.1:0".to_owned();
+            config
+        };
+        let handle = start_signed_enrollment(config(), |_| {}).await.unwrap();
+        let tasks = handle.listener_tasks();
+        tokio::task::yield_now().await;
+        assert!(!tasks[0].is_finished(), "listener is running before drop");
         drop(handle);
         assert!(
-            released_within_bound(setup.bind).await,
+            released_within_bound(&tasks).await,
             "a dropped handle releases the socket within five seconds"
         );
 
-        let config = setup.config(setup.leaf.pin);
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let config = config();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
         let owner = tokio::spawn(async move {
             let handle = start_signed_enrollment(config, |_| {}).await.unwrap();
-            let _ = started_tx.send(());
+            let _ = started_tx.send(handle.listener_tasks());
             let _held = handle;
             std::future::pending::<()>().await;
         });
-        started_rx.await.unwrap();
-        assert!(!socket_is_free(setup.bind));
+        let tasks = started_rx.await.unwrap();
+        tokio::task::yield_now().await;
+        assert!(!tasks[0].is_finished(), "listener is running before abort");
         owner.abort();
         assert!(owner.await.unwrap_err().is_cancelled());
         assert!(
-            released_within_bound(setup.bind).await,
+            released_within_bound(&tasks).await,
             "an aborted owner task releases the socket within five seconds"
         );
     }

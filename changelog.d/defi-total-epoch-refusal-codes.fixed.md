@@ -1,0 +1,1 @@
+- Keep `policy.total_epoch_unavailable`, `policy.total_epoch_stale`, and `policy.total_epoch_retired` wire codes when DEX and DeFindex submissions are refused before signing.

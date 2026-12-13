@@ -10,9 +10,9 @@
 use clap::Args;
 use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
-use stellar_agent_core::profile::schema::{KeyringEntryRef, default_toolsets_dir};
-use stellar_agent_network::keyring::{init_platform_keyring_store, read_secret_32};
-use stellar_agent_toolsets_runtime::{PinKey, ToolsetListEntry, list_pinned_toolsets};
+use stellar_agent_toolsets_runtime::{
+    ToolsetListEntry, list_pinned_toolsets, resolve_toolsets_root,
+};
 
 use crate::common::render::render_json;
 
@@ -40,27 +40,19 @@ struct ListSuccess {
 /// - `1` on any error (prints `{ ok: false, error: { code, message }, request_id }`),
 ///   including a keyring failure other than an absent pin key.
 pub async fn run(args: &ToolsetListArgs) -> i32 {
-    let toolsets_root = if let Some(dir) = &args.toolsets_dir {
-        dir.clone()
-    } else {
-        match default_toolsets_dir() {
-            Ok(d) => d,
-            Err(e) => {
-                render_json(&Envelope::<()>::err_raw(
-                    "toolsets.dir_resolve_failed",
-                    format!("cannot resolve toolsets dir: {e}"),
-                ));
-                return 1;
-            }
+    let toolsets_root = match resolve_toolsets_root(args.toolsets_dir.as_deref()) {
+        Ok(root) => root,
+        Err(e) => {
+            render_json(&Envelope::<()>::err_raw(
+                "toolsets.dir_resolve_failed",
+                format!("cannot resolve toolsets dir: {e}"),
+            ));
+            return 1;
         }
     };
 
-    if let Err(e) = init_platform_keyring_store() {
-        render_json(&Envelope::err(&e));
-        return 1;
-    }
-    let pin_key = match read_secret_32(&KeyringEntryRef::toolset_pin_key()) {
-        Ok(key) => key.map(PinKey::from_bytes),
+    let pin_key = match super::read_pin_key() {
+        Ok(key) => key,
         Err(e) => {
             render_json(&Envelope::err(&e));
             return 1;

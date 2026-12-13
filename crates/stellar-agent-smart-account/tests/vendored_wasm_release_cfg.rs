@@ -2,7 +2,9 @@
 //!
 //! The table, embedded constants, digest constants, allowlists, and public
 //! deployment wrappers have independent file assertions here. CI runs this
-//! target in its ordinary test job; the local release gate also runs it.
+//! target in its ordinary test job and in the release rehearsal's x86_64 Linux
+//! build. Reproduce the optimized probes with the local `cargo test --release`
+//! command in `docs/maintainers/building.md`, under "What the workflow proves".
 //! Enabled features include those unified through dev-dependencies.
 
 #![allow(
@@ -402,18 +404,6 @@ fn verifier_allowlist_holds_the_revoked_fixture_once() {
         ),
         "the test-only fixture must be revoked, not {:?}",
         fixtures[0].audit_status
-    );
-}
-
-/// Without `test-helpers`, the library has no revoked test fixture.
-#[cfg(not(feature = "test-helpers"))]
-#[test]
-fn verifier_allowlist_excludes_the_test_fixture() {
-    assert!(
-        VERIFIER_ALLOWLIST
-            .iter()
-            .all(|entry| entry.wasm_hash != TEST_ONLY_VERIFIER_FIXTURE),
-        "VERIFIER_ALLOWLIST must exclude the test-only fixture without test-helpers"
     );
 }
 

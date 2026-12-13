@@ -1,7 +1,7 @@
-//! The verified mainnet enablement of a profile.
+//! Verified installation bindings of a protected profile, in either build.
 //!
 //! An [`EnablementRecord`](crate::mainnet::enablement::EnablementRecord) states that the
-//! installation's mainnet enablement
+//! installation's enablement
 //! nonce, the profile, the endpoint host, the oracle host, and the fee and
 //! authorization limits agree with the verified signed policy. The verifier produces it
 //! through a crate-private constructor, and its fields are private, so
@@ -54,7 +54,7 @@ use std::collections::BTreeMap;
 
 use super::fact::{FACT_LABEL_ENABLEMENT, FactDigest};
 
-/// The verified mainnet enablement of one profile.
+/// Verified installation evidence for one protected profile, not a write capability.
 ///
 /// See the module documentation for why holding one proves the verification.
 /// The `profile` field cannot be projected outside this crate.
@@ -356,13 +356,16 @@ pub fn verify_enablement(
 }
 
 /// Verifies the installation bindings of a cryptographically verified policy
-/// for the persisted profile `profile_name`: the policy's mainnet section
-/// names it, it is not `default`, its stored and merged chains are mainnet,
+/// for the persisted profile `profile_name`: the policy's protections table
+/// names it, it is not `default`, its supplied requirements are protected,
+/// its stored, supplied and verified requirements agree,
 /// both endpoints match the signed host, both oracle URLs match the signed
-/// oracle host, and the keyring nonce matches the signed digest.
+/// oracle host, consumed stored and supplied oracle configuration agrees,
+/// and the keyring nonce matches the signed digest.
 ///
 /// It makes no claim about how the name was selected; [`verify_enablement`]
-/// adds the selection check for a write entry point.
+/// adds the selection check at selected startup in both builds, on mainnet
+/// and protected testnet. The resulting evidence grants no write capability.
 ///
 /// # Errors
 /// Refuses any name, endpoint, oracle, or nonce binding mismatch.
@@ -387,7 +390,14 @@ pub(crate) fn verify_enablement_bindings(
     }
     let disk = crate::profile::loader::read_mainnet_view_on_disk(profile_name, profile_dir)
         .map_err(|_| invalid("on_disk"))?;
-    if !disk.chain_id.is_mainnet() || !profile.chain_id.is_mainnet() {
+    let requirements = profile.protection_requirements();
+    let stored = crate::profile::loader::read_protections_on_disk(profile_name, profile_dir)
+        .map_err(|_| invalid("chain_id"))?;
+    if !requirements.is_protected()
+        || stored != requirements
+        || disk.chain_id != requirements.chain()
+        || policy.checked_requirements() != Some(requirements)
+    {
         return Err(invalid("chain_id"));
     }
     if normalize_endpoint_host(&disk.rpc_url)? != body.endpoint_host {
@@ -407,6 +417,7 @@ pub(crate) fn verify_enablement_bindings(
     if !oracle_matches(profile.oracle_provider_url.as_ref().map(url::Url::as_str)) {
         return Err(invalid("merged_oracle_host"));
     }
+    super::oracle::verify_enablement_oracle(profile_name, profile, profile_dir)?;
     let coordinate =
         crate::profile::schema::mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
     let nonce = zeroize::Zeroizing::new(keyring(&coordinate)?);

@@ -24,7 +24,9 @@ Rules:
       runner label, and an unknown or unresolved runner fails; the testnet
       acceptance driver's feature list resolves for both values of
       MAINNET_WRITE from the reviewed text of its suite_features function,
-      and a driver whose function or assignment differs fails; feature-off
+      and a driver whose function or assignment differs fails; the isolated
+      CLI build has one record per share and state with its exact feature list;
+      feature-off
       records refuse mainnet-write on any resolved package, and each
       selected binary gets a root view of the one resolution, whose
       positive-control closure feature-on records require; a compiler
@@ -75,9 +77,13 @@ Rules:
       case, such as an action's rustflags input, holds no --cfg
   D8  no workflow document, read whole, no named script and not
       building.md enables every feature
-  D9  only the CI feature-on jobs and the feature-on coverage job name
-      mainnet-write in a feature list; release-shaped builds activate it through the
-      binary defaults
+  D9  CI's feature-on-clippy, feature-on-doc, feature-on-test,
+      feature-on-test-extra, and coverage-on in
+      coverage.yml may name mainnet-write in feature lists; the testnet driver's resolved suite lists
+      and exact isolated on-state build are allowed in its two legacy acceptance jobs;
+      the exact provider, oracle outcome, platform and browser prebuilds are allowed in
+      their build jobs;
+      release-shaped builds activate it through the binary defaults
   D10 the CI and documented feature lists equal the declared features
       except default and mainnet-write
   D11 the release, publish and rehearsal workflows expect the marker on
@@ -169,27 +175,47 @@ POSITIVE_CONTROLS = {
     ('-p', 'stellar-agent-approval-remote'): tuple(name for name in PACKAGES if name != PACKAGES[2]),
 }
 # The testnet acceptance driver passes each suite the feature list that this
-# function prints and run_suite assigns to features in this one line. D3
-# reads both as this reviewed text and resolves $features for each value
+# function prints and run_suite, build_provider_preflight and build_oracle_outcome
+# assign to features.
+# D3 reads both assignments as reviewed text and resolves $features for each value
 # of MAINNET_WRITE the driver accepts: off gives the suite's feature, on
 # gives mainnet-write before it when the crate's manifest has a line that
 # starts with a mainnet-write assignment, as the grep reads it.
 TESTNET_DRIVER = '.github/scripts/run-testnet-acceptance.sh'
 TESTNET_ACTIVATION_ALLOWANCE = tuple(
-    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2'))
+    ('testnet.yml', job, TESTNET_DRIVER)
+    for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build', 'platform-build', 'browser-build'))
+TESTNET_PROVIDER_TARGET = 'provider_preflight_testnet_acceptance'
+TESTNET_PROVIDER_BUILD = 'cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json'
+TESTNET_PROVIDER_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-provider-preflight'
+TESTNET_ORACLE_TARGET = 'oracle_outcome_testnet_acceptance'
+TESTNET_ORACLE_BUILD = 'cargo test -p stellar-agent-network --no-default-features --features "$features" --test oracle_outcome_testnet_acceptance --no-run --message-format=json'
+TESTNET_ORACLE_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-oracle-outcome'
+TESTNET_PLATFORM_TARGET = 'platform_provisioning_testnet_acceptance'
+TESTNET_PLATFORM_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-platform-provisioning'
+TESTNET_PLATFORM_BUILDS = (
+    'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json',
+    'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json',
+)
+TESTNET_BROWSER_TARGET = 'browser_origin_testnet_acceptance'
+TESTNET_BROWSER_ENTRY = 'bash .github/scripts/run-testnet-acceptance.sh --build-browser-origin'
+TESTNET_BROWSER_BUILDS = (
+    'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json',
+    'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json',
+)
 TESTNET_FEATURES_FUNCTION = '''suite_features() {
   local crate="$1" feature="$2" target="$3" storage
   storage=$(suite_storage "$crate" "$target") || return 1
   if [ "$storage" = native-capable ]; then
-    if ! grep -qE '^live-platform-keyring *=' "crates/$crate/Cargo.toml"; then
+    if ! grep -qE '^live-platform-keyring *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
-    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ]; then
+    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ] && [[ ",$feature," != *,live-platform-keyring,* ]]; then
       feature="$feature,live-platform-keyring"
     fi
   fi
-  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "crates/$crate/Cargo.toml"; then
+  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
     printf 'mainnet-write,%s\\n' "$feature"
   else
     printf '%s\\n' "$feature"
@@ -201,6 +227,16 @@ TESTNET_FEATURES_ASSIGNMENT = 'features=$(suite_features "$crate" "$feature" "$t
 # exists. The inventory reads this one reviewed command for those suites
 # only, once per job and feature list.
 TESTNET_PREBUILD = 'cargo test -p stellar-agent-cli -p "$crate" --no-default-features --features "$features" --no-run'
+TESTNET_BINARY_OFF = 'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features test-helpers --features stellar-agent-network/test-helpers'
+TESTNET_BINARY_ON = 'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers'
+TESTNET_BINARY_FUNCTION = '''build_acceptance_binary() {
+  if [ "$MAINNET_WRITE" = on ]; then
+    cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers
+  else
+    cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features test-helpers --features stellar-agent-network/test-helpers
+  fi
+}'''
+TESTNET_BINARY_CALL = '  build_acceptance_binary || exit 3'
 REFUSED_VARS = ['RUST' + 'C', 'RUSTC_' + 'WRAPPER', 'RUSTC_WORKSPACE_' + 'WRAPPER',
                 'CARGO_BUILD_' + 'RUSTC*', 'RUST' + 'FLAGS', 'CARGO_ENCODED_' + 'RUSTFLAGS',
                 'CARGO_BUILD_' + 'RUSTFLAGS', 'CARGO_TARGET_*_' + 'RUSTFLAGS',
@@ -223,14 +259,21 @@ EXEMPT = {
 # them.
 ENV_FILE_READERS = {
     '.github/scripts/check-workflow-invariants.py':
-        'spells the release toolchain pin as the step text it requires',
+        'reads environment-file writes for release-toolchain and '
+        'rehearsal-security-probes',
     '.github/scripts/test-check-workflow-invariants.py':
-        'holds that step text as a fixture',
+        'holds fixtures for release-toolchain and rehearsal-security-probes',
 }
 # D3 and D9 read the cargo and cross text of these scripts as data, each
 # for the reason given. Every other named script is scanned for commands.
-# D9 allows the testnet driver's resolved mainnet-write lists only in the two testnet acceptance jobs.
+# D9 allows legacy suite/build commands in the two acceptance jobs and the exact
+# provider, oracle outcome, platform and browser prebuilds in their respective
+# build jobs.
 DATA_SCRIPTS = {
+    '.github/scripts/test-check-production-surface.py':
+        'drives metadata-only consumers with local cargo and rustc fixtures',
+    '.github/scripts/test-check-test-results.py':
+        'checks captured Cargo output and workflow commands with local fixtures',
     '.github/scripts/preflight.sh':
         'its registry rows mirror CI steps for local runs, and '
         'test-preflight.sh compares them with the workflows',
@@ -248,12 +291,15 @@ DATA_SCRIPTS = {
     '.github/scripts/test-publish-crates-verify.sh':
         'reads workspace metadata into a stub fixture and drives '
         'publish-crates.sh with a stub cargo',
+    '.github/scripts/test-publish-release-evidence.py':
+        'drives publish evidence steps with local fixture tools',
     '.github/scripts/test-release-checks.sh':
         'drives the release check scripts with stub cargo, 7z and binaries',
     '.github/scripts/test-run-testnet-acceptance.sh':
         'sources run-testnet-acceptance.sh for its functions and drives it '
         'with a stub cargo or a filter that matches no suite',
 }
+# Nextest run resolves dev-dependencies and accepts only the CI shard flags.
 # Each flag's arity is explicit. Compilation and output filters do not
 # select crates.
 DROP_FLAGS = {
@@ -266,8 +312,15 @@ DROP_FLAGS = {
     '--show-instantiations': 0, '--branch': 0, '--no-report': 0,
     '--jobs': 1, '-j': 1, '--color': 1, '--message-format': 1,
 }
+# Instrumented nextest (`cargo llvm-cov nextest`) measures the whole workspace
+# selection, unpartitioned, under the CI profile, and writes one JSON report.
+# It accepts only these flags and no test filter; the other llvm-cov modes
+# are refused.
+LLVM_COV_NEXTEST_FLAGS = {'--workspace', '--no-default-features', '--features', '--profile',
+                          '--json', '--summary-only', '--output-path'}
+LLVM_COV_MODES = {'run', 'test', 'report', 'clean', 'show-env'}
 FAMILIES = {'build': 'normal,build', 'check': 'normal,build',
-            'test': 'normal,build,dev', 'clippy': 'normal,build,dev',
+            'nextest': 'normal,build,dev', 'test': 'normal,build,dev', 'clippy': 'normal,build,dev',
             'doc': 'normal,build,dev', 'llvm-cov': 'normal,build,dev'}
 # The options a cargo or cross call may place before its subcommand, with
 # their arity. None of them changes what the build compiles or with which
@@ -510,13 +563,58 @@ def translate(command):
     if family not in FAMILIES:
         raise ValueError('unsupported resolving command family')
     edges = FAMILIES[family]
+    nextest_mode = None
+    nextest_options = set()
+    if family == 'nextest':
+        if words[:2] != ['cargo', 'nextest']:
+            raise ValueError('unsupported nextest command')
+        if i == len(words) or words[i] != 'run':
+            raise ValueError('unsupported nextest subcommand')
+        nextest_mode = words[i]
+        i += 1
+    coverage_nextest = family == 'llvm-cov' and i < len(words) and words[i] == 'nextest'
+    if family == 'llvm-cov' and i < len(words) and words[i] in LLVM_COV_MODES:
+        raise ValueError(f'unsupported llvm-cov mode {words[i]}')
+    if coverage_nextest:
+        i += 1
     selected, features, target = [], [], None
     bins, target_filters, all_bins = [], False, False
     while i < len(words):
         word = words[i]
-        if word == '--':
+        if word == '--' and nextest_mode is None and not coverage_nextest:
             break
         flag, equal, value = word.partition('=')
+        if coverage_nextest:
+            if flag not in LLVM_COV_NEXTEST_FLAGS:
+                raise ValueError(f'unclassified llvm-cov nextest argument {word}')
+            if flag == '--profile':
+                if not equal:
+                    i += 1
+                    if i == len(words):
+                        raise ValueError(f'missing value for {flag}')
+                    value = words[i]
+                if value != 'ci':
+                    raise ValueError(f'unsupported llvm-cov nextest {flag}: {value}')
+                nextest_options.add('--profile')
+                i += 1
+                continue
+        if nextest_mode is not None:
+            allowed = {'--workspace', '--no-default-features', '--features', '--partition', '--profile'}
+            if flag not in allowed:
+                raise ValueError(f'unclassified nextest argument {word}')
+        if nextest_mode is not None and flag in ('--partition', '--profile'):
+            if not equal:
+                i += 1
+                if i == len(words):
+                    raise ValueError(f'missing value for {flag}')
+                value = words[i]
+            valid = (bool(re.fullmatch(r'count:[123]/3', value)) if flag == '--partition'
+                     else value == 'ci')
+            nextest_options.add(flag)
+            if not valid:
+                raise ValueError(f'unsupported nextest {flag}: {value}')
+            i += 1
+            continue
         if flag == ALL_FEATURES:
             raise ValueError(f'forbidden flag {flag}')
         if flag in ('-p', '--package', '--features', '-F', '--exclude'):
@@ -561,6 +659,10 @@ def translate(command):
         i += 1
     if not selected or (selected and selected[0] == '--exclude'):
         selected.insert(0, '--workspace')
+    if nextest_mode is not None and nextest_options != {'--partition', '--profile'}:
+        raise ValueError('nextest requires partition and CI profile')
+    if coverage_nextest and nextest_options != {'--profile'}:
+        raise ValueError('llvm-cov nextest requires the CI profile')
     return {'selection': selected, 'features': features, 'edges': edges, 'target': target,
             'bins': None if all_bins or not target_filters else bins}
 
@@ -977,7 +1079,7 @@ def testnet_feature_lists(root, source, entry):
         raise ValueError(f'{TESTNET_DRIVER}: suite_features differs from the reviewed text')
     assignments = [line.strip(BLANKS) for line in source.split('\n')
                    if re.search(r'(?<![\w-])features=', line)]
-    if assignments != [TESTNET_FEATURES_ASSIGNMENT]:
+    if assignments != [TESTNET_FEATURES_ASSIGNMENT] * 3:
         raise ValueError(f'{TESTNET_DRIVER}: the features assignment differs from the reviewed text')
     manifest = pathlib.Path(root) / 'crates' / entry['crate'] / 'Cargo.toml'
     if not manifest.is_file():
@@ -988,9 +1090,83 @@ def testnet_feature_lists(root, source, entry):
     return lists
 
 
+def provider_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_PROVIDER_ENTRY]
+
+
+def check_provider_build(source):
+    bodies = re.findall(r'^build_provider_preflight\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or list(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != [TESTNET_PROVIDER_BUILD]:
+        raise ValueError('provider build command differs from the reviewed command')
+
+
+def oracle_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_ORACLE_ENTRY]
+
+
+def check_oracle_build(source):
+    bodies = re.findall(r'^build_oracle_outcome\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or list(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != [TESTNET_ORACLE_BUILD]:
+        raise ValueError('oracle outcome build command differs from the reviewed command')
+
+
+def platform_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_PLATFORM_ENTRY]
+
+
+def check_platform_build(source):
+    bodies = re.findall(r'^build_platform_provisioning\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or tuple(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != TESTNET_PLATFORM_BUILDS:
+        raise ValueError('platform build commands differ from the reviewed commands')
+
+
+def browser_entry(text):
+    return [line for line in text.splitlines() if TESTNET_DRIVER in line] == [TESTNET_BROWSER_ENTRY]
+
+
+def check_browser_build(source):
+    bodies = re.findall(r'^build_browser_origin\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+    if len(bodies) != 1 or tuple(script_commands(pathlib.Path(TESTNET_DRIVER), bodies[0])) != TESTNET_BROWSER_BUILDS:
+        raise ValueError('browser build commands differ from the reviewed commands')
+
+
 def inventory(root, workflows, scripts):
+    if TESTNET_DRIVER in scripts:
+        source = scripts[TESTNET_DRIVER]
+        check_provider_build(source)
+        check_oracle_build(source)
+        check_platform_build(source)
+        check_browser_build(source)
+        functions = re.findall(r'^build_acceptance_binary\(\)[ \t]*\{\n.*?^\}', source, re.M | re.S)
+        if functions != [TESTNET_BINARY_FUNCTION] or source.splitlines().count(TESTNET_BINARY_CALL) != 1:
+            raise ValueError(f'{TESTNET_DRIVER}: isolated binary build differs from the reviewed text')
     rows = []
     def add(workflow, job, step, source, command, env, runner, matrix):
+        provider_build = source == TESTNET_DRIVER and command == TESTNET_PROVIDER_BUILD
+        oracle_build = source == TESTNET_DRIVER and command == TESTNET_ORACLE_BUILD
+        platform_build = source == TESTNET_DRIVER and command in TESTNET_PLATFORM_BUILDS
+        browser_build = source == TESTNET_DRIVER and command in TESTNET_BROWSER_BUILDS
+        if source == TESTNET_DRIVER:
+            platform_job = (workflow, job) == ('testnet.yml', 'platform-build')
+            if platform_job and not platform_entry(env['_run']):
+                raise ValueError('platform build entry differs from the reviewed command')
+            if platform_build != platform_job:
+                return
+            browser_job = (workflow, job) == ('testnet.yml', 'browser-build')
+            if browser_job and not browser_entry(env['_run']):
+                raise ValueError('browser build entry differs from the reviewed command')
+            if browser_build != browser_job:
+                return
+            build_job = (workflow, job) == ('testnet.yml', 'provider-build')
+            if build_job and not provider_entry(env['_run']):
+                raise ValueError('provider build entry differs from the reviewed command')
+            if provider_build != build_job:
+                return
+            oracle_job = (workflow, job) == ('testnet.yml', 'oracle-build')
+            if oracle_job and not oracle_entry(env['_run']):
+                raise ValueError('oracle outcome build entry differs from the reviewed command')
+            if oracle_build != oracle_job:
+                return
         words = shlex.split(command)
         family, _ = subcommand(words)
         # Packaged and installed sources are checked by their binary markers.
@@ -1013,14 +1189,21 @@ def inventory(root, workflows, scripts):
                 if (words[0] == 'cross') == (target == 'aarch64-unknown-linux-gnu'):
                     builds.append({**values, 'TARGET': target})
             variants = builds
-        if source.endswith('run-testnet-acceptance.sh'):
+        if source.endswith('run-testnet-acceptance.sh') and family != 'build' and not (platform_build or browser_build):
             prebuild = command == TESTNET_PREBUILD
-            if '--no-run' in words and not prebuild:
+            if '--no-run' in words and not (prebuild or provider_build or oracle_build):
                 raise ValueError(f'{TESTNET_DRIVER}: the paired prebuild differs from the reviewed text')
             children = testnet_child_suites(scripts[source]) if prebuild else set()
             contexts, variants, seen = variants, [], set()
             for values in contexts:
                 for entry in testnet_suite_entries(scripts[source], values.get('SHARE', '')):
+                    provider = entry['target'] == TESTNET_PROVIDER_TARGET
+                    if provider_build and not provider:
+                        continue
+                    if oracle_build and entry['target'] != TESTNET_ORACLE_TARGET:
+                        continue
+                    if entry['target'] in (TESTNET_PROVIDER_TARGET, TESTNET_PLATFORM_TARGET, TESTNET_BROWSER_TARGET, TESTNET_ORACLE_TARGET) and '--delegate-provider-preflight' in values['_run']:
+                        continue
                     if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):
                         continue
                     for features in testnet_feature_lists(root, scripts[source], entry):
@@ -1533,12 +1716,13 @@ class Checker:
         yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text()
 
     def D9(self):
-        """CI feature-on jobs and the feature-on coverage job may name mainnet-write; the testnet driver's resolved lists are allowed only in the two testnet acceptance jobs."""
+        """Allow legacy acceptance and the exact provider, oracle, platform and browser build entries."""
         for workflow, document in self.workflows.items():
             top = document.get('env', {})
             jobs = document.get('jobs') or {'composite': {'steps': document.get('runs', {}).get('steps', [])}}
             for job_name, job in jobs.items():
-                allowed = workflow == 'ci.yml' and job_name in ('feature-on-clippy', 'feature-on-test', 'feature-on-doc')
+                allowed = workflow == 'ci.yml' and job_name in ('feature-on-clippy', 'feature-on-test', 'feature-on-doc',
+                                                                             'feature-on-test-extra')
                 allowed = allowed or workflow == 'coverage.yml' and job_name == 'coverage-on'
                 where = f'{workflow}:{job_name}'
                 for step in job.get('steps', []):
@@ -1546,6 +1730,22 @@ class Checker:
                     scripts = list(step_scripts(text, self.scripts))
                     for path, source in scripts:
                         if path.as_posix() == TESTNET_DRIVER:
+                            if job_name == 'provider-build' and (workflow != 'testnet.yml' or
+                                    not provider_entry(text)):
+                                self.fail('D9', f'{where}: provider build entry differs')
+                            if job_name == 'oracle-build' and (workflow != 'testnet.yml' or not oracle_entry(text)):
+                                self.fail('D9', f'{where}: oracle outcome build entry differs')
+                            if job_name == 'platform-build' and (workflow != 'testnet.yml' or not platform_entry(text)):
+                                self.fail('D9', f'{where}: platform build entry differs')
+                            if job_name == 'browser-build' and (workflow != 'testnet.yml' or not browser_entry(text)):
+                                self.fail('D9', f'{where}: browser build entry differs')
+                            try:
+                                check_provider_build(source)
+                                check_oracle_build(source)
+                                check_platform_build(source)
+                                check_browser_build(source)
+                            except ValueError as error:
+                                self.fail('D9', f'{where}: {error}')
                             activations = [features for entry in testnet_suite_entries(source)
                                            for features in testnet_feature_lists(self.root, source, entry)
                                            if FEATURE in features.split(',')]
@@ -1557,7 +1757,10 @@ class Checker:
                     env = {**top, **job.get('env', {}), **step.get('env', {})}
                     calls = list(commands(text, where))
                     for path, source in scripts:
-                        calls.extend(script_commands(path, source))
+                        calls.extend(command for command in script_commands(path, source)
+                                     if not (path.as_posix() == TESTNET_DRIVER
+                                             and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0])
+                                             and (workflow, job_name, TESTNET_DRIVER) in TESTNET_ACTIVATION_ALLOWANCE))
                     for command in calls:
                         if activates(command, env):
                             self.fail('D9', f'{where}: feature activation outside allowed jobs: {command}')
@@ -1565,6 +1768,8 @@ class Checker:
             if path in DATA_SCRIPTS:
                 continue
             for command in script_commands(pathlib.Path(path), text):
+                if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):
+                    continue
                 if activates(command, {}):
                     self.fail('D9', f'{path}: feature activation: {command}')
 
@@ -1657,6 +1862,8 @@ class Checker:
             'crates/stellar-agent-cli/tests/pay_policy_v1_testnet_acceptance.rs',
             'crates/stellar-agent-cli/tests/pay_timeout_reconcile_testnet_acceptance.rs',
             'crates/stellar-agent-cli/tests/profile_init_enroll_signer_testnet_acceptance.rs',
+            'crates/stellar-agent-cli/tests/platform_provisioning_testnet_acceptance.rs',
+            'crates/stellar-agent-cli/tests/browser_origin_testnet_acceptance.rs',
         }
         acceptance_children = acceptance | {
             'crates/stellar-agent-cli/src/acceptance_storage.rs',
@@ -1790,6 +1997,17 @@ def env_file_problem(line):
 # package selection, feature flags, edge kinds, target, runner, selected
 # binaries and expected feature state here.
 INVOCATIONS = [
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check the production test-helper boundary', 'source': '.github/scripts/check-production-surface.py', 'command': 'cargo build --locked --no-default-features --lib -p stellar-agent-core -p stellar-agent-smart-account --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core', '-p', 'stellar-agent-smart-account'], 'features': ['--no-default-features'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
+    {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'macos-26'},
+    {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'macos-26'},
+    {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Verify optimized Wasm identity and deployment security', 'source': 'release-rehearsal.yml', 'command': 'cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account  --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg --  vendored_wasm_tests deployment::deploy::tests::  vendored_table_entries embedded_wasm_constants digest_constants  verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes  deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run  deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run  deploy_timelock_controller_dry_run deploy_policy_dry_run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--features', 'test-helpers,deploy-cli'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'windows-2025'},
+
+    {'workflow':'testnet.yml','job':'acceptance-1','step':'Run testnet acceptance suites','source':'.github/scripts/run-testnet-acceptance.sh','command':'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features test-helpers --features stellar-agent-network/test-helpers','relied_on':'off','selection':['-p','stellar-agent-cli'],'features':['--no-default-features','--features','test-helpers','--features','stellar-agent-network/test-helpers'],'edges':'normal,build','target':'x86_64-unknown-linux-gnu','bins':['stellar-agent'],'runner':'ubuntu-24.04'},
+    {'workflow':'testnet.yml','job':'acceptance-1','step':'Run testnet acceptance suites','source':'.github/scripts/run-testnet-acceptance.sh','command':'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers','relied_on':'on','selection':['-p','stellar-agent-cli'],'features':['--no-default-features','--features','mainnet-write,test-helpers','--features','stellar-agent-network/test-helpers'],'edges':'normal,build','target':'x86_64-unknown-linux-gnu','bins':['stellar-agent'],'runner':'ubuntu-24.04'},
+    {'workflow':'testnet.yml','job':'acceptance-2','step':'Run testnet acceptance suites','source':'.github/scripts/run-testnet-acceptance.sh','command':'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features test-helpers --features stellar-agent-network/test-helpers','relied_on':'off','selection':['-p','stellar-agent-cli'],'features':['--no-default-features','--features','test-helpers','--features','stellar-agent-network/test-helpers'],'edges':'normal,build','target':'x86_64-unknown-linux-gnu','bins':['stellar-agent'],'runner':'ubuntu-24.04'},
+    {'workflow':'testnet.yml','job':'acceptance-2','step':'Run testnet acceptance suites','source':'.github/scripts/run-testnet-acceptance.sh','command':'cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers','relied_on':'on','selection':['-p','stellar-agent-cli'],'features':['--no-default-features','--features','mainnet-write,test-helpers','--features','stellar-agent-network/test-helpers'],'edges':'normal,build','target':'x86_64-unknown-linux-gnu','bins':['stellar-agent'],'runner':'ubuntu-24.04'},
     {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Build binaries', 'source': '.github/scripts/release/build.sh', 'command': 'cargo build --release --locked --target "aarch64-apple-darwin" --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'aarch64-apple-darwin', 'bins': ['stellar-agent'], 'runner': 'macos-26'},
     {'workflow': 'release.yml', 'job': 'build', 'step': 'Build binaries', 'source': '.github/scripts/release/build.sh', 'command': 'cargo build --release --locked --target "aarch64-apple-darwin" --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'aarch64-apple-darwin', 'bins': ['stellar-agent'], 'runner': 'macos-26'},
     {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Build binaries', 'source': '.github/scripts/release/build.sh', 'command': 'cargo build --release --locked --target "x86_64-apple-darwin" --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'x86_64-apple-darwin', 'bins': ['stellar-agent'], 'runner': 'macos-26'},
@@ -1802,38 +2020,58 @@ INVOCATIONS = [
     {'workflow': 'notarize-smoke.yml', 'job': 'build', 'step': 'Build binaries', 'source': 'notarize-smoke.yml', 'command': 'cargo build --release --locked --target aarch64-apple-darwin --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'aarch64-apple-darwin', 'bins': ['stellar-agent'], 'runner': 'macos-26'},
     {'workflow': 'release-rehearsal.yml', 'job': 'build', 'step': 'Build binaries', 'source': '.github/scripts/release/build.sh', 'command': 'cross build --release --locked --target "aarch64-unknown-linux-gnu" --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'aarch64-unknown-linux-gnu', 'bins': ['stellar-agent'], 'runner': 'ubuntu-24.04'},
     {'workflow': 'release.yml', 'job': 'build', 'step': 'Build binaries', 'source': '.github/scripts/release/build.sh', 'command': 'cross build --release --locked --target "aarch64-unknown-linux-gnu" --bin stellar-agent','relied_on': 'on', 'selection': ['--workspace'], 'features': [], 'edges': 'normal,build', 'target': 'aarch64-unknown-linux-gnu', 'bins': ['stellar-agent'], 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Approval + toolset-grant store persist regression (stellar-agent-core)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Audit-log regression (stellar-agent-core)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --lib audit_log::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Build test binaries (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core -p stellar-agent-mpp -p stellar-agent-smart-account -p stellar-agent-mcp -p stellar-agent-headless-keyring -p stellar-agent-windows-identity -p stellar-agent-network --no-default-features --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core', '-p', 'stellar-agent-mpp', '-p', 'stellar-agent-smart-account', '-p', 'stellar-agent-mcp', '-p', 'stellar-agent-headless-keyring', '-p', 'stellar-agent-windows-identity', '-p', 'stellar-agent-network'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Headless keyring and Windows identity suites', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-headless-keyring', '-p', 'stellar-agent-windows-identity'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP rule-tool suite (audit path end-to-end)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MPP authorization-store regression', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mpp --lib store::tests::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mpp'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'DPAPI protect failure regression', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- --exact', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Smart-account wire-code suite', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-smart-account --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP binary and console-event tests, feature off (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --no-default-features --features test-helpers --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP console-event shutdown tests, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --no-default-features --features test-helpers --test mcp -- halt_integration::windows_', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP console-event shutdown tests, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --no-default-features --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP binary and console-event tests, feature on (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --features test-helpers --no-run', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP console-event shutdown tests, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --features test-helpers --test mcp -- halt_integration::windows_', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
-    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MCP console-event shutdown tests, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --target x86_64-pc-windows-msvc --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests::', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Approval + toolset-grant store persist regression (stellar-agent-core)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --no-default-features --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist approval::store::recovery::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Audit-log regression (stellar-agent-core)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --no-default-features --lib -- audit_log:: wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Build headless keyring and Windows identity tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-headless-keyring', '-p', 'stellar-agent-windows-identity'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Build network tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib --test network --test network_test_helpers --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Build core tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --no-default-features --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Build MPP tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mpp --no-default-features --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mpp'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Build smart-account tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-smart-account --no-default-features --lib --test smart_account --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Build toolsets-runtime tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-toolsets-runtime --no-default-features --features test-helpers --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-toolsets-runtime'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Build MCP library tests (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mcp --no-default-features --lib --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Headless keyring and Windows identity suites', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-headless-keyring -p stellar-agent-windows-identity --no-default-features --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-headless-keyring', '-p', 'stellar-agent-windows-identity'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'MCP rule-tool suite (audit path end-to-end)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create:: tools::business_entry::tests::classic_failed_reopen_preserves_write_channel tools::business_entry::tests::payment_failed_reopen_preserves_write_channel', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'MPP authorization-store regression', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-mpp --no-default-features --lib store::tests::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mpp'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'DPAPI protect failure regression', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- --exact', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Network portable unit regressions (stellar-agent-network)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib -- keyring::tests::platform_store_initialization_failure_is_platform_error operation_entry::approval_reuse::tests:: counterparty::cache::tests:: submission_record::tests::exposed_mark_failure_branches_consume_or_defer_approval', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-storage', 'step': 'Network portable integration regressions (stellar-agent-network)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --no-default-features --features test-helpers --test network --test network_test_helpers -- submission_record_integration::an_untraversable_audit_directory_refuses_as_record_unavailable_before_the_receipt builder_cache_account_topup2::read_cache_entry_fresh_file_binding_stale_is_false', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Smart-account wire-code suite', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-smart-account --no-default-features --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Smart-account submission-records mock regression', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-smart-account --no-default-features --test smart_account -- submission_records_mock::multicall_chain_mismatch_has_no_side_effects', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': ['--no-default-features'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-libraries', 'step': 'Toolset-runtime lock-safe refusal regressions', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-toolsets-runtime --no-default-features --features test-helpers --lib -- tests::a_lease_refuses_a_changed_protection_scope tests::requirements_binding_refuses_before_effects', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-toolsets-runtime'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP binary and console-event tests, feature off (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP console-event shutdown tests, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test mcp -- halt_integration::windows_', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP console-event shutdown tests, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests::', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'Portable CLI unit regressions, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': ['stellar-agent'], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'Portable CLI integration regressions, feature off', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test browser_origin --test cli --test platform_provisioning -- tx_receipt_clear_integration::a_failed_clear_append_is_retried_without_a_failure_row platform_worker_composes_cleanup_and_offline_evidence platform_concurrent_workers_keep_distinct_ownership acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP binary and console-event tests, feature on (unbounded compile phase)', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --no-run', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP console-event shutdown tests, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- halt_integration::windows_', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'MCP console-event shutdown tests, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --test mcp -- common::child_process::windows_tests:: common::child_process::pseudo_console::tests::', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': None, 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'Portable CLI and MCP regressions, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --bin stellar-agent -- common::mainnet_confirm::tests::canonical_consent_tests::cli_insertion_failures_release_store_and_preserve_atomic_image common::mainnet_confirm::tests::canonical_consent_tests::failed_open_cleanup_preserves_protected_work_and_scope common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': ['stellar-agent'], 'runner': 'windows-2025'},
+    {'workflow': 'ci.yml', 'job': 'windows-console', 'step': 'Portable CLI and MCP regressions, feature on', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --lib -- tools::business_entry::tests::canonical_prepare_crashes_and_races_converge', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--features', 'test-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-pc-windows-msvc', 'bins': [], 'runner': 'windows-2025'},
     {'workflow': 'ci.yml', 'job': 'platform-keyring', 'step': 'Build the platform keyring test', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --features live-platform-keyring --test keyring_platform --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--features', 'live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'platform-keyring', 'step': 'Run the platform keyring round trip', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-network --features live-platform-keyring --test keyring_platform -- --ignored --exact keyring_platform_roundtrip', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--features', 'live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'release-shape', 'step': 'Build and check the release binaries', 'source': '.github/scripts/release/check-host.sh', 'command': 'cargo build --locked -p stellar-agent-cli', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': [], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'feature-on-test', 'step': 'Check network feature forwarding in isolation', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-network --features mainnet-write', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--features', 'mainnet-write'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "test-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "testnet-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'testnet-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "verifier-registry"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'verifier-registry'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "wiremock-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'wiremock-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Run the test-support Friendbot unit tests', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'testnet-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'feature-on-test-extra', 'step': 'Check network feature forwarding in isolation', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-network --features mainnet-write', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--features', 'mainnet-write'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "test-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'test-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "testnet-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'testnet-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "verifier-registry"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'verifier-registry'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features --features "wiremock-helpers"', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'wiremock-helpers'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Check each test-support feature set', 'source': 'ci.yml', 'command': 'cargo check -p stellar-agent-test-support --no-default-features', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features'], 'edges': 'normal,build', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Run the test-support Friendbot unit tests', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-test-support --no-default-features --features testnet-helpers --lib', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-test-support'], 'features': ['--no-default-features', '--features', 'testnet-helpers'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'feature-on-clippy', 'step': 'Run clippy', 'source': 'ci.yml', 'command': 'cargo clippy --workspace --all-targets --features "mainnet-write,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance" -- -D warnings', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'clippy', 'step': 'Run clippy', 'source': 'ci.yml', 'command': 'cargo clippy --workspace --all-targets --no-default-features --features "live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance" -- -D warnings', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'feature-on-doc', 'step': 'Build the rustdoc', 'source': 'ci.yml', 'command': 'cargo doc --workspace --no-deps --features "mainnet-write,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance"', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'ci.yml', 'job': 'doc', 'step': 'Build the rustdoc', 'source': 'ci.yml', 'command': 'cargo doc --workspace --no-deps --no-default-features --features "live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance"', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'live-platform-keyring,test-helpers,test-hooks,test-loopback,testnet-acceptance,testnet-integration,testnet-helpers,verifier-registry,wiremock-helpers,deploy-cli,operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'coverage.yml', 'job': 'coverage-on', 'step': 'Measure feature-on offline line coverage', 'source': 'coverage.yml', 'command': 'cargo llvm-cov --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-on.json', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'coverage.yml', 'job': 'coverage-off', 'step': 'Measure offline line coverage', 'source': 'coverage.yml', 'command': 'cargo llvm-cov --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --output-path cov-feature-off.json', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'feature-on-test', 'step': 'Run the offline tests', 'source': 'ci.yml', 'command': 'cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Run the offline tests', 'source': 'ci.yml', 'command': 'cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'coverage.yml', 'job': 'coverage-on', 'step': 'Measure feature-on offline line coverage', 'source': 'coverage.yml', 'command': 'cargo llvm-cov nextest --profile ci --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-on.json', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'coverage.yml', 'job': 'coverage-off', 'step': 'Measure offline line coverage', 'source': 'coverage.yml', 'command': 'cargo llvm-cov nextest --profile ci --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --json --summary-only --output-path cov-feature-off.json', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'feature-on-test-extra', 'step': 'Run the feature-on doctests', 'source': 'ci.yml', 'command': 'cargo test --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --doc', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --partition count:1/3 --profile ci', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'feature-on-test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --partition count:1/3 --profile ci', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --partition count:2/3 --profile ci', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'feature-on-test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --partition count:2/3 --profile ci', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --partition count:3/3 --profile ci', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'feature-on-test', 'step': 'Run the shard tests', 'source': 'ci.yml', 'command': 'cargo nextest run --workspace --features mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry --partition count:3/3 --profile ci', 'relied_on': 'on', 'selection': ['--workspace'], 'features': ['--features', 'mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'ci.yml', 'job': 'test-extra', 'step': 'Run the offline doctests', 'source': 'ci.yml', 'command': 'cargo test --workspace --no-default-features --features test-helpers,test-hooks,test-loopback,verifier-registry --doc', 'relied_on': 'off', 'selection': ['--workspace'], 'features': ['--no-default-features', '--features', 'test-helpers,test-hooks,test-loopback,verifier-registry'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-anchor" --no-default-features --features "testnet-acceptance" --test "anchor_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-anchor'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-approval-remote" --no-default-features --features "operator-enroll-browser-acceptance" --test "operator_enroll_browser_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-approval-remote'], 'features': ['--no-default-features', '--features', 'operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-approval-remote" --no-default-features --features "mainnet-write,operator-enroll-browser-acceptance" --test "operator_enroll_browser_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-approval-remote'], 'features': ['--no-default-features', '--features', 'mainnet-write,operator-enroll-browser-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
@@ -1872,6 +2110,10 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "dex_quote_wire_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "pay_commit_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "pay_commit_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-cli" --no-default-features --features "testnet-acceptance" --test "status_receipt_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-cli" --no-default-features --features "mainnet-write,testnet-acceptance" --test "status_receipt_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "transaction_status_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "transaction_status_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "policy_value_descriptor_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "policy_value_descriptor_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "rule_create_commit_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
@@ -1881,6 +2123,10 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "toolset_sign_payment_gated_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "toolset_sign_payment_gated_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "trustline_classic_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'provider-build', 'step': 'Build provider preflight', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features "mainnet-write,testnet-acceptance" --test provider_preflight_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'oracle-build', 'step': 'Build oracle outcome acceptance', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-network --no-default-features --features "testnet-acceptance,test-hooks" --test oracle_outcome_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'testnet-acceptance,test-hooks'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'oracle-build', 'step': 'Build oracle outcome acceptance', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-network --no-default-features --features "mainnet-write,testnet-acceptance,test-hooks" --test oracle_outcome_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance,test-hooks'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     # The paired prebuild of the child-driver suites, once per job and state.
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --no-run', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --no-run', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli', '-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
@@ -1892,10 +2138,6 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "testnet-acceptance" --test "x402_create_payment_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mcp" --no-default-features --features "mainnet-write,testnet-acceptance" --test "x402_create_payment_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-mcp'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-mpp" --no-default-features --features "testnet-acceptance" --test "sponsored_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-mpp'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-network" --no-default-features --features "testnet-acceptance" --test "fee_bump_idempotent_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-network" --no-default-features --features "mainnet-write,testnet-acceptance" --test "fee_bump_idempotent_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-network" --no-default-features --features "testnet-acceptance" --test "fee_bump_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-network" --no-default-features --features "mainnet-write,testnet-acceptance" --test "fee_bump_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-network'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-pool" --no-default-features --features "testnet-acceptance" --test "load_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-pool'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-pool" --no-default-features --features "testnet-acceptance" --test "pool_concurrent_testnet"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-pool'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-pool" --no-default-features --features "testnet-acceptance" --test "pool_testnet_init"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-pool'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
@@ -1931,8 +2173,6 @@ INVOCATIONS = [
     {'workflow': 'testnet.yml', 'job': 'acceptance-1', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-x402-identity" --no-default-features --features "mainnet-write,testnet-acceptance" --test "sep10_gate_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-x402-identity'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-x402" --no-default-features --features "testnet-acceptance" --test "x402_exact_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-x402'], 'features': ['--no-default-features', '--features', 'testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
     {'workflow': 'testnet.yml', 'job': 'acceptance-2', 'step': 'Run testnet acceptance suites', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p "stellar-agent-x402" --no-default-features --features "mainnet-write,testnet-acceptance" --test "x402_exact_testnet_acceptance"  -- --include-ignored --test-threads=1 --nocapture', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-x402'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Test the vendored Wasm release configuration', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-smart-account --test vendored_wasm_release_cfg', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
-    {'workflow': 'ci.yml', 'job': 'test', 'step': 'Test the policy pin release configuration', 'source': 'ci.yml', 'command': 'cargo test -p stellar-agent-core --doc policy::pin', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-core'], 'features': [], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': [], 'runner': 'ubuntu-24.04'},
     {'workflow': 'publish.yml', 'job': 'publish', 'step': 'Require the pinned toolchain', 'source': 'publish.yml', 'command': 'cargo -V', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'publish.yml', 'job': 'publish', 'step': 'Require the pinned toolchain', 'source': 'publish.yml', 'command': 'cargo -V', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'deny', 'step': 'Check licenses and advisories', 'source': 'ci.yml', 'command': 'cargo deny check', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
@@ -1959,6 +2199,10 @@ INVOCATIONS = [
     {'workflow': 'release-rehearsal.yml', 'job': 'verify-crates', 'step': 'Build and package every crate', 'source': 'release-rehearsal.yml', 'command': 'cargo package --workspace --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'publish.yml', 'job': 'publish', 'step': 'Publish all crates in dependency order', 'source': '.github/scripts/publish-crates.sh', 'command': 'cargo publish -p "$name" --locked --no-verify', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'release-contracts', 'step': 'Check the publish tiers', 'source': '.github/scripts/publish-crates.sh', 'command': 'cargo publish -p "$name" --locked --no-verify', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'testnet.yml', 'job': 'platform-build', 'step': 'Build protected provisioning bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'platform-build', 'step': 'Build protected provisioning bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'browser-build', 'step': 'Build protected browser origin bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json', 'relied_on': 'on', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'mainnet-write,testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
+    {'workflow': 'testnet.yml', 'job': 'browser-build', 'step': 'Build protected browser origin bundle', 'source': '.github/scripts/run-testnet-acceptance.sh', 'command': 'cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json', 'relied_on': 'off', 'selection': ['-p', 'stellar-agent-cli'], 'features': ['--no-default-features', '--features', 'testnet-acceptance,live-platform-keyring'], 'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu', 'bins': None, 'runner': 'ubuntu-24.04'},
 ]
 
 

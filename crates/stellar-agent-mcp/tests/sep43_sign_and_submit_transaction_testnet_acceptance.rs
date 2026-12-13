@@ -75,7 +75,11 @@ const SELF_PAYMENT_STROOPS: i64 = 100_000_000;
 /// Returns `(g_strkey, seed_bytes)`. Seed bytes are `Zeroizing`-wrapped so
 /// they are cleared on drop.
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     // `PublicKey::to_string()` returns `heapless::String<56>`; dereference to
     // `&str` then collect as `std::String`.

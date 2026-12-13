@@ -45,7 +45,7 @@ Use these MCP pairs for agent payments, trustlines, and claims. The CLI serves
 reads, setup, and operator ceremonies. An agent limited to MCP cannot approve
 its own request. A process running as the operator's OS user holds the
 operator's authority; the wallet does not distinguish it from the operator.
-On testnet, CLI approval checks the local OS identity; it reads consent from
+On standard testnet, CLI approval checks the local OS identity; it reads consent from
 standard input or `--yes` and does not establish that a human confirmed. On
 mainnet it refuses `--yes` and terminal input and runs the passkey ceremony.
 Same-user processes can read keyring entries on Linux (Secret Service) and
@@ -68,8 +68,8 @@ platform. See the
 - `chain_id` is the CAIP-2 id, `stellar:testnet` (default) or `stellar:mainnet`.
 - The `profile`, `credentials`, `approve`, and `audit` groups operate only on
   local state (TOML files and platform-keyring entries). None submits a
-  transaction. Profile selection and enablement still enforce their
-  mainnet-specific prerequisites.
+  transaction. Profile selection and enablement enforce explicit-selection and
+  protection-specific prerequisites.
 
 ## The policy engine
 
@@ -89,22 +89,28 @@ and key-scope checks.
 
 ### Classic mainnet confirmation
 
-Testnet pending-approval attestations use version 4: approval kind, creation
+Standard testnet pending-approval attestations use version 4: approval kind, creation
 time, expiry, and the approver (the local operator or the remote operator
 credential the listener verified); an approval recorded under version 2 or 3
-needs fresh consent. A mainnet consent uses version 5 for an envelope subject
+needs fresh consent. Protected consent uses version 5 for an envelope subject
 and version 6 for an intent digest subject. Both bind a verified WebAuthn
 presence receipt from an approval credential in the owner-signed policy. `approval.attestation_invalid` covers missing coverage or
 a mismatched subject. MCP reports failed approval proofs as
 `policy.approval_required`.
 
-Without a signed approval origin, mainnet consent uses the localhost passkey page.
-Without a display, mainnet consent refuses unless `--open-by-operator` prints the URL.
-`--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
-With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
+Both builds support this consent without granting transaction-signing authority.
+Protected-testnet signing and submission remain unavailable.
+Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
+Mainnet signed-origin consent retains its HTTPS listener.
+Without a display, local protected consent refuses unless `--open-by-operator` prints the URL once without invoking an opener.
+Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing requires this passkey ceremony when the CLI policy requires approval.
 
+Local protected listeners verify the current profile, signed policy, enablement and credential scope before binding.
+The page displays the actual chain and redacted endpoint.
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
 When either family cannot be held, the ceremony does not start.
@@ -115,11 +121,11 @@ A mainnet RequireApproval rule sets `ttl_secs` from 1 through 86,400 seconds;
 an unlisted approval escalation uses the default one-day lifetime.
 The presence challenge retains its separate 120-second bound.
 Pending browser pages show `Created <time>. Approve by <time> (in <duration>).`
-Only pending mainnet consent pages that render an intent add `After approval, the action must run within <window>.`
+Only pending protected consent pages that render an intent add `After approval, the action must run within <window>.`
 The server renders the shorter of the entry lifetime and 900 seconds as whole minutes and seconds, such as `1 minute 40 seconds`.
 Detail pages and consent pages without an intent show only the approval deadline.
 Inbox rows say `approve within` before the remaining duration.
-Mainnet consent pages disable every available decision button after a final entry
+Protected consent pages disable every available decision button after a final entry
 outcome. Cancellation also disables them in a one-shot session.
 Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Disabled buttons have half opacity and a not-allowed cursor.
@@ -128,7 +134,7 @@ On mainnet, classic MCP approvals expire at the shorter prepare/commit
 lifetime, with Allow contributing 600 seconds. Both names need matching rules.
 On a mainnet MCP server, Allow signs without an approval, and RequireApproval
 needs a verified approval. On mainnet a commit evaluates both names, and the
-stricter decision governs. On testnet the commit's own rule alone decides, so
+stricter decision governs. For a direct Testnet commit, its own rule decides, so
 a commit rule needs its own `decision = "require_approval"` to require an
 approval.
 
@@ -138,13 +144,31 @@ invalidation, or expiry releases or converts them. Consumption is single-use
 within retained history and checks the policy pin under the state lock.
 
 On mainnet, CLI `approve` refuses `--yes` before store access in both builds
-with `approve.yes_refused_on_mainnet`. Testnet approvals keep the CLI y/n
+with `approve.yes_refused_on_mainnet`. Standard testnet approvals keep the CLI y/n
 prompt, the local inbox, and the remote listener. CLI approval errors use
-`approval.*` codes.
+`approval.*` codes. Protected testnet refuses `--yes` with
+`approval.presence_required`: consent requires a verified assertion from a
+passkey in the owner-signed policy. Public protected-testnet execution remains
+unavailable.
 
 On testnet a live consumed approval or an approval held by a submission receipt
-uses `policy.approval_consumed`, and expired tombstones use
-`policy.approval_required`. On mainnet a repeated proof of a completed payment
+uses `policy.approval_consumed`. Protected consumption markers also use
+`policy.approval_consumed`, including after collection or restoration.
+The protected time floor refuses a restored payload whose expiry has lapsed with `policy.approval_required`.
+It also refuses an approval that was never spent when its expiry lies at or below the floor, for example after the clock moves back. Profiles that share an attestation key share the floor.
+Testnet x402, SEP-43 sign-only and rule approvals consult the spent record's markers.
+Testnet x402 and SEP-43 sign-only approvals check a nonce's own marker after proof-field decoding and the receipt check, before the pending file is read.
+A direct rule commit checks its marker after the policy gate and before it opens the pending file. It decodes the proof fields after the payload checks and has no receipt check.
+It reads the attestation key after these checks, with both snapshot locks released.
+Toolset invoke checks the rule approval's protected nonce marker before opening pending. For direct rule commits, x402 and SEP-43 sign-only approvals, payload expiry, including the protected floor, precedes rejection when no matching marker exists.
+Toolset invoke checks only the protected floor before matching the entry kind.
+Without a matching marker, a rejected entry above that floor returns JSON-RPC error `-32602` with `toolset.gated_missing_approval_nonce`, even if expired.
+Testnet payment, account-creation and trustline commits, including SEP-43 sign-and-submit, read only the floor, after the rejection, consumption and subject checks. An unreadable or malformed record refuses them with `policy.approval_required`.
+Receipt-backed classic commits and SEP-43 sign-and-submit use receipts.
+Classic MCP commits decode arguments, check addresses, probe the endpoint and apply policy before checking consumption.
+On testnet, `Allow` ignores a stray proof when the call needs no approval.
+Expired tombstones without that evidence use `policy.approval_required`.
+On mainnet a repeated proof of a completed payment
 answers `policy.approval_required`; only a submission receipt or a proof of
 another operation answers `policy.approval_consumed`.
 Authorization consumption followed by a pre-send recording failure consumes
@@ -276,31 +300,44 @@ A call refused before its submission is reserved or its authorization is
 recorded does not count either.
 A recorded x402 or MPP authorization stays counted when a later step fails,
 such as signing or delivering the credential.
-For testnet x402 that includes a refused endpoint identity check. On mainnet
-the endpoint identity check runs before the intent is minted.
-A sent submission keeps counting whatever the endpoint reports, a failure on
-chain or a refusal at the send included.
-A time-bounded one counts through its accounting horizon: the later of its
-signed time bound and the first local success observation, plus the window's
-duration.
-A reported ledger close time does not backdate that horizon.
-An untimed one counts until an operator clears its receipt with
-`tx receipt clear --acknowledge --acknowledge-unbounded`.
-The classic envelopes the wallet builds on testnet carry no time bound, so
-each testnet submission counts until that clear. Classic mainnet envelopes
+For testnet x402, initial primary endpoint identity, W-payee protocol, readiness,
+and SEP-10 checks precede admission and consume no window budget on refusal; a
+later post-admission identity, readiness, or simulation refusal retains admitted
+spend. On mainnet, primary endpoint identity and readiness run before SEP-10 and
+before the intent is minted.
+A sent submission keeps counting after an endpoint report alone, including a failure on chain or a refusal at the send.
+Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged.
+A reported ledger close time alone never backdates that horizon or releases spending.
+Unlinked untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. Its window entries stay counted until checked recovery proves inclusion or an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
+Classified bound signed-intent window legs keep counting through witnessed ledger expiry plus their admitted window. Longer queried windows can extend that horizon. Timelock schedules also require a terminal witness.
+Intents without an authenticated purpose or execution bound never close and count indefinitely.
+Checked mainnet non-inclusion releases exposed window records; checked failure releases payment value but retains the native fee and call count, dated at the checked ledger close time.
+Checked success keeps the debit and call count as confirmed records, which age out of their recorded window.
+Operator overrides keep timed exposure through its horizon; neither clears nor accounting expiry release `total_budget` debits.
+The classic envelopes the wallet builds on standard testnet carry no time bound. Their window charges count until an operator clears them with `tx receipt clear --acknowledge --acknowledge-unbounded`; `total_budget` stays charged after that clear. Classic mainnet envelopes
 carry a deadline of at most 120 seconds, which bounds their horizon.
+Requirements-aware classic preparation gives protected testnet a zero minimum time and a deadline 120 seconds after the common clock's whole Unix seconds.
+The actual network passphrase, stored envelopes, and explicitly presented deadlines remain unchanged.
+Protected-testnet runtime writes remain latched. The existing unsigned CLI pay and claim build-only paths retain their prerequisite checks.
+The checked library can resolve and mint classic canonical transactions on
+protected Testnet in both builds. Its canonical rebuild binds the checked chain,
+fresh source sequence and current signed fee cap, and obtains one witness over
+the final bytes. Canonical mint and attempt opening consume authority together;
+they do not renew the original execution or grant end. Public protected-Testnet
+execution remains unavailable.
 The count is kept per profile and window, in the profile's window-state store.
 Every `rate_limit` and `bundle_rate_limit` criterion of the profile with the
 same window reads one shared count, whichever rule carries it.
 Each criterion compares that shared count against its own `max_calls`.
-A reservation that is still open also counts in the profile's count of every
-other window: an untimed one until its receipt is cleared, a time-bounded one
-through the later of its own accounting horizon and its accounting start plus
-that window's duration. A confirmed call counts only in the window it was
-recorded under.
+A reservation that is still exposed also counts in the profile's other windows under the exposure rules above.
+An open unlinked untimed reservation counts there until checked inclusion or its receipt clear.
+A time-bounded one counts through the later of its own horizon and its accounting start plus that window's duration.
+Classified bound signed-intent window legs count through the later of their admitted horizon and witnessed expiry plus the queried window.
+A timelock schedule also needs its terminal witness, and an intent without an authenticated purpose or execution bound counts indefinitely.
+A confirmed call counts only in the window it was recorded under.
 `bundle_rate_limit` counts each inner call of a multicall bundle.
 
-`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they build. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
+`minimum_reserve` counts the envelope fee with the debit. MCP pay/create-account/trustline/claim commits supply it, as do CLI `pay`, `claim`, sponsored `accounts create`, and `trustline` for the envelope they select. The required reserve is the account's reserve plus margin plus one base reserve for each trustline the call opens, two for a liquidity pool share trustline. A trustline the account read shows as held opens none, so removing it or changing its limit adds nothing; one the read cannot show counts as opened. The trustline commands judge the asset the transaction carries, the resolved `CODE:ISSUER`, whatever spelling the caller used. In SEP-43 signing, the `stellar_trustline_commit` rule judges each wallet-sourced pool share `ChangeTrust` as its own trustline operation, with or without other operations, and one with a limit of 0 opens nothing. Its leg carries no asset, so an `asset_allowlist` on that rule refuses it with `policy.deny.asset_not_allowlisted`. A balance after the debit and fee below that requirement refuses with `policy.deny.minimum_reserve_breached`; equality passes. MCP classic preparation selects the fee before the policy gate, so its `minimum_reserve` check counts `total_fee_stroops`. Its paired commit check counts the encoded envelope fee and can refuse preparation on mainnet.
 
 ### Version 2 additions
 
@@ -318,16 +355,17 @@ and evaluates both versions. Every nested value is signed.
   recipient requires approval` and the default one-day lifetime.
   `mode = "budget"` allows within `per_tx_stroops` and `per_period_stroops`
   over `window`, in `asset` (default `native`). Both bounds are inclusive.
-  On mainnet, excess requests per-payment approval with the same reason and
-  lifetime as approval mode. Approved spending counts in full. Every other
-  network refuses excess with `policy.deny.unlisted_budget_exceeded`.
+  Under effective protected requirements, mainnet or mainnet-equivalent testnet,
+  excess requests per-payment approval with the same reason and lifetime as approval mode.
+  Approved spending counts in full. Standard testnet refuses excess with
+  `policy.deny.unlisted_budget_exceeded`. Protected-testnet runtime writes remain unavailable.
   A debit in another asset keeps the counterparty denial.
 - Approval and budget need `decision = "allow"`, and budget bounds must be
   strictly below the rule's matching hard caps. A rule carries one table.
   Tables in several rules must be equal, and then share one counter per asset
   and window. Listed payments add nothing to it. Approval never lifts a hard
   cap, rate limit, or total allocation. The spending summary reports
-  `unlisted_exhaustion = "approval"` on mainnet and `"deny"` elsewhere.
+  `unlisted_exhaustion = "approval"` under protected requirements and `"deny"` under standard requirements.
   Classic and SAC spellings of one asset share that counter. Stored classic
   and SAC spellings keep their bytes and count together after hydration. Re-signing
   and restart preserve the rolling usage. Unlisted sums reject negative
@@ -343,12 +381,24 @@ and evaluates both versions. Every nested value is signed.
 - `balance_floor` (`min_stroops`) refuses unless balance minus reservations,
   debit, and fee stays at or above the floor. It needs an observation at most
   120,000 ms old and refuses `account.unread` or `account.stale` without one.
-  Provisional evaluation skips it; strict evaluation does not. Mainnet CLI
-  `pay`, `claim`, `trustline`, and `accounts create` and the MCP pay, claim,
-  create-account, trustline, and x402 tools read the operating balance and
-  reservations, so a breach refuses `account.floor_refused`. A floor that
-  passes refuses `account.unread` on every route while the window store lacks
-  the native coverage marker.
+  Provisional evaluation skips it; strict evaluation does not.
+  On testnet and mainnet, CLI `pay`, `claim`, `trustline`, and sponsored
+  `accounts create` read the operating balance and reservations for a matched floor.
+  Testnet pay and claim include build-only, sign-only, and submit-only routes.
+  MCP pay, claim, create-account, and trustline preparations and commits also
+  supply these facts. Off mainnet, direct commits select floors from their own rule.
+  Toolset payment preparations and commits also select the outer invocation rule
+  and share one observed source across their evaluations; on testnet, the early
+  outer gate defers the floor, and the routed preparation and envelope commit
+  evaluate the outer rule strictly against that source while the early
+  outcome's approval and absolute end still apply.
+  On mainnet, commits consider both preparation and commit rules, and signing
+  resolution binds the routed and outer first-rule floors under the mint lock.
+  Mainnet x402 tools also read the payer's balance and reservations.
+  A matched floor refuses `account.unread` before comparing the balance
+  while the window store lacks the native coverage marker.
+  With usable observed facts and covered reservations, a breach refuses
+  `account.floor_refused`.
 - `memo_binding` (`bindings`, 1 to 64 distinct G destinations) requires the
   exact memo `kind` and `value` (`text`, `id`, `hash`, `return`, or `any`) on
   every debit to a bound destination or an M address over it. `any` refuses no
@@ -424,12 +474,13 @@ went to the audit outbox. That process appends it to the log before any process
 loads a signing key for the approved action. The command refuses and persists nothing
 beside a process that does not drain the outbox (`audit.writer_locked`), and on
 any other audit failure.
-A running MCP server also drains the outbox when it exits: on client EOF, on
-SIGINT or SIGTERM on Unix, and on Ctrl-C, Ctrl-Break, or console close on
-Windows. The exit drain waits at most two seconds for each writer's mutex; a
-writer still held keeps its rows queued for the next draining writer. A second
-shutdown signal or console event exits at once with exit code 3, and
-undelivered rows stay queued.
+A running MCP server also drains every cached keyed writer's outbox when it exits, except those marked for eviction.
+It exits on client EOF, on SIGINT or SIGTERM on Unix, and on Ctrl-C, Ctrl-Break, or console close on Windows.
+The exit drain waits at most two seconds for each writer's mutex.
+The bound covers the mutex wait only, not the drain's filesystem and keyring work.
+A writer still held keeps its rows queued for the next draining writer.
+A second shutdown signal or console event during the shutdown wait or the drain exits at once with exit code 3.
+Undelivered rows stay queued.
 
 Queued success exits zero and includes `audit_code: audit.outbox_queued`; Written omits `audit_code`.
 It returns immediately after persistence, without waiting for delivery.
@@ -458,9 +509,10 @@ of pending entries:
   (`approval.writer_locked`).
 - Writes are atomic (write-to-temp then rename, with a parent-directory fsync);
   the file is created owner-only.
-- Nonces are validated on load; malformed nonces are rejected. The store has a
-  hard cap on pending entries (expired entries pruned first) and a default entry
-  TTL of 24 hours.
+- Nonces are validated on load; malformed nonces are rejected. The cap counts
+  4,096 distinct nonces across all retained payloads and recovery bindings.
+  Expired pending, attested and rejected payloads are pruned without evidence. Consumed tombstones require independent durable evidence even after expiry.
+  The default entry TTL is 24 hours.
 
 Entry kinds: `X402Payment`, `PaymentSimulated`, `TrustlineSimulated`, `ClaimSimulated`,
 `SignWithPasskey`, `RegisterPasskey`, `ToolsetFirstInvokeGate`, `TrustlineClawbackOptIn`,
@@ -479,8 +531,8 @@ rewrite the terminal. An entry whose envelope does not decode or does not match
 its stored digest, or an MPP charge whose shown terms do not match its
 authorization fingerprint, or a rule proposal whose stored digest is not the digest
 of what it shows, is shown as inconsistent and cannot be approved
-(`approval.entry_inconsistent`). On testnet the operator confirms at the
-terminal; the command then records the consent. On mainnet no prompt runs, and
+(`approval.entry_inconsistent`). On standard testnet the operator confirms at the
+terminal; the command then records the consent. On protected profiles no prompt runs, and
 the command records the consent after a verified passkey assertion. Recording is one-shot: a nonce
 that is expired, of the wrong kind, or already attested is rejected. Approval is
 bound to the local user: the process uid recorded at create time is re-derived
@@ -491,10 +543,10 @@ Per kind:
 
 | Kind | What `approve` records |
 |---|---|
-| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored digest is the SHA-256 of the stored envelope and the envelope decodes. Then computes the HMAC attestation over that digest and persists it; returns `approval_attestation`. Each commit tool accepts its own approval kind. |
+| `PaymentSimulated` / `ClaimSimulated` / `TrustlineSimulated` | Refuses with `approval.entry_inconsistent`, before the consent row, unless the stored subject and envelope validate: a legacy subject binds the envelope hash; a canonical subject binds the stored intent digest. Then computes the HMAC attestation over that subject and persists it; returns `approval_attestation`. Each commit tool accepts its own approval kind. |
 | `TrustlineClawbackOptIn` | Computes a domain-separated HMAC over `(network, code, issuer)` and stores it; the trustline gate recomputes and verifies it. No `approval_attestation` returned. |
 | `ToolsetFirstInvokeGate` | Builds and persists a time-boxed toolset grant, then consumes (removes) the pending entry. Does not set an attestation blob on the entry. No `approval_attestation` returned. |
-| `RuleProposalSimulated` | The shared HMAC binds the versioned proposal digest over the account, network, chain and the full displayed rule. Approval recomputes it and refuses inconsistent terms; otherwise it persists the attestation and returns `approval_attestation`. The rule commit gate verifies it. Before installation, the commit records the spent approval in the platform keyring beside the attestation key, so restoring the pending store does not re-arm it. The envelope approval gate rejects this kind. |
+| `RuleProposalSimulated` | The shared HMAC binds the versioned proposal digest over the account, network, chain and the full displayed rule. Approval recomputes it and refuses inconsistent terms; otherwise it persists the attestation and returns `approval_attestation`. The rule commit gate verifies it. Before spending, the commit drains the audit outbox, loads the signer, builds the manager, and runs the local install checks without taking a rule lock (leaving the approval unspent on refusal). It then records the spent approval in the active keyring backend beside the attestation key before rule locks, deadline-bounded baseline reads, signing, and RPC calls start, so restoring the pending store does not re-arm it and any post-spend refusal leaves it spent. The envelope approval gate rejects this kind. |
 | `MppChargeSimulated` | Attests the prepared artifact hash under the profile and chain binding; returns `approval_attestation`. |
 | `X402Payment` | Verifies the stored payment subject, then computes the HMAC attestation over it and persists it; returns `approval_attestation`. The subject binds the intent digest, the root invocation, and the home domain of an authenticated payment. |
 | `Consumed` | Already resolved; cannot be attested again. |
@@ -511,12 +563,20 @@ Classic intent pages show `Fee cap per operation (stroops)` with the explicit
 per-operation fee when chosen, otherwise the tighter profile or signed policy cap.
 Contract payment intent pages show `Total fee cap (stroops)` and a separate
 `Inclusion bid (stroops)` row.
-Payment, claim, and trustline summaries are decoded from the envelope the approval attests: every destination, amount, asset, memo, limit, balance id, fee, and sequence number shown is the envelope's.
+Canonical summaries render the stored intent. A canonical claim labels its balance
+ID, asset and amount as ledger-entry facts, and its claimant as the selected source
+in that entry. Standalone `approve --id` and inbox consent show stored facts without
+a witness read. The wallet checks them against the second endpoint before signing.
+A mismatch refuses with `simulation.divergence`, preserving the operation and approval;
+use a new business ID for changed facts.
+Legacy payment, claim and trustline summaries decode the attested envelope.
 The effective source is the operation source when the operation has one, otherwise the transaction source.
 A SEP-43 transaction tool counts another source's operations only when that source's signer set lists the wallet key; this never makes a transaction of two or more operations approvable, and the approval binds the complete envelope.
-A claim names the balance by id only, so its asset and amount read `not part of the signed claim transaction`.
+A legacy envelope-only claim names the balance by ID, so its asset and amount
+read `not part of the signed claim transaction`.
 Every value renders control characters as visible escapes such as `\u{1b}`.
-A request whose stored digest is not the digest of its stored envelope, whose envelope does not decode, or whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
+A canonical request whose stored intent or challenge envelope does not match its approval record is refused with `approval.wrong_kind` and renders no page.
+A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`, offers no approve action, and is refused with `approval.entry_inconsistent`.
 Trustline summaries show the holder account, asset code, issuer, limit,
 fee, and sequence number.
 The CLI names the action `trustline change (ChangeTrust)`.
@@ -546,9 +606,10 @@ The 37-byte tag has no length prefix or NUL terminator; the digest is 32 bytes w
 The tag separates this HMAC from every other use of the key.
 The profile name and CAIP-2 chain id make a blob unverifiable under another profile or chain.
 A layout change bumps the tag; blobs under one tag do not verify under another.
-Pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time and expiry, then the approver.
-A testnet commit requires version 4. A mainnet commit requires version 5 or 6.
-An approval recorded under version 2 or 3 needs fresh consent.
+Standard pending approvals use version 4 of this input, under the tag `stellar-agent-approval-attestation:v4`: the fields above, then the approval's kind, creation time and expiry, then the approver.
+Standard testnet MCP commits require version 4. Every other version refuses,
+including protected version 5 and 6 consent retained after disabling protection.
+Protected verification requires version 5 or 6.
 
 The length prefixes prevent boundary-collision attacks. The `envelope_sha256`
 slot binds the tag to the exact transaction envelope that will be signed. The
@@ -589,14 +650,14 @@ a grant in the on-disk store).
 |---|---|---|---|
 | `--id <NONCE>` | yes (this form) | none | The approval nonce from the agent surface's simulate/build response. |
 | `--profile <NAME>` | no | `--profile`, then `STELLAR_AGENT_PROFILE`, then `default` | Profile whose attestation key and store to use. |
-| `--yes` | no | off | Non-interactive auto-approve on a testnet profile. Bypasses the stdin prompt; the wallet-controlled summary is still printed for a visible record. For trusted automation and tests, not routine operator use. A mainnet profile refuses it with `approve.yes_refused_on_mainnet`. |
-| `--open-by-operator` | no | off | Prints the local mainnet presence URL for the operator to open. A testnet profile or a signed-origin policy refuses it. Conflicts with `--yes`. |
+| `--yes` | no | off | Non-interactive auto-approve on a standard testnet profile. Bypasses the stdin prompt; the wallet-controlled summary is still printed for a visible record. For trusted automation and tests, not routine operator use. Mainnet refuses with `approve.yes_refused_on_mainnet`; protected testnet refuses with `approval.presence_required`. |
+| `--open-by-operator` | no | off | Prints the local protected presence URL once without an opener. Standard testnet and signed-origin selection refuse it. Conflicts with `--yes`. |
 
-On testnet the command prints the summary and prompts `Approve? [y/N]:`;
+On standard testnet the command prints the summary and prompts `Approve? [y/N]:`;
 only `y`/`yes` (case-insensitive) consents, everything else (including empty
 input, `n`, EOF) denies. Exits `1` when the nonce is unknown, expired, already
 attested, created by a different local user, denied at the prompt, or on I/O
-error. On mainnet no prompt runs; the command waits for a verified passkey
+error. On protected profiles no prompt runs; the command waits for a verified passkey
 assertion.
 
 ```bash
@@ -616,7 +677,8 @@ Revoked records, and consumed records whose window ended, return their view with
 Revocation sets the record's closure time to the revocation time and preserves consent, every other clock, operation history and accounting.
 A consent commit under a revoked record refuses with `approval.revoked`.
 It prevents every later mint at the durable check: first mints, unused-carrier remints, the payment mint under a used SEP-10 message authorization, and the x402 payload-release mint under a used Soroban intent authorization.
-It does not affect an authorization minted before it, which keeps its lifetime, or submissions already sent.
+An x402 payload-release authorization minted before it releases no payload.
+It does not affect any other authorization minted before it, which keeps its lifetime, or submissions already sent.
 
 The state commits before the `approval.revoked` row with event kind `approval_revoked`.
 Rows contain the durable record's kind, nonce prefix and origin; signed-origin rows add a credential pseudonym.
@@ -629,18 +691,24 @@ Retrying returns the revoked view without another facade call or audit append.
 by its nonce and consumes nothing. It prints the JSON status view and exits `1`
 on a typed refusal, such as `approval.unknown` for a nonce it holds no entry for.
 
-`stellar-agent approve gc`: state-changing. Evicts every pending entry whose
-TTL has elapsed and reports the count. When `gc` is present, any `--id` is
+`stellar-agent approve gc`: state-changing. Collects expired pending, attested and rejected payloads without evidence and
+reports the count. Consumed tombstones require independent durable evidence. Any `--id` is
 ignored. Evicting zero entries is a success.
 
 | Flag | Required | Meaning |
 |---|---|---|
 | `--profile <NAME>` | no | Profile whose store to garbage-collect (same resolution as above). |
-| `--include-consumed` | no | Also evicts consumed entries before their TTL ends. Without it, only expired entries go. |
+| `--include-consumed` | no | Also collects consumed payloads before expiry, with independent consumption evidence. |
 
-`evicted_count` counts each removed entry once. Removing a consumed entry
-keeps replay protection: the submission receipt holds the spent nonce, so a
-commit that reuses it still fails with `policy.approval_consumed`.
+`evicted_count` counts each removed payload once. Receipts, protected spent
+markers and payment authorization state preserve replay protection outside
+the pending file. `gc` accepts a receipt marked submitted and
+approval-consumed, a protected nonce marker, authenticated durable Consumed state, or an
+MPP authorization that is Authorized, AuthorizedWithheld, ReceiptObserved or
+Settled. On standard testnet, it also accepts the protected time floor at or past the
+expiry of a consumed x402 payment, rule, payment or trustline approval.
+This shortcut requires authenticated absence of retained protected origin and no protected entry evidence. Every consumed tombstone without
+that evidence remains, even after expiry.
 
 ```bash
 stellar-agent approve gc --profile default
@@ -729,7 +797,7 @@ edited grant suppresses nothing.
 
 The MCP server acquires its audit writer when an operation needs it, such as a commit preflight before signing. MCP balance reads do not acquire it. Under V1, payment simulations can reconcile overdue reservations, acquire the writer, and deliver owed accounting events.
 
-The registry normally caches the writer and holds its lock until process exit. A replaced-file refusal during acquisition marks the cached writer for eviction. After callers release it, the next acquisition drops it and checks the file at the path against the anchor.
+The registry normally caches the writer and holds its lock until process exit. A replaced-file refusal during acquisition marks the cached writer for eviction. After callers release it, the next acquisition drops it and checks the file at the path against the anchor. When the server exits, it drains the outbox of every cached keyed writer except those marked for eviction. It exits on client EOF, on SIGINT or SIGTERM on Unix, and on Ctrl-C, Ctrl-Break, or console close on Windows. A queued operator row then reaches the log at shutdown; a refused drain leaves it queued and is logged. The drain waits at most two seconds for each cached writer's mutex. The bound covers the mutex wait only, not the drain's filesystem and keyring work. A writer still held after two seconds is logged with its profile, and its rows stay queued for the next draining writer. A second shutdown signal or console event during the shutdown wait or the drain ends the process at once with exit code 3. Rows the drain did not deliver stay queued, as after a crash. The next draining writer appends them in order with their original timestamps.
 
 A server holding that profile's writer blocks rotation or repair, even if the
 operation that acquired it later fails.
@@ -816,8 +884,10 @@ below). Mainnet readiness refuses a headless backend with
 `network.mainnet_keyring_backend_unsupported`, because a restored copy of its
 file can make a truncated log and its anchor agree.
 
-Every value-moving verb checks the anchor before signing, on every acquisition of
-the audit writer. Nine outcomes:
+MCP value-signing and commit/submit tools require the keyed audit writer for persisted and synthesized profiles, checking its anchor before signing on every acquisition.
+CLI value-moving signing verbs require it for persisted profiles; `pay`, `claim`, and `accounts create` attempt a keyed open for synthesized profiles and can continue without a writer.
+CLI `tx receipt clear` uses the same origin-aware check before mutation; synthesized profiles still refuse `audit.log_binding_changed` in all these paths.
+Nine outcomes:
 
 | Log versus anchor | Result |
 |---|---|
@@ -890,11 +960,13 @@ Keyed appends commit their in-memory state and retry the anchor once under the
 sidecar lock. Plain appends stay best-effort. A submission recorded through the
 pending row, the window-state reset, and an x402 payment require a current
 anchor before and after their pre-action row. `audit.tip_anchor_unavailable`
-refuses the send or the wipe while repair fails. A pending-row refusal before
-the row writes no receipt and no row. After the row, the recorder attempts the
-release of the reservation, a `value_action_failed` row under
-`submission.record_unavailable` that closes the pending row, and the removal of
-the receipt, each best-effort and logged. A resend that the reservation's
+refuses the send or the wipe while repair fails.
+For an unexposed submission, an anchor refusal before receipt claiming writes
+no receipt and no row. After the row, cleanup attempts reservation release,
+a `value_action_failed` row and receipt removal, each best-effort and logged.
+For an exposed intent, receipt claiming precedes the first anchor check.
+Refusal retains existing records and attempts reservation recording, the
+submitted mark and approval consumption. No send starts. A resend that the reservation's
 duplicate check refuses after its row leaves that row open for the original
 submission's settlement. On testnet,
 an x402 refusal keeps the admitted spend. On mainnet, a consumed payment intent
@@ -906,17 +978,21 @@ windows.
 Before the wallet mints a Message authorization, it checks the consumer,
 verified policy and enablement, intent network, approval binding and lifetime,
 and audit readiness. The Message record binds the home domain, web-auth domain,
-server key, challenge digest, ephemeral key, policy, enablement, and approval.
+server key, challenge digest, ephemeral key, policy, enablement, and captured policy or approval authority.
 It reserves no value. Consuming the authorization returns a receipt. The
 receipt carries the bound facts and owns the audit lease. It moves into the
 payment proofs of the authenticated payment. The authenticated payment continues its used Message record with
 one Soroban intent. The intent permits one payload-release child under the same
 approval.
 
-A minted Message record is open. Successful consumption makes it used. Refused
-consumption attempts invalidation. An already settled record stays settled. If
-cleanup fails, the record remains open until expiry. The cleanup warning retains
-the primary refusal. Each authorization refusal emits one warn-level
+A minted Message record is open. Successful consumption makes it used.
+Message consumption checks profile, chain and claim-store path before audit access or cleanup.
+Those identity refusals and an unknown authorization record skip cleanup.
+Other refusals attempt invalidation. An already settled record stays settled,
+and shared cleanup can commit legitimate expiry maintenance. Failed cleanup
+keeps the primary refusal and an open record's original expiry. Message consumption
+also refuses an approval revoked after minting under the store lock.
+Each reported authorization refusal emits one warn-level
 `mainnet authorization refused` entry with `path` and `precondition`. The MCP
 identity mapper does not log that refusal again. A failed cleanup after a
 refused Message consumption emits `mainnet authorization cleanup failed`. It is
@@ -997,10 +1073,11 @@ each acquisition. Any listing change outside the writer discards the index,
 and a missing, replaced, or shortened active file refuses through the walk.
 The eleventh rotation deletes the oldest archive. Callers hold the writer guard
 during settlement and clear lookups. Accounting delivery retains it through
-append and acknowledgement. On testnet, `tx status` and
+append and acknowledgement. For an ordinary testnet target, `tx status` and
 `stellar_transaction_status` acquire the writer only to deliver an
 unacknowledged accounting event. On mainnet the recovery decision and the
-receipt repair take it as well. A receipt projection that is owed alone
+receipt repair take it as well, and for a testnet target whose operation
+opened with protected provenance the receipt repair does. A receipt projection that is owed alone
 completes without the writer. When the writer cannot be acquired or the
 retained history does not verify, both still render their answer. The refusal
 is logged at WARN, and the obligation stays owed. On mainnet no recovery
@@ -1052,9 +1129,9 @@ establish why the log or the profile changed before accepting it.
 ### Fail-closed on an unminted audit key
 
 `profile init` mints the audit chain-root key's keyring coordinate only, no key
-material. Every value-moving signing verb, CLI and MCP alike, loaded from a
-persisted profile proves the audit writer is acquirable BEFORE the signing key
-is touched or a transaction is submitted. If the key was never minted (run
+material. MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+CLI value-moving signing verbs require it for persisted profiles.
+If the key was never minted (run
 `stellar-agent profile rotate-audit-key <name>`), the verb refuses
 `audit.chain_key_unavailable` instead of signing unaudited. This applies on
 both policy engines. The submission recorder writes the `value_action_pending`
@@ -1331,8 +1408,8 @@ immediately before the signing primitive, with no intervening I/O or await.
 
 An approval releases at most one signed authorization.
 A failed or interrupted call can spend it without returning a payment payload.
-On testnet a repeated proof with a live spent tombstone answers `policy.approval_consumed`.
-An expired or pruned tombstone can answer `policy.approval_required`.
+On testnet a protected spent marker answers `policy.approval_consumed`, including after payload collection or restoration.
+Expired markers can be pruned; the protected time floor refuses a restored expired payload with `policy.approval_required`.
 On mainnet a repeated proof of a completed payment answers `policy.approval_required`; only a submission receipt or a proof of another operation answers `policy.approval_consumed`.
 The authorization expires within 60 ledgers of the paying call's simulation ledger.
 The protocol estimates five seconds per ledger.
@@ -1354,4 +1431,4 @@ The CLI labels spent x402 approvals with `payment digest`.
 On mainnet, this hashes the final envelope's base64 text.
 On testnet, this hashes the XDR vector of signed authorization entries.
 Testnet spends approval inside the transmit gate before its authorized audit row and signed RPC request.
-Mainnet retains its consumption after payload release authorization.
+Mainnet retains consumption in authorization state after releasing the consent payload.

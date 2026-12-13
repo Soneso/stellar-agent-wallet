@@ -12,12 +12,12 @@
 //! - `stellar-agent approve gc`: evict expired pending approvals.
 //! - `stellar-agent approve gc --profile <name>`: per-profile gc.
 //! - `stellar-agent approve gc --include-consumed`: also evict consumed
-//!   approvals before their TTL elapses.
+//!   approvals before their TTL elapses, with independent consumption evidence.
 //! - `stellar-agent approve list`: enumerate pending approvals (read-only).
 //! - `stellar-agent approve serve`: local web UI for the pending-approval
 //!   queue (loopback HTTP; approve/reject in a browser).
 //! - `stellar-agent approve credential enroll --profile <name>`: enroll a
-//!   WebAuthn approval credential for the owner-signed mainnet policy.
+//!   WebAuthn approval credential for the owner-signed protected policy.
 //!
 //! # Dispatch
 //!
@@ -96,8 +96,8 @@ pub enum ApproveSubcommand {
     Revoke(revoke::RevokeArgs),
     /// Garbage-collect expired pending approvals.
     ///
-    /// Removes entries whose TTL has elapsed from the pending-approvals store,
-    /// and with `--include-consumed` also every consumed entry.
+    /// Removes expired entries; consumed tombstones require durable evidence.
+    /// With `--include-consumed`, collects proven consumption before expiry.
     /// On success prints a JSON envelope with the count of evicted entries.
     Gc(gc::GcArgs),
 
@@ -114,15 +114,17 @@ pub enum ApproveSubcommand {
     ///
     /// Binds a loopback HTTP server so the operator can review and
     /// approve/reject pending approvals in a browser. Runs until Ctrl-C.
+    /// Mainnet and protected testnet use passkey consent on paired loopback
+    /// listeners in both builds; the page shows the actual chain.
     /// Pass `--remote` to bind the TLS-protected, passkey-authenticated
-    /// remote-approval surface instead. On mainnet `--remote` requires a
-    /// signed approval origin.
+    /// remote-approval surface instead. A protected profile (mainnet or protected
+    /// testnet) requires a signed approval origin for `--remote`.
     Serve(serve::ServeArgs),
 
     /// Manage operator-approval credentials for the remote-approval surface.
     Operator(operator::OperatorArgs),
 
-    /// Manage the WebAuthn approval credentials of the owner-signed mainnet
+    /// Manage the WebAuthn approval credentials of the owner-signed protected
     /// policy.
     Credential(credential::CredentialArgs),
 }

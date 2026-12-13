@@ -1,0 +1,2 @@
+- Operation entry reports every store policy denial with its `policy.deny.*` code, including `policy.deny.per_period_cap_exceeded` when concurrent usage exhausts a period cap. Non-account denials previously returned `submission.record_unavailable`.
+- Authorization consumption reports a failed audit append as `audit.append_failed` and an inadmissible exposure state as `internal.unexpected_state`. Both previously returned `submission.record_unavailable`.

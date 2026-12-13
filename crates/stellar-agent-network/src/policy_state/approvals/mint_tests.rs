@@ -12,15 +12,7 @@ fn mint_refusal<T: std::fmt::Debug>(
 #[serial(mainnet_clock)]
 #[serial]
 fn mint_refusals_follow_the_record_order() {
-    for case in [
-        "revoked",
-        "waiting",
-        "waiting-ended",
-        "expired",
-        "released",
-        "other-operation",
-        "early",
-    ] {
+    for case in ["revoked", "waiting-ended", "other-operation"] {
         let mut fx = Fx::new(300_000);
         fx.open();
         if !case.starts_with("waiting") {
@@ -37,24 +29,8 @@ fn mint_refusals_follow_the_record_order() {
                 fx.clock.set(at + 400_000);
                 MainnetPrecondition::ApprovalRevoked
             }
-            "waiting" => MainnetPrecondition::ApprovalConsentMissing,
-            "waiting-ended" | "expired" => {
+            "waiting-ended" => {
                 fx.clock.set(at + 400_000);
-                MainnetPrecondition::ApprovalExpired
-            }
-            "released" => {
-                OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "close")
-                    .transition(
-                        fx.operation,
-                        None,
-                        OperationState::Expired,
-                        &super::super::operations::TransitionEvidence::default(),
-                    )
-                    .unwrap();
-                MainnetPrecondition::ApprovalExpired
-            }
-            "early" => {
-                fx.clock.set(at - 1);
                 MainnetPrecondition::ApprovalExpired
             }
             _ => MainnetPrecondition::ApprovalNonceReused,
@@ -70,7 +46,7 @@ fn mint_refusals_follow_the_record_order() {
         request.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &request),
-            MainnetPrecondition::ChainNotMainnet,
+            MainnetPrecondition::ChainMismatch,
         );
         request.chain = fx.fixture.profile().chain_id;
         request.authority = MintAuthority::Policy(super::super::ledger::PolicyAuthorityBinding {
@@ -121,59 +97,156 @@ fn a_revoked_record_refuses_the_mint_inside_its_window() {
     }
 }
 
-#[test]
-#[serial(mainnet_clock)]
-#[serial]
-fn consumed_mint_refusals_precede_expiry_for_another_operation() {
-    for case in ["expired", "released", "early"] {
-        let mut fx = Fx::new(300_000);
-        fx.open();
+fn locked_mint_order(consumed: bool, case: &str, operation: Option<OperationId>) {
+    let mut fx = Fx::new(300_000);
+    fx.open();
+    if case != "waiting" {
         fx.consent();
+    }
+    if consumed {
         fx.store
             .mint_authorization(fx.fixture.profile(), &fx.mint_request())
             .unwrap();
-        let at = fx.payload.receipt.verified_at_unix_ms();
-        match case {
-            "expired" => fx.clock.set(at + 400_000),
-            "early" => fx.clock.set(at - 1),
-            _ => {
-                OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "close")
-                    .transition(
-                        fx.operation,
-                        None,
-                        OperationState::Expired,
-                        &super::super::operations::TransitionEvidence::default(),
-                    )
-                    .unwrap();
-                assert!(fx.view().record.consent.unwrap().payload.is_none());
-            }
+    }
+    let at = fx.payload.receipt.verified_at_unix_ms();
+    match case {
+        "waiting" => {}
+        "expired" => fx.clock.set(at + 400_000),
+        "early" => fx.clock.set(at - 1),
+        "released" => {
+            OperationRecorder::new(&fx.store, fx.fixture.profile(), &mut fx.rows, "close")
+                .transition(
+                    fx.operation,
+                    None,
+                    OperationState::Expired,
+                    &super::super::operations::TransitionEvidence::default(),
+                )
+                .unwrap();
+            assert!(fx.view().record.consent.unwrap().payload.is_none());
         }
-        let mut request = fx.mint_request();
-        request.operation = None;
-        let before = fx.bytes();
+        _ => unreachable!(),
+    }
+    let mut request = fx.mint_request();
+    request.authorization_ttl_ms = 0;
+    request.operation = operation.map(|operation_id| OperationLink {
+        operation_id,
+        attempt_index: 1,
+    });
+    let before = fx.bytes();
+    let generation = fx.wire().generation;
+    let expected = if consumed {
+        MainnetPrecondition::ApprovalNonceReused
+    } else if case == "waiting" {
+        MainnetPrecondition::ApprovalConsentMissing
+    } else {
+        MainnetPrecondition::ApprovalExpired
+    };
+    for _ in 0..2 {
         mint_refusal(
             &fx.store.mint_authorization(fx.fixture.profile(), &request),
-            MainnetPrecondition::ApprovalNonceReused,
+            expected,
         );
-        assert_eq!(fx.bytes(), before, "refused reuse writes nothing: {case}");
+        assert_eq!(
+            fx.bytes(),
+            before,
+            "refused mint preserves the authenticated bytes"
+        );
+        assert_eq!(fx.wire().generation, generation);
     }
+    let mut chain_request = request.clone();
+    chain_request.chain = stellar_agent_core::profile::caip2::Caip2::Testnet;
+    mint_refusal(
+        &fx.store
+            .mint_authorization(fx.fixture.profile(), &chain_request),
+        MainnetPrecondition::ChainMismatch,
+    );
+    assert_eq!(
+        fx.bytes(),
+        before,
+        "chain refusal preserves the authenticated bytes"
+    );
+    assert_eq!(fx.wire().generation, generation);
+
+    let mut policy_request = request;
+    policy_request.authority = MintAuthority::Policy(super::super::ledger::PolicyAuthorityBinding {
+        policy_digest: policy_request.policy_digest,
+        policy_sequence: policy_request.policy_sequence,
+        rule_index: 0,
+        evaluated_at_ms: at,
+        governing_until_ms: at + 900_000,
+        scope: stellar_agent_core::mainnet::decision::AuthorityScope::Classic,
+    });
+    mint_refusal(
+        &fx.store
+            .mint_authorization(fx.fixture.profile(), &policy_request),
+        MainnetPrecondition::LifetimeInvalid,
+    );
+    assert_eq!(
+        fx.bytes(),
+        before,
+        "policy refusal preserves the authenticated bytes"
+    );
+    assert_eq!(fx.wire().generation, generation);
 }
 
+macro_rules! locked_mint_order_test {
+    ($name:ident, $consumed:expr, $case:literal, $operation:expr) => {
+        #[test]
+        #[serial(mainnet_clock)]
+        #[serial]
+        fn $name() {
+            locked_mint_order($consumed, $case, $operation);
+        }
+    };
+}
+
+locked_mint_order_test!(
+    locked_consumed_other_expired,
+    true,
+    "expired",
+    Some(OperationId::from_bytes([0xee; 16]))
+);
+locked_mint_order_test!(
+    locked_consumed_other_released,
+    true,
+    "released",
+    Some(OperationId::from_bytes([0xee; 16]))
+);
+locked_mint_order_test!(
+    locked_consumed_other_early,
+    true,
+    "early",
+    Some(OperationId::from_bytes([0xee; 16]))
+);
+locked_mint_order_test!(locked_consumed_none_expired, true, "expired", None);
+locked_mint_order_test!(locked_consumed_none_released, true, "released", None);
+locked_mint_order_test!(locked_consumed_none_early, true, "early", None);
+locked_mint_order_test!(locked_pending_none_waiting, false, "waiting", None);
+locked_mint_order_test!(locked_pending_none_expired, false, "expired", None);
+locked_mint_order_test!(locked_pending_none_released, false, "released", None);
+locked_mint_order_test!(locked_pending_none_early, false, "early", None);
+
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn mint_caps_at_the_record_execution_expiry() {
-    for offset in [0, 899_999, 900_000, 900_001] {
+    for offset in [
+        0,
+        APPROVAL_EXECUTION_MAX_MS - 1,
+        APPROVAL_EXECUTION_MAX_MS,
+        APPROVAL_EXECUTION_MAX_MS + 1,
+    ] {
         let mut fx = Fx::new(86_400_000);
         fx.open();
         let consent = fx.consent().record.consent.unwrap();
-        let end = consent.consent_at_ms + 900_000;
+        let end = consent.consent_at_ms + APPROVAL_EXECUTION_MAX_MS;
         assert_eq!(consent.execution_expires_at_ms, end);
         fx.clock.set(consent.consent_at_ms + offset);
         let mut request = fx.mint_request();
         request.authorization_ttl_ms = 2_000_000;
         let before = fx.bytes();
         let result = fx.store.mint_authorization(fx.fixture.profile(), &request);
-        if offset < 900_000 {
+        if offset < APPROVAL_EXECUTION_MAX_MS {
             assert_eq!(
                 result.unwrap().expires_at_ms,
                 end,
@@ -197,15 +270,14 @@ fn x402_intent_request(fx: &Fx) -> MintRequest {
     request
 }
 
-/// Mints and consumes `request` as the parent, then returns its submission
-/// child request.
-fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
+/// Consumes a minted Soroban x402 parent authorization under its retained intent.
+pub(super) fn consume_retained_intent(
+    fx: &Fx,
+    request: &MintRequest,
+    minted: &super::super::ledger::MintedRecord,
+) -> Result<super::super::ledger::ConsumeReceipt, WindowStoreError> {
     use super::super::ledger::{ConsumeExpect, ConsumptionBinding};
     use crate::mainnet::{AuditFacts, RecomputedFacts};
-    let parent = fx
-        .store
-        .mint_authorization(fx.fixture.profile(), &request)
-        .unwrap();
     let audit = AuditFacts {
         log_path_digest: [1; 32],
         segment: [2; 32],
@@ -220,7 +292,7 @@ fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
         request.policy_digest,
         request.authority.clone(),
         None,
-        parent.bindings_digest,
+        minted.bindings_digest,
         audit,
         &RecomputedFacts {
             content_digest: request.binding.content_digest(),
@@ -228,16 +300,24 @@ fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
             audit,
         },
     );
-    fx.store
-        .consume_authorization(
-            fx.fixture.profile(),
-            parent.id,
-            &expect,
-            &ConsumptionBinding::RetainedIntent {
-                intent_digest: fx.facts.intent_digest,
-            },
-        )
+    fx.store.consume_authorization(
+        fx.fixture.profile(),
+        minted.id,
+        &expect,
+        &ConsumptionBinding::RetainedIntent {
+            intent_digest: fx.facts.intent_digest,
+        },
+    )
+}
+
+/// Mints and consumes `request` as the parent, then returns its submission
+/// child request.
+pub(super) fn x402_child_request(fx: &Fx, mut request: MintRequest) -> MintRequest {
+    let parent = fx
+        .store
+        .mint_authorization(fx.fixture.profile(), &request)
         .unwrap();
+    consume_retained_intent(fx, &request, &parent).unwrap();
     request.parent = Some(parent.id);
     request.operation = None;
     request.binding = DomainBinding::X402Submit {
@@ -537,6 +617,7 @@ fn a_revocation_refuses_the_x402_payload_release_child() {
 }
 
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn consent_keeps_waiting_until_first_mint() {
     for route in ["begin", "adopt-live", "sweep", "waiting-expiry"] {
@@ -742,7 +823,6 @@ fn malformed_approval_images_refuse_inspection_and_mint() {
             .store
             .mint_authorization(fx.fixture.profile(), &fx.mint_request())
             .unwrap_err();
-        #[cfg(feature = "mainnet-write")]
         assert!(
             matches!(
                 read,
@@ -750,11 +830,6 @@ fn malformed_approval_images_refuse_inspection_and_mint() {
                     defect: super::super::store::StateDefect::Malformed
                 }
             ),
-            "malformed approval image: {read:?}"
-        );
-        #[cfg(not(feature = "mainnet-write"))]
-        assert!(
-            matches!(read, WindowStoreError::Invalid { .. }),
             "malformed approval image: {read:?}"
         );
         assert_eq!(

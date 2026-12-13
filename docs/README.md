@@ -61,6 +61,11 @@ describes.
   lifecycle, fixtures, and release gates.
 - [Audit-log recovery](maintainers/audit-log-recovery.md): the states that block
   the audit writer, and how to get out of each.
+- [Approval inspection](maintainers/approval-inspection.md): verifying stored
+  consent, verification context, and reason ordering without granting signing
+  authority.
+- [Contract transfer fee bounds](maintainers/contract-payment-fees.md): policy
+  fee cap bounds, lookup and arithmetic API, and full-total validation.
 - [Review checklist](maintainers/review-checklist.md): the production-readiness
   gate every change passes.
 

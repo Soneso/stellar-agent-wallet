@@ -48,9 +48,9 @@ use super::authorization::{
     MainnetSorobanIntentAuthorization, MainnetTxSignAuthorization, PolicyBinding, SignerBinding,
     SorobanIntentInner, TxSignInner,
 };
-use super::clock::{TestClockGuard, set_now_ms_for_test};
 use super::digest::{BindingFacts, approval_subject_classic};
 use super::{AuthorizationDomain, AuthorizationId, MainnetConsumer, SignerRole};
+use crate::clock::{TestClockGuard, set_now_ms_for_test};
 use crate::operation_entry;
 use crate::policy_state::{
     BusinessId, DomainBinding, IntentSlot, MintRequest, OpenOutcome, OpenRequest, OperationHandle,
@@ -63,7 +63,7 @@ use crate::submit::envelope_hash_hex;
 /// The seed of the source account and agent signer every fixture uses.
 pub(crate) const SIGNER_SEED: [u8; 32] = [0x2a; 32];
 
-/// The sequence every fixture transaction consumes.
+/// The sequence used by the `signed_envelope` and `unsigned_envelope` helpers.
 pub(crate) const SEQUENCE: i64 = 42;
 
 /// The policy the fixtures pin and bind.
@@ -111,6 +111,7 @@ pub(crate) fn tx_binding(unsigned_xdr: &str, tx_hash_hex: &str) -> DomainBinding
         tx_hash: stellar_agent_core::hex::decode_hex32(tx_hash_hex).unwrap(),
         source: account(SIGNER_SEED),
         sequence: SEQUENCE,
+        max_time: None,
     }
 }
 
@@ -148,7 +149,11 @@ pub(crate) fn fixture_policy_authority(now: u64) -> crate::policy_state::PolicyA
 
 /// Mints a fixture header's bound record in its own ledger, under
 /// [`fixture_policy_authority`] at the header's issue time.
-pub(crate) fn mint_header(header: &mut Header, binding: &DomainBinding, holds: &[WindowEntry]) {
+pub(crate) fn mint_header(
+    header: &mut Header<crate::Mainnet>,
+    binding: &DomainBinding,
+    holds: &[WindowEntry],
+) {
     let mut authority = fixture_policy_authority(header.issued_at_ms);
     authority.policy_digest = header.policy.digest;
     authority.policy_sequence = header.policy.sequence;
@@ -171,6 +176,7 @@ pub(crate) fn mint_header(header: &mut Header, binding: &DomainBinding, holds: &
         .mint_authorization(
             &target.profile,
             &MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -209,9 +215,28 @@ pub(crate) fn mint_header(header: &mut Header, binding: &DomainBinding, holds: &
     header.bindings_digest = minted.bindings_digest;
 }
 
+/// A real marker retained from a checked mainnet profile for layout fixtures.
+pub(crate) fn mainnet_marker() -> crate::Mainnet {
+    let dir = TempDir::new().unwrap();
+    let name = "header-marker";
+    let profile =
+        Profile::builder_mainnet_named(name, "https://rpc.example", "s", "a", "n", "a").build();
+    stellar_agent_core::profile::loader::save_to_dir(name, &profile, dir.path()).unwrap();
+    crate::NetworkContext::mainnet_write(
+        &profile,
+        &stellar_agent_core::profile::name::ResolvedProfileName::from_flag(name),
+        dir.path(),
+        crate::MainnetEndpointFlags::default(),
+    )
+    .unwrap()
+    .chain_marker()
+}
+
 /// A header with every fact valid at `now`: the mainnet chain, the
 /// `CliPay` consumer, `endpoint`, the fixture's agent signer, an audit proof
 /// over `facts` of `writer`, issued at `now` and expiring after [`TTL_MS`].
+/// Its oracle scope copies the claim profile's oracle host and is absent
+/// when the profile names no oracle.
 pub(crate) fn header(
     claim: ClaimTarget,
     profile: &str,
@@ -219,8 +244,16 @@ pub(crate) fn header(
     writer: &AuditWriterHandle,
     facts: VerifiedTipFacts,
     now: u64,
-) -> Header {
+) -> Header<crate::Mainnet> {
+    let oracle_scope = claim.profile.oracle_provider_url.as_ref().map(|url| {
+        crate::mainnet::authorization::OracleScope::new(
+            claim.profile.protection_requirements(),
+            stellar_agent_core::mainnet::enablement::normalize_endpoint_host(url.as_str()).unwrap(),
+        )
+    });
     Header {
+        oracle_scope,
+        chain_marker: mainnet_marker(),
         operation: None,
         intent_digest: None,
         predecessor: None,
@@ -276,7 +309,7 @@ pub(crate) fn approval_header(
     facts: VerifiedTipFacts,
     now: u64,
 ) -> (
-    Header,
+    Header<crate::Mainnet>,
     stellar_agent_test_support::keyring_mock::DefaultStoreGuard,
 ) {
     let store: Arc<keyring_core::CredentialStore> =
@@ -287,15 +320,17 @@ pub(crate) fn approval_header(
 
 /// A transaction authorization over `header` and `binding`.
 pub(crate) fn tx_authorization(
-    header: Header,
+    header: Header<crate::Mainnet>,
     binding: DomainBinding,
 ) -> MainnetTxSignAuthorization {
-    MainnetTxSignAuthorization::for_crate_tests(TxSignInner {
+    MainnetTxSignAuthorization::for_crate_tests(
         header,
-        binding,
-        entries: vec![],
-        _restriction: None,
-    })
+        TxSignInner {
+            binding,
+            entries: vec![],
+            _restriction: None,
+        },
+    )
 }
 
 /// A Soroban intent authorization for `X402Create` over `invocation` on
@@ -351,7 +386,7 @@ fn soroban_facts() -> VerifiedTipFacts {
 /// `X402Create` header, binding `invocation`, `nonce` and
 /// `signature_expiration_ledger`.
 fn soroban_over(
-    mut header: Header,
+    mut header: Header<crate::Mainnet>,
     invocation: &stellar_xdr::SorobanAuthorizedInvocation,
     nonce: i64,
     signature_expiration_ledger: u32,
@@ -362,32 +397,35 @@ fn soroban_over(
     header.consumer = MainnetConsumer::X402Create;
     let mainnet: [u8; 32] = Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into();
     let intent_digest = super::digest::soroban_intent_digest(&mainnet, invocation).unwrap();
-    MainnetSorobanIntentAuthorization::for_crate_tests(SorobanIntentInner {
-        entries: vec![],
-        facts: BindingFacts {
-            endpoint: None,
-            signer: [0; 32],
-            policy: [0; 32],
-            enablement: [0; 32],
-            witness: None,
-            reservation: None,
-            authority: [0; 32],
-            audit: [0; 32],
-            restriction: None,
-        },
-        authorization_ttl_ms: TTL_MS,
+    MainnetSorobanIntentAuthorization::for_crate_tests(
         header,
-        binding: DomainBinding::Soroban { intent_digest },
-        nonce,
-        signature_expiration_ledger,
-    })
+        SorobanIntentInner {
+            entries: vec![],
+            facts: BindingFacts {
+                endpoint: None,
+                signer: [0; 32],
+                policy: [0; 32],
+                enablement: [0; 32],
+                witness: None,
+                reservation: None,
+                authority: [0; 32],
+                audit: [0; 32],
+                restriction: None,
+            },
+            authorization_ttl_ms: TTL_MS,
+
+            binding: DomainBinding::Soroban { intent_digest },
+            nonce,
+            signature_expiration_ledger,
+        },
+    )
 }
 
 /// An unsigned mainnet transaction envelope from the fixture's source.
 pub(crate) fn unsigned_envelope() -> SignedTestEnvelope {
     SignedTestEnvelope::builder(SIGNER_SEED)
         .network_passphrase(MAINNET_PASSPHRASE)
-        .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+        .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
         .sequence(SEQUENCE)
         .unsigned()
         .build()
@@ -397,7 +435,7 @@ pub(crate) fn unsigned_envelope() -> SignedTestEnvelope {
 pub(crate) fn signed_envelope() -> SignedTestEnvelope {
     SignedTestEnvelope::builder(SIGNER_SEED)
         .network_passphrase(MAINNET_PASSPHRASE)
-        .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+        .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
         .sequence(SEQUENCE)
         .build()
 }
@@ -529,25 +567,62 @@ impl LedgerFixture {
             expiration,
             self.now,
         );
-        auth.0.header.profile = self.name.clone();
-        auth.0.entries = vec![hold(&self.name, self.now, amount)];
-        mint_header(&mut auth.0.header, &auth.0.binding, &auth.0.entries);
+        auth.header.profile = self.name.clone();
+        auth.payload.entries = vec![hold(&self.name, self.now, amount)];
+        mint_header(
+            &mut auth.header,
+            &auth.payload.binding,
+            &auth.payload.entries,
+        );
         auth
     }
 
     /// A fixture whose stores are fresh at `now`.
     pub(crate) fn new(label: &str, now: u64) -> Self {
+        Self::with_profile(label, now, |builder| builder)
+    }
+
+    /// [`Self::new`] over a profile whose primary endpoint
+    /// `https://rpc.example.invalid` and oracle endpoint
+    /// `https://oracle.example.invalid` carry attested independent provider
+    /// records, so its minted headers capture that oracle host.
+    pub(crate) fn with_oracle(label: &str, now: u64) -> Self {
+        use stellar_agent_core::profile::schema::{PrimaryProviderRecord, ProviderRecord};
+        Self::with_profile(label, now, |builder| {
+            builder
+                .rpc_url("https://rpc.example.invalid")
+                .primary_provider(PrimaryProviderRecord::new(
+                    "Fixture primary operator",
+                    "rpc.example.invalid",
+                ))
+                .oracle_provider_url(url::Url::parse("https://oracle.example.invalid").unwrap())
+                .oracle_provider(ProviderRecord::new(
+                    "Fixture oracle operator",
+                    "oracle.example.invalid",
+                    true,
+                ))
+        })
+    }
+
+    /// [`Self::new`] over the fixture's mainnet profile after `edit`.
+    pub(crate) fn with_profile(
+        label: &str,
+        now: u64,
+        edit: impl FnOnce(
+            stellar_agent_core::profile::schema::ProfileBuilder,
+        ) -> stellar_agent_core::profile::schema::ProfileBuilder,
+    ) -> Self {
         let clock = set_now_ms_for_test(now);
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let dir = TempDir::new().unwrap();
-        let mut profile = Profile::builder_mainnet_named(
+        let mut profile = edit(Profile::builder_mainnet_named(
             label,
             "https://rpc.example",
             "fixture-signer",
             &account(SIGNER_SEED),
             "fixture-nonce",
             "nonce",
-        )
+        ))
         .build();
         profile.audit_log_path = dir.path().join("audit.jsonl");
         let name = stellar_agent_core::profile::name::profile_name_for_approval(&profile);
@@ -591,7 +666,95 @@ impl LedgerFixture {
         endpoint: Option<(String, u64)>,
         _label: &str,
     ) -> MainnetTxSignAuthorization {
-        self.mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+        self.try_mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+            .unwrap()
+    }
+
+    /// [`Self::mint`] returning the underlying store error rather than panicking.
+    pub(crate) fn try_mint(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        endpoint: Option<(String, u64)>,
+        _label: &str,
+    ) -> Result<MainnetTxSignAuthorization, crate::policy_state::WindowStoreError> {
+        self.try_mint_for(binding, holds, endpoint, tip_facts(&self.writer), None)
+    }
+
+    /// Seeds an authenticated v21 snapshot with an additional Open authorization.
+    pub(crate) fn seed_legacy_v21_grant(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        endpoint: Option<(String, u64)>,
+        operation: Option<OperationLink>,
+    ) -> MainnetTxSignAuthorization {
+        let mut header = header(
+            self.claim_target(),
+            &self.name,
+            endpoint,
+            &self.writer,
+            tip_facts(&self.writer),
+            self.now,
+        );
+        let authority = fixture_policy_authority(self.now);
+        header.authority = AuthorityBinding::Policy(authority.clone());
+        let mut legacy_binding = binding;
+        if let DomainBinding::Transaction { max_time, .. } = &mut legacy_binding {
+            *max_time = None;
+        }
+        let minted = self
+            .window
+            .seed_legacy_v21_open_authorization(
+                &self.profile,
+                &MintRequest {
+                    pair_policy:
+                        stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    intent_digest: None,
+                    predecessor: None,
+                    approval_operation: None,
+                    chain: Caip2::Mainnet,
+                    binding: legacy_binding.clone(),
+                    consumer: header.consumer,
+                    policy_sequence: POLICY_SEQUENCE,
+                    policy_digest: POLICY_DIGEST,
+                    authority: crate::policy_state::MintAuthority::Policy(authority),
+                    chain_deadline_ms: None,
+                    restriction_end_ms: None,
+                    authorization_ttl_ms: TTL_MS,
+                    bindings: BindingFacts {
+                        endpoint: Some([1; 32]),
+                        signer: [2; 32],
+                        policy: [3; 32],
+                        enablement: [4; 32],
+                        witness: None,
+                        reservation: None,
+                        authority: [5; 32],
+                        audit: [6; 32],
+                        restriction: None,
+                    },
+                    holds: holds.to_vec(),
+                    parent: None,
+                    operation,
+                    floor: None,
+                    native_reservation: None,
+                },
+            )
+            .unwrap();
+        header.id = minted.id;
+        header.operation = operation;
+        header.reservation = minted.reservation;
+        header.issued_at_ms = minted.issued_at_ms;
+        header.expires_at_ms = minted.expires_at_ms;
+        header.bindings_digest = minted.bindings_digest;
+        MainnetTxSignAuthorization::for_crate_tests(
+            header,
+            TxSignInner {
+                binding: legacy_binding,
+                entries: holds.to_vec(),
+                _restriction: None,
+            },
+        )
     }
 
     /// [`Self::mint`] with an audit proof over `facts`.
@@ -603,7 +766,25 @@ impl LedgerFixture {
         _label: &str,
         facts: VerifiedTipFacts,
     ) -> MainnetTxSignAuthorization {
-        self.mint_for(binding, holds, endpoint, facts, None)
+        self.try_mint_for(binding, holds, endpoint, facts, None)
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mint_linked(
+        &self,
+        binding: DomainBinding,
+        holds: &[WindowEntry],
+        operation: OperationLink,
+    ) -> MainnetTxSignAuthorization {
+        self.try_mint_for(
+            binding,
+            holds,
+            None,
+            tip_facts(&self.writer),
+            Some(operation),
+        )
+        .unwrap()
     }
 
     /// An operation record binding the fixture's unsigned envelope under
@@ -644,7 +825,7 @@ impl LedgerFixture {
             let opened =
                 OperationRecorder::new(&self.window, &self.profile, &mut *guard, "request")
                     .open(&OpenRequest {
-                        business_id: BusinessId::parse(business_id).unwrap(),
+                        business_id: Some(BusinessId::parse(business_id).unwrap()),
                         tool: OperationTool::CliPay,
                         kind: OperationKind::Pay,
                         intent: IntentSlot::Envelope {
@@ -664,13 +845,15 @@ impl LedgerFixture {
             };
             handle
         };
-        let authorization = self.mint_for(
-            binding,
-            holds,
-            None,
-            tip_facts(&self.writer),
-            Some(operation_entry::next_attempt_link(&handle)),
-        );
+        let authorization = self
+            .try_mint_for(
+                binding,
+                holds,
+                None,
+                tip_facts(&self.writer),
+                Some(operation_entry::next_attempt_link(&handle)),
+            )
+            .unwrap();
         (handle, authorization)
     }
 
@@ -705,14 +888,14 @@ impl LedgerFixture {
 
     /// [`Self::mint_with_facts`] linked to the operation attempt `operation`
     /// names, when one is given.
-    fn mint_for(
+    fn try_mint_for(
         &self,
         binding: DomainBinding,
         holds: &[WindowEntry],
         endpoint: Option<(String, u64)>,
         facts: VerifiedTipFacts,
         operation: Option<OperationLink>,
-    ) -> MainnetTxSignAuthorization {
+    ) -> Result<MainnetTxSignAuthorization, crate::policy_state::WindowStoreError> {
         let mut header = header(
             self.claim_target(),
             &self.name,
@@ -723,54 +906,54 @@ impl LedgerFixture {
         );
         let authority = fixture_policy_authority(self.now);
         header.authority = AuthorityBinding::Policy(authority.clone());
-        let minted = self
-            .window
-            .mint_authorization(
-                &self.profile,
-                &MintRequest {
-                    intent_digest: None,
-                    predecessor: None,
-                    approval_operation: None,
-                    chain: Caip2::Mainnet,
-                    binding: binding.clone(),
-                    consumer: header.consumer,
-                    policy_sequence: POLICY_SEQUENCE,
-                    policy_digest: POLICY_DIGEST,
-                    authority: crate::policy_state::MintAuthority::Policy(authority),
-                    chain_deadline_ms: None,
-                    restriction_end_ms: None,
-                    authorization_ttl_ms: TTL_MS,
-                    bindings: BindingFacts {
-                        endpoint: Some([1; 32]),
-                        signer: [2; 32],
-                        policy: [3; 32],
-                        enablement: [4; 32],
-                        witness: None,
-                        reservation: None,
-                        authority: [5; 32],
-                        audit: [6; 32],
-                        restriction: None,
-                    },
-                    holds: holds.to_vec(),
-                    parent: None,
-                    operation,
-                    floor: None,
-                    native_reservation: None,
+        let minted = self.window.mint_authorization(
+            &self.profile,
+            &MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                intent_digest: None,
+                predecessor: None,
+                approval_operation: None,
+                chain: Caip2::Mainnet,
+                binding: binding.clone(),
+                consumer: header.consumer,
+                policy_sequence: POLICY_SEQUENCE,
+                policy_digest: POLICY_DIGEST,
+                authority: crate::policy_state::MintAuthority::Policy(authority),
+                chain_deadline_ms: None,
+                restriction_end_ms: None,
+                authorization_ttl_ms: TTL_MS,
+                bindings: BindingFacts {
+                    endpoint: Some([1; 32]),
+                    signer: [2; 32],
+                    policy: [3; 32],
+                    enablement: [4; 32],
+                    witness: None,
+                    reservation: None,
+                    authority: [5; 32],
+                    audit: [6; 32],
+                    restriction: None,
                 },
-            )
-            .unwrap();
+                holds: holds.to_vec(),
+                parent: None,
+                operation,
+                floor: None,
+                native_reservation: None,
+            },
+        )?;
         header.id = minted.id;
         header.operation = operation;
         header.reservation = minted.reservation;
         header.issued_at_ms = minted.issued_at_ms;
         header.expires_at_ms = minted.expires_at_ms;
         header.bindings_digest = minted.bindings_digest;
-        MainnetTxSignAuthorization::for_crate_tests(TxSignInner {
+        Ok(MainnetTxSignAuthorization::for_crate_tests(
             header,
-            binding,
-            entries: holds.to_vec(),
-            _restriction: None,
-        })
+            TxSignInner {
+                binding,
+                entries: holds.to_vec(),
+                _restriction: None,
+            },
+        ))
     }
 
     /// The wallet recorder of a `stellar_pay_commit` submission sizing
@@ -893,7 +1076,7 @@ impl stellar_agent_core::timefmt::Clock for FixedWall {
 }
 
 /// An audit sink for the fixture's own durable record writes.
-struct FixtureRows;
+pub(crate) struct FixtureRows;
 
 impl crate::policy_state::OperationAudit for FixtureRows {
     fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
@@ -954,7 +1137,7 @@ impl ResolverFixture {
         // transaction carries sequence 2.
         let source = SignedTestEnvelope::builder(SIGNER_SEED)
             .network_passphrase(MAINNET_PASSPHRASE)
-            .time_bounds(0, super::clock::now_ms().unwrap() / 1000 + 120)
+            .time_bounds(0, crate::clock::now_ms().unwrap() / 1000 + 120)
             .amount_stroops(10)
             .sequence(2)
             .unsigned()
@@ -1142,6 +1325,7 @@ impl ResolverFixture {
                 let tool = match rule["match"]["tool"].as_str().unwrap() {
                     "stellar_pay" => "stellar_pay",
                     "stellar_pay_commit" => "stellar_pay_commit",
+                    "stellar_toolset_invoke" => "stellar_toolset_invoke",
                     "stellar_claim" => "stellar_claim",
                     "stellar_x402_create_payment" => "stellar_x402_create_payment",
                     "stellar_x402_authenticated_payment" => "stellar_x402_authenticated_payment",
@@ -1281,7 +1465,7 @@ impl ResolverFixture {
         let rule_ttl_ms = witness.expires_at_ms() - witness.created_at_ms();
         let opened = OperationRecorder::new(&self.window, &self.profile, &mut FixtureRows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse(witness.nonce()).unwrap(),
+                business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 // A placeholder canonical intent matches no envelope, and an
@@ -1402,12 +1586,12 @@ impl ResolverFixture {
 
     /// The operator's witness of `entry` as `kind` over `subject`.
     ///
-    /// The entry is inserted into its own store and consented through the
-    /// production attester with a presence the fixture credential signs over
-    /// a challenge issued under the current signed policy; the witness comes
-    /// from the production producer under the same policy. The attester and
-    /// the producer read the wall clock, so `entry`'s lifetime covers the
-    /// present; the resolver reads the fixture's clock.
+    /// The entry has its own store and uses the production attester.
+    /// The fixture credential signs presence over a challenge under the current signed policy.
+    /// The production witness producer uses that same policy.
+    /// The helper clamps the network fixture time between entry creation and
+    /// the midpoint of its lifetime.
+    /// Its local wall-clock guard spans attestation and verification, then drops when the helper returns.
     pub(crate) fn attested(
         &self,
         entry: &stellar_agent_core::approval::PendingApproval,
@@ -1455,7 +1639,7 @@ impl ResolverFixture {
         // entry's lifetime consents at that bound: an operator approves a
         // live entry.
         let created = entry.created_at_unix_ms;
-        let presence_at = super::clock::now_ms().unwrap().clamp(
+        let presence_at = crate::clock::now_ms().unwrap().clamp(
             created,
             created + entry.expires_at_unix_ms.saturating_sub(created) / 2,
         );
@@ -1642,6 +1826,49 @@ impl ResolverFixture {
             &profile,
             "operator",
         )
+    }
+
+    /// Signs the fixture's policy body again at the next sequence with the
+    /// same owner and publishes it where the approval authority reads it, as
+    /// `profile sign-policy` does: the pin advances to it under the
+    /// policy-state lock before the file is replaced. Returns the new
+    /// sequence.
+    pub(crate) fn resign(&self) -> i64 {
+        use stellar_agent_core::policy::v1::{
+            canonical, signature,
+            verified::{OwnerKeySource, PolicyLoad, publish_signed_policy},
+        };
+        let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+        let mut doc = std::fs::read_to_string(self.policy_path())
+            .unwrap()
+            .parse::<toml_edit::DocumentMut>()
+            .unwrap();
+        doc.remove("signature");
+        let sequence = doc["sequence"].as_integer().unwrap() + 1;
+        doc["sequence"] = toml_edit::value(sequence);
+        let raw = doc.to_string();
+        let canonical = canonical::canonical_bytes(&raw).unwrap();
+        let signature = signature::sign(&signature::digest(&canonical), &owner);
+        let signed = format!(
+            "{raw}\n[signature]\nowner_id = \"{}\"\nsig = \"{}\"\n",
+            stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()),
+            stellar_agent_core::hex::encode(&signature)
+        );
+        let advanced = publish_signed_policy(
+            &PolicyLoad {
+                path: &self.policy_path(),
+                profile: &self.profile,
+                profile_name: "operator",
+                owner_pubkey: &owner.verifying_key().to_bytes(),
+                owner_source: OwnerKeySource::Keyring,
+                window_path: &self.window_path(),
+            },
+            &signed,
+            |path, text| std::fs::write(path, text),
+        )
+        .unwrap();
+        assert!(advanced, "the re-sign advances the pin");
+        sequence
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

@@ -5763,6 +5763,44 @@ impl SignersManager {
         reader.find_latest_signer_set_view(rule_id, smart_account_redacted, &digest)
     }
 
+    /// Synchronous core of [`Self::read_baseline_locked`]: reads the newest
+    /// signer-set state row of `rule_id` from the local audit log without any
+    /// RPC call.
+    ///
+    /// # Errors
+    ///
+    /// - [`SaError::SignerSetMissingBaseline`]: the rule has no state row.
+    /// - [`SaError::SignerSetBaselineLegacy`]: the newest row is version 1
+    ///   and `on_v1` is [`V1Handling::RefuseLegacy`].
+    /// - [`SaError::AuditLog`]: audit-log integrity violation.
+    pub(crate) fn read_baseline_sync(
+        &self,
+        rule_id: u32,
+        smart_account_strkey: &str,
+        smart_account_redacted: &str,
+        on_v1: V1Handling,
+        request_id: &str,
+    ) -> Result<BaselineRead, SaError> {
+        let payload = self
+            .read_signer_set_view(rule_id, smart_account_strkey, smart_account_redacted)?
+            .ok_or_else(|| SaError::SignerSetMissingBaseline {
+                smart_account_redacted: RedactedStrkey::from_already_redacted(
+                    smart_account_redacted,
+                ),
+                request_id: request_id.to_owned(),
+            })?;
+        if on_v1 == V1Handling::RefuseLegacy && matches!(payload.view(), SignerSetView::V1(_)) {
+            return Err(SaError::SignerSetBaselineLegacy {
+                rule_id,
+                smart_account_redacted: RedactedStrkey::from_already_redacted(
+                    smart_account_redacted,
+                ),
+                request_id: request_id.to_owned(),
+            });
+        }
+        Ok(BaselineRead { payload, rule_id })
+    }
+
     /// Reads the newest signer-set state row of the rule `guard` locks, of
     /// either snapshot version. No RPC.
     ///
@@ -5783,30 +5821,14 @@ impl SignersManager {
         on_v1: V1Handling,
         request_id: &str,
     ) -> Result<BaselineRead, SaError> {
-        let rule_id = guard.rule_id();
         let smart_account_redacted = guard.smart_account_redacted();
-        let payload = self
-            .read_signer_set_view(
-                rule_id,
-                guard.smart_account_strkey(),
-                &smart_account_redacted,
-            )?
-            .ok_or_else(|| SaError::SignerSetMissingBaseline {
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted.as_str(),
-                ),
-                request_id: request_id.to_owned(),
-            })?;
-        if on_v1 == V1Handling::RefuseLegacy && matches!(payload.view(), SignerSetView::V1(_)) {
-            return Err(SaError::SignerSetBaselineLegacy {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted(
-                    smart_account_redacted,
-                ),
-                request_id: request_id.to_owned(),
-            });
-        }
-        Ok(BaselineRead { payload, rule_id })
+        self.read_baseline_sync(
+            guard.rule_id(),
+            guard.smart_account_strkey(),
+            &smart_account_redacted,
+            on_v1,
+            request_id,
+        )
     }
 
     /// Compares the chain with `baseline`, the state row of the rule `guard`
@@ -8743,7 +8765,7 @@ async fn fetch_entries_by_key(
     let response = client
         .get_ledger_entries(keys)
         .await
-        .map_err(|e| format!("get_ledger_entries failed: {e}"))?;
+        .map_err(|e| e.to_string())?;
 
     let mut by_pos: Vec<Option<LedgerEntryData>> = vec![None; keys.len()];
     for entry_result in response.entries.unwrap_or_default() {
@@ -9158,6 +9180,41 @@ pub(crate) async fn simulate_read_only_described(
     outcome.map(|return_val| (return_val, latest_ledger))
 }
 
+/// Selects a simulation source without imposing a caller's timeout policy.
+/// `None` uses the sentinel and sequence zero without an account lookup;
+/// `Some(G)` fetches the existing account's sequence.
+pub(crate) async fn read_only_source<'a>(
+    rpc_client: &StellarRpcClient,
+    source: Option<&'a str>,
+) -> Result<(&'a str, String), SaError> {
+    if let Some(source) = source {
+        let view = fetch_account(rpc_client, source, &[]).await.map_err(|e| {
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                redacted_reason: format!("source-account fetch failed: {e}"),
+            }
+        })?;
+        Ok((source, view.sequence_number.to_string()))
+    } else {
+        Ok((SIMULATE_SENTINEL_G, "0".to_owned()))
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn absent_read_only_source_is_sentinel_with_zero_sequence() -> Result<(), SaError> {
+    let client = StellarRpcClient::new("http://127.0.0.1:1").map_err(|e| {
+        SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: e.to_string(),
+        }
+    })?;
+    let (source, sequence) = read_only_source(&client, None).await?;
+    assert_eq!(source, SIMULATE_SENTINEL_G);
+    assert_eq!(sequence, "0");
+    Ok(())
+}
+
 /// Read-only simulate helper (no auth, no signing) that returns the
 /// simulation's outcome beside the `latestLedger` its response reported.
 ///
@@ -9212,21 +9269,12 @@ async fn simulate_read_only_at_ledger(
     let rpc_client = StellarRpcClient::new(rpc_url)
         .map_err(|e| auth_payload_err(format!("StellarRpcClient construction failed: {e}")))?;
 
-    let (effective_source, sequence) = if let Some(source_account_strkey) = source_account_strkey {
-        let source_view = tokio::time::timeout(
-            timeout,
-            fetch_account(&rpc_client, source_account_strkey, &[]),
-        )
-        .await
-        .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))?
-        .map_err(|e| auth_payload_err(format!("source-account fetch failed: {e}")))?;
-        (
-            source_account_strkey,
-            source_view.sequence_number.to_string(),
-        )
-    } else {
-        (SIMULATE_SENTINEL_G, "0".to_owned())
-    };
+    let (effective_source, sequence) = tokio::time::timeout(
+        timeout,
+        read_only_source(&rpc_client, source_account_strkey),
+    )
+    .await
+    .map_err(|_| auth_payload_err("source-account fetch timed out".to_owned()))??;
 
     let mut source_account = BaselibAccount::new(effective_source, &sequence)
         .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
@@ -14316,5 +14364,156 @@ pub(crate) mod tests {
             "{:?}",
             result.err()
         );
+    }
+
+    #[test]
+    fn read_baseline_sync_refuses_missing_baseline() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = read_manager("http://127.0.0.1:1", &dir);
+        let account = scaddress_to_strkey(&testnet_target()).unwrap();
+        let redacted = redact_strkey_first5_last5(&account);
+        let res =
+            manager.read_baseline_sync(1, &account, &redacted, V1Handling::Compare, "req-missing");
+        assert!(matches!(res, Err(SaError::SignerSetMissingBaseline { .. })));
+    }
+
+    #[test]
+    fn read_baseline_sync_refuses_v1_when_refuse_legacy() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = read_manager("http://127.0.0.1:1", &dir);
+        let account = scaddress_to_strkey(&testnet_target()).unwrap();
+        let redacted = redact_strkey_first5_last5(&account);
+        let observed = stellar_agent_core::audit_log::signer_set::ObservedSignerSet {
+            signer_count: 1,
+            threshold: 1,
+            signer_ids: vec![0],
+            signer_pubkeys: vec![SignerPubkey::Ed25519 { pubkey: [0x33; 32] }],
+        };
+        let entry = AuditEntry::new_sa_signer_added(
+            1,
+            0,
+            &observed,
+            vec!["33333333".to_owned()],
+            RedactedStrkey::from_already_redacted(&redacted),
+            "stellar:testnet",
+            "req-v1",
+        );
+        manager
+            .audit_writer()
+            .lock()
+            .unwrap()
+            .write_entry(entry)
+            .unwrap();
+
+        let res = manager.read_baseline_sync(
+            1,
+            &account,
+            &redacted,
+            V1Handling::RefuseLegacy,
+            "req-legacy",
+        );
+        assert!(matches!(
+            res,
+            Err(SaError::SignerSetBaselineLegacy { rule_id: 1, .. })
+        ));
+        assert!(
+            manager
+                .read_baseline_sync(1, &account, &redacted, V1Handling::Compare, "req-compare")
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn read_baseline_locked_forwards_to_read_baseline_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = read_manager("http://127.0.0.1:1", &dir);
+        let target = testnet_target();
+        let account = scaddress_to_strkey(&target).unwrap();
+        write_entry_guard_baselines(&manager, &target);
+        let guard = manager
+            .acquire_rule_lock(&account, 1, lock_test_budget())
+            .await
+            .unwrap();
+        let read = manager
+            .read_baseline_locked(&guard, V1Handling::RefuseLegacy, "req-locked")
+            .await
+            .unwrap();
+        assert_eq!(read.rule_id, 1);
+    }
+
+    /// H3 (`S:5824-5831`): `read_baseline_locked` forwards guard identity,
+    /// redacted smart account, `V1Handling`, and `request_id` on every refusal
+    /// and success path.
+    #[tokio::test]
+    async fn read_baseline_locked_forwards_error_correlation_fields_and_v1_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = read_manager("http://127.0.0.1:1", &dir);
+        let target = testnet_target();
+        let account = scaddress_to_strkey(&target).unwrap();
+        let expected_redacted = redact_strkey_first5_last5(&account);
+        let guard = manager
+            .acquire_rule_lock(&account, 2, lock_test_budget())
+            .await
+            .unwrap();
+
+        match manager
+            .read_baseline_locked(&guard, V1Handling::Compare, "req-locked-missing")
+            .await
+            .err()
+        {
+            Some(SaError::SignerSetMissingBaseline {
+                smart_account_redacted,
+                request_id,
+            }) => {
+                assert_eq!(smart_account_redacted.as_str(), expected_redacted);
+                assert_eq!(request_id, "req-locked-missing");
+            }
+            other => panic!("expected SignerSetMissingBaseline, got {other:?}"),
+        }
+
+        let observed = stellar_agent_core::audit_log::signer_set::ObservedSignerSet {
+            signer_count: 1,
+            threshold: 1,
+            signer_ids: vec![0],
+            signer_pubkeys: vec![SignerPubkey::Ed25519 { pubkey: [0x33; 32] }],
+        };
+        let v1_entry = AuditEntry::new_sa_signer_added(
+            2,
+            0,
+            &observed,
+            vec!["33333333".to_owned()],
+            RedactedStrkey::from_already_redacted(&expected_redacted),
+            "stellar:testnet",
+            "req-v1-seed",
+        );
+        manager
+            .audit_writer()
+            .lock()
+            .unwrap()
+            .write_entry(v1_entry)
+            .unwrap();
+
+        match manager
+            .read_baseline_locked(&guard, V1Handling::RefuseLegacy, "req-locked-legacy")
+            .await
+            .err()
+        {
+            Some(SaError::SignerSetBaselineLegacy {
+                rule_id,
+                smart_account_redacted,
+                request_id,
+            }) => {
+                assert_eq!(rule_id, 2);
+                assert_eq!(smart_account_redacted.as_str(), expected_redacted);
+                assert_eq!(request_id, "req-locked-legacy");
+            }
+            other => panic!("expected SignerSetBaselineLegacy, got {other:?}"),
+        }
+
+        let read = manager
+            .read_baseline_locked(&guard, V1Handling::Compare, "req-locked-compare")
+            .await
+            .unwrap();
+        assert_eq!(read.rule_id, 2);
     }
 }

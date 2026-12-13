@@ -23,23 +23,12 @@ use stellar_agent_network::{
     Signer,
     keyring::{rotate_keyring_secret_32, signer_from_keyring},
 };
-use stellar_agent_test_support::{CaptureWriter, keyring_mock};
+use stellar_agent_test_support::{
+    CaptureWriter,
+    keyring_mock::{self, gstrkey_for_seed, sstrkey_for_seed, store_sstrkey},
+};
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
-
-fn gstrkey_for_seed(seed: [u8; 32]) -> String {
-    let signing_key = ed25519_dalek::SigningKey::from_bytes(&seed);
-    stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
-        .to_string()
-        .to_string()
-}
-
-fn sstrkey_for_seed(seed: [u8; 32]) -> String {
-    stellar_strkey::ed25519::PrivateKey(seed)
-        .as_unredacted()
-        .to_string()
-        .to_string()
-}
 
 fn unique_ref(tag: &str) -> KeyringEntryRef {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,14 +37,6 @@ fn unique_ref(tag: &str) -> KeyringEntryRef {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     KeyringEntryRef::new(format!("stellar-agent-ext-test-{tag}-{ts}"), "default")
-}
-
-fn store_sstrkey(entry_ref: &KeyringEntryRef, sstrkey: &str) {
-    let entry = keyring_core::Entry::new(&entry_ref.service, &entry_ref.account)
-        .expect("mock entry construction must succeed");
-    entry
-        .set_password(sstrkey)
-        .expect("mock store set_password must succeed");
 }
 
 // ─── sign_auth_digest ────────────────────────────────────────────────────────
@@ -70,7 +51,11 @@ async fn sign_auth_digest_happy_path_and_verify() {
     let seed = [0x11u8; 32];
     let entry_ref = unique_ref("auth-digest-happy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -102,7 +87,11 @@ async fn sign_auth_digest_after_entry_deletion_returns_keyring_not_found() {
     let seed = [0x22u8; 32];
     let entry_ref = unique_ref("auth-digest-deleted");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -131,7 +120,11 @@ async fn sign_soroban_address_auth_payload_happy_path_and_verify() {
     let seed = [0x33u8; 32];
     let entry_ref = unique_ref("soroban-auth-happy");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -161,7 +154,11 @@ async fn sign_soroban_address_auth_payload_host_swap_detected() {
     let original_seed = [0x44u8; 32];
     let entry_ref = unique_ref("soroban-auth-swap");
     let expected_g = gstrkey_for_seed(original_seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(original_seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(original_seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -195,7 +192,11 @@ async fn signer_trait_sign_tx_payload() {
     let seed = [0x66u8; 32];
     let entry_ref = unique_ref("trait-tx");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -205,7 +206,12 @@ async fn signer_trait_sign_tx_payload() {
     let signer: &dyn Signer = &handle;
     let payload = crate::payload_fixtures::tx_payload(0x01);
     let sig = signer.sign_tx_payload(&payload).await.expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        payload.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait tx payload signature must verify");
 }
 
 /// `Signer::sign_auth_digest` via trait dispatch.
@@ -217,7 +223,11 @@ async fn signer_trait_sign_auth_digest() {
     let seed = [0x77u8; 32];
     let entry_ref = unique_ref("trait-auth");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -226,7 +236,12 @@ async fn signer_trait_sign_auth_digest() {
     let signer: &dyn Signer = &handle;
     let digest = crate::payload_fixtures::auth_digest(0x02);
     let sig = signer.sign_auth_digest(&digest).await.expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        digest.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait auth digest signature must verify");
 }
 
 /// `Signer::sign_soroban_address_auth_payload` via trait dispatch.
@@ -238,7 +253,11 @@ async fn signer_trait_sign_soroban_address_auth_payload() {
     let seed = [0x88u8; 32];
     let entry_ref = unique_ref("trait-soroban");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -250,7 +269,12 @@ async fn signer_trait_sign_soroban_address_auth_payload() {
         .sign_soroban_address_auth_payload(&payload)
         .await
         .expect("must sign");
-    assert_eq!(sig.len(), 64);
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&handle.public_key().0).unwrap();
+    vk.verify_strict(
+        payload.as_bytes(),
+        &ed25519_dalek::Signature::from_bytes(&sig),
+    )
+    .expect("trait soroban auth payload signature must verify");
 }
 
 /// `Signer::public_key()` via trait dispatch returns the cached key.
@@ -262,7 +286,11 @@ async fn signer_trait_public_key() {
     let seed = [0x99u8; 32];
     let entry_ref = unique_ref("trait-pubkey");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
@@ -297,15 +325,18 @@ async fn no_storage_access_maps_to_keyring_platform_error() {
     let seed = [0xC1u8; 32];
     let entry_ref = unique_ref("no-storage-access");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
         .expect("handle construction must succeed");
 
-    // Arm the NoStorageAccess error — the next get_password call during
-    // sign_tx_payload will return this error, which map_keyring_operation_error maps
-    // to KeyringPlatformError.
+    // Inject NoStorageAccess into the signing read to check its
+    // KeyringPlatformError classification.
     let entry =
         keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).expect("mock entry");
     let cred: &mock::Cred = entry
@@ -341,13 +372,17 @@ async fn bad_encoding_maps_to_keyring_platform_error_via_mock() {
     let seed = [0xD2u8; 32];
     let entry_ref = unique_ref("bad-encoding");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await
         .expect("handle construction must succeed");
 
-    // Arm BadEncoding — next get_password returns non-UTF-8 bytes.
+    // Inject BadEncoding into the signing read to check its safe classification.
     let entry =
         keyring_core::Entry::new(&entry_ref.service, &entry_ref.account).expect("mock entry");
     let cred: &mock::Cred = entry
@@ -377,11 +412,8 @@ async fn bad_encoding_maps_to_keyring_platform_error_via_mock() {
 
 // ─── rotate_keyring_secret_32 ────────────────────────────────────────────────
 
-/// Rotating twice replaces the prior secret with a new 32-byte value.
-///
-/// The second rotation must produce a different base64-encoded secret, proving
-/// the function generates fresh CSPRNG bytes each time rather than re-using the
-/// previous value.
+/// Checks that two rotations store different values and the second decodes
+/// to 32 bytes.
 #[test]
 #[serial]
 fn rotate_keyring_secret_32_second_rotation_changes_secret() {
@@ -402,14 +434,12 @@ fn rotate_keyring_secret_32_second_rotation_changes_secret() {
         .get_password()
         .expect("read after second rotation");
 
-    // The two CSPRNG-derived secrets are astronomically unlikely to collide.
-    // If they do, the CSPRNG is broken — which is a real bug, not a test flaw.
     assert_ne!(
         first, second,
         "second rotation must produce a different secret from the first"
     );
 
-    // Both must decode as valid 32-byte base64url-no-pad secrets.
+    // Check the second value's base64url encoding and decoded length.
     use base64::Engine as _;
     let dec1 = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(second.as_bytes())
@@ -419,27 +449,24 @@ fn rotate_keyring_secret_32_second_rotation_changes_secret() {
 
 // ─── redact_keyring_coord short-value branch ─────────────────────────────────
 
-/// `redact_keyring_coord` for a value ≤10 chars returns the value unchanged.
-///
-/// The function's contract: strings longer than 10 characters get the
-/// first-5…last-5 truncation; strings of 10 or fewer characters are returned
-/// as-is. This test triggers the `else` branch of that length check.
-///
-/// The function is private (`fn redact_keyring_coord`); we exercise it
-/// indirectly by constructing a `KeyringSignHandle` with a short service name
-/// and observing the tracing event, which calls `redact_keyring_coord` on the
-/// service field.
+/// Checks that the handle-construction event preserves a short service name.
+/// `redact_keyring_coord` preserves values of at most ten Unicode characters;
+/// longer values retain their first and last five characters.
 #[tokio::test]
 #[serial]
 async fn signer_from_keyring_with_short_service_name_logs_unredacted() {
     keyring_mock::install().expect("mock store init");
 
-    // Service name ≤10 chars: "short-svc" (9 chars) — must appear unredacted.
+    // Nine characters place this service name below the truncation boundary.
     let short_service = "short-svc";
     let seed = [0xA0u8; 32];
     let entry_ref = KeyringEntryRef::new(short_service, "default");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let writer = CaptureWriter::new();
     let subscriber = tracing_subscriber::fmt()
@@ -482,7 +509,11 @@ async fn sign_tx_payload_platform_error_is_logged_as_keyring_platform_error() {
     let seed = [0xB0u8; 32];
     let entry_ref = unique_ref("platform-error-kind");
     let expected_g = gstrkey_for_seed(seed);
-    store_sstrkey(&entry_ref, &sstrkey_for_seed(seed));
+    store_sstrkey(
+        &entry_ref.service,
+        &entry_ref.account,
+        &sstrkey_for_seed(seed),
+    );
 
     let handle = signer_from_keyring(&entry_ref, &expected_g)
         .await

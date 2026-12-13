@@ -27,7 +27,7 @@
 //!     summarize,
 //! };
 //! use stellar_agent_core::policy::v1::validate_unsigned_policy;
-//! use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+//! use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 //!
 //! let derived = derive(&PresetInput {
 //!     preset: find_preset("api-week").unwrap(),
@@ -41,7 +41,7 @@
 //! assert_eq!(derived.daily_cap_stroops, 50_000_000);
 //! assert_eq!(derived.calls_per_hour, 63);
 //!
-//! let body = policy_body("agent", &derived);
+//! let body = policy_body("agent", Caip2::Mainnet, &derived);
 //! assert!(validate_unsigned_policy(&body, "agent", MAINNET_PASSPHRASE).is_ok());
 //!
 //! let summary = summarize(&body.parse().unwrap(), MAINNET_PASSPHRASE, AuthorityStatus::Draft);
@@ -96,8 +96,6 @@ fn total_budget_allocation_note(policy_version: Option<i64>) -> &'static str {
         _ => TOTAL_BUDGET_ALLOCATION_RULE,
     }
 }
-
-const MAINNET_CHAIN: &str = "stellar:mainnet";
 
 /// The rounding step of the floor: 0.1 XLM.
 const TENTH_XLM_STROOPS: i128 = 1_000_000;
@@ -671,11 +669,12 @@ fn toml_string(text: &str) -> String {
     Value::from(text).decorated("", "").to_string()
 }
 
-fn push_rule(body: &mut String, tool: &str, criteria: &[String]) {
+fn push_rule(body: &mut String, tool: &str, chain: Caip2, criteria: &[String]) {
     body.push_str("\n[[rules]]\n");
     body.push_str(&format!(
-        "match = {{ tool = {}, chain = \"{MAINNET_CHAIN}\" }}\n",
-        toml_string(tool)
+        "match = {{ tool = {}, chain = \"{}\" }}\n",
+        toml_string(tool),
+        chain.caip2_str()
     ));
     if criteria.is_empty() {
         body.push_str("criteria = []\n");
@@ -697,10 +696,10 @@ fn rate_limits(per_minute: u32, per_hour: u32) -> [String; 2] {
 }
 
 /// Writes the unsigned `version = 2` policy body of `derived` for the profile
-/// `profile_name`.
+/// `profile_name` on `chain`.
 ///
 /// The body holds `scope = "profile:{profile_name}"` and `sequence = 1`, no
-/// `[mainnet]` table, and no comment. Every rule matches `stellar:mainnet`,
+/// protections table, and no comment. Every rule matches `chain`,
 /// decides `allow`, and sets `allow_opaque_signing = false`:
 ///
 /// - `stellar_pay`, `stellar_pay_commit`, and both x402 tools carry the asset
@@ -720,7 +719,7 @@ fn rate_limits(per_minute: u32, per_hour: u32) -> [String; 2] {
 /// - The read-only tools carry no criterion. Native account funding, and the
 ///   trustline tools of an XLM profile, have no rule and deny by default.
 #[must_use]
-pub fn policy_body(profile_name: &str, derived: &DerivedSpending) -> String {
+pub fn policy_body(profile_name: &str, chain: Caip2, derived: &DerivedSpending) -> String {
     let asset = toml_string(&derived.asset.policy_id());
     let amount = |stroops: i128| toml_string(&stroops.to_string());
     let mut body = format!(
@@ -786,7 +785,7 @@ pub fn policy_body(profile_name: &str, derived: &DerivedSpending) -> String {
             derived.calls_per_minute,
             derived.calls_per_hour,
         ));
-        push_rule(&mut body, tool, &criteria);
+        push_rule(&mut body, tool, chain, &criteria);
     }
     if matches!(derived.asset, PresetAsset::Usdc { .. }) {
         for tool in MAINNET_TRUSTLINE_TOOLS {
@@ -794,18 +793,19 @@ pub fn policy_body(profile_name: &str, derived: &DerivedSpending) -> String {
                 "{{ kind = \"asset_allowlist\", assets = [{asset}] }}"
             )];
             criteria.extend(rate_limits(AUXILIARY_PER_MINUTE, AUXILIARY_PER_HOUR));
-            push_rule(&mut body, tool, &criteria);
+            push_rule(&mut body, tool, chain, &criteria);
         }
     }
     for tool in MAINNET_CLAIM_TOOLS {
         push_rule(
             &mut body,
             tool,
+            chain,
             &rate_limits(AUXILIARY_PER_MINUTE, AUXILIARY_PER_HOUR),
         );
     }
     for tool in MAINNET_READ_ONLY_TOOLS {
-        push_rule(&mut body, tool, &[]);
+        push_rule(&mut body, tool, chain, &[]);
     }
     body
 }
@@ -827,6 +827,7 @@ pub fn policy_body(profile_name: &str, derived: &DerivedSpending) -> String {
 /// use stellar_agent_core::policy::v1::presets::{
 ///     PresetAsset, PresetInput, add_recipient, derive, find_preset, policy_body,
 /// };
+/// use stellar_agent_core::profile::caip2::Caip2;
 ///
 /// let issuer = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 /// let derived = derive(&PresetInput {
@@ -839,8 +840,8 @@ pub fn policy_body(profile_name: &str, derived: &DerivedSpending) -> String {
 /// })
 /// .unwrap();
 /// let recipient = "GAEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSCIJBEEQSH7S";
-/// assert!(!policy_body("agent", &derived).contains(recipient));
-/// let body = add_recipient(&policy_body("agent", &derived), recipient).unwrap();
+/// assert!(!policy_body("agent", Caip2::Mainnet, &derived).contains(recipient));
+/// let body = add_recipient(&policy_body("agent", Caip2::Mainnet, &derived), recipient).unwrap();
 /// assert!(body.contains(recipient));
 /// ```
 pub fn add_recipient(body: &str, recipient: &str) -> Result<String, PresetError> {
@@ -1434,10 +1435,12 @@ pub enum AuthorityStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FeeCapStatus {
-    /// The body has no `[mainnet]` table; enablement writes the preset cap.
+    /// The cap awaits owner verification; enablement supplies an absent preset cap.
     Planned,
-    /// The body's `[mainnet]` table holds the cap.
+    /// The verified body's protection table holds the cap.
     Signed,
+    /// No integer cap can be reported from the unavailable or malformed body.
+    Unavailable,
 }
 
 /// The authority or fallback governing a reported contract total fee bound.
@@ -1448,9 +1451,9 @@ pub enum ContractTransferFeeCapStatus {
     Verified,
     /// The body declares a cap that needs owner signing and verification.
     RequiresSignature,
-    /// No cap is declared; testnet uses its default.
+    /// No cap is declared; unprotected testnet uses its default.
     TestnetDefault,
-    /// Mainnet contract fee consent is absent.
+    /// Required contract fee consent is absent, including on protected testnet.
     Required,
     /// The body or its authority could not be verified.
     Unavailable,
@@ -1475,6 +1478,7 @@ pub fn contract_transfer_fee_report(
     body: &DocumentMut,
     network_passphrase: &str,
     authority: AuthorityStatus,
+    protected: bool,
 ) -> ContractTransferFeeReport {
     use ContractTransferFeeCapStatus as Status;
     let parsed = super::schema::contract_transfer_max_fee_stroops(body);
@@ -1487,10 +1491,14 @@ pub fn contract_transfer_fee_report(
         match configured_stroops {
             Some(cap) if authority == AuthorityStatus::Verified => (Some(cap), Status::Verified),
             Some(_) => (None, Status::RequiresSignature),
-            None if Caip2::from_passphrase(network_passphrase) == Some(Caip2::Testnet) => (
-                Some(super::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
-                Status::TestnetDefault,
-            ),
+            None if !protected
+                && Caip2::from_passphrase(network_passphrase) == Some(Caip2::Testnet) =>
+            {
+                (
+                    Some(super::schema::DEFAULT_CONTRACT_TRANSFER_MAX_FEE_STROOPS),
+                    Status::TestnetDefault,
+                )
+            }
             None => (None, Status::Required),
         }
     };
@@ -1644,8 +1652,7 @@ pub struct ToolLimits {
     /// The rule's unlisted budget per window. `null` without a budget.
     pub unlisted_period_cap: Option<PeriodCap>,
     /// The decision for a payment beyond the rule's unlisted budget:
-    /// `approval` on a mainnet profile, whose locked mint admits a
-    /// per-payment approval over the budget, `deny` on every other network,
+    /// `approval` under effective protected requirements, `deny` under standard requirements,
     /// and `unbudgeted` without a budget.
     pub unlisted_exhaustion: &'static str,
     /// Every recipient a payment rule lists, with this tool's treatment.
@@ -2160,7 +2167,7 @@ struct ToolView {
     /// one for the asset.
     budget: Option<(Option<i128>, Option<PeriodCap>)>,
     /// A payment beyond the budget requests approval, as the evaluation on
-    /// a mainnet profile decides, rather than being denied.
+    /// a protected profile decides.
     budget_escalates: bool,
     /// An x402 rule with a floor denies every call off mainnet.
     blocked: bool,
@@ -2288,7 +2295,7 @@ impl ToolView {
     /// without approval: the largest admitted payment, at most the approval
     /// threshold, the budget's per-payment bound, and the limit of every
     /// unlisted allowance counter the class pays through, which the
-    /// approved maximum omits on a network that escalates. `0` when the
+    /// approved maximum omits when the budget escalates. `0` when the
     /// tool pays no recipient of the class with `allow`.
     fn unattended_largest(&self, class: Class) -> Option<i128> {
         if !self.pays_unattended(class) {
@@ -2758,6 +2765,7 @@ fn tool_view(
     asset: &str,
     passphrase: &str,
     named: &[String],
+    protected: bool,
 ) -> Option<ToolView> {
     let same = |c: &InlineTable| {
         c.get("asset")
@@ -2944,7 +2952,7 @@ fn tool_view(
         caps,
         unmodeled,
         budget,
-        budget_escalates: Caip2::from_passphrase(passphrase).is_some_and(Caip2::is_mainnet),
+        budget_escalates: protected,
         blocked,
         unlisted: treatment(None),
         recipients: named
@@ -3133,6 +3141,9 @@ pub fn total_bounds(body: &DocumentMut, network_passphrase: &str) -> Option<Vec<
 
 /// Summarizes the spending bounds of a policy body.
 ///
+/// Uses chain-default protections: mainnet is protected and testnet is standard.
+/// Callers with a profile use [`summarize_for_profile`] for its effective requirements.
+///
 /// Reads only `body`. For each tool the first matching rule counts, as in
 /// the engine, and a `deny` rule contributes nothing. Every statement holds
 /// for the evaluation: each tool's limits, recipient treatments, and floor
@@ -3165,6 +3176,39 @@ pub fn summarize(
     network_passphrase: &str,
     authority: AuthorityStatus,
 ) -> SpendingSummary {
+    summarize_with_protection(
+        body,
+        network_passphrase,
+        authority,
+        Caip2::from_passphrase(network_passphrase).is_some_and(Caip2::is_mainnet),
+    )
+}
+
+/// Summarizes policy bounds using the profile's actual network and effective protections.
+///
+/// Protected profiles require approval beyond an unlisted budget. This describes
+/// policy requirements; runtime admission still determines which operations can run.
+/// Other fields follow [`summarize`], including network-specific x402 availability.
+#[must_use]
+pub fn summarize_for_profile(
+    body: &DocumentMut,
+    profile: &crate::profile::schema::Profile,
+    authority: AuthorityStatus,
+) -> SpendingSummary {
+    summarize_with_protection(
+        body,
+        &profile.network_passphrase,
+        authority,
+        profile.protection_requirements().is_protected(),
+    )
+}
+
+fn summarize_with_protection(
+    body: &DocumentMut,
+    network_passphrase: &str,
+    authority: AuthorityStatus,
+    protected: bool,
+) -> SpendingSummary {
     let network = Caip2::from_passphrase(network_passphrase);
     let chain = network.map_or("", Caip2::caip2_str);
     let mainnet_chain = network.is_some_and(Caip2::is_mainnet);
@@ -3188,7 +3232,9 @@ pub fn summarize(
     for asset in named_assets(&payment_rules, network_passphrase) {
         let views: Vec<ToolView> = payment
             .iter()
-            .filter_map(|(tool, rule)| tool_view(tool, rule, &asset, network_passphrase, &named))
+            .filter_map(|(tool, rule)| {
+                tool_view(tool, rule, &asset, network_passphrase, &named, protected)
+            })
             .collect();
         // Every window any counter of a tool keeps, shortest first.
         let mut windows: Vec<(u64, &'static str)> = Vec::new();
@@ -3390,17 +3436,29 @@ pub fn summarize(
         })
         .collect();
 
-    let mainnet = body.get("mainnet").and_then(Item::as_table_like);
-    let (fee_cap_status, fee) = match mainnet {
-        None => (
+    let mainnet = super::schema::protections_item(body)
+        .ok()
+        .flatten()
+        .and_then(Item::as_table_like);
+    let authored_fee = mainnet.and_then(|table| table.get("classic_max_fee_per_op_stroops"));
+    let (fee_cap_status, fee) = match authority {
+        AuthorityStatus::Unavailable => (FeeCapStatus::Unavailable, None),
+        AuthorityStatus::Verified => match authored_fee {
+            None => (
+                FeeCapStatus::Planned,
+                i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
+            ),
+            Some(value) => match value.as_integer() {
+                Some(fee) => (FeeCapStatus::Signed, Some(fee)),
+                None => (FeeCapStatus::Unavailable, None),
+            },
+        },
+        AuthorityStatus::Draft | AuthorityStatus::RequiresSignature => (
             FeeCapStatus::Planned,
-            i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
-        ),
-        Some(table) => (
-            FeeCapStatus::Signed,
-            table
-                .get("classic_max_fee_per_op_stroops")
-                .and_then(Item::as_integer),
+            authored_fee.map_or_else(
+                || i64::try_from(PRESET_FEE_PER_OPERATION_STROOPS).ok(),
+                Item::as_integer,
+            ),
         ),
     };
 
@@ -3475,7 +3533,7 @@ pub fn summarize(
         "Caps use rolling windows: 1d covers the last 86,400 seconds and 1w the last 604,800 seconds."
             .to_owned(),
         "Rate limits count every tool in one shared bucket per window.".to_owned(),
-        if mainnet_chain {
+        if protected {
             "A payment beyond an exhausted cap or total budget is denied; one beyond the \
              unlisted budget needs a per-payment approval."
         } else {
@@ -3535,6 +3593,7 @@ pub fn summarize(
             body,
             network_passphrase,
             authority,
+            protected,
         ),
         balance_floor_xlm: Agreed::of(
             payment
@@ -3702,6 +3761,7 @@ mod tests {
         schema::Profile,
     };
 
+    const MAINNET_CHAIN: &str = "stellar:mainnet";
     const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
     const OTHER_ISSUER: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
     const PROFILE: &str = "preset-test";
@@ -3894,7 +3954,7 @@ mod tests {
 
     /// The generated body with `listed` as the one listed recipient.
     fn listed_body(derived: &DerivedSpending, listed: &str) -> String {
-        policy_body(PROFILE, derived)
+        policy_body(PROFILE, Caip2::Mainnet, derived)
             .replace("allowlist = []", &format!("allowlist = [\"{listed}\"]"))
     }
 
@@ -4707,7 +4767,7 @@ mod tests {
             typical_payment_stroops: Some(parse_amount("100000000").unwrap()),
             ..xlm_input("api-week", "1", "1")
         };
-        let body = policy_body(PROFILE, &derive(&large_input).unwrap());
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derive(&large_input).unwrap());
         validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE).unwrap();
         // i128::MAX stroops parses; its derivation overflows and refuses.
         let largest = parse_amount("17014118346046923173168730371588.4105727").unwrap();
@@ -4801,7 +4861,11 @@ mod tests {
 
     #[test]
     fn unlisted_per_payment_is_half_p() {
-        let body = doc(&policy_body(PROFILE, &derived("api-day", true, true)));
+        let body = doc(&policy_body(
+            PROFILE,
+            Caip2::Mainnet,
+            &derived("api-day", true, true),
+        ));
         let rules = rules_of(&body);
         let (_, criteria) = rules
             .iter()
@@ -4835,16 +4899,23 @@ mod tests {
     #[test]
     fn unlisted_no_omits_budget() {
         for spec in &PRESETS {
-            let body = policy_body(PROFILE, &derived(spec.name, false, true));
+            let body = policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, false, true));
             assert!(!body.contains("unlisted"), "{}", spec.name);
         }
-        assert!(policy_body(PROFILE, &derived("api-week", true, true)).contains("unlisted"));
+        assert!(
+            policy_body(PROFILE, Caip2::Mainnet, &derived("api-week", true, true))
+                .contains("unlisted")
+        );
     }
 
     #[test]
     fn total_budget_choice_controls_criterion() {
         for spec in &PRESETS {
-            let with = doc(&policy_body(PROFILE, &derived(spec.name, false, true)));
+            let with = doc(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derived(spec.name, false, true),
+            ));
             for (tool, criteria) in rules_of(&with) {
                 let totals = of_kind(&criteria, "total_budget");
                 if PAYMENT_TOOLS.contains(&tool.as_str()) {
@@ -4858,7 +4929,7 @@ mod tests {
                     assert!(totals.is_empty(), "{} {tool}", spec.name);
                 }
             }
-            let without = policy_body(PROFILE, &derived(spec.name, false, false));
+            let without = policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, false, false));
             assert!(!without.contains("total_budget"), "{}", spec.name);
         }
     }
@@ -4866,7 +4937,11 @@ mod tests {
     #[test]
     fn approval_only_for_shop_and_business() {
         for spec in &PRESETS {
-            let body = doc(&policy_body(PROFILE, &derived(spec.name, false, true)));
+            let body = doc(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derived(spec.name, false, true),
+            ));
             let expected = match spec.archetype {
                 Archetype::Api | Archetype::Compute => None,
                 Archetype::Shop | Archetype::Business => {
@@ -4903,7 +4978,7 @@ mod tests {
             .iter()
             .map(|preset| xlm_input(preset.name, "10", "0.01"));
         for input in usdc_inputs().into_iter().chain(native) {
-            let body = policy_body(PROFILE, &derive(&input).unwrap());
+            let body = policy_body(PROFILE, Caip2::Mainnet, &derive(&input).unwrap());
             assert!(!body.contains('#'), "{}", input.preset.name);
             assert!(!body.contains("[mainnet]"), "{}", input.preset.name);
             assert!(
@@ -4941,7 +5016,7 @@ mod tests {
             },
             ..input("shop-week", false, true)
         };
-        let body = policy_body(PROFILE, &derive(&other).unwrap());
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derive(&other).unwrap());
         assert!(!body.contains(ISSUER));
         assert!(!body.contains("\"USDC\""));
         assert!(!body.contains("native"));
@@ -4951,6 +5026,7 @@ mod tests {
         assert_eq!(body.matches(&identity).count(), 4 * 6 + 2);
         let native = policy_body(
             PROFILE,
+            Caip2::Mainnet,
             &derive(&xlm_input("api-week", "100", "1")).unwrap(),
         );
         assert!(!native.contains("USDC"));
@@ -4964,7 +5040,7 @@ mod tests {
             inputs.push(xlm_input(spec.name, "500", "1"));
         }
         for input in &inputs {
-            let body = policy_body(PROFILE, &derive(input).unwrap());
+            let body = policy_body(PROFILE, Caip2::Mainnet, &derive(input).unwrap());
             validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE).unwrap_or_else(|error| {
                 panic!(
                     "{} unlisted={} total={}: {error}",
@@ -4973,7 +5049,7 @@ mod tests {
             });
             assert!(validate_unsigned_policy(&body, "other", MAINNET_PASSPHRASE).is_err());
         }
-        let body = policy_body(PROFILE, &derived("api-day", true, true));
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", true, true));
         let unsequenced = body.replace("sequence = 1\n", "");
         assert!(validate_unsigned_policy(&unsequenced, PROFILE, MAINNET_PASSPHRASE).is_err());
     }
@@ -4988,7 +5064,11 @@ mod tests {
         let mut inputs = usdc_inputs();
         inputs.push(xlm_input("shop-week", "500", "10"));
         for input in &inputs {
-            let body = doc(&policy_body(PROFILE, &derive(input).unwrap()));
+            let body = doc(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derive(input).unwrap(),
+            ));
             for outcome in mainnet_minimum::evaluate(&body, &profile, PROFILE) {
                 let table = matches!(
                     outcome.requirement,
@@ -5031,7 +5111,11 @@ mod tests {
                 PresetAsset::Native => xlm_input("compute-week", "100", "1"),
                 PresetAsset::Usdc { .. } => input("compute-week", false, true),
             };
-            let body = doc(&policy_body(PROFILE, &derive(&input).unwrap()));
+            let body = doc(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derive(&input).unwrap(),
+            ));
             for (tool, criteria) in rules_of(&body) {
                 let auxiliary = MAINNET_TRUSTLINE_TOOLS.contains(&tool.as_str())
                     || MAINNET_CLAIM_TOOLS.contains(&tool.as_str());
@@ -5067,7 +5151,11 @@ mod tests {
     #[test]
     fn payment_rules_list_every_address_kind() {
         for input in usdc_inputs() {
-            let body = doc(&policy_body(PROFILE, &derive(&input).unwrap()));
+            let body = doc(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derive(&input).unwrap(),
+            ));
             for (tool, criteria) in rules_of(&body) {
                 let lists = of_kind(&criteria, "counterparty_allowlist");
                 if !PAYMENT_TOOLS.contains(&tool.as_str()) {
@@ -5094,7 +5182,7 @@ mod tests {
     fn unlisted_tables_equal_on_every_payment_rule() {
         for name in ["api-day", "api-week", "api-2weeks"] {
             for total in [true, false] {
-                let body = policy_body(PROFILE, &derived(name, true, total));
+                let body = policy_body(PROFILE, Caip2::Mainnet, &derived(name, true, total));
                 validate_unsigned_policy(&body, PROFILE, MAINNET_PASSPHRASE)
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 let tables: Vec<(String, String)> = rules_of(&doc(&body))
@@ -5166,7 +5254,7 @@ mod tests {
     #[test]
     fn add_recipient_accepts_every_address_form() {
         let (g, m, c) = (account(7), muxed(8, 5), contract(3));
-        let body = policy_body(PROFILE, &derived("api-day", false, true));
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let mut added = body.clone();
         for recipient in [&g, &m, &c] {
             added = add_recipient(&added, recipient).unwrap();
@@ -5237,7 +5325,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let (g, m, c) = (account(7), muxed(8, 5), contract(3));
-        let body = policy_body(PROFILE, &derived("api-day", false, true));
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let mut main = body.clone();
         for recipient in [&g, &m, &c] {
             main = add_recipient(&main, recipient).unwrap();
@@ -5340,7 +5428,7 @@ mod tests {
                 ],
             ),
         ] {
-            let body = policy_body(PROFILE, &derive(&input).unwrap());
+            let body = policy_body(PROFILE, Caip2::Mainnet, &derive(&input).unwrap());
             let rules = rules_of(&doc(&body));
             let tools: Vec<&str> = rules.iter().map(|(tool, _)| tool.as_str()).collect();
             assert_eq!(&tools, expected);
@@ -5554,7 +5642,11 @@ mod tests {
                 );
             }
         }
-        let api = summary_of(&policy_body(PROFILE, &derived("api-week", false, true)));
+        let api = summary_of(&policy_body(
+            PROFILE,
+            Caip2::Mainnet,
+            &derived("api-week", false, true),
+        ));
         assert!(approval_notes(&api).is_empty());
     }
 
@@ -5562,7 +5654,7 @@ mod tests {
     fn payment_rules_carry_all_caps() {
         for input in usdc_inputs() {
             let d = derive(&input).unwrap();
-            let body = doc(&policy_body(PROFILE, &d));
+            let body = doc(&policy_body(PROFILE, Caip2::Mainnet, &d));
             let asset = format!("USDC:{ISSUER}");
             let mut payment_rules = 0;
             for (tool, criteria) in rules_of(&body) {
@@ -5653,7 +5745,11 @@ mod tests {
         // A body that lists no recipient pays no listed recipient: the
         // listed bound is 0, reached by paying nothing, and the recipient
         // statement names every payment tool.
-        let unlisted = summary_of(&policy_body(PROFILE, &derived("api-2weeks", false, true)));
+        let unlisted = summary_of(&policy_body(
+            PROFILE,
+            Caip2::Mainnet,
+            &derived("api-2weeks", false, true),
+        ));
         let day = unlisted.limits[0]
             .bounds
             .iter()
@@ -5993,8 +6089,163 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
+    fn contract_fee_summary_protected_requires_cap() {
+        use crate::profile::ProtectionSetting;
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let body = DocumentMut::new();
+        let testnet =
+            crate::profile::schema::Profile::builder_testnet_named("fee", "s", "a", "n", "b")
+                .protections(ProtectionSetting::MainnetEquivalent)
+                .build();
+        let mainnet = crate::profile::schema::Profile::builder_mainnet(
+            "https://rpc.example",
+            "s",
+            "a",
+            "n",
+            "b",
+        )
+        .build();
+        for profile in [testnet, mainnet] {
+            for authority in [AuthorityStatus::Draft, AuthorityStatus::Verified] {
+                assert_eq!(
+                    summarize_for_profile(&body, &profile, authority).contract_transfer_fee_cap,
+                    ContractTransferFeeReport {
+                        configured_stroops: None,
+                        effective_stroops: None,
+                        status: ContractTransferFeeCapStatus::Required,
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn contract_fee_summary_standard_testnet_default() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile =
+            crate::profile::schema::Profile::builder_testnet_named("fee", "s", "a", "n", "b")
+                .build();
+        assert_eq!(
+            summarize_for_profile(&DocumentMut::new(), &profile, AuthorityStatus::Draft)
+                .contract_transfer_fee_cap,
+            ContractTransferFeeReport {
+                configured_stroops: None,
+                effective_stroops: Some(1_000_000),
+                status: ContractTransferFeeCapStatus::TestnetDefault,
+            }
+        );
+    }
+
+    #[test]
+    fn contract_fee_report_non_testnet_requires_cap() {
+        assert_eq!(
+            contract_transfer_fee_report(
+                &DocumentMut::new(),
+                "unknown network",
+                AuthorityStatus::Draft,
+                false
+            ),
+            ContractTransferFeeReport {
+                configured_stroops: None,
+                effective_stroops: None,
+                status: ContractTransferFeeCapStatus::Required,
+            }
+        );
+    }
+
+    #[test]
+    fn protected_classic_draft_reports_planned_cap() {
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for table in ["protections", "mainnet"] {
+                for authored in [None, Some(0), Some(500)] {
+                    let mut body = doc(&format!("[{table}]\nchain = \"{chain}\"\n"));
+                    if let Some(cap) = authored {
+                        body[table]["classic_max_fee_per_op_stroops"] = toml_edit::value(cap);
+                    }
+                    for authority in [AuthorityStatus::Draft, AuthorityStatus::RequiresSignature] {
+                        let summary = summarize_with_protection(
+                            &body,
+                            chain.network_passphrase(),
+                            authority,
+                            true,
+                        );
+                        assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
+                        assert_eq!(
+                            summary.classic_max_fee_per_op_stroops,
+                            Some(authored.unwrap_or(10_000))
+                        );
+                        assert_eq!(summary.authority_status, authority);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protected_classic_verified_cap_requires_integer() {
+        for value in [toml_edit::value(500), toml_edit::value("500")] {
+            let mut body = doc("[protections]\nchain = \"stellar:testnet\"\n");
+            let integer = value.as_integer();
+            body["protections"]["classic_max_fee_per_op_stroops"] = value;
+            let summary = summarize_with_protection(
+                &body,
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Verified,
+                true,
+            );
+            assert_eq!(summary.classic_max_fee_per_op_stroops, integer);
+            assert_eq!(
+                summary.fee_cap_status,
+                if integer.is_some() {
+                    FeeCapStatus::Signed
+                } else {
+                    FeeCapStatus::Unavailable
+                }
+            );
+        }
+        for raw in ["", "[protections]\nchain = \"stellar:testnet\"\n"] {
+            let summary = summarize_with_protection(
+                &doc(raw),
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Verified,
+                true,
+            );
+            assert_eq!(summary.fee_cap_status, FeeCapStatus::Planned);
+            assert_eq!(summary.classic_max_fee_per_op_stroops, Some(10_000));
+            assert_eq!(
+                summary.max_fee_per_classic_operation_xlm.as_deref(),
+                Some("0.001")
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_classic_cap_has_no_default_or_plan() {
+        for table in [
+            "",
+            "[protections]\nchain = \"stellar:testnet\"\n",
+            "[protections]\nclassic_max_fee_per_op_stroops = 500\n",
+        ] {
+            let summary = summarize_with_protection(
+                &doc(table),
+                Caip2::Testnet.network_passphrase(),
+                AuthorityStatus::Unavailable,
+                true,
+            );
+            assert_eq!(summary.classic_max_fee_per_op_stroops, None);
+            assert_eq!(summary.max_fee_per_classic_operation_xlm, None);
+            assert_eq!(summary.fee_cap_status, FeeCapStatus::Unavailable);
+        }
+    }
+
+    #[test]
     fn summary_fee_is_max_per_classic_operation() {
-        let body = policy_body(PROFILE, &derived("api-day", false, true));
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
         let planned = summary_of(&body);
         assert_eq!(planned.fee_cap_status, FeeCapStatus::Planned);
         assert_eq!(planned.classic_max_fee_per_op_stroops, Some(10_000));
@@ -6005,7 +6256,7 @@ mod tests {
         let signed = summary_of(&format!(
             "{body}\n[mainnet]\nclassic_max_fee_per_op_stroops = 500\n"
         ));
-        assert_eq!(signed.fee_cap_status, FeeCapStatus::Signed);
+        assert_eq!(signed.fee_cap_status, FeeCapStatus::Planned);
         assert_eq!(signed.classic_max_fee_per_op_stroops, Some(500));
         assert_eq!(
             signed.max_fee_per_classic_operation_xlm.as_deref(),
@@ -6016,7 +6267,7 @@ mod tests {
         assert_eq!(json["max_fee_per_classic_operation_xlm"], "0.001");
         assert_eq!(
             serde_json::to_value(&signed).unwrap()["fee_cap_status"],
-            "signed"
+            "planned"
         );
     }
 
@@ -6055,10 +6306,10 @@ mod tests {
     }
 
     /// A mainnet evaluation escalates a payment beyond the unlisted budget,
-    /// and every other network denies it.
+    /// and the compatibility summary uses standard testnet's denial.
     #[test]
     fn summary_states_exhaustion_by_network() {
-        let body = policy_body(PROFILE, &derived("api-week", true, true));
+        let body = policy_body(PROFILE, Caip2::Mainnet, &derived("api-week", true, true));
         let with = serde_json::to_value(summary_of(&body)).unwrap();
         assert_eq!(
             with["unlisted_exhaustion"],
@@ -6088,6 +6339,7 @@ mod tests {
         );
         let without = serde_json::to_value(summary_of(&policy_body(
             PROFILE,
+            Caip2::Mainnet,
             &derived("api-week", false, true),
         )))
         .unwrap();
@@ -6115,6 +6367,245 @@ mod tests {
                 .iter()
                 .any(|n| n.as_str().unwrap().contains("unlisted budget is denied"))
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_summary_matches_unlisted_decisions() {
+        use crate::profile::protections::ProtectionSetting;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        for net in [Net::Testnet, Net::Mainnet] {
+            for setting in [
+                None,
+                Some(ProtectionSetting::Standard),
+                Some(ProtectionSetting::MainnetEquivalent),
+            ] {
+                let mut profile = net.profile();
+                profile.protections = setting;
+                let protected =
+                    net == Net::Mainnet || setting == Some(ProtectionSetting::MainnetEquivalent);
+                for preset in ["api-week", "api-day"] {
+                    let mut native_input = xlm_input(preset, "100", "1");
+                    native_input.unlisted_budget = true;
+                    for (native, spending) in [
+                        (false, derived(preset, true, true)),
+                        (true, derive(&native_input).unwrap()),
+                    ] {
+                        let body = doc(&net.body(&policy_body(PROFILE, Caip2::Mainnet, &spending)));
+                        for authority in [
+                            AuthorityStatus::Draft,
+                            AuthorityStatus::Verified,
+                            AuthorityStatus::RequiresSignature,
+                        ] {
+                            let summary = summarize_for_profile(&body, &profile, authority);
+                            assert!(
+                                !summary.limits.is_empty(),
+                                "actual-chain rules must contribute limits"
+                            );
+                            let compatible = summarize(&body, net.passphrase(), authority);
+                            let engine = verified_engine_on(&body.to_string(), net);
+                            let cap = parse_amount(
+                                tool_limits(&summary, "stellar_pay")
+                                    .unlisted_per_tx_cap
+                                    .as_deref()
+                                    .unwrap(),
+                            )
+                            .unwrap();
+                            let observed =
+                                ObservedAccount::new(Balance(10_000_000_000), 1, T0, T0 - 5_000);
+                            let floor = FloorInput {
+                                observed: &observed,
+                                effective_reservations_stroops: 0,
+                            };
+                            let assets = if native {
+                                [
+                                    "native".to_owned(),
+                                    CanonicalAsset::Native
+                                        .sac_contract_id(net.passphrase())
+                                        .unwrap(),
+                                ]
+                            } else {
+                                [format!("USDC:{ISSUER}"), usdc_sac(net)]
+                            };
+                            for asset in assets {
+                                for amount in [cap, cap + 1] {
+                                    let mut args = pay_args(&account(9), amount);
+                                    args["asset"] = serde_json::Value::String(asset.clone());
+                                    let decision = engine
+                                        .evaluate(
+                                            &tool_on("stellar_pay", net),
+                                            &args,
+                                            &profile,
+                                            Some(&floor),
+                                            None,
+                                            None,
+                                            None,
+                                            None,
+                                            T0,
+                                        )
+                                        .unwrap();
+                                    assert_eq!(
+                                        label(&decision),
+                                        if amount == cap {
+                                            "allow"
+                                        } else if protected {
+                                            "approval"
+                                        } else {
+                                            "deny"
+                                        }
+                                    );
+                                }
+                            }
+                            let limits = tool_limits(&summary, CREATE_TOOL);
+                            assert_eq!(
+                                limits.unlisted_exhaustion,
+                                if protected { "approval" } else { "deny" }
+                            );
+                            assert_eq!(
+                                summary.unlisted_exhaustion,
+                                Agreed::Uniform(Some(if protected { "approval" } else { "deny" }))
+                            );
+                            let default_limits = tool_limits(&compatible, CREATE_TOOL);
+                            assert_eq!(limits.unlisted_bounds, default_limits.unlisted_bounds);
+                            assert_eq!(
+                                limits.unlisted_per_tx_cap,
+                                default_limits.unlisted_per_tx_cap
+                            );
+                            assert_eq!(
+                                limits.unlisted_period_cap,
+                                default_limits.unlisted_period_cap
+                            );
+                            assert_eq!(
+                                limits.unlisted_largest_payment,
+                                if protected {
+                                    tool_limits(
+                                        &summarize(
+                                            &doc(&policy_body(PROFILE, Caip2::Mainnet, &spending)),
+                                            MAINNET_PASSPHRASE,
+                                            authority,
+                                        ),
+                                        CREATE_TOOL,
+                                    )
+                                    .unlisted_largest_payment
+                                    .clone()
+                                } else {
+                                    default_limits.unlisted_largest_payment.clone()
+                                }
+                            );
+                            assert_eq!(summary.authority_status, authority);
+                            assert_eq!(
+                                summary.notes.iter().any(|note| note
+                                    .contains("unlisted budget needs a per-payment approval")),
+                                protected
+                            );
+                            for tool in X402_TOOLS {
+                                assert_eq!(
+                                    tool_limits(&summary, tool).denies_every_call,
+                                    tool_limits(&compatible, tool).denies_every_call
+                                );
+                            }
+                            let x402_notes = |summary: &SpendingSummary| {
+                                summary
+                                    .notes
+                                    .iter()
+                                    .filter(|note| note.contains("x402"))
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                            };
+                            assert_eq!(x402_notes(&summary), x402_notes(&compatible));
+                            if protected == (net == Net::Mainnet) {
+                                assert_eq!(summary, compatible);
+                            }
+                        }
+                    }
+                }
+                // These clauses describe actual x402 runtime wiring, including
+                // on protected Testnet, independently of budget escalation.
+                for clause in ["balance_floor", "approval_above", "require_approval"] {
+                    let base = listed_body(&derived("shop-week", false, true), &account(7));
+                    let mut body = doc(&net.body(&edit_rules(&base, &X402_TOOLS, |criteria| {
+                        criteria.retain(|c| {
+                            clause == "approval_above"
+                                || c.as_inline_table().unwrap()["kind"].as_str()
+                                    != Some("approval_above")
+                        });
+                        if clause == "balance_floor" {
+                            criteria.push(criterion(
+                                "{ kind = \"balance_floor\", min_stroops = \"100000000\" }",
+                            ));
+                        }
+                    })));
+                    if clause == "require_approval" {
+                        for rule in body["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                            if X402_TOOLS.contains(&rule["match"]["tool"].as_str().unwrap()) {
+                                rule["decision"] = toml_edit::value("require_approval");
+                            }
+                        }
+                    }
+                    let summary = summarize_for_profile(&body, &profile, AuthorityStatus::Draft);
+                    for tool in X402_TOOLS {
+                        assert_eq!(
+                            tool_limits(&summary, tool).denies_every_call,
+                            clause == "balance_floor" && net == Net::Testnet,
+                            "{net:?} {setting:?} {clause} {tool}"
+                        );
+                    }
+                    if clause == "balance_floor" {
+                        for tool in X402_TOOLS {
+                            let expected = if net == Net::Mainnet {
+                                format!(
+                                    "{tool} pays only while the payer's native balance, less retained native reservations and the payment's native debit, stays at or above its balance floor. Below it a call refuses account.floor_refused, and without the window's native coverage marker account.unread."
+                                )
+                            } else {
+                                format!(
+                                    "{tool} denies every call: its rule carries a balance floor, and x402 tools evaluate without an account view off mainnet."
+                                )
+                            };
+                            assert!(summary.notes.contains(&expected), "{summary:?}");
+                        }
+                    } else {
+                        let runtime = match (net, crate::build_info::MAINNET_WRITE, clause) {
+                            (Net::Mainnet, false, _) => {
+                                "this build has no mainnet writes and refuses every mainnet payment"
+                            }
+                            (Net::Mainnet, true, "approval_above") => {
+                                "without an approval proof, a call above it returns a pending approval"
+                            }
+                            (Net::Mainnet, true, _) => {
+                                "without an approval proof, a call returns a pending approval"
+                            }
+                            (Net::Testnet, _, "approval_above") => {
+                                "on this network a call above it is refused"
+                            }
+                            (Net::Testnet, _, _) => "on this network such a call is refused",
+                        };
+                        let requirement = if clause == "approval_above" {
+                            "approval above 70 USDC"
+                        } else {
+                            "approval for every payment of USDC"
+                        };
+                        assert!(
+                            summary.notes.contains(&format!(
+                                "{} require {requirement}: {runtime}.",
+                                X402_TOOLS.join(" and ")
+                            )),
+                            "{summary:?}"
+                        );
+                    }
+                }
+                let no_budget = doc(&net.body(&policy_body(
+                    PROFILE,
+                    Caip2::Mainnet,
+                    &derived("api-week", false, true),
+                )));
+                assert_eq!(
+                    summarize_for_profile(&no_budget, &profile, AuthorityStatus::Draft)
+                        .unlisted_exhaustion,
+                    Agreed::Uniform(None)
+                );
+            }
+        }
     }
 
     /// An unrestricted pay rule beside budgeted rules: the unlisted caps and
@@ -6175,7 +6666,11 @@ mod tests {
 
     #[test]
     fn summary_lists_uncovered_tools() {
-        let usdc = summary_of(&policy_body(PROFILE, &derived("compute-week", false, true)));
+        let usdc = summary_of(&policy_body(
+            PROFILE,
+            Caip2::Mainnet,
+            &derived("compute-week", false, true),
+        ));
         assert_eq!(
             usdc.tools.uncovered,
             ["stellar_create_account", "stellar_create_account_commit"]
@@ -6183,6 +6678,7 @@ mod tests {
         assert_eq!(usdc.tools.covered.len(), 26);
         let native = summary_of(&policy_body(
             PROFILE,
+            Caip2::Mainnet,
             &derive(&xlm_input("compute-week", "100", "1")).unwrap(),
         ));
         assert_eq!(
@@ -6198,7 +6694,11 @@ mod tests {
 
     #[test]
     fn summary_notes_shared_buckets_and_renewal() {
-        let summary = summary_of(&policy_body(PROFILE, &derived("api-day", false, true)));
+        let summary = summary_of(&policy_body(
+            PROFILE,
+            Caip2::Mainnet,
+            &derived("api-day", false, true),
+        ));
         for note in [
             "Rate limits count every tool in one shared bucket per window.",
             "Every signing of a version 2 body gives it a new sequence, a new digest, and a new \
@@ -6236,7 +6736,8 @@ mod tests {
     #[test]
     fn plan_appears_only_at_init() {
         let d = derived("api-week", true, true);
-        let summary = serde_json::to_value(summary_of(&policy_body(PROFILE, &d))).unwrap();
+        let summary =
+            serde_json::to_value(summary_of(&policy_body(PROFILE, Caip2::Mainnet, &d))).unwrap();
         let sorted_keys = |value: &serde_json::Value| {
             let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
             keys.sort_unstable();
@@ -6687,7 +7188,7 @@ mod tests {
     /// api-day with its unlisted budget: payments to an address in no list
     /// fit the budget's counter, at most 0.1 each and 0.5 per day without
     /// approval. Beyond the budget a mainnet payment needs approval up to the
-    /// 0.2 per-payment cap, and every other network denies it. With no
+    /// 0.2 per-payment cap, and standard testnet denies it. With no
     /// listed recipient the listed class pays 0; with one, 0.2 and 2.
     #[test]
     #[serial_test::serial]
@@ -6697,7 +7198,11 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let unlisted = account(9);
         for net in [Net::Mainnet, Net::Testnet] {
-            let body = net.body(&policy_body(PROFILE, &derived("api-day", true, true)));
+            let body = net.body(&policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derived("api-day", true, true),
+            ));
             let summary = net.summary(&body);
             let create = tool_limits(&summary, CREATE_TOOL);
             let mainnet = net == Net::Mainnet;
@@ -7078,7 +7583,7 @@ mod tests {
             let summary = net.summary(&body);
             let pay = tool_limits(&summary, "stellar_pay");
             // Beyond the budget a mainnet payment needs approval up to the
-            // per-payment cap of 1; every other network denies it.
+            // per-payment cap of 1; the compatibility summary denies on testnet.
             let (largest, beyond) = match net {
                 Net::Mainnet => ("1", "approval"),
                 Net::Testnet => ("0.5", "deny"),
@@ -7113,7 +7618,8 @@ mod tests {
     fn preset_bounds_are_reachable() {
         let cases = PRESETS.iter().flat_map(|spec| {
             let unlisted = spec.archetype == Archetype::Api;
-            let generated = policy_body(PROFILE, &derived(spec.name, unlisted, true));
+            let generated =
+                policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, unlisted, true));
             let added = add_recipient(&generated, &account(7)).unwrap();
             [(spec, generated), (spec, added)]
         });
@@ -7183,6 +7689,7 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let body = with_every_address_form(&policy_body(
             PROFILE,
+            Caip2::Mainnet,
             &derived("business-week", false, true),
         ));
         let summary = summary_of(&body);
@@ -7527,9 +8034,18 @@ mod tests {
         // recipient.
         for spec in &PRESETS {
             let unlisted = spec.archetype == Archetype::Api;
-            let usdc = [true, false]
-                .map(|total| policy_body(PROFILE, &derived(spec.name, unlisted, total)));
-            let xlm = policy_body(PROFILE, &derive(&xlm_input(spec.name, "100", "1")).unwrap());
+            let usdc = [true, false].map(|total| {
+                policy_body(
+                    PROFILE,
+                    Caip2::Mainnet,
+                    &derived(spec.name, unlisted, total),
+                )
+            });
+            let xlm = policy_body(
+                PROFILE,
+                Caip2::Mainnet,
+                &derive(&xlm_input(spec.name, "100", "1")).unwrap(),
+            );
             for generated in usdc.into_iter().chain([xlm]) {
                 bodies.push(with_every_address_form(&generated));
                 bodies.push(generated);
@@ -8488,7 +9004,8 @@ mod tests {
         // The generated preset bodies as written and with one recipient.
         for spec in &PRESETS {
             let unlisted = spec.archetype == Archetype::Api;
-            let generated = policy_body(PROFILE, &derived(spec.name, unlisted, true));
+            let generated =
+                policy_body(PROFILE, Caip2::Mainnet, &derived(spec.name, unlisted, true));
             let added = add_recipient(&generated, &account(7)).unwrap();
             family.push((Net::Mainnet, generated));
             family.push((Net::Mainnet, added));
@@ -8823,6 +9340,267 @@ mod tests {
             ),
             Some(Vec::new())
         );
+    }
+
+    #[test]
+    fn preset_bytes_per_branch() {
+        const MAINNET_LITERAL: &str = concat!(
+            "version = 2\n",
+            "scope = \"profile:preset-test\"\n",
+            "sequence = 1\n",
+            "contract_transfer_max_fee_stroops = 1000000\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_pay\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [] },\n",
+            "    { kind = \"per_tx_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"2000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1d\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1w\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"total_budget\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"balance_floor\", min_stroops = \"17000000\" },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 5 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 25 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_pay_commit\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [] },\n",
+            "    { kind = \"per_tx_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"2000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1d\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1w\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"total_budget\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"balance_floor\", min_stroops = \"17000000\" },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 5 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 25 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_x402_create_payment\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [] },\n",
+            "    { kind = \"per_tx_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"2000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1d\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1w\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"total_budget\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 5 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 25 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_x402_authenticated_payment\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"counterparty_allowlist\", kinds = [\"G_ACCOUNT\", \"C_ACCOUNT\"], allowlist = [] },\n",
+            "    { kind = \"per_tx_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"2000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1d\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"per_period_cap\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", window = \"1w\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"total_budget\", asset = \"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\", max_stroops = \"20000000\" },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 5 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 25 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_trustline\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 2 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 6 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_trustline_commit\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"asset_allowlist\", assets = [\"USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN\"] },\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 2 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 6 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_claim\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 2 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 6 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_claim_commit\", chain = \"stellar:mainnet\" }\n",
+            "criteria = [\n",
+            "    { kind = \"rate_limit\", window = \"1m\", max_calls = 2 },\n",
+            "    { kind = \"rate_limit\", window = \"1h\", max_calls = 6 },\n",
+            "]\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_balances\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_fee_stats\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_dex_quote\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_rules_list\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_rules_get\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep43_get_address\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep43_get_network\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep47_discover\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep48_preview_invocation\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep53_verify_message\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep6_deposit_info\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_sep7_parse_uri\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_toolset_list\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_mpp_authorization_status\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_x402_parse_receipt\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_signed_intents_list\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+            "\n[[rules]]\n",
+            "match = { tool = \"stellar_approval_status\", chain = \"stellar:mainnet\" }\n",
+            "criteria = []\n",
+            "decision = \"allow\"\n",
+            "allow_opaque_signing = false\n",
+        );
+        let d = derived("api-day", false, true);
+        for tool in [
+            "stellar_pay",
+            "stellar_trustline",
+            "stellar_claim",
+            "stellar_balances",
+        ] {
+            assert!(
+                MAINNET_LITERAL.contains(&format!(
+                    "match = {{ tool = \"{tool}\", chain = \"stellar:mainnet\" }}"
+                )),
+                "literal must cover branch tool {tool}"
+            );
+        }
+        let mainnet = policy_body(PROFILE, Caip2::Mainnet, &d);
+        assert_eq!(mainnet, MAINNET_LITERAL);
+        let testnet = policy_body(PROFILE, Caip2::Testnet, &d);
+        assert_eq!(
+            testnet,
+            MAINNET_LITERAL.replace("stellar:mainnet", "stellar:testnet")
+        );
+    }
+
+    #[test]
+    fn policy_body_writes_the_given_chain() {
+        let d = derived("api-day", false, true);
+        let testnet_body = policy_body(PROFILE, Caip2::Testnet, &d);
+        assert!(!testnet_body.contains("stellar:mainnet"));
+        let testnet_doc = doc(&testnet_body);
+        let testnet_rules = testnet_doc["rules"].as_array_of_tables().unwrap();
+        assert!(!testnet_rules.is_empty());
+        for rule in testnet_rules.iter() {
+            assert_eq!(rule["match"]["chain"].as_str(), Some("stellar:testnet"));
+        }
+
+        let mainnet_body = policy_body(PROFILE, Caip2::Mainnet, &d);
+        let mainnet_doc = doc(&mainnet_body);
+        let mainnet_rules = mainnet_doc["rules"].as_array_of_tables().unwrap();
+        assert!(!mainnet_rules.is_empty());
+        for rule in mainnet_rules.iter() {
+            assert_eq!(rule["match"]["chain"].as_str(), Some("stellar:mainnet"));
+        }
+    }
+
+    #[test]
+    fn summarize_reads_the_fee_cap_under_both_names() {
+        let base = policy_body(PROFILE, Caip2::Mainnet, &derived("api-day", false, true));
+        let with_mainnet = format!("{base}\n[mainnet]\nclassic_max_fee_per_op_stroops = 500\n");
+        let with_protections =
+            format!("{base}\n[protections]\nclassic_max_fee_per_op_stroops = 500\n");
+        let with_both = format!(
+            "{base}\n[mainnet]\nclassic_max_fee_per_op_stroops = 500\n\n\
+             [protections]\nclassic_max_fee_per_op_stroops = 500\n"
+        );
+
+        let mainnet_summary = summary_of(&with_mainnet);
+        let protections_summary = summary_of(&with_protections);
+        assert_eq!(mainnet_summary, protections_summary);
+        assert_eq!(mainnet_summary.fee_cap_status, FeeCapStatus::Planned);
+        assert_eq!(mainnet_summary.classic_max_fee_per_op_stroops, Some(500));
+
+        let plain_summary = summary_of(&base);
+        let both_summary = summary_of(&with_both);
+        assert_eq!(both_summary.fee_cap_status, FeeCapStatus::Planned);
+        assert_eq!(
+            both_summary.classic_max_fee_per_op_stroops,
+            plain_summary.classic_max_fee_per_op_stroops
+        );
+        assert_eq!(both_summary, plain_summary);
     }
 
     include!("presets_recipient_tests.rs");

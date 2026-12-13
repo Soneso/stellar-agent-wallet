@@ -112,7 +112,11 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                     .iter()
                     .find(|operation| operation.id == record.operation_id)
                 {
-                    view["business_id"] = operation.business_id.as_str().into();
+                    view["business_id"] = operation
+                        .business_id
+                        .as_ref()
+                        .map(operations::BusinessId::as_str)
+                        .into();
                     if matches!(
                         operation.state,
                         operations::OperationState::Sending
@@ -140,7 +144,11 @@ impl<'a> ApprovalStatusSnapshot<'a> {
                         .iter()
                         .find(|operation| operation.id == record.operation_id)
                 }) {
-                    view["business_id"] = operation.business_id.as_str().into();
+                    view["business_id"] = operation
+                        .business_id
+                        .as_ref()
+                        .map(operations::BusinessId::as_str)
+                        .into();
                     if record.state == ApprovalState::Consumed {
                         result_fields(&mut view, operation.state, operation.result.as_ref());
                     }

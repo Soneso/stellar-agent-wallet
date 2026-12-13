@@ -333,15 +333,15 @@ fn binding_digest_fields(fields: &[&str; 7]) -> [u8; 32] {
     digest.finalize().into()
 }
 
-/// The validated enrolled signer pin of a mainnet profile; `None` on testnet.
+/// The validated enrolled signer pin of a protected profile; `None` on standard testnet.
 ///
 /// # Errors
-/// Refuses a placeholder or malformed mainnet signer pin.
+/// Refuses a placeholder or malformed protected signer pin.
 pub fn enrolled_signer_pin(
     profile_name: &str,
     profile: &Profile,
 ) -> Result<Option<String>, AuthError> {
-    if !profile.chain_id.is_mainnet() {
+    if !profile.protection_requirements().is_protected() {
         return Ok(None);
     }
     let account = &profile.mcp_signer_default.account;
@@ -361,7 +361,7 @@ pub fn enrolled_signer_pin(
     Ok(Some(account.clone()))
 }
 
-/// Refuses a signer that is not the profile's enrolled identity on mainnet.
+/// Refuses a signer that is not a protected profile's enrolled identity.
 ///
 /// # Errors
 /// Refuses an invalid pin or a derived key that differs from the pin.
@@ -538,6 +538,41 @@ mod tests {
         stellar_strkey::ed25519::PublicKey([byte; 32])
             .to_string()
             .to_string()
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_pin_refuses_before_signer_public_key() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        for chain in [
+            super::super::caip2::Caip2::Mainnet,
+            super::super::caip2::Caip2::Testnet,
+        ] {
+            for (account, reason) in [
+                ("default".to_owned(), Some("placeholder")),
+                ("bad".to_owned(), Some("malformed")),
+                (key(1), None),
+            ] {
+                let mut p = Profile::builder_testnet_named("identity", "s", &account, "n", "a")
+                    .protections(super::super::ProtectionSetting::MainnetEquivalent)
+                    .build();
+                p.chain_id = chain;
+                match reason {
+                    Some(reason) => assert!(
+                        matches!(enrolled_signer_pin("identity", &p), Err(AuthError::EnrolledSignerUnpinned { reason: actual, .. }) if actual == reason)
+                    ),
+                    None => {
+                        assert_eq!(enrolled_signer_pin("identity", &p).unwrap(), Some(account));
+                        assert!(check_enrolled_signer("identity", &p, &key(1)).is_ok());
+                        assert!(matches!(
+                            check_enrolled_signer("identity", &p, &key(2)),
+                            Err(AuthError::EnrolledSignerMismatch { .. })
+                        ));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,13 +2,13 @@
 //!
 //! # What this module does
 //!
-//! Provides [`fetch_stellar_toml`] — a single-shot HTTPS fetch of
+//! Provides [`fetch_stellar_toml`], a single-shot HTTPS fetch of
 //! `https://<home_domain>/.well-known/stellar.toml`.  The function:
 //!
 //! - Validates the home domain (canonical lowercase LDH, length ≤ 255)
 //!   **before** opening any network connection.
 //! - Uses HTTPS only; plain `http://` is never attempted.
-//! - Enforces a 5-second combined connect-and-read timeout.
+//! - Sets a 5-second HTTP request timeout.
 //! - Enforces a 64 KiB body size cap.
 //! - Rejects redirects (`redirect::Policy::none()`).
 //! - Rejects non-200 status codes.
@@ -25,22 +25,18 @@
 //! SEP-1 specifies that `home_domain` is a DNS hostname.  The wallet accepts
 //! `1..=255` bytes of lowercase RFC 1035 LDH syntax (`a-z`, `0-9`, `-`, `.`),
 //! rejects empty or >63-byte labels, and rejects Unicode, uppercase,
-//! underscores, URL meta-characters, and leading/trailing `.` or `-` before
-//! any I/O.
+//! underscores and URL meta-characters before any I/O.
+//! Every label must start and end with a letter or digit.
 //!
 //! # Body cap
 //!
-//! The 64 KiB cap is enforced by reading the response body chunk-by-chunk up
-//! to the limit.  A legitimate `stellar.toml` is always well under 64 KiB;
-//! the cap defends against a malicious or misconfigured server streaming a
-//! multi-megabyte body to exhaust wallet memory.
-//!
-//! This module is the fetch primitive layer of the counterparty resolution
-//! substrate.
+//! [`MAX_BODY_BYTES`] bounds memory used to buffer the response body.
+//! A body exactly at the limit is accepted; a larger body is refused.
 
 use std::net::{IpAddr, SocketAddr};
 
 use reqwest::redirect;
+use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
 
 use crate::counterparty::CounterpartyError;
 use crate::counterparty::validation::is_valid_ldh_home_domain;
@@ -51,11 +47,9 @@ use crate::counterparty::validation::is_valid_ldh_home_domain;
 
 /// Maximum allowed `stellar.toml` body size in bytes.
 ///
-/// 64 KiB is far larger than any legitimate `stellar.toml` in practice.  The
-/// cap defends against memory-exhaustion attacks from a malicious endpoint.
+/// This local memory bound applies to network buffering and parser input.
 ///
-/// Exposed under `test-helpers` feature for integration test assertions.
-#[cfg_attr(not(any(test, feature = "test-helpers")), allow(dead_code))]
+/// Shared with the parser and public in every build.
 pub const MAX_BODY_BYTES: usize = 64 * 1024;
 
 /// Combined connect-plus-read timeout for the `stellar.toml` fetch.
@@ -65,22 +59,15 @@ const FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 // SSRF egress filtering
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Returns `true` if `addr` falls within a private or reserved address space
-/// that must not be reachable via the `stellar.toml` egress path.
+/// Returns `true` for addresses blocked by the local egress policy.
 ///
-/// Rejected address classes (all listed by canonical RFC):
-///
-/// | Class | IPv4 range | IPv6 range |
-/// |---|---|---|
-/// | Loopback | 127.0.0.0/8 | ::1/128 |
-/// | Private (RFC 1918) | 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16 | — |
-/// | Link-local | 169.254.0.0/16 | fe80::/10 |
-/// | Unique-local (RFC 4193) | — | fc00::/7 |
-/// | Unspecified | 0.0.0.0 | :: |
-/// | IPv4-mapped-IPv6 of any blocked IPv4 | — | ::ffff:priv/link/loop |
-///
-/// In the `#[cfg(any(test, feature = "test-loopback"))]` build, loopback
-/// addresses are NOT flagged, allowing wiremock test servers at 127.0.0.1.
+/// IPv4 blocks private, link-local, unspecified, broadcast, documentation and multicast addresses.
+/// It also blocks CGNAT (100.64.0.0/10, RFC 6598), IETF protocol assignments
+/// (192.0.0.0/24, RFC 6890), and benchmarking (198.18.0.0/15, RFC 2544).
+/// IPv6 blocks unspecified, multicast, link-local and unique-local addresses.
+/// IPv4-mapped IPv6 and NAT64's well-known prefix (64:ff9b::/96, RFC 6052)
+/// apply the IPv4 rules to the embedded address.
+/// Direct and embedded loopback addresses are blocked except under `test` or `test-loopback`.
 ///
 /// # Panics
 ///
@@ -104,9 +91,7 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
             // Benchmarking 198.18.0.0/15 (RFC 2544).
             || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
     }
-    /// Loopback check honouring the test-loopback gate: loopback is blocked
-    /// in production builds and allowed only under `test` /
-    /// `feature = "test-loopback"` so wiremock-backed tests can run.
+    /// Applies the loopback exception for `test` or `test-loopback` builds.
     fn loopback_blocked(is_loopback: bool) -> Option<bool> {
         if is_loopback {
             #[cfg(not(any(test, feature = "test-loopback")))]
@@ -147,7 +132,7 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
                 return v4_blocked(v4);
             }
             // NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): the low 32 bits
-            // carry an IPv4 address — apply the same embedded-V4 policy.
+            // carry an IPv4 address subject to the same embedded-V4 policy.
             if segments[0] == 0x64 && segments[1] == 0xff9b && segments[2..6] == [0, 0, 0, 0] {
                 let v4 = std::net::Ipv4Addr::new(
                     (segments[6] >> 8) as u8,
@@ -165,20 +150,15 @@ fn is_private_or_reserved(addr: IpAddr) -> bool {
     }
 }
 
-/// Resolves `home_domain` to a list of IP addresses and rejects the entire
-/// set if ANY resolved address falls within a private or reserved range
-/// (fail-closed: one bad address poisons the entire resolution).
+/// Resolves `home_domain` and returns a vetted `Vec<SocketAddr>` using port 443.
 ///
-/// On success, returns the `(host, Vec<SocketAddr>)` tuple suitable for
-/// `reqwest::ClientBuilder::resolve_to_addrs`.  Port 443 is used in the
-/// returned `SocketAddr` values (HTTPS).
+/// Any address rejected by `is_private_or_reserved` refuses the entire result.
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::FetchFailed`] — DNS resolution failed (I/O error).
-/// - [`CounterpartyError::FetchFailed`] — any resolved address is private /
-///   reserved (SSRF egress block; the detail does NOT include the raw IP or
-///   domain).
+/// Returns [`CounterpartyError::FetchFailed`] for DNS task or lookup failures
+/// (`transient: true`), empty results or blocked addresses (`transient: false`).
+/// The blocked-address detail omits the raw IP and domain.
 ///
 /// # Panics
 ///
@@ -227,8 +207,12 @@ async fn resolve_and_filter_egress(
 
 /// Returns true for a 5xx, 408 or 429 status, which permits the bounded
 /// stale-cache fallback.
-pub(super) fn transient_status(status: u16) -> bool {
-    (500..600).contains(&status) || matches!(status, 408 | 429)
+pub(super) fn transient_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            reqwest::StatusCode::REQUEST_TIMEOUT | reqwest::StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
 /// Returns true for a timeout or a connect error, which permits the bounded
@@ -240,6 +224,25 @@ pub(super) fn transient_send_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect()
 }
 
+/// Lends a response to each chunk read through [`ChunkSource`].
+struct ResponseChunks(reqwest::Response);
+
+impl ChunkSource for ResponseChunks {
+    type Error = reqwest::Error;
+
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
+        self.0.chunk().await
+    }
+}
+
+/// Reads the body of `response` through [`read_capped`] with the limit
+/// [`MAX_BODY_BYTES`].
+pub(super) async fn read_capped_response(
+    response: reqwest::Response,
+) -> Result<Vec<u8>, CappedBodyError<reqwest::Error>> {
+    read_capped(MAX_BODY_BYTES, &mut ResponseChunks(response)).await
+}
+
 /// Builds a bounded HTTPS-only reqwest client with redirect following and
 /// transparent decompression disabled.
 ///
@@ -247,7 +250,9 @@ pub(super) fn transient_send_error(err: &reqwest::Error) -> bool {
 /// a compressed response could expand far beyond the caller's byte cap
 /// (decompression-bomb amplification), so the size bound must apply to the wire
 /// bytes. `redirect::Policy::none()` prevents an off-domain HTTPS hop, and
-/// `https_only(true)` rejects any `http://` URL (scheme-downgrade defence).
+/// `https_only(true)` rejects any `http://` URL (scheme-downgrade defense).
+///
+/// Available under `test` or the `test-helpers` feature only.
 ///
 /// # Errors
 ///
@@ -257,6 +262,7 @@ pub(super) fn transient_send_error(err: &reqwest::Error) -> bool {
 /// # Panics
 ///
 /// Never panics.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn build_bounded_https_client(
     timeout: std::time::Duration,
 ) -> Result<reqwest::Client, CounterpartyError> {
@@ -280,13 +286,9 @@ pub fn build_bounded_https_client(
 
 /// Validates a counterparty home domain.
 ///
-/// Exposed as `pub` so integration tests can exercise domain validation
-/// without triggering network I/O.  In production code, this is always called
-/// via [`fetch_stellar_toml`] which enforces HTTPS and other security checks.
-///
-/// Checks that the domain is non-empty, no more than 255 bytes, lowercase LDH
-/// (`a-z`, `0-9`, `-`, `.`), has no empty or >63-byte labels, and does not
-/// start or end with `.` or `-`.
+/// Performs no I/O. Accepts 1 to 255 bytes of lowercase ASCII LDH syntax
+/// (`a-z`, `0-9`, `-`, `.`), with labels of 1 to 63 bytes.
+/// Every label must start and end with a letter or digit.
 ///
 /// # Errors
 ///
@@ -333,19 +335,21 @@ pub fn validate_home_domain(home_domain: &str) -> Result<(), CounterpartyError> 
 ///    so the actual TCP connect uses exactly the checked set (DNS rebinding
 ///    defence).
 ///
-/// The body is accumulated up to [`MAX_BODY_BYTES`]; any response that would
-/// exceed that limit is rejected with [`CounterpartyError::FetchFailed`].
+/// The body is read through [`stellar_agent_core::http_body::read_capped`]
+/// with the limit [`MAX_BODY_BYTES`]; a body that would pass it is refused
+/// with a non-transient [`CounterpartyError::FetchFailed`] before more than
+/// the limit is buffered.
 ///
 /// # Errors
 ///
-/// - [`CounterpartyError::HomeDomainInvalid`] — domain fails validation
+/// - [`CounterpartyError::HomeDomainInvalid`]: domain fails validation
 ///   (non-ASCII, control characters, too long, contains scheme/path).
 ///   Returned **before** any I/O.
-/// - [`CounterpartyError::FetchFailed`] — DNS resolution failure, any
+/// - [`CounterpartyError::FetchFailed`]: DNS resolution failure, any
 ///   resolved address is in a private/reserved range (SSRF egress block),
 ///   network error, timeout, non-200 HTTP status, redirect, non-`text/*`
-///   content-type, or body too large.  The detail does NOT include the raw
-///   IP address or domain.
+///   content-type, an oversized body, or invalid body UTF-8. The detail does
+///   NOT include the raw IP address or domain.
 ///
 /// # Panics
 ///
@@ -465,7 +469,7 @@ async fn fetch_validated_body(
     // Reject non-200 status.
     if status != reqwest::StatusCode::OK {
         return Err(CounterpartyError::FetchFailed {
-            transient: transient_status(status.as_u16()),
+            transient: transient_status(status),
             detail: format!("unexpected HTTP status {}", status.as_u16()),
         });
     }
@@ -485,28 +489,20 @@ async fn fetch_validated_body(
         });
     }
 
-    // Accumulate body up to MAX_BODY_BYTES.  Using `bytes()` instead of `text()`
-    // to control the accumulation limit.
-    let body_bytes = response
-        .bytes()
-        .await
-        .map_err(|e| CounterpartyError::FetchFailed {
+    // Read through the capped reader; a chunk that would pass `MAX_BODY_BYTES`
+    // is refused before it is buffered.
+    let body_bytes = read_capped_response(response).await.map_err(|e| match e {
+        CappedBodyError::TooLarge { .. } => CounterpartyError::FetchFailed {
+            transient: false,
+            detail: format!("response body exceeds the limit of {MAX_BODY_BYTES} bytes"),
+        },
+        CappedBodyError::Read(e) => CounterpartyError::FetchFailed {
             transient: true,
             detail: format!("body read error: {}", e.without_url()),
-        })?;
+        },
+    })?;
 
-    if body_bytes.len() > MAX_BODY_BYTES {
-        return Err(CounterpartyError::FetchFailed {
-            transient: false,
-            detail: format!(
-                "response body too large ({} bytes, limit is {})",
-                body_bytes.len(),
-                MAX_BODY_BYTES
-            ),
-        });
-    }
-
-    String::from_utf8(body_bytes.into()).map_err(|_| CounterpartyError::FetchFailed {
+    String::from_utf8(body_bytes).map_err(|_| CounterpartyError::FetchFailed {
         transient: false,
         detail: "response body is not valid UTF-8".to_owned(),
     })
@@ -519,6 +515,8 @@ async fn fetch_validated_body(
 /// - Redirect policy: none (rejects all redirects).
 /// - TLS: system default (rustls-tls per workspace feature).
 ///
+/// Available under `test` or the `test-helpers` feature only.
+///
 /// # Errors
 ///
 /// Returns [`CounterpartyError::FetchFailed`] if the client cannot be
@@ -527,9 +525,7 @@ async fn fetch_validated_body(
 /// # Panics
 ///
 /// Never panics.
-/// Exposed as `pub` so sibling crates (e.g. `stellar-agent-x402-identity`)
-/// can reuse the same no-redirect / HTTPS-only / no-decompression client
-/// for their own `stellar.toml` fetches.
+#[cfg(any(test, feature = "test-helpers"))]
 pub fn build_fetch_client() -> Result<reqwest::Client, CounterpartyError> {
     build_bounded_https_client(FETCH_TIMEOUT)
 }
@@ -548,6 +544,14 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn response_chunks_reader_future_is_send() {
+        fn assert_send<T: Send>(_: T) {}
+        let _check = |source: &mut ResponseChunks| {
+            assert_send(read_capped(MAX_BODY_BYTES, source));
+        };
+    }
+
     fn repeated_label_domain(label_lengths: &[usize]) -> String {
         label_lengths
             .iter()
@@ -562,96 +566,86 @@ mod tests {
 
     #[tokio::test]
     async fn bounded_https_client_rejects_plain_http_urls() {
-        let client = build_bounded_https_client(std::time::Duration::from_millis(50))
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/.well-known/stellar.toml"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(""))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let client = build_bounded_https_client(std::time::Duration::from_millis(500))
             .expect("bounded HTTPS client must build");
 
         let err = client
-            .get("http://127.0.0.1:9/.well-known/stellar.toml")
+            .get(format!("{}/.well-known/stellar.toml", server.uri()))
             .send()
             .await
             .expect_err("https_only client must reject plain HTTP URLs");
 
         assert!(
-            err.to_string().contains("URL scheme is not allowed")
-                || err.to_string().contains("http"),
-            "HTTPS-only rejection should mention scheme/http; got: {err}"
+            err.is_builder()
+                && std::error::Error::source(&err)
+                    .is_some_and(|s| s.to_string().contains("URL scheme is not allowed")),
+            "HTTPS-only rejection must fail as a builder scheme error before connecting; got: {err:?}"
         );
+        server.verify().await;
     }
 
     // ── validate_home_domain unit tests ──────────────────────────────────────
 
-    #[test]
-    fn valid_domain_passes() {
-        assert!(validate_home_domain("circle.com").is_ok());
-        assert!(validate_home_domain("stellar.org").is_ok());
-        assert!(validate_home_domain("sub.domain.example.com").is_ok());
-        // Hyphenated labels are valid RFC 1035 LDH.
-        assert!(validate_home_domain("my-bank.com").is_ok());
-        assert!(validate_home_domain("sub-domain.example.com").is_ok());
-        // Numeric labels are valid DNS labels.
-        assert!(validate_home_domain("192.168.1.1").is_ok());
+    #[derive(Debug, PartialEq, Eq)]
+    enum HomeDomainOutcome {
+        Valid,
+        HomeDomainInvalid,
+        OtherError,
     }
 
-    #[test]
-    fn uppercase_rejected() {
-        let err = validate_home_domain("Circle.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
+    fn classify_home_domain_result(result: &Result<(), CounterpartyError>) -> HomeDomainOutcome {
+        match result {
+            Ok(()) => HomeDomainOutcome::Valid,
+            Err(CounterpartyError::HomeDomainInvalid { .. }) => {
+                HomeDomainOutcome::HomeDomainInvalid
+            }
+            Err(_) => HomeDomainOutcome::OtherError,
+        }
     }
 
+    /// Pins `validate_home_domain` acceptance for valid RFC 1035 LDH domains,
+    /// including hyphenated, numeric, and boundary-length labels up to 255 bytes.
     #[test]
-    fn empty_domain_rejected() {
-        let err = validate_home_domain("").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
+    fn validate_home_domain_accepts_valid_domains() {
+        let cases = [
+            ("simple_dot_com", "circle.com".to_owned()),
+            ("simple_dot_org", "stellar.org".to_owned()),
+            ("nested_subdomain", "sub.domain.example.com".to_owned()),
+            // Hyphenated labels are valid RFC 1035 LDH.
+            ("hyphenated_label", "my-bank.com".to_owned()),
+            ("hyphenated_subdomain", "sub-domain.example.com".to_owned()),
+            // Numeric labels are valid DNS labels.
+            ("numeric_labels", "192.168.1.1".to_owned()),
+            ("length_32_bytes", "a".repeat(32)),
+            ("length_254_bytes", repeated_label_domain(&[63, 63, 63, 62])),
+            ("length_255_bytes", repeated_label_domain(&[63, 63, 63, 63])),
+        ];
+
+        for (name, domain) in cases {
+            let result = validate_home_domain(&domain);
+            assert_eq!(
+                classify_home_domain_result(&result),
+                HomeDomainOutcome::Valid,
+                "case {name}: expected valid home domain {domain:?}, got {result:?}"
+            );
+        }
     }
 
+    /// Pins `validate_home_domain` rejection with `HomeDomainInvalid` across
+    /// case, empty, non-ASCII, control-char, length, delimiter, and URL inputs.
     #[test]
-    fn non_ascii_rejected() {
-        // Cyrillic 'с' (U+0441) — IDN homoglyph attack surface.
-        let err = validate_home_domain("сircle.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn control_char_rejected() {
-        let err = validate_home_domain("circle\x00.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn newline_rejected() {
-        let err = validate_home_domain("circle\n.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn tab_rejected() {
-        let err = validate_home_domain("circle\t.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn del_char_rejected() {
-        let err = validate_home_domain("circle\x7f.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn domain_too_long_rejected() {
-        let long_domain = repeated_label_domain(&[63, 63, 63, 62, 1]);
-        let err = validate_home_domain(&long_domain).unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn domain_length_boundaries_accepted() {
-        let at_limit = "a".repeat(32);
-        assert!(validate_home_domain(&at_limit).is_ok());
-        assert!(validate_home_domain(&repeated_label_domain(&[63, 63, 63, 62])).is_ok());
-        assert!(validate_home_domain(&repeated_label_domain(&[63, 63, 63, 63])).is_ok());
-    }
-
-    #[test]
-    fn oversized_domain_and_label_rejected() {
+    fn validate_home_domain_rejects_invalid_domains() {
         // Total-length cap (separate from label cap): 5 labels of 63 bytes + 4 dots = 319 bytes.
         // Each label is within the 63-byte label cap, so this exercises the 255-byte total cap.
         let too_long_total = format!(
@@ -662,93 +656,57 @@ mod tests {
             "d".repeat(63),
             "e".repeat(63),
         );
-        assert_eq!(too_long_total.len(), 319);
-        let err = validate_home_domain(&too_long_total).unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
+        assert_eq!(
+            too_long_total.len(),
+            319,
+            "case oversized_total_319_bytes: fixture length must be 319 bytes"
+        );
 
-        // Defence-in-depth label-cap case: one 1024-byte label is rejected by
-        // the per-label limit before the total-length cap matters.
-        let err = validate_home_domain(&"a".repeat(1024)).unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
+        let cases = [
+            ("uppercase", "Circle.com".to_owned()),
+            ("empty", String::new()),
+            // Cyrillic 'с' (U+0441): IDN homoglyph attack surface.
+            ("non_ascii_cyrillic", "сircle.com".to_owned()),
+            ("control_char_nul", "circle\x00.com".to_owned()),
+            ("newline", "circle\n.com".to_owned()),
+            ("tab", "circle\t.com".to_owned()),
+            ("del_char", "circle\x7f.com".to_owned()),
+            (
+                "length_256_bytes",
+                repeated_label_domain(&[63, 63, 63, 62, 1]),
+            ),
+            ("oversized_total_319_bytes", too_long_total),
+            // Defense-in-depth label-cap case: one 1024-byte label is rejected by
+            // the per-label limit before the total-length cap matters.
+            ("oversized_single_label_1024_bytes", "a".repeat(1024)),
+            (
+                "oversized_label_64_bytes",
+                format!("{}.com", "a".repeat(64)),
+            ),
+            // Colon is not RFC 1035 LDH.
+            ("url_scheme", "https://circle.com".to_owned()),
+            // Slash is not RFC 1035 LDH.
+            ("domain_with_path", "circle.com/path".to_owned()),
+            ("leading_whitespace", " circle.com".to_owned()),
+            ("trailing_whitespace", "circle.com ".to_owned()),
+            ("leading_dot", ".circle.com".to_owned()),
+            ("trailing_dot", "circle.com.".to_owned()),
+            ("backslash", "\\foo".to_owned()),
+            ("dotdot_backslash", "..\\foo".to_owned()),
+            ("double_dot_standalone", "..".to_owned()),
+            ("embedded_empty_label", "circle..com".to_owned()),
+            ("query_string", "circle.com?evil=1".to_owned()),
+            ("fragment", "circle.com#fragment".to_owned()),
+        ];
 
-        let err = validate_home_domain(&format!("{}.com", "a".repeat(64))).unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn url_scheme_rejected() {
-        // Colon is not RFC 1035 LDH.
-        let err = validate_home_domain("https://circle.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn domain_with_path_rejected() {
-        // Slash is not RFC 1035 LDH.
-        let err = validate_home_domain("circle.com/path").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    // ── BLOCKER-4 additional validation tests ─────────────────────────────────
-
-    #[test]
-    fn leading_whitespace_rejected() {
-        let err = validate_home_domain(" circle.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn trailing_whitespace_rejected() {
-        let err = validate_home_domain("circle.com ").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn leading_dot_rejected() {
-        let err = validate_home_domain(".circle.com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn trailing_dot_rejected() {
-        let err = validate_home_domain("circle.com.").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn backslash_rejected() {
-        let err = validate_home_domain("\\foo").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn dotdot_backslash_rejected() {
-        let err = validate_home_domain("..\\foo").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn double_dot_standalone_rejected() {
-        let err = validate_home_domain("..").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn embedded_empty_label_rejected() {
-        let err = validate_home_domain("circle..com").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn query_string_rejected() {
-        let err = validate_home_domain("circle.com?evil=1").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
-    }
-
-    #[test]
-    fn fragment_rejected() {
-        let err = validate_home_domain("circle.com#fragment").unwrap_err();
-        assert!(matches!(err, CounterpartyError::HomeDomainInvalid { .. }));
+        for (name, domain) in cases {
+            let result = validate_home_domain(&domain);
+            assert_eq!(
+                classify_home_domain_result(&result),
+                HomeDomainOutcome::HomeDomainInvalid,
+                "case {name}: expected HomeDomainInvalid for {domain:?}, got {result:?}"
+            );
+        }
     }
 
     // ── is_private_or_reserved unit tests ────────────────────────────────────
@@ -817,7 +775,7 @@ mod tests {
 
     #[test]
     fn ssrf_ipv4_mapped_ipv6_private_blocked() {
-        // ::ffff:192.168.1.1 — IPv4-mapped IPv6 of a private IPv4.
+        // IPv4-mapped IPv6 preserves the embedded private-address refusal.
         let addr: IpAddr = "::ffff:192.168.1.1".parse().unwrap();
         assert!(
             is_private_or_reserved(addr),
@@ -827,7 +785,7 @@ mod tests {
 
     #[test]
     fn ssrf_public_ipv4_allowed() {
-        // 1.1.1.1 is Cloudflare's public resolver — not in any blocked range.
+        // A public IPv4 address outside the blocked ranges remains eligible.
         assert!(
             !is_private_or_reserved("1.1.1.1".parse().unwrap()),
             "1.1.1.1 (public) must NOT be blocked"
@@ -910,7 +868,12 @@ mod tests {
 
     #[test]
     fn transient_status_accepts_retryable_failures() {
-        for status in [500, 503, 408, 429] {
+        for status in [
+            reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+            reqwest::StatusCode::SERVICE_UNAVAILABLE,
+            reqwest::StatusCode::REQUEST_TIMEOUT,
+            reqwest::StatusCode::TOO_MANY_REQUESTS,
+        ] {
             assert!(
                 transient_status(status),
                 "status {status} must be transient"
@@ -920,7 +883,11 @@ mod tests {
 
     #[test]
     fn transient_status_rejects_permanent_failures() {
-        for status in [404, 403, 301] {
+        for status in [
+            reqwest::StatusCode::NOT_FOUND,
+            reqwest::StatusCode::FORBIDDEN,
+            reqwest::StatusCode::MOVED_PERMANENTLY,
+        ] {
             assert!(
                 !transient_status(status),
                 "status {status} must not be transient"

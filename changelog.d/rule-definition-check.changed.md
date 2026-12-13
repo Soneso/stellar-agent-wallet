@@ -1,0 +1,8 @@
+- `smart-account rules create` refuses an empty rule name before audit and signer loading.
+- CLI and MCP rule creation refuse duplicate signers by decoded address and key bytes.
+- Rule creation checks stored passkey SEC1 markers, non-empty credential ids, and the 256-byte signer key-data limit through one decoder.
+- `stellar_rule_create` refuses empty External key data as invalid parameters before audit and the policy gate.
+- `smart-account rules create` uses the fixed `sa.auth_entry_construction_failed` verifier-address refusals of `signers add`.
+- MCP rules with only contract delegates need no fallback acknowledgement; External signers without an account delegate still require it.
+- `stellar_rule_create` refuses more than eight authorization rule ids as invalid parameters before audit, dispatch, and simulation.
+- Library rule installs refuse signer addresses of the wrong kind with `sa.auth_entry_construction_failed` at stage `auth_payload`.

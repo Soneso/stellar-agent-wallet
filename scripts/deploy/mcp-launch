@@ -42,6 +42,7 @@ DATA_ROOT='@DATA_ROOT@'
 PROFILE='@PROFILE@'
 PROJECT_FILE='@PROJECT_FILE@'
 TTY='@TTY@'
+GETFACL='@GETFACL@'
 # shellcheck disable=SC2034 # Each wrapper uses a subset of these names.
 {
   CLI="$PREFIX/bin/stellar-agent"
@@ -94,23 +95,19 @@ owner_and_mode() {
   esac
 }
 
-# Succeeds when $1 carries an extended ACL entry. Only macOS checks ACLs.
-has_acl() {
-  local listing first
-  [ "$PLATFORM" = macos ] || return 1
-  listing=$(ls -lde "$1") || return 0
-  first=${listing%%$'\n'*}
-  first=${first%% *}
-  case "$first" in
-    *+*) return 0 ;;
-  esac
-  [ "$listing" != "${listing%%$'\n'*}" ]
-}
+# acl-check: begin
+# acl_state reads the access control list of a path. bootstrap.sh installs
+# this file with the text of acl-check.sh in place of this block.
+# shellcheck source-path=SCRIPTDIR source=acl-check.sh
+. "${BASH_SOURCE[0]%/*}/acl-check.sh"
+# acl-check: end
 
 # Refuses unless $1 exists, is no symlink, belongs to the wallet account,
-# has mode $2, and carries no extended ACL. $3 names it in the refusal.
+# has mode $2, and carries no access control entry that grants access. A
+# path whose access control list cannot be read refuses. $3 names it in
+# the refusal.
 require_private() {
-  local facts
+  local facts rc=0
   if [ -L "$1" ]; then
     refuse 65 "$3 is a symlink"
   fi
@@ -124,15 +121,19 @@ require_private() {
   if [ "${facts#* }" != "$2" ]; then
     refuse 65 "$3 does not have mode 0$2"
   fi
-  if has_acl "$1"; then
-    refuse 65 "$3 carries an access control list"
-  fi
+  acl_state "$1" || rc=$?
+  case "$rc" in
+    0) ;;
+    1) refuse 65 "$3 carries an access control list" ;;
+    *) refuse 65 "$3 cannot be inspected" ;;
+  esac
 }
 
-# Runs the ownership checks of tier $1: B accepts the profile absent or
-# account-owned; P and R require it account-owned with mode 0600.
+# Runs the ownership checks of tier $1: B accepts the profile absent, and
+# a present profile meets the checks of P and R; P and R require it
+# account-owned with mode 0600. A symlink at the profile, also a dangling
+# one, is a present profile.
 require_tier() {
-  local facts
   require_private "$ACCOUNT_HOME" 700 "the home directory"
   require_private "$DATA_ROOT" 700 "the data root"
   case "$1" in
@@ -141,10 +142,7 @@ require_tier() {
         refuse 65 "the profile is a symlink"
       fi
       if [ -e "$PROFILE_FILE" ]; then
-        facts=$(owner_and_mode "$PROFILE_FILE") || refuse 65 "the profile cannot be inspected"
-        if [ "${facts%% *}" != "$ACCOUNT_UID" ]; then
-          refuse 65 "the profile is not owned by the wallet account"
-        fi
+        require_private "$PROFILE_FILE" 600 "the profile"
       fi
       ;;
     P | R) require_private "$PROFILE_FILE" 600 "the profile" ;;

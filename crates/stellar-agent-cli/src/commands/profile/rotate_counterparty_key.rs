@@ -237,28 +237,44 @@ mod tests {
         args: RotateCounterpartyKeyArgs,
     }
 
+    /// Accepts a positional profile name or `--profile`, and rejects both or neither.
     #[test]
-    fn positional_name_is_accepted() {
-        let w = Wrap::try_parse_from(["prog", "acme"]).expect("positional parses");
-        assert_eq!(w.args.profile_name(), "acme");
-    }
+    fn profile_selector_accepts_positional_or_flag_and_rejects_conflict_or_missing() {
+        let cases: [(&str, &[&str], Result<&str, ErrorKind>); 4] = [
+            ("positional_name", &["prog", "acme"], Ok("acme")),
+            ("profile_flag", &["prog", "--profile", "acme"], Ok("acme")),
+            (
+                "both_positional_and_flag",
+                &["prog", "acme", "--profile", "other"],
+                Err(ErrorKind::ArgumentConflict),
+            ),
+            (
+                "neither_positional_nor_flag",
+                &["prog"],
+                Err(ErrorKind::MissingRequiredArgument),
+            ),
+        ];
 
-    #[test]
-    fn profile_flag_is_accepted() {
-        let w = Wrap::try_parse_from(["prog", "--profile", "acme"]).expect("flag parses");
-        assert_eq!(w.args.profile_name(), "acme");
-    }
-
-    #[test]
-    fn both_positional_and_flag_is_a_conflict() {
-        let err = Wrap::try_parse_from(["prog", "acme", "--profile", "other"]).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn neither_positional_nor_flag_is_missing_required() {
-        let err = Wrap::try_parse_from(["prog"]).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::MissingRequiredArgument);
+        for (name, argv, expected) in cases {
+            let parsed = Wrap::try_parse_from(argv);
+            match expected {
+                Ok(want) => {
+                    assert!(parsed.is_ok(), "case {name}: parse failed: {parsed:?}");
+                    if let Ok(w) = parsed {
+                        assert_eq!(w.args.profile_name(), want, "case {name}");
+                    }
+                }
+                Err(want_kind) => {
+                    assert!(
+                        parsed.is_err(),
+                        "case {name}: expected {want_kind:?}: {parsed:?}"
+                    );
+                    if let Err(err) = parsed {
+                        assert_eq!(err.kind(), want_kind, "case {name}");
+                    }
+                }
+            }
+        }
     }
 
     // Defensive #[serial] — see enroll_signer.rs for full rationale; the
@@ -344,5 +360,64 @@ mod tests {
             },
         )
         .await;
+    }
+
+    /// A protected-testnet key-scope conflict refuses before keyring initialization.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial]
+    async fn protected_testnet_key_scope_conflict_refuses_before_keyring_init() {
+        use stellar_agent_core::profile::{
+            ProtectionSetting,
+            schema::{KeyringEntryRef, PrimaryProviderRecord},
+        };
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let profiles_dir = storage_sandbox.path().join("profiles");
+        for name in ["alice", "bob"] {
+            let signer = KeyringEntryRef::default_signer(name);
+            let nonce = KeyringEntryRef::default_nonce(name);
+            let mut profile = Profile::builder_testnet_named(
+                name,
+                &signer.service,
+                &signer.account,
+                &nonce.service,
+                &nonce.account,
+            )
+            .rpc_url("https://rpc.example")
+            .primary_provider(PrimaryProviderRecord::new("primary-op", "rpc.example"))
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .with_noop_engine()
+            .audit_log_path(storage_sandbox.path().join(format!("{name}.jsonl")))
+            .build();
+            profile.attestation_key_id = KeyringEntryRef::default_attestation_key("alice");
+            loader::save_to_dir(name, &profile, &profiles_dir).unwrap();
+        }
+
+        let args = RotateCounterpartyKeyArgs {
+            name: Some("alice".to_owned()),
+            profile: None,
+        };
+        let init_calls = std::cell::Cell::new(0_u32);
+        render::take_rendered_for_test();
+        let code = run_with_dependencies(
+            &args,
+            |name| loader::load_from_dir(name, &profiles_dir, None),
+            || {
+                init_calls.set(init_calls.get() + 1);
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(code, 1);
+        assert_eq!(
+            init_calls.get(),
+            0,
+            "protected key-scope conflict must refuse before keyring initialization"
+        );
+        let rendered = render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1);
+        assert_eq!(rendered[0]["error"]["code"], "profile.key_scope_conflict");
     }
 }

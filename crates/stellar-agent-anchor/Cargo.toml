@@ -34,6 +34,8 @@ tracing           = { workspace = true }
 url               = { workspace = true }
 reqwest           = { workspace = true }
 stellar-agent-network = { workspace = true }
+# `http_body::read_capped`, the capped response-body reader.
+stellar-agent-core = { workspace = true }
 
 # stellar-agent-sep10 and stellar-agent-sep45 are intentionally absent.
 # The library receives the JWT as a `&str`; it does not depend on Sep10Session

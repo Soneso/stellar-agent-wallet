@@ -1731,6 +1731,52 @@ async fn payment_approval_facts_come_from_the_retained_envelope() {
     }
 }
 
+#[tokio::test]
+#[serial]
+async fn routed_payment_submission_preserves_bytes_hash_and_recording() {
+    let mut h = Harness::new("submission-routed", "require_approval", Outcome::Success).await;
+    h.install_payment_toolset();
+    let prepared = h.simulate_pay_route(AMOUNT, true).await;
+    assert_eq!(prepared["ok"], true, "{prepared}");
+    let approval = h.attest(&prepared["data"]);
+    let args = h.pay_args(&prepared["data"], AMOUNT, Some(approval));
+    let committed = h.commit_pay_route(args, true).await;
+    assert_eq!(committed["ok"], true, "{committed}");
+    h.assert_send_reserved();
+    let requests: Vec<Value> = h
+        .rpc
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    let sends: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "sendTransaction")
+        .collect();
+    assert_eq!(sends.len(), 1);
+    let hash = stellar_agent_test_support::signed_envelope::send_transaction_hash_hex(
+        sends[0],
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    );
+    assert_eq!(committed["data"]["tx_hash"], hash, "{committed}");
+    let polls: Vec<_> = requests
+        .iter()
+        .filter(|r| r["method"] == "getTransaction")
+        .collect();
+    assert!(!polls.is_empty());
+    assert!(polls.iter().all(|r| r["params"]["hash"] == hash));
+    let signed = sends[0]["params"]["transaction"].as_str().unwrap();
+    let expected = stellar_agent_test_support::signed_envelope::transaction_hash_hex(
+        prepared["data"]["envelope_xdr"].as_str().unwrap(),
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+    );
+    assert_eq!(hash, expected);
+    assert!(!signed.is_empty());
+    assert_eq!(h.window().pending, 1);
+}
+
 async fn payment_approval_facts_on_route(toolset: bool) {
     use stellar_agent_core::approval::{ApprovalKind, attest::classic_entry_summary};
     let mut h = Harness::new("payment-facts", "require_approval", Outcome::Success).await;
@@ -1939,6 +1985,10 @@ async fn payment_recovery_public_process_retry() {
         let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
         cmd.arg("--exact")
             .arg("approval_cap_integration::payment_recovery_public_process_retry")
+            // The parent owns scratch files when the child exits without unwinding.
+            .env("TMPDIR", root.path())
+            .env("TMP", root.path())
+            .env("TEMP", root.path())
             .env("PAYMENT_QUEUE_ROOT", root.path())
             .env("PAYMENT_QUEUE_RPC", rpc.uri())
             .env("PAYMENT_QUEUE_TIME", start.to_string())
@@ -3725,3 +3775,7 @@ async fn every_commit_row_keeps_its_approval_state_and_window_across_restart() {
 // The toolset payment commit row, stellar_toolset_invoke/stellar_pay_commit.
 #[path = "approval_cap_toolset_rows.rs"]
 mod toolset_rows;
+
+// Payment clock boundaries and the strict outer toolset rule.
+#[path = "payment_clock_outer_floor.rs"]
+mod payment_clock_outer_floor;

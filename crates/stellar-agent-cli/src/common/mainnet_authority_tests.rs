@@ -193,6 +193,57 @@ fn record_dropped_delivery_fixture(
 
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
+async fn all_value_verbs_reach_shared_delivery_refusal() {
+    use stellar_agent_core::approval::witness::ApprovedKind;
+    use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+    use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for (verb, name) in Verb::ALL.into_iter().zip([
+        "shared-pay",
+        "shared-claim",
+        "shared-create",
+        "shared-trust",
+    ]) {
+        let fixture = verb.spec(name).build().await;
+        let enabled = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let at_consumer = enabled.clone();
+        let kind = match verb {
+            Verb::Pay | Verb::Create => ApprovedKind::Payment,
+            Verb::Claim => ApprovedKind::Claim,
+            Verb::Trustline => ApprovedKind::Trustline,
+        };
+        let _hook = crate::common::mainnet_write::consent_test::on_witness(
+            name,
+            move |profile, witness| {
+                record_dropped_delivery_fixture(profile, witness);
+                at_consumer.replace(Some(ConsentEvidenceEnforcementGuard::new(
+                    witness.profile(),
+                    kind,
+                )));
+            },
+        );
+        let fault = refuse_once(name, Stage::Delivery);
+        let before = signer_resolutions_on_this_thread();
+        let (code, envelope) = verb.run(&fixture).await;
+        assert!(fault.was_used(), "the shared delivery boundary ran");
+        assert_eq!(code, 1, "{envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "approval.presence_changed",
+            "{envelope}"
+        );
+        assert_eq!(signer_resolutions_on_this_thread(), before);
+        assert!(fixture.sent_envelopes().await.is_empty());
+        assert!(
+            fixture
+                .open_authorizations(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+                .is_empty()
+        );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
 async fn all_value_verbs_require_delivered_consent() {
     use stellar_agent_core::approval::witness::ApprovedKind;
     use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
@@ -1620,7 +1671,7 @@ async fn every_value_verb_commits_on_consent_at_the_signed_origin() {
             .collect();
         assert_eq!(held.len(), 1, "{context}: the sent receipt holds the nonce");
         let approval_dir = fixture.approval_store_path().parent().unwrap().to_owned();
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(end - 1);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(end - 1);
         let repair = || {
             stellar_agent_network::submission_record::repair_approval_consumption(
                 &receipts,
@@ -1958,6 +2009,101 @@ async fn consent_without_commit(
     let entries = fixture.pending_entries();
     assert_eq!(entries.len(), 1, "{}: {entries:?}", verb.name());
     entries[0].approval_nonce.clone()
+}
+
+/// The slot kind of `fixture`'s operation record under `business_id`.
+fn slot_kind(
+    fixture: &MainnetFixture,
+    business_id: &str,
+) -> stellar_agent_network::policy_state::SlotKind {
+    use stellar_agent_network::policy_state::{BusinessId, OperationStatus, PersistedWindowStore};
+    let store = PersistedWindowStore::for_profile(fixture.name);
+    OperationStatus::new(&store, &fixture.profile())
+        .view(&BusinessId::parse(business_id).unwrap())
+        .unwrap()
+        // The run keeps its operation record.
+        .unwrap()
+        .slot_kind
+}
+
+/// On each of the four CLI value verbs, a run under a business id keeps a
+/// canonical record, so its commit takes the checked rebuild, canonical
+/// resolution and atomic begin. On that route a dropped consent row refuses
+/// `approval.consent_undelivered` and a revoked approval refuses
+/// `approval.revoked`, each before the signer resolves, with nothing sent and
+/// no open authorization.
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn canonical_mint_preserves_delivery_readiness_and_entry_order_on_cli_verbs() {
+    use stellar_agent_core::approval::witness::ApprovedKind;
+    use stellar_agent_network::policy_state::SlotKind;
+    use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    for (verb, names) in Verb::ALL.into_iter().zip([
+        ["r8-drop-pay", "r8-revoke-pay"],
+        ["r8-drop-claim", "r8-revoke-claim"],
+        ["r8-drop-create", "r8-revoke-create"],
+        ["r8-drop-trust", "r8-revoke-trust"],
+    ]) {
+        let context = verb.name();
+        let kind = match verb {
+            Verb::Pay | Verb::Create => ApprovedKind::Payment,
+            Verb::Claim => ApprovedKind::Claim,
+            Verb::Trustline => ApprovedKind::Trustline,
+        };
+        let id = "r8-canonical";
+        let fixture = verb.spec(names[0]).build().await;
+        let enabled = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let at_consumer = enabled.clone();
+        let hook = crate::common::mainnet_write::consent_test::on_witness(
+            fixture.name,
+            move |profile, witness| {
+                record_dropped_delivery_fixture(profile, witness);
+                at_consumer.replace(Some(ConsentEvidenceEnforcementGuard::new(
+                    witness.profile(),
+                    kind,
+                )));
+            },
+        );
+        let before = signer_resolutions_on_this_thread();
+        let (code, envelope) = verb.run_as(&fixture, Some(id)).await;
+        assert_eq!(code, 1, "{context}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "approval.consent_undelivered",
+            "{context}: {envelope}"
+        );
+        assert_eq!(slot_kind(&fixture, id), SlotKind::Canonical, "{context}");
+        assert_eq!(signer_resolutions_on_this_thread(), before, "{context}");
+        assert!(fixture.sent_envelopes().await.is_empty(), "{context}");
+        assert!(
+            fixture
+                .open_authorizations(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+                .is_empty(),
+            "{context}"
+        );
+        drop(hook);
+        drop(enabled);
+        let mut fixture = verb.spec(names[1]).build().await;
+        let nonce = consent_without_commit(verb, &mut fixture, id).await;
+        assert_eq!(slot_kind(&fixture, id), SlotKind::Canonical, "{context}");
+        revoke_through_the_cli(&fixture, &nonce).await;
+        let before = signer_resolutions_on_this_thread();
+        let (code, envelope) = verb.run_as(&fixture, Some(id)).await;
+        assert_eq!(code, 1, "{context}: {envelope}");
+        assert_eq!(
+            envelope["error"]["code"], "approval.revoked",
+            "{context}: {envelope}"
+        );
+        assert_eq!(signer_resolutions_on_this_thread(), before, "{context}");
+        assert!(fixture.sent_envelopes().await.is_empty(), "{context}");
+        assert!(
+            fixture
+                .open_authorizations(stellar_agent_core::timefmt::now_unix_ms().unwrap())
+                .is_empty(),
+            "{context}"
+        );
+    }
 }
 
 /// Revokes the approval `nonce` of `fixture` through `approve revoke` and

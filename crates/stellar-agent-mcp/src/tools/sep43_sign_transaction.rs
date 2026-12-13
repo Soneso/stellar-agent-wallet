@@ -620,6 +620,7 @@ mod tests {
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn contract_transfer_keeps_the_opaque_policy_decision() {
+        let rpc = crate::tools::sep43_effects::tests::ledger_server(&[]).await;
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -635,6 +636,7 @@ mod tests {
                 "n-svc",
                 "n-acct",
             )
+            .rpc_url(rpc.uri())
             .with_noop_engine()
             .build();
             let mut server =
@@ -711,6 +713,15 @@ mod tests {
     #[serial_test::serial]
     async fn a_signer_bound_elsewhere_refuses_transaction_signing() {
         let mut fixture = crate::tools::message_signing_tests::Fixture::new();
+        let source = stellar_strkey::ed25519::PublicKey::from_string(&fixture.account)
+            .expect("fixture account")
+            .0;
+        let rpc = crate::tools::sep43_effects::tests::ledger_server(&[
+            (source, 1_000_000_000),
+            ([0; 32], 1_000_000_000),
+        ])
+        .await;
+        fixture.profile.rpc_url = rpc.uri();
         let reads = fixture.transplant_from_mainnet_victim();
         let mut builder = stellar_agent_network::builder::ClassicOpBuilder::new(
             &fixture.account,

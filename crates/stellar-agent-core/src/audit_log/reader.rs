@@ -1021,7 +1021,12 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
 
     let mut rotated: Vec<PathBuf> = Vec::new();
     if dir.exists() {
-        for entry_result in std::fs::read_dir(dir).map_err(AuditLogIntegrityError::Io)? {
+        #[cfg(any(test, feature = "test-helpers"))]
+        let entries = read_audit_dir_for_test(dir, || std::fs::read_dir(dir))
+            .map_err(AuditLogIntegrityError::Io)?;
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let entries = std::fs::read_dir(dir).map_err(AuditLogIntegrityError::Io)?;
+        for entry_result in entries {
             let path = entry_result.map_err(AuditLogIntegrityError::Io)?.path();
             let is_rotated = path
                 .file_name()
@@ -1042,6 +1047,78 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
     let mut chain = vec![log_path.to_path_buf()];
     chain.extend(rotated);
     Ok(chain)
+}
+
+/// Test-only seam that fails [`std::fs::read_dir`] for one audit directory with
+/// [`std::io::ErrorKind::NotADirectory`].
+///
+/// The fault applies to every thread that scans the armed directory, and each
+/// test arms a directory of its own.
+#[cfg(any(test, feature = "test-helpers"))]
+pub mod test_seam {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static FAILED_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// Restores normal directory reads for its directory when the last guard
+    /// for it is dropped, also when a test panics.
+    #[derive(Debug)]
+    #[must_use = "the fault clears when the last guard for it is dropped, also when a test panics"]
+    pub struct AuditDirReadFaultGuard {
+        dir: PathBuf,
+    }
+
+    impl Drop for AuditDirReadFaultGuard {
+        fn drop(&mut self) {
+            if let Ok(mut dirs) = FAILED_DIRS.lock()
+                && let Some(pos) = dirs.iter().position(|path| path == &self.dir)
+            {
+                dirs.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Causes audit directory scans of `dir` to fail with
+    /// [`std::io::ErrorKind::NotADirectory`] until the last guard for `dir`
+    /// is dropped, also when a test panics.
+    pub fn fail_audit_dir_read(dir: &Path) -> AuditDirReadFaultGuard {
+        if let Ok(mut dirs) = FAILED_DIRS.lock() {
+            dirs.push(dir.to_path_buf());
+        }
+        AuditDirReadFaultGuard {
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    pub(super) fn is_armed(dir: &Path) -> bool {
+        FAILED_DIRS
+            .lock()
+            .ok()
+            .is_some_and(|dirs| dirs.iter().any(|path| path == dir))
+    }
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn read_audit_dir_for_test(
+    dir: &Path,
+    read_dir: impl FnOnce() -> std::io::Result<std::fs::ReadDir>,
+) -> std::io::Result<std::fs::ReadDir> {
+    if test_seam::is_armed(dir) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "test fault: audit directory read failed for directory",
+        ));
+    }
+    if let Some(marker) = std::env::var_os("STELLAR_AGENT_TEST_FAIL_AUDIT_DIR_READ_MARKER")
+        && Path::new(&marker).exists()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotADirectory,
+            "test fault: audit directory read failed by marker",
+        ));
+    }
+    read_dir()
 }
 
 // ── Bounded walk ─────────────────────────────────────────────────────────────
@@ -2617,10 +2694,9 @@ pub fn try_submission_receipt_cleared_exists(
 /// `envelope_hash` that records the unbounded acknowledgement and the release
 /// of the hold.
 ///
-/// Such a row is the durable decision of a clear of an untimed authenticated
-/// hold: `stellar-agent tx receipt clear` writes it before it releases the
-/// hold and marks the receipt, so a re-run after the release finishes the
-/// mark on it.
+/// Such a row records an untimed clear that released capacity. The resume of
+/// an interrupted clear reads [`try_unbounded_submission_receipt_cleared`],
+/// which also answers a recorded clear that released nothing.
 ///
 /// It holds the writer guard and reads the writer's bounded walk as
 /// [`try_value_action_settlement`] does, with such a
@@ -2649,6 +2725,36 @@ pub fn try_unbounded_submission_receipt_cleared_exists(
         .then_some(())
     })?
     .is_some())
+}
+
+/// Returns the `reservation_released` value of the latest operator-clear row
+/// for `envelope_hash` that records the unbounded acknowledgement, or `None`
+/// when the retained history holds no such row.
+///
+/// Such a row is the durable decision of an untimed clear whether or not it
+/// released capacity, so a re-run after its accounting transition finishes
+/// the mark on it and reports the recorded value. A clear row without the
+/// unbounded acknowledgement never matches.
+///
+/// It reads the writer's bounded walk as
+/// [`try_unbounded_submission_receipt_cleared_exists`] does.
+///
+/// # Errors
+///
+/// Returns a read, parse, rotation-gap, in-file chain, bridge, or tip
+/// integrity error.
+pub fn try_unbounded_submission_receipt_cleared(
+    writer: &AuditWriter,
+    envelope_hash: &str,
+) -> Result<Option<bool>, AuditLogIntegrityError> {
+    find_latest_value_row(writer, envelope_hash, |entry| match entry.event_kind {
+        EventKind::SubmissionReceiptCleared {
+            unbounded_exposure: true,
+            reservation_released,
+            ..
+        } => Some(reservation_released),
+        _ => None,
+    })
 }
 
 /// Walks the writer's bounded files newest first and returns what `select`
@@ -3256,6 +3362,71 @@ mod tests {
             ValueActionSettlement::Settled
         );
         assert!(!try_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE).unwrap());
+    }
+
+    /// The unbounded clear lookup answers the `reservation_released` value of
+    /// the latest clear row with the unbounded acknowledgement: none without
+    /// a row or with only a bounded row, `false` and `true` as recorded, and a
+    /// later bounded row or another envelope's row does not change it.
+    #[test]
+    fn the_unbounded_clear_lookup_answers_the_recorded_release() {
+        let row = |released: bool, unbounded: bool, envelope: &str| {
+            AuditEntry::new_submission_receipt_cleared(
+                "tx_receipt_clear",
+                Some("stellar:testnet".to_owned()),
+                "hash...tail",
+                "success",
+                released,
+                unbounded,
+                None,
+                Some(envelope.to_owned()),
+                "clear",
+            )
+        };
+        let dir = TempDir::new().unwrap();
+        let path = tmp_log(&dir);
+        let writer = open_writer(path.clone());
+        let mut guard = writer.lock().unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None
+        );
+        guard.write_entry(pending_row(SETTLE_ENVELOPE)).unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None,
+            "a row of another kind is no clear"
+        );
+        guard
+            .write_entry(row(false, false, SETTLE_ENVELOPE))
+            .unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            None,
+            "a bounded clear row is not an unbounded clear"
+        );
+        guard
+            .write_entry(row(false, true, SETTLE_ENVELOPE))
+            .unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            Some(false)
+        );
+        assert!(!try_unbounded_submission_receipt_cleared_exists(&guard, SETTLE_ENVELOPE).unwrap());
+        guard.force_rotate_for_test().unwrap();
+        guard.write_entry(row(true, true, SETTLE_ENVELOPE)).unwrap();
+        guard
+            .write_entry(row(false, false, SETTLE_ENVELOPE))
+            .unwrap();
+        guard.write_entry(row(false, true, OTHER_ENVELOPE)).unwrap();
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, SETTLE_ENVELOPE).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            try_unbounded_submission_receipt_cleared(&guard, OTHER_ENVELOPE).unwrap(),
+            Some(false)
+        );
     }
 
     // ── Helper: build a SaSignerSetBaselined EventKind ────────────────────────
@@ -8129,5 +8300,54 @@ mod tests {
             assert!(retained_bytes(&writer) * 100 < logged as usize);
             assert_index_matches_walk(&writer, &["m1", "m2", "m3", "m4", FRESH]);
         }
+    }
+
+    #[test]
+    fn fail_audit_dir_read_seam_scopes_to_one_directory_and_clears_on_drop() {
+        let root = TempDir::new().unwrap();
+        let armed_dir = root.path().join("armed");
+        let other_dir = root.path().join("other");
+        std::fs::create_dir_all(&armed_dir).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        let armed_log = armed_dir.join("log.jsonl");
+        let other_log = other_dir.join("log.jsonl");
+
+        let assert_not_a_directory = |log: &Path| {
+            let err = scan_files_newest_first(log)
+                .expect_err("armed directory must fail scan with NotADirectory");
+            assert!(
+                matches!(
+                    err,
+                    AuditLogIntegrityError::Io(ref io)
+                        if io.kind() == std::io::ErrorKind::NotADirectory
+                ),
+                "expected NotADirectory, got {err:?}"
+            );
+        };
+
+        let guard = test_seam::fail_audit_dir_read(&armed_dir);
+        assert_not_a_directory(&armed_log);
+        assert_eq!(
+            scan_files_newest_first(&other_log).expect("other directory must be unaffected"),
+            vec![other_log]
+        );
+
+        drop(guard);
+        assert_eq!(
+            scan_files_newest_first(&armed_log).expect("drop must restore directory scan"),
+            vec![armed_log.clone()]
+        );
+
+        let first_guard = test_seam::fail_audit_dir_read(&armed_dir);
+        let second_guard = test_seam::fail_audit_dir_read(&armed_dir);
+        drop(first_guard);
+        assert_not_a_directory(&armed_log);
+
+        drop(second_guard);
+        assert_eq!(
+            scan_files_newest_first(&armed_log)
+                .expect("dropping the last guard must restore directory scan"),
+            vec![armed_log]
+        );
     }
 }

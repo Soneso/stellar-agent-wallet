@@ -112,7 +112,11 @@ mod live {
 
     /// Generate an ephemeral ed25519 keypair → (G-strkey, SoftwareSigningKey).
     fn gen_ephemeral_key() -> (String, SoftwareSigningKey) {
-        let signing_key = DalekSigningKey::generate(&mut OsRng);
+        let signing_key = DalekSigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let strkey = StrPublicKey(signing_key.verifying_key().to_bytes())
             .to_string()
             .as_str()

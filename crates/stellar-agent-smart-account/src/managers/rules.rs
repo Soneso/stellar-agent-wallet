@@ -47,8 +47,8 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::observability::{RedactedStrkey, redact_strkey_first5_last5};
 use stellar_agent_core::scval::scval_variant_name;
 use stellar_agent_core::smart_account::rule_id::ContextRuleId;
+use stellar_agent_network::StellarRpcClient;
 use stellar_agent_network::signing::Signer;
-use stellar_agent_network::{StellarRpcClient, fetch_account};
 use stellar_baselib::account::{Account as BaselibAccount, AccountBehavior};
 use stellar_baselib::transaction::TransactionBehavior;
 use stellar_baselib::transaction_builder::{TransactionBuilder, TransactionBuilderBehavior};
@@ -64,14 +64,17 @@ use tracing::warn;
 
 use crate::SaError;
 use crate::managers::signers::{
-    BorrowedRuleLocks, ConfirmedThresholdChange, PinOverrides, SignersManager,
+    BorrowedRuleLocks, ConfirmedThresholdChange, PinOverrides, SignersManager, V1Handling,
     decode_context_rule_counts,
 };
 use crate::managers::verifiers::{PinnedKind, pin_referenced_contracts, scaddress_cache_key};
 use crate::signers::THRESHOLD_POLICY_WASM_HASHES;
 use crate::signing::divergence::AuthContextFingerprint;
+use crate::signing::ledger_witness::checked_secondary_rpc_url;
 use crate::simple_threshold_policy::parse_simple_threshold_install_param;
-use crate::submit::{ExpectedReturn, refuse_mainnet_sa};
+use crate::submit::{
+    ExpectedReturn, check_invoke_address_forms, distinct_rule_ids, refuse_mainnet_sa,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Manager configuration
@@ -80,8 +83,8 @@ use crate::submit::{ExpectedReturn, refuse_mainnet_sa};
 /// Configuration for [`ContextRuleManager`].
 ///
 /// Constructed once per CLI / MCP invocation; carries network identity and
-/// timeout policy. The manager itself is cheap to clone and holds an RPC
-/// client for the `submit_transaction_and_wait` primitive.
+/// timeout policy. The manager itself holds an RPC
+/// client for source-account reads.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ContextRuleManagerConfig {
@@ -317,9 +320,11 @@ impl ContextRuleManagerConfig {
 ///
 /// Audit-log emission: every successful mutating call emits a
 /// `SaContextRuleCreated` / `SaContextRuleDeleted` row plus a
-/// `SaRawInvocation` row (`wire_code = "sa.ok"`); failed calls emit a single
-/// `SaRawInvocation` row with the typed-error `wire_code` and
-/// `result: PreSubmissionRefused | OnChainRejected`.
+/// `SaRawInvocation` row (`wire_code = "sa.ok"`); failed calls after header
+/// checks (mainnet refusal, smart-account strkey encoding, and `auth_rule_ids`
+/// count bounds) emit a single `SaRawInvocation` row with the typed-error
+/// `wire_code` and `result: PreSubmissionRefused | OnChainRejected` (header
+/// refusals return before audit context is built and emit no row).
 ///
 /// # Single signer assumption
 ///
@@ -674,6 +679,134 @@ impl ContextRuleManager {
             })
     }
 
+    /// Runs every refusal [`Self::install_rule`] can decide from the manager
+    /// configuration, the rule definition, and the stored signer-set baselines,
+    /// taking no rule lock.
+    ///
+    /// Both [`Self::install_rule`] and the rule-creation coordinator's proposal
+    /// commit call this shared check so those refusals run before spending an approval
+    /// or touching the network, keeping `install_rule`'s relative order of
+    /// local refusals (definition validation before witness configuration;
+    /// network pinning follows all local refusals):
+    ///
+    /// 1. Header checks: mainnet passphrase or mainnet-pattern primary endpoint
+    ///    refusal (`refuse_mainnet_sa`), `smart_account` strkey encoding, and
+    ///    `auth_rule_ids` count bounds.
+    /// 2. Configured [`SignersManager`].
+    /// 3. Local rule-definition validation (signer encode/decode and duplicate
+    ///    policy address) and `add_context_rule` XDR argument encoding.
+    /// 4. Configured intent admission.
+    /// 5. Host-function construction and the `check_invoke_address_forms`
+    ///    muxed-contract refusal.
+    /// 6. Witness endpoint configuration ([`checked_secondary_rpc_url`]).
+    /// 7. `smart_account` C-strkey validation.
+    /// 8. Stored signer-set baseline read (`V1Handling::Compare`) for every
+    ///    distinct non-zero rule in `auth_rule_ids`.
+    ///
+    /// Rule locks, baseline reads under the submission deadline, signer calls,
+    /// and every RPC call run later inside [`Self::install_rule`] (after the
+    /// spend in MCP rule commit, where a refusal leaves the approval spent).
+    ///
+    /// # Errors
+    ///
+    /// Returns the same [`SaError`] variants [`Self::install_rule`] raises for
+    /// these checks: [`SaError::MainnetWriteForbidden`],
+    /// [`SaError::AuthEntryConstructionFailed`],
+    /// [`SaError::SignersManagerNotConfigured`],
+    /// [`SaError::DeploymentFailed`], [`SaError::IntentRecordUnavailable`],
+    /// [`SaError::LedgerWitnessUnavailable`],
+    /// [`SaError::SignerSetMissingBaseline`], or [`SaError::AuditLog`].
+    pub fn check_install_rule_local(
+        &self,
+        smart_account: &ScAddress,
+        rule_definition: &ContextRuleDefinition,
+        auth_rule_ids: &[ContextRuleId],
+        request_id: &str,
+    ) -> Result<(), SaError> {
+        let header = self.preflight_install_rule_header(smart_account, auth_rule_ids)?;
+        self.preflight_install_rule_body(
+            &header,
+            smart_account,
+            rule_definition,
+            auth_rule_ids,
+            request_id,
+        )?;
+        Ok(())
+    }
+
+    /// Runs the local checks that precede audit-row context in
+    /// [`Self::install_rule`]: mainnet refusal, smart-account strkey encoding,
+    /// and `auth_rule_ids` count bounds.
+    fn preflight_install_rule_header(
+        &self,
+        smart_account: &ScAddress,
+        auth_rule_ids: &[ContextRuleId],
+    ) -> Result<InstallRuleLocalHeader, SaError> {
+        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
+
+        let smart_account_strkey = scaddress_to_strkey(smart_account)?;
+        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
+
+        let auth_rule_ids_count: u32 =
+            auth_rule_ids
+                .len()
+                .try_into()
+                .map_err(|_| SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
+                })?;
+
+        Ok(InstallRuleLocalHeader {
+            smart_account_strkey,
+            smart_account_redacted,
+            auth_rule_ids_count,
+        })
+    }
+
+    /// Runs the remaining pre-spend local checks of [`Self::install_rule`]
+    /// decidable from configuration, rule definition, and stored baselines once
+    /// header context is available, taking no rule lock.
+    fn preflight_install_rule_body(
+        &self,
+        header: &InstallRuleLocalHeader,
+        smart_account: &ScAddress,
+        rule_definition: &ContextRuleDefinition,
+        auth_rule_ids: &[ContextRuleId],
+        request_id: &str,
+    ) -> Result<&SignersManager, SaError> {
+        let sm = self.require_signers_manager(None, &header.smart_account_redacted, request_id)?;
+        let _signers = validate_install_definition_local(rule_definition)?;
+        let invoke_args = build_add_context_rule_args(rule_definition)?;
+        let _admission =
+            self.intent_admission
+                .as_ref()
+                .ok_or(SaError::IntentRecordUnavailable {
+                    class: "missing_admission",
+                })?;
+        let host_function =
+            build_invoke_host_function(smart_account, "add_context_rule", invoke_args)?;
+        check_invoke_address_forms(&host_function)?;
+        checked_secondary_rpc_url(
+            &self.primary_rpc_url,
+            self.secondary_rpc_url.as_deref(),
+            &self.network_passphrase,
+        )?;
+        parse_c_strkey_to_smart_account(&header.smart_account_strkey)?;
+        for rule_id in distinct_rule_ids(auth_rule_ids)
+            .into_iter()
+            .filter(|rule_id| *rule_id != 0)
+        {
+            sm.read_baseline_sync(
+                rule_id,
+                &header.smart_account_strkey,
+                &header.smart_account_redacted,
+                V1Handling::Compare,
+                request_id,
+            )?;
+        }
+        Ok(sm)
+    }
+
     /// Installs a new context rule on the smart-account contract via OZ
     /// `add_context_rule`, and records the confirmed rule as its signer-set
     /// baseline. Returns the assigned `rule_id`.
@@ -711,10 +844,20 @@ impl ContextRuleManager {
     ///
     /// # Sequence
     ///
-    /// 1. Requires a signers manager: without one the install refuses with
-    ///    [`SaError::SignersManagerNotConfigured`], carrying no rule id,
-    ///    before any RPC.
-    /// 2. Pins every referenced verifier and policy contract.
+    /// 1. Runs the shared local preflight ([`Self::check_install_rule_local`]),
+    ///    taking no rule lock: mainnet passphrase / mainnet-pattern endpoint
+    ///    refusal, smart-account strkey encoding, and `auth_rule_ids` count
+    ///    bounds (header); then required signers manager
+    ///    ([`SaError::SignersManagerNotConfigured`], carrying no rule id),
+    ///    local rule-definition validation (signer encode/decode and duplicate
+    ///    policy address) and `add_context_rule` XDR argument encoding,
+    ///    configured intent admission, host-function construction and
+    ///    the `check_invoke_address_forms` muxed-contract refusal, secondary
+    ///    witness endpoint validation, smart-account C-strkey validation, and
+    ///    stored signer-set baseline reads (`V1Handling::Compare`) for every
+    ///    distinct non-zero rule in `auth_rule_ids`.
+    /// 2. Pins every referenced verifier and policy contract (network pinning
+    ///    follows all local refusals).
     /// 3. Derives the state the definition authorizes. The signers'
     ///    version-2 identities are decoded from the bytes the submission
     ///    carries. The threshold is the install parameter of the one policy
@@ -731,8 +874,9 @@ impl ContextRuleManager {
     /// 7. Writes the `sa.ok` `SaRawInvocation` row.
     ///
     /// The pin record precedes the baseline because the rule exists on chain
-    /// whatever the baseline step returns. Every refusal writes one
-    /// `SaRawInvocation` row carrying its wire code.
+    /// whatever the baseline step returns. Every refusal after the header
+    /// checks (mainnet refusal, smart-account strkey, and `auth_rule_ids`
+    /// count bounds) writes one `SaRawInvocation` row carrying its wire code.
     ///
     /// # Override rows
     ///
@@ -815,34 +959,32 @@ impl ContextRuleManager {
         accept_mutable_verifier: bool,
         accept_unknown_verifier: bool,
     ) -> Result<InstallRuleOutput, SaError> {
-        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
-
-        let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
-        let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
-
-        let auth_rule_ids_count: u32 =
-            auth_rule_ids
-                .len()
-                .try_into()
-                .map_err(|_| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "auth_rule_ids count exceeds u32".to_owned(),
-                })?;
-
-        let sm = match self.require_signers_manager(None, &smart_account_redacted, &request_id) {
+        let header = self.preflight_install_rule_header(&smart_account, &auth_rule_ids)?;
+        let sm = match self.preflight_install_rule_body(
+            &header,
+            &smart_account,
+            &rule_definition,
+            &auth_rule_ids,
+            &request_id,
+        ) {
             Ok(sm) => sm,
             Err(e) => {
                 self.write_failure_row(
                     audit_writer.as_deref_mut(),
-                    &smart_account_redacted,
+                    &header.smart_account_redacted,
                     &e,
-                    auth_rule_ids_count,
+                    header.auth_rule_ids_count,
                     &request_id,
-                    "install_rule: SaRawInvocation (signers manager)",
+                    "install_rule: SaRawInvocation (local preflight)",
                 );
                 return Err(e);
             }
         };
+        let InstallRuleLocalHeader {
+            smart_account_strkey,
+            smart_account_redacted,
+            auth_rule_ids_count,
+        } = header;
 
         let source_account_strkey = signer
             .public_key()
@@ -1063,18 +1205,17 @@ impl ContextRuleManager {
         .await
     }
 
-    /// Simulates an `add_context_rule` installation WITHOUT signing or
-    /// submitting — the propose-time seam for agent-proposed context rules
-    /// (Package D, GH issue #8).
+    /// Simulates an agent-proposed `add_context_rule` installation without
+    /// signing or submitting.
     ///
-    /// Requires a signers manager, as [`Self::install_rule`] does, then runs
-    /// the SAME wasm-hash pin check ([`pin_referenced_contracts`]) and the
-    /// SAME derivation of the authorized state. A definition that names a
+    /// Refuses mainnet before other work, requires a signers manager, and
+    /// validates the local definition and invocation arguments before the
+    /// wasm-hash pin check ([`pin_referenced_contracts`]). Hash-dependent
+    /// authorized-state checks follow pinning. A definition that names a
     /// policy address twice, attaches the simple-threshold policy more than
     /// once or carries an install parameter the wallet cannot record
-    /// therefore refuses at proposal time. It then builds the SAME
-    /// `add_context_rule` invoke args via `build_add_context_rule_args` and
-    /// simulates via the crate's
+    /// refuses at proposal time. It simulates the locally built
+    /// `add_context_rule` invocation via the crate's
     /// no-signature recording-auth simulate primitive
     /// (`managers::signers::simulate_read_only_with_ledger`). Soroban's
     /// recording auth mode returns the auth requirements for a
@@ -1084,10 +1225,10 @@ impl ContextRuleManager {
     /// `get_rule` / `get_rules_count` use for genuinely read-only
     /// entrypoints works here too.
     ///
-    /// Does NOT modify [`Self::install_rule`] or `submit_signed_invoke`:
-    /// this is a new sibling helper. The full divergence/pin/auth machinery
-    /// still runs again, independently, at actual COMMIT time inside the
-    /// unchanged `install_rule`.
+    /// Sibling simulate-only helper beside [`Self::install_rule`]. Installation
+    /// runs its full local preflight, pinning, divergence, rule-lock, baseline,
+    /// and auth machinery independently at commit time. Simulation runs the
+    /// structural mainnet guard and local definition checks described above.
     ///
     /// This method writes NO audit row: nothing is installed by a simulate
     /// call. An override the pin check applies is reported in
@@ -1109,7 +1250,8 @@ impl ContextRuleManager {
     ///
     /// # Errors
     ///
-    /// Same error surface as `install_rule`'s pre-submission checks:
+    /// [`SaError::MainnetWriteForbidden`] before other checks on mainnet.
+    /// Otherwise the same error surface as `install_rule`'s pre-submission checks:
     /// [`SaError::SignersManagerNotConfigured`] (no rule id) before any RPC
     /// without a signers manager; [`SaError::VerifierMutable`] /
     /// [`SaError::PolicyMutable`] / [`SaError::ContractInstanceUnsupported`] /
@@ -1129,10 +1271,13 @@ impl ContextRuleManager {
         accept_unknown_verifier: bool,
         request_id: String,
     ) -> Result<SimulateInstallRuleOutput, SaError> {
+        refuse_mainnet_sa(&self.network_passphrase, &self.primary_rpc_url)?;
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
         let smart_account_redacted = redact_strkey_first5_last5(&smart_account_strkey);
 
         let sm = self.require_signers_manager(None, &smart_account_redacted, &request_id)?;
+        validate_install_definition_local(&rule_definition)?;
+        let invoke_args = build_add_context_rule_args(&rule_definition)?;
         let pin_result = pin_referenced_contracts(
             sm,
             smart_account.clone(),
@@ -1146,8 +1291,6 @@ impl ContextRuleManager {
         )
         .await?;
         expected_install_state(&rule_definition, &pin_result.pinned_policy_wasm_hashes)?;
-
-        let invoke_args = build_add_context_rule_args(&rule_definition)?;
 
         let (_return_val, latest_ledger) =
             crate::managers::signers::simulate_read_only_with_ledger(
@@ -2278,6 +2421,16 @@ impl ContextRuleManager {
         rule_id: u32,
         source_account_strkey: &str,
     ) -> Result<Option<ScVal>, SaError> {
+        self.get_rule_with_source(smart_account, rule_id, Some(source_account_strkey))
+            .await
+    }
+
+    async fn get_rule_with_source(
+        &self,
+        smart_account: ScAddress,
+        rule_id: u32,
+        source_account_strkey: Option<&str>,
+    ) -> Result<Option<ScVal>, SaError> {
         let invoke_args = vec![ScVal::U32(rule_id)];
         match self
             .simulate_read_only(
@@ -2327,6 +2480,15 @@ impl ContextRuleManager {
         &self,
         smart_account: ScAddress,
         source_account_strkey: &str,
+    ) -> Result<u32, SaError> {
+        self.get_rules_count_with_source(smart_account, Some(source_account_strkey))
+            .await
+    }
+
+    async fn get_rules_count_with_source(
+        &self,
+        smart_account: ScAddress,
+        source_account_strkey: Option<&str>,
     ) -> Result<u32, SaError> {
         let scval = self
             .simulate_read_only(
@@ -2444,10 +2606,9 @@ impl ContextRuleManager {
     ///      read the rule's signer-set baseline state ([`BaselineState`]) in
     ///      one audit-log scan and check the scan budget after it; increment
     ///      `returned`.
-    ///    - `Ok(None)` → gap (deleted or never allocated); increment `skipped`.
-    ///    - `Err(_)` → propagate immediately.
-    ///    - Early-exit when `returned + skipped >= active_count` (enough IDs
-    ///      processed to account for all allocated IDs).
+    ///    - `Ok(None)` → gap (deleted or never allocated); increment `gaps_seen`.
+    ///    - `Err(_)` → log the failure, increment `skipped`, and continue.
+    ///    - Early-exit when `returned >= active_count`.
     /// 4. If `max_scan_id` is exhausted before all rules are found, return
     ///    `SaError::DeploymentFailed` with `phase = "simulate"` (`"simulate"` is
     ///    the correct closed-set value for scan-bound exhaustion —
@@ -2458,10 +2619,20 @@ impl ContextRuleManager {
     ///    audit log but absent from the on-chain enumeration populate
     ///    `audit_log_missing`.
     ///
+    /// # Source account
+    ///
+    /// `source_account_strkey` is the source of the `get_context_rules_count`
+    /// and `get_context_rule` simulations. `None` simulates from
+    /// [`SIMULATE_SENTINEL_G`] with a synthetic sequence and no account lookup.
+    /// `Some(G)` fetches the account `G`, which must exist, and simulates from
+    /// it. No path signs or submits a transaction.
+    ///
+    /// [`SIMULATE_SENTINEL_G`]: stellar_agent_core::constants::SIMULATE_SENTINEL_G
+    ///
     /// # Errors
     ///
-    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — any RPC failure
-    ///   during the scan, `max_scan_id` exhausted before all active rules
+    /// - [`SaError::DeploymentFailed`] (`phase = "simulate"`) — invalid rule
+    ///   data, `max_scan_id` exhausted before all active rules
     ///   were found, or the scan budget (`timeout`) elapsed, the baseline
     ///   reads included.
     /// - [`SaError::AuditLog`] — audit-log integrity violation during the
@@ -2471,7 +2642,7 @@ impl ContextRuleManager {
     pub async fn list_active_context_rules(
         &self,
         smart_account: ScAddress,
-        source_account_strkey: &str,
+        source_account_strkey: Option<&str>,
         max_scan_id: u32,
     ) -> Result<ActiveContextRuleEnumeration, SaError> {
         let smart_account_strkey = scaddress_to_strkey(&smart_account)?;
@@ -2479,7 +2650,7 @@ impl ContextRuleManager {
 
         // ── Step 1: fetch active rule count ───────────────────────────────────
         let active_count = self
-            .get_rules_count(smart_account.clone(), source_account_strkey)
+            .get_rules_count_with_source(smart_account.clone(), source_account_strkey)
             .await?;
 
         // ── Step 2: early-exit on empty ───────────────────────────────────────
@@ -2498,7 +2669,7 @@ impl ContextRuleManager {
         // `skipped` counts only ANOMALOUS skips (`Err(_)` from `get_rule`).
         // `gaps_seen` counts LEGITIMATE sparse gaps (`Ok(None)` — deleted
         // rules).  Operator-facing envelope shows `rules_skipped` only;
-        // early-exit and planner accounting use the sum.
+        // early-exit counts only returned rules.
         //
         // `scan_budget` bounds the WALL-CLOCK TOTAL of this loop, independent
         // of `max_scan_id`: `max_scan_id` bounds the ITERATION COUNT (up to
@@ -2554,7 +2725,7 @@ impl ContextRuleManager {
             let scval_opt = match stellar_agent_core::rpc_budget::bound_stage(
                 scan_budget,
                 "get_rule",
-                self.get_rule(smart_account.clone(), rule_id, source_account_strkey),
+                self.get_rule_with_source(smart_account.clone(), rule_id, source_account_strkey),
             )
             .await
             {
@@ -2982,25 +3153,8 @@ impl ContextRuleManager {
 
         // Build the pre-form HostFunction from the entrypoint + args.
         // The free function accepts a pre-built HostFunction so callers that
-        // Callers that already hold a secondary client can skip this step.
-        let function_name =
-            ScSymbol::try_from(entrypoint).map_err(|e| SaError::AuthEntryConstructionFailed {
-                stage: "auth_payload",
-                redacted_reason: format!("encode {entrypoint} symbol: {e:?}"),
-            })?;
-        let invoke_args_vecm: VecM<ScVal> =
-            invoke_args
-                .clone()
-                .try_into()
-                .map_err(|e| SaError::AuthEntryConstructionFailed {
-                    stage: "auth_contexts_args",
-                    redacted_reason: format!("encode {entrypoint} args VecM: {e:?}"),
-                })?;
-        let host_function = HostFunction::InvokeContract(InvokeContractArgs {
-            contract_address: smart_account.clone(),
-            function_name,
-            args: invoke_args_vecm,
-        });
+        // already hold a secondary client can skip this step.
+        let host_function = build_invoke_host_function(&smart_account, entrypoint, invoke_args)?;
 
         crate::submit::submit_signed_invoke(
             crate::submit::SubmitInvokeArgs::builder()
@@ -3029,13 +3183,29 @@ impl ContextRuleManager {
     /// Read-only invocation: simulate the entrypoint without signing.
     /// Used by `get_rule` and `get_rules_count` for OZ view methods that do
     /// not call `require_auth`.
+    /// Real-source reads use transport bounds; enumeration adds its scan budget.
+    /// Sentinel reads use the signers helper's configured timeout.
     async fn simulate_read_only(
         &self,
         smart_account: ScAddress,
         entrypoint: &'static str,
         invoke_args: Vec<ScVal>,
-        source_account_strkey: &str,
+        source_account_strkey: Option<&str>,
     ) -> Result<ScVal, SimulationFailure> {
+        if source_account_strkey.is_none() {
+            // Keep the sentinel simulation future off the caller's stack.
+            return Box::pin(crate::managers::signers::simulate_read_only_described(
+                &self.primary_rpc_url,
+                smart_account,
+                entrypoint,
+                invoke_args,
+                None,
+                &self.network_passphrase,
+                self.timeout,
+            ))
+            .await
+            .map(|(value, _)| value);
+        }
         let auth_payload_err = |reason: String| SaError::AuthEntryConstructionFailed {
             stage: "auth_payload",
             redacted_reason: reason,
@@ -3060,14 +3230,11 @@ impl ContextRuleManager {
             }),
         };
 
-        let source_view = fetch_account(&self.rpc_client, source_account_strkey, &[])
-            .await
-            .map_err(|e| auth_payload_err(format!("source-account fetch failed: {e}")))?;
-        let mut source_account = BaselibAccount::new(
-            source_account_strkey,
-            &source_view.sequence_number.to_string(),
-        )
-        .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
+        let (effective_source, sequence) =
+            crate::managers::signers::read_only_source(&self.rpc_client, source_account_strkey)
+                .await?;
+        let mut source_account = BaselibAccount::new(effective_source, &sequence)
+            .map_err(|e| auth_payload_err(format!("BaselibAccount::new failed: {e:?}")))?;
 
         let mut tx_builder =
             TransactionBuilder::new(&mut source_account, &self.network_passphrase, None);
@@ -3154,6 +3321,105 @@ pub enum RuleContext {
     },
 }
 
+/// Surface wording used when formatting [`RuleContextParseError`] messages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RuleContextSurface {
+    /// CLI `--context` flag wording.
+    CliFlag,
+    /// MCP `context` field wording.
+    McpField,
+}
+
+impl RuleContextSurface {
+    const fn label(self) -> (&'static str, &'static str) {
+        match self {
+            Self::CliFlag => ("--context", "flag"),
+            Self::McpField => ("context", "field"),
+        }
+    }
+
+    /// Renders the accepted rule-context grammar text for this surface.
+    #[must_use]
+    fn accepted_forms(self) -> String {
+        let (name, kind) = self.label();
+        format!(
+            "accepted {name} forms: 'default' (or omit the {kind}), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'"
+        )
+    }
+}
+
+/// Typed parse failure for [`RuleContext::parse_spec`].
+///
+/// No variant carries raw input bytes or text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RuleContextParseError {
+    /// The `call-contract:` target is not a valid C-strkey.
+    #[error("call-contract target is not a valid C-strkey")]
+    CallContractTargetInvalid,
+    /// The `create-contract:` hash does not have 64 hex bytes of text.
+    #[error("create-contract wasm hash must be 64 hex chars (32 bytes), got {got}")]
+    CreateContractHashLength {
+        /// Byte length of the text after `create-contract:`.
+        got: usize,
+    },
+    /// The `create-contract:` hash is 64 bytes long but contains non-hex data.
+    #[error("create-contract wasm hash is not valid hex")]
+    CreateContractHashNotHex,
+    /// The input matches none of `default`, `call-contract:`, or `create-contract:`.
+    #[error("unknown context")]
+    UnknownContext,
+}
+
+impl RuleContextParseError {
+    /// Renders this failure with the accepted grammar for `surface`, without
+    /// echoing raw input.
+    #[must_use]
+    pub fn render_for(self, surface: RuleContextSurface) -> String {
+        format!("{self}; {}", surface.accepted_forms())
+    }
+}
+
+impl RuleContext {
+    /// Parses a textual rule-context specification.
+    ///
+    /// Accepts `default` (ASCII case-insensitive), `call-contract:<C-strkey>`,
+    /// and `create-contract:<64-hex-wasm-hash>` with case-sensitive prefixes,
+    /// mixed-case hex acceptance, byte-length checking, and no whitespace
+    /// trimming.
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`RuleContextParseError`] without echoing raw input.
+    pub fn parse_spec(s: &str) -> Result<Self, RuleContextParseError> {
+        if s.eq_ignore_ascii_case("default") {
+            return Ok(Self::Default);
+        }
+
+        if let Some(strkey) = s.strip_prefix("call-contract:") {
+            let contract = parse_c_strkey_to_smart_account(strkey)
+                .map_err(|_| RuleContextParseError::CallContractTargetInvalid)?;
+            return Ok(Self::CallContract { contract });
+        }
+
+        if let Some(hex_hash) = s.strip_prefix("create-contract:") {
+            if hex_hash.len() != 64 {
+                return Err(RuleContextParseError::CreateContractHashLength {
+                    got: hex_hash.len(),
+                });
+            }
+            let mut wasm_hash = [0u8; 32];
+            hex::decode_to_slice(hex_hash, &mut wasm_hash)
+                .map_err(|_| RuleContextParseError::CreateContractHashNotHex)?;
+            return Ok(Self::CreateContract { wasm_hash });
+        }
+
+        Err(RuleContextParseError::UnknownContext)
+    }
+}
+
 /// Definition of a context rule for [`ContextRuleManager::install_rule`].
 ///
 /// Mirrors the OZ `add_context_rule` argument set with wallet-side types.
@@ -3191,7 +3457,7 @@ pub struct ContextRuleDefinition {
 /// - `Delegated { address }` → `ScVal::Vec([Symbol("Delegated"), Address(address)])`
 /// - `External { verifier, pubkey_data }` →
 ///   `ScVal::Vec([Symbol("External"), Address(verifier), Bytes(pubkey_data)])`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ContextRuleSignerInput {
     /// A delegated signer: the OZ contract requires the authorization of
@@ -3214,6 +3480,123 @@ pub enum ContextRuleSignerInput {
         /// on-chain verifier as `Bytes`).
         pubkey_data: Vec<u8>,
     },
+}
+
+/// A signer whose address or key data cannot be encoded for a rule.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SignerInputFault {
+    /// Delegates must be accounts or contracts; verifiers must be contracts.
+    #[error(
+        "signer address has the wrong kind: delegates must be accounts or contracts and verifiers must be contracts"
+    )]
+    AddressKind,
+    /// An External signer needs non-empty key data.
+    #[error("External signer pubkey is empty")]
+    KeyDataEmpty,
+    /// The External key data exceeds the contract's byte limit.
+    #[error(
+        "External signer pubkey exceeds OZ MAX_EXTERNAL_KEY_SIZE (got {got} bytes, limit {OZ_MAX_EXTERNAL_KEY_SIZE})"
+    )]
+    KeyDataTooLong {
+        /// Number of supplied bytes.
+        got: usize,
+    },
+}
+
+impl ContextRuleSignerInput {
+    /// Checks the address kind and External key-data bounds.
+    ///
+    /// # Errors
+    /// Returns the first address-kind, empty-key, or oversized-key fault.
+    pub fn check(&self) -> Result<(), SignerInputFault> {
+        match self {
+            Self::Delegated { address } => {
+                if !matches!(address, ScAddress::Account(_) | ScAddress::Contract(_)) {
+                    return Err(SignerInputFault::AddressKind);
+                }
+            }
+            Self::External {
+                verifier,
+                pubkey_data,
+            } => {
+                if !matches!(verifier, ScAddress::Contract(_)) {
+                    return Err(SignerInputFault::AddressKind);
+                }
+                if pubkey_data.is_empty() {
+                    return Err(SignerInputFault::KeyDataEmpty);
+                }
+                if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
+                    return Err(SignerInputFault::KeyDataTooLong {
+                        got: pubkey_data.len(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A definition refused by the rule-creation surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RuleDefinitionError {
+    /// A creation must name at least one signer.
+    #[error("at least one signer is required")]
+    NoSigners,
+    /// The signer count exceeds the contract's limit.
+    #[error("too many signers: {attempted}, max is {OZ_MAX_SIGNERS}")]
+    TooManySigners {
+        /// Number of supplied signers.
+        attempted: usize,
+    },
+    /// A creation must have a non-empty name.
+    #[error("rule name must not be empty")]
+    NameEmpty,
+    /// Names are bounded in bytes.
+    #[error("rule name is {name_len} bytes, max is {OZ_MAX_NAME_SIZE}")]
+    NameTooLong {
+        /// UTF-8 byte length of the name.
+        name_len: usize,
+    },
+    /// A signer's shape is invalid.
+    #[error("signers[{index}]: {fault}")]
+    Signer {
+        /// Zero-based signer position.
+        index: usize,
+        /// The signer's shape fault.
+        fault: SignerInputFault,
+    },
+    /// Two entries describe the same decoded signer.
+    #[error("signers[{second}] repeats signers[{first}]")]
+    DuplicateSigner {
+        /// Earliest matching position.
+        first: usize,
+        /// First repeated position in input order.
+        second: usize,
+    },
+    /// External signers without an account delegate need acknowledgement.
+    #[error(
+        "External signers require an account delegate or acknowledgement of no delegated fallback"
+    )]
+    NoDelegatedFallback {
+        /// Number of External signers in the rule.
+        external_signer_count: usize,
+    },
+}
+
+/// Checks a creation's signer count before any signer lookup.
+///
+/// # Errors
+/// Returns [`RuleDefinitionError::NoSigners`] or [`RuleDefinitionError::TooManySigners`].
+pub fn check_rule_signer_count(count: usize) -> Result<(), RuleDefinitionError> {
+    if count == 0 {
+        return Err(RuleDefinitionError::NoSigners);
+    }
+    if count > OZ_MAX_SIGNERS as usize {
+        return Err(RuleDefinitionError::TooManySigners { attempted: count });
+    }
+    Ok(())
 }
 
 /// Policy descriptor for use with `add_policy` / `remove_policy`.
@@ -3244,6 +3627,73 @@ impl ContextRulePolicy {
 }
 
 impl ContextRuleDefinition {
+    /// Checks signer count, name bytes, signer shapes, then duplicates in input order.
+    /// Policy validation remains in the policy resolution and install paths.
+    ///
+    /// # Errors
+    /// Returns the first [`RuleDefinitionError`], without applying fallback acknowledgement.
+    pub fn validate(&self) -> Result<(), RuleDefinitionError> {
+        check_rule_signer_count(self.signers.len())?;
+        if self.name.is_empty() {
+            return Err(RuleDefinitionError::NameEmpty);
+        }
+        if self.name.len() > OZ_MAX_NAME_SIZE {
+            return Err(RuleDefinitionError::NameTooLong {
+                name_len: self.name.len(),
+            });
+        }
+        for (index, signer) in self.signers.iter().enumerate() {
+            signer
+                .check()
+                .map_err(|fault| RuleDefinitionError::Signer { index, fault })?;
+        }
+        for (second, signer) in self.signers.iter().enumerate() {
+            if let Some(first) = self.signers[..second]
+                .iter()
+                .position(|earlier| earlier == signer)
+            {
+                return Err(RuleDefinitionError::DuplicateSigner { first, second });
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a validated creation, requiring acknowledgement of External signers
+    /// without an account delegate. Contract-only delegates need no acknowledgement.
+    ///
+    /// # Errors
+    /// Returns a validation error or [`RuleDefinitionError::NoDelegatedFallback`].
+    pub fn new_checked(
+        context_type: RuleContext,
+        name: String,
+        valid_until: Option<u32>,
+        signers: Vec<ContextRuleSignerInput>,
+        policies: Vec<ContextRulePolicy>,
+        accept_no_delegated_fallback: bool,
+    ) -> Result<Self, RuleDefinitionError> {
+        let definition = Self::new(context_type, name, valid_until, signers, policies);
+        definition.validate()?;
+        let external_signer_count = definition
+            .signers
+            .iter()
+            .filter(|signer| matches!(signer, ContextRuleSignerInput::External { .. }))
+            .count();
+        let has_account = definition.signers.iter().any(|signer| {
+            matches!(
+                signer,
+                ContextRuleSignerInput::Delegated {
+                    address: ScAddress::Account(_)
+                }
+            )
+        });
+        if external_signer_count > 0 && !has_account && !accept_no_delegated_fallback {
+            return Err(RuleDefinitionError::NoDelegatedFallback {
+                external_signer_count,
+            });
+        }
+        Ok(definition)
+    }
+
     /// Public constructor (the struct is `#[non_exhaustive]` so external
     /// crates cannot use struct-expression syntax).
     #[must_use]
@@ -3517,9 +3967,8 @@ impl BaselineState {
 
 /// Output of [`ContextRuleManager::list_active_context_rules`].
 ///
-/// Contains the list of rules returned by the scan, the number of IDs skipped
-/// during enumeration (sparse-gap indicators), and the result of the
-/// audit-log cross-check.
+/// Contains the returned rules, separate counts of anomalous skips and sparse
+/// gaps, and the audit-log cross-check.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub struct ActiveContextRuleEnumeration {
@@ -3529,11 +3978,8 @@ pub struct ActiveContextRuleEnumeration {
     ///
     /// Authoritative active-rule count per the OZ contract
     /// (`storage.rs:212-213`, SHA `a9c4216` — decremented at delete).
-    /// Distinct from `rules.len()` which is the count this enumeration
-    /// successfully decoded.  When `active_count_on_chain` exceeds
-    /// `rules.len() as u32 + rules_skipped + gaps_seen` the scan
-    /// disagrees with the on-chain count — typically a malicious-RPC
-    /// drop signal complementary to `audit_log_missing`.
+    /// A successful enumeration returns this many rules. Gaps and failed
+    /// probes never satisfy the active count.
     pub active_count_on_chain: u32,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
     /// `Err(_)` during simulate — anomalous skips that the operator
@@ -3543,9 +3989,8 @@ pub struct ActiveContextRuleEnumeration {
     /// `get_rule`) — those are tracked in `gaps_seen` and are normal
     /// for any account that has had rules deleted.
     ///
-    /// The operator-facing skip surface is anomalous-only. Migration-planner
-    /// early-exit accounting uses the sum `rules_skipped + gaps_seen`
-    /// (see `scanned_id_range_end`).
+    /// The operator-facing skip surface is anomalous-only. The migration
+    /// plan reports the sum `rules_skipped + gaps_seen` as its skipped count.
     pub rules_skipped: usize,
     /// Number of rule IDs in `[0, scanned_id_range_end)` that returned
     /// `Ok(None)` from `get_rule` — legitimate sparse-gap signals.
@@ -3880,33 +4325,45 @@ pub(crate) struct ExpectedInstallState {
     pub(crate) threshold: Option<ThresholdObservation>,
 }
 
-/// Derives the state an install of `definition` authorizes.
-///
-/// Each signer's identity comes from the bytes the submission carries: the
-/// signer is encoded as `build_add_context_rule_args` encodes it, decoded as
-/// a rule read from the chain is decoded, and projected to its version-2
-/// identity. The simple-threshold policy is the policy whose pinned
-/// executable hash in `pinned_policy_wasm_hashes` is in
-/// [`THRESHOLD_POLICY_WASM_HASHES`]; the observation after confirmation
-/// identifies it by the same effective hash. Its threshold is read from the
-/// definition's install parameter for that address, which is unique because
-/// a policy address listed twice refuses.
-///
-/// # Errors
-///
-/// - [`SaError::AuthEntryConstructionFailed`]: a signer does not encode,
-///   including an `External` signer with empty or oversized key data.
-/// - [`SaError::DeploymentFailed`] (`phase = "build"`): an encoded signer
-///   does not decode, the definition names a policy address twice, more
-///   than one policy is the simple-threshold policy, or the simple-threshold
-///   policy's address is not a contract address.
-/// - [`SaError::SimpleThresholdInstallRefused`]: the simple-threshold
-///   policy's install parameter is not the threshold map with a non-zero
-///   threshold.
-pub(crate) fn expected_install_state(
+/// Header context produced by [`ContextRuleManager::preflight_install_rule_header`].
+struct InstallRuleLocalHeader {
+    smart_account_strkey: String,
+    smart_account_redacted: String,
+    auth_rule_ids_count: u32,
+}
+
+/// Builds a `HostFunction::InvokeContract` from the target contract,
+/// entrypoint name, and already-encoded arguments.
+fn build_invoke_host_function(
+    smart_account: &ScAddress,
+    entrypoint: &str,
+    invoke_args: Vec<ScVal>,
+) -> Result<HostFunction, SaError> {
+    let function_name =
+        ScSymbol::try_from(entrypoint).map_err(|e| SaError::AuthEntryConstructionFailed {
+            stage: "auth_payload",
+            redacted_reason: format!("encode {entrypoint} symbol: {e:?}"),
+        })?;
+    let invoke_args_vecm: VecM<ScVal> =
+        invoke_args
+            .try_into()
+            .map_err(|e| SaError::AuthEntryConstructionFailed {
+                stage: "auth_contexts_args",
+                redacted_reason: format!("encode {entrypoint} args VecM: {e:?}"),
+            })?;
+    Ok(HostFunction::InvokeContract(InvokeContractArgs {
+        contract_address: smart_account.clone(),
+        function_name,
+        args: invoke_args_vecm,
+    }))
+}
+
+/// Validates the purely local invariants of a [`ContextRuleDefinition`]
+/// without any RPC call: encodes and decodes every signer into its version-2
+/// identity and refuses duplicate policy addresses.
+fn validate_install_definition_local(
     definition: &ContextRuleDefinition,
-    pinned_policy_wasm_hashes: &[(ScAddress, [u8; 32])],
-) -> Result<ExpectedInstallState, SaError> {
+) -> Result<Vec<SignerIdentityV2>, SaError> {
     let build_err = |redacted_reason: String| SaError::DeploymentFailed {
         phase: "build",
         redacted_reason,
@@ -3928,6 +4385,45 @@ pub(crate) fn expected_install_state(
             return Err(build_err("install: policy address listed twice".to_owned()));
         }
     }
+
+    Ok(signers)
+}
+
+/// Derives the state an install of `definition` authorizes.
+///
+/// Each signer's identity comes from the bytes the submission carries: the
+/// signer is encoded as `build_add_context_rule_args` encodes it, decoded as
+/// a rule read from the chain is decoded, and projected to its version-2
+/// identity. The simple-threshold policy is the policy whose pinned
+/// executable hash in `pinned_policy_wasm_hashes` is in
+/// [`THRESHOLD_POLICY_WASM_HASHES`]; the observation after confirmation
+/// identifies it by the same effective hash. Its threshold is read from the
+/// definition's install parameter for that address, which is unique because
+/// a policy address listed twice refuses.
+///
+/// # Errors
+///
+/// - [`SaError::AuthEntryConstructionFailed`] (`stage = "auth_payload"`):
+///   a signer address has the wrong kind ([`SignerInputFault::AddressKind`]),
+///   an `External` signer has empty or oversized key data, or signer `Symbol`,
+///   `BytesM`, or `ScVec` construction fails.
+/// - [`SaError::DeploymentFailed`] (`phase = "build"`): an encoded signer
+///   does not decode, the definition names a policy address twice, more
+///   than one policy is the simple-threshold policy, or the simple-threshold
+///   policy's address is not a contract address or is absent from the definition.
+/// - [`SaError::SimpleThresholdInstallRefused`]: the simple-threshold
+///   policy's install parameter is not the threshold map with a non-zero
+///   threshold.
+pub(crate) fn expected_install_state(
+    definition: &ContextRuleDefinition,
+    pinned_policy_wasm_hashes: &[(ScAddress, [u8; 32])],
+) -> Result<ExpectedInstallState, SaError> {
+    let build_err = |redacted_reason: String| SaError::DeploymentFailed {
+        phase: "build",
+        redacted_reason,
+    };
+
+    let signers = validate_install_definition_local(definition)?;
 
     let threshold_policies: Vec<&ScAddress> = pinned_policy_wasm_hashes
         .iter()
@@ -3988,10 +4484,11 @@ pub(crate) fn expected_install_state(
 /// # Errors
 ///
 /// [`SaError::AuthEntryConstructionFailed`] (`stage = "rule_definition_snapshot"`)
-/// on any malformed strkey, hex, or base64 field. This should not occur for a
-/// snapshot that already passed `validate_context_rule_proposal_snapshot` at
-/// deserialise time (the pending-approval store validates on load), but this
-/// function does not assume that validation ran.
+/// for missing signer fields, malformed strkey, hex, base64, or XDR fields,
+/// an unrecognized context variant, or a refused definition check.
+/// The pending-approval store validates snapshots when it deserializes them.
+/// A store-valid snapshot can still fail the definition check for a signer
+/// listed twice or empty external key data.
 pub fn context_rule_definition_from_snapshot(
     snapshot: &stellar_agent_core::approval::ContextRuleProposalSnapshot,
 ) -> Result<ContextRuleDefinition, SaError> {
@@ -4090,13 +4587,17 @@ pub fn context_rule_definition_from_snapshot(
         policies.push(ContextRulePolicy::new(policy_address, params));
     }
 
-    Ok(ContextRuleDefinition::new(
+    let definition = ContextRuleDefinition::new(
         context_type,
         snapshot.name.clone(),
         snapshot.valid_until,
         signers,
         policies,
-    ))
+    );
+    definition
+        .validate()
+        .map_err(|error| err(error.to_string()))?;
+    Ok(definition)
 }
 
 /// Encodes a soroban-sdk `Option<u32>` value as the canonical Val ABI
@@ -4363,8 +4864,9 @@ pub fn decode_context_type_from_scval(rule_scval: &ScVal) -> Result<RuleContext,
 ///
 /// # Errors
 ///
-/// - [`SaError::AuthEntryConstructionFailed`] with `stage: "auth_payload"`
-///   for an `External` signer whose key data is empty (a rule holding one is
+/// - [`SaError::AuthEntryConstructionFailed`] (`stage = "auth_payload"`)
+///   for a signer address of the wrong kind ([`SignerInputFault::AddressKind`])
+///   or an `External` signer whose key data is empty (a rule holding one is
 ///   unreadable) or longer than OZ `MAX_EXTERNAL_KEY_SIZE`.
 /// - The same error if `Symbol`, `BytesM`, or `ScVec` construction fails
 ///   (unreachable on well-formed inputs).
@@ -4373,6 +4875,8 @@ pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError
         stage: "auth_payload",
         redacted_reason: reason,
     };
+    s.check()
+        .map_err(|fault| auth_payload_err(fault.to_string()))?;
     let scvec: VecM<ScVal> = match s {
         ContextRuleSignerInput::Delegated { address } => {
             let tag = ScSymbol::try_from("Delegated")
@@ -4385,29 +4889,6 @@ pub(crate) fn encode_signer(s: &ContextRuleSignerInput) -> Result<ScVal, SaError
             verifier,
             pubkey_data,
         } => {
-            // A rule holding an External signer with empty key data cannot
-            // be read back (`SignerDecodeError::ExternalKeyDataEmpty`), so it
-            // is never submitted.
-            if pubkey_data.is_empty() {
-                return Err(SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: "External signer pubkey is empty".to_owned(),
-                });
-            }
-            // Pre-flight cap check before the RPC round-trip.
-            // OZ `MAX_EXTERNAL_KEY_SIZE = 256` enforced on-chain at
-            // `packages/accounts/src/smart_account/mod.rs:530`, SHA `a9c4216`.
-            if pubkey_data.len() > OZ_MAX_EXTERNAL_KEY_SIZE {
-                return Err(SaError::AuthEntryConstructionFailed {
-                    stage: "auth_payload",
-                    redacted_reason: format!(
-                        "External signer pubkey exceeds OZ MAX_EXTERNAL_KEY_SIZE \
-                         (got {} bytes, limit {})",
-                        pubkey_data.len(),
-                        OZ_MAX_EXTERNAL_KEY_SIZE,
-                    ),
-                });
-            }
             let tag = ScSymbol::try_from("External")
                 .map_err(|e| auth_payload_err(format!("encode External symbol: {e:?}")))?;
             let bytes: BytesM = pubkey_data
@@ -6152,6 +6633,251 @@ mod tests {
     use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
     use stellar_xdr::{AccountId, ContractId, PublicKey, Uint256};
 
+    fn checked_delegate(byte: u8) -> ContextRuleSignerInput {
+        ContextRuleSignerInput::Delegated {
+            address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                [byte; 32],
+            )))),
+        }
+    }
+
+    fn checked_external(verifier: u8, length: usize) -> ContextRuleSignerInput {
+        ContextRuleSignerInput::External {
+            verifier: ScAddress::Contract(ContractId(Hash([verifier; 32]))),
+            pubkey_data: vec![7; length],
+        }
+    }
+
+    #[test]
+    fn rule_definition_validation_boundaries_and_order() {
+        use RuleDefinitionError as E;
+        let g = checked_delegate(1);
+        let c = ContextRuleSignerInput::Delegated {
+            address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+        };
+        let valid = definition_with(vec![g.clone(), c, checked_external(3, 66)], vec![]);
+        let mut boundary = valid.clone();
+        boundary.name = "a".repeat(20);
+        assert_eq!(boundary.validate(), Ok(()));
+        let mut cases = vec![
+            ("".to_owned(), vec![g.clone()], E::NameEmpty),
+            (
+                "é".repeat(10) + "a",
+                vec![g.clone(), g.clone()],
+                E::NameTooLong { name_len: 21 },
+            ),
+            ("".to_owned(), vec![], E::NoSigners),
+            (
+                "rule".to_owned(),
+                (0..16).map(checked_delegate).collect(),
+                E::TooManySigners { attempted: 16 },
+            ),
+            (
+                "rule".to_owned(),
+                vec![g.clone(), checked_external(3, 0)],
+                E::Signer {
+                    index: 1,
+                    fault: SignerInputFault::KeyDataEmpty,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 257)],
+                E::Signer {
+                    index: 0,
+                    fault: SignerInputFault::KeyDataTooLong { got: 257 },
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 0), g.clone(), g.clone()],
+                E::Signer {
+                    index: 0,
+                    fault: SignerInputFault::KeyDataEmpty,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![g.clone(), checked_delegate(2), g.clone()],
+                E::DuplicateSigner {
+                    first: 0,
+                    second: 2,
+                },
+            ),
+            (
+                "rule".to_owned(),
+                vec![checked_external(3, 66), checked_external(3, 66)],
+                E::DuplicateSigner {
+                    first: 0,
+                    second: 1,
+                },
+            ),
+        ];
+        cases.push((
+            "rule".to_owned(),
+            vec![ContextRuleSignerInput::External {
+                verifier: parse_delegated_signer_address(SIMULATE_SENTINEL_G).unwrap(),
+                pubkey_data: vec![7],
+            }],
+            E::Signer {
+                index: 0,
+                fault: SignerInputFault::AddressKind,
+            },
+        ));
+        for (name, signers, error) in cases {
+            let mut definition = definition_with(signers, vec![]);
+            definition.name = name;
+            assert_eq!(definition.validate(), Err(error));
+        }
+        for signers in [
+            (0..15).map(checked_delegate).collect(),
+            vec![checked_external(3, 256)],
+            vec![checked_external(3, 66), checked_external(4, 66)],
+        ] {
+            assert_eq!(definition_with(signers, vec![]).validate(), Ok(()));
+        }
+    }
+
+    #[test]
+    fn rule_definition_duplicate_pair_order() {
+        use RuleDefinitionError::DuplicateSigner;
+        for (bytes, first, second) in [
+            (vec![1, 2, 2, 1], 1, 2),
+            (vec![1, 2, 1, 2], 0, 2),
+            (vec![1, 1, 1], 0, 1),
+            (vec![1, 2, 1, 1], 0, 2),
+        ] {
+            let definition =
+                definition_with(bytes.into_iter().map(checked_delegate).collect(), vec![]);
+            let error = definition.validate().unwrap_err();
+            assert_eq!(error, DuplicateSigner { first, second });
+            assert_eq!(
+                error.to_string(),
+                format!("signers[{second}] repeats signers[{first}]")
+            );
+        }
+    }
+
+    #[test]
+    fn rule_definition_checked_fallback() {
+        use RuleDefinitionError as E;
+        let g = checked_delegate(1);
+        let c = ContextRuleSignerInput::Delegated {
+            address: ScAddress::Contract(ContractId(Hash([2; 32]))),
+        };
+        let e = checked_external(3, 66);
+        let build = |signers, accept| {
+            ContextRuleDefinition::new_checked(
+                RuleContext::Default,
+                "rule".to_owned(),
+                Some(100),
+                signers,
+                vec![],
+                accept,
+            )
+        };
+        assert_eq!(
+            build(vec![c.clone(), e.clone()], false).unwrap_err(),
+            E::NoDelegatedFallback {
+                external_signer_count: 1
+            }
+        );
+        assert!(build(vec![c.clone(), e.clone()], true).is_ok());
+        assert!(build(vec![g, e.clone()], false).is_ok());
+        assert!(build(vec![c], false).is_ok());
+        assert_eq!(
+            build(vec![e.clone(), checked_external(4, 66)], false).unwrap_err(),
+            E::NoDelegatedFallback {
+                external_signer_count: 2
+            }
+        );
+        assert_eq!(
+            build(vec![e.clone(), e], false).unwrap_err(),
+            E::DuplicateSigner {
+                first: 0,
+                second: 1
+            }
+        );
+        assert_eq!(build(vec![], false).unwrap_err(), E::NoSigners);
+    }
+
+    #[test]
+    fn snapshot_checks_shapes_and_duplicates_without_fallback() {
+        use stellar_agent_core::approval::RuleProposalSigner;
+        let verifier = stellar_strkey::Contract([3; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let expected_verifier = ScAddress::Contract(ContractId(Hash([3; 32])));
+        let duplicate = snapshot_with_delegates(&[SIMULATE_SENTINEL_G, SIMULATE_SENTINEL_G]);
+        let mut empty = snapshot_with_delegates(&[SIMULATE_SENTINEL_G]);
+        empty.signers = vec![RuleProposalSigner::external(
+            verifier.clone(),
+            vec![],
+            false,
+        )];
+        for (snapshot, expected_reason) in [
+            (duplicate, "signers[1] repeats signers[0]"),
+            (empty, "signers[0]: External signer pubkey is empty"),
+        ] {
+            match context_rule_definition_from_snapshot(&snapshot).unwrap_err() {
+                SaError::AuthEntryConstructionFailed {
+                    stage,
+                    redacted_reason,
+                } => {
+                    assert_eq!(stage, "rule_definition_snapshot");
+                    assert_eq!(redacted_reason, expected_reason);
+                }
+                error => panic!("unexpected error: {error:?}"),
+            }
+        }
+        let expected_pubkey: Vec<u8> = (0u8..66).collect();
+        let mut accepted = snapshot_with_delegates(&[&verifier]);
+        accepted.signers.push(RuleProposalSigner::external(
+            verifier,
+            expected_pubkey.clone(),
+            false,
+        ));
+        let reconstructed = context_rule_definition_from_snapshot(&accepted).unwrap();
+        assert_eq!(reconstructed.context_type, RuleContext::Default);
+        assert_eq!(reconstructed.name, "spend-daily");
+        assert_eq!(reconstructed.valid_until, None);
+        assert!(reconstructed.policies.is_empty());
+        assert_eq!(
+            reconstructed.signers,
+            vec![
+                ContextRuleSignerInput::Delegated {
+                    address: expected_verifier.clone(),
+                },
+                ContextRuleSignerInput::External {
+                    verifier: expected_verifier,
+                    pubkey_data: expected_pubkey,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn encode_signer_refuses_wrong_delegated_address_kind() {
+        let signer = ContextRuleSignerInput::Delegated {
+            address: ScAddress::MuxedAccount(stellar_xdr::MuxedEd25519Account {
+                id: 7,
+                ed25519: Uint256([1; 32]),
+            }),
+        };
+        assert_eq!(signer.check(), Err(SignerInputFault::AddressKind));
+        match encode_signer(&signer).unwrap_err() {
+            SaError::AuthEntryConstructionFailed {
+                stage,
+                redacted_reason,
+            } => {
+                assert_eq!(stage, "auth_payload");
+                assert_eq!(redacted_reason, SignerInputFault::AddressKind.to_string());
+            }
+            error => panic!("unexpected error: {error:?}"),
+        }
+    }
+
     fn snapshot_with_delegates(
         addresses: &[&str],
     ) -> stellar_agent_core::approval::ContextRuleProposalSnapshot {
@@ -6337,6 +7063,185 @@ mod tests {
         assert!(encode_signer(&one_byte).is_ok());
     }
 
+    #[test]
+    fn shared_rule_context_grammar() {
+        const CLI_GRAMMAR: &str = "accepted --context forms: 'default' (or omit the flag), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
+        const MCP_GRAMMAR: &str = "accepted context forms: 'default' (or omit the field), \
+             'call-contract:<C-strkey>', 'create-contract:<64-hex-wasm-hash>'";
+
+        for spec in ["default", "DEFAULT", "DeFaUlT"] {
+            assert_eq!(
+                RuleContext::parse_spec(spec),
+                Ok(RuleContext::Default),
+                "case-insensitive default must accept {spec:?}"
+            );
+        }
+
+        let valid_c_bytes = [0x22_u8; 32];
+        let valid_c = stellar_strkey::Contract(valid_c_bytes)
+            .to_string()
+            .as_str()
+            .to_owned();
+        assert_eq!(
+            RuleContext::parse_spec(&format!("call-contract:{valid_c}")),
+            Ok(RuleContext::CallContract {
+                contract: ScAddress::Contract(ContractId(Hash(valid_c_bytes))),
+            })
+        );
+
+        let expected_hash: [u8; 32] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54,
+            0x32, 0x10, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55,
+            0x66, 0x77, 0x88, 0x99,
+        ];
+        let lower_hex = hex::encode(expected_hash);
+        let upper_hex = lower_hex.to_uppercase();
+        let mixed_hex = format!("{}{}", &lower_hex[..32], &upper_hex[32..]);
+        for hash_hex in [&lower_hex, &upper_hex, &mixed_hex] {
+            assert_eq!(
+                RuleContext::parse_spec(&format!("create-contract:{hash_hex}")),
+                Ok(RuleContext::CreateContract {
+                    wasm_hash: expected_hash,
+                }),
+                "create-contract must accept lowercase, uppercase, and mixed-case 64-hex"
+            );
+        }
+
+        let valid_g = stellar_strkey::ed25519::PublicKey([0x11; 32]).to_string();
+        let valid_m = stellar_strkey::ed25519::MuxedAccount {
+            ed25519: [0x11; 32],
+            id: 42,
+        }
+        .to_string();
+        let mut bad_checksum_c = valid_c.clone();
+        let replacement = if bad_checksum_c.ends_with('A') {
+            'B'
+        } else {
+            'A'
+        };
+        bad_checksum_c.pop();
+        bad_checksum_c.push(replacement);
+
+        let unknown_cases = [
+            "",
+            " default",
+            "default ",
+            "\tdefault",
+            "default\n",
+            &format!("CALL-CONTRACT:{valid_c}"),
+            &format!("Call-Contract:{valid_c}"),
+            &format!("CREATE-CONTRACT:{lower_hex}"),
+            "CREDMARKER7",
+        ];
+        for raw in unknown_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject unknown/spaced context");
+            assert_eq!(err, RuleContextParseError::UnknownContext, "input {raw:?}");
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(cli, format!("unknown context; {CLI_GRAMMAR}"));
+            assert_eq!(mcp, format!("unknown context; {MCP_GRAMMAR}"));
+            if !raw.is_empty() && !raw.trim().eq_ignore_ascii_case("default") {
+                assert!(!cli.contains(raw), "CLI message echoed raw input {raw:?}");
+                assert!(!mcp.contains(raw), "MCP message echoed raw input {raw:?}");
+            }
+        }
+
+        let bad_call_cases = [
+            "call-contract:".to_owned(),
+            format!("call-contract: {valid_c}"),
+            format!("call-contract:{valid_c} "),
+            format!("call-contract:{valid_g}"),
+            format!("call-contract:{valid_m}"),
+            format!("call-contract:{bad_checksum_c}"),
+        ];
+        for raw in &bad_call_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject invalid call-contract");
+            assert_eq!(
+                err,
+                RuleContextParseError::CallContractTargetInvalid,
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!("call-contract target is not a valid C-strkey; {CLI_GRAMMAR}")
+            );
+            assert_eq!(
+                mcp,
+                format!("call-contract target is not a valid C-strkey; {MCP_GRAMMAR}")
+            );
+            let suffix = raw.strip_prefix("call-contract:").unwrap();
+            if !suffix.trim().is_empty() {
+                assert!(!cli.contains(suffix.trim()));
+                assert!(!mcp.contains(suffix.trim()));
+            }
+        }
+
+        let length_cases: Vec<(String, usize)> = vec![
+            ("create-contract:".to_owned(), 0),
+            (format!("create-contract:{}", "a".repeat(63)), 63),
+            (format!("create-contract:{}", "a".repeat(65)), 65),
+            (format!("create-contract: {lower_hex}"), 65),
+            (format!("create-contract:{lower_hex} "), 65),
+            // 64 two-byte UTF-8 chars = 128 bytes -> byte-length check reports 128.
+            (format!("create-contract:{}", "é".repeat(64)), 128),
+        ];
+        for (raw, expected_len) in &length_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject wrong hash length");
+            assert_eq!(
+                err,
+                RuleContextParseError::CreateContractHashLength { got: *expected_len },
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got {expected_len}; \
+                     {CLI_GRAMMAR}"
+                )
+            );
+            assert_eq!(
+                mcp,
+                format!(
+                    "create-contract wasm hash must be 64 hex chars (32 bytes), got {expected_len}; \
+                     {MCP_GRAMMAR}"
+                )
+            );
+        }
+
+        // 64 ASCII non-hex bytes and 32 two-byte UTF-8 chars (= 64 non-hex bytes).
+        let non_hex_cases = [
+            format!("create-contract:{}", "g".repeat(64)),
+            format!("create-contract:{}ZZ", "a".repeat(62)),
+            format!("create-contract:{}", "é".repeat(32)),
+        ];
+        for raw in &non_hex_cases {
+            let err = RuleContext::parse_spec(raw).expect_err("must reject non-hex 64-byte hash");
+            assert_eq!(
+                err,
+                RuleContextParseError::CreateContractHashNotHex,
+                "input {raw:?}"
+            );
+            let cli = err.render_for(RuleContextSurface::CliFlag);
+            let mcp = err.render_for(RuleContextSurface::McpField);
+            assert_eq!(
+                cli,
+                format!("create-contract wasm hash is not valid hex; {CLI_GRAMMAR}")
+            );
+            assert_eq!(
+                mcp,
+                format!("create-contract wasm hash is not valid hex; {MCP_GRAMMAR}")
+            );
+            let suffix = raw.strip_prefix("create-contract:").unwrap();
+            assert!(!cli.contains(suffix));
+            assert!(!mcp.contains(suffix));
+        }
+    }
+
     fn threshold_policy_hash() -> [u8; 32] {
         THRESHOLD_POLICY_WASM_HASHES[0]
     }
@@ -6476,6 +7381,339 @@ mod tests {
             expected_install_state(&malformed, &[(p, threshold_policy_hash())]),
             Err(SaError::SimpleThresholdInstallRefused { .. })
         ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_mainnet_refuses_before_rpc() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let rpc = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = mainnet_rule_manager(&rpc, &dir);
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![ContextRulePolicy {
+                policy_address: mainnet_target(),
+                params: ScVal::Void,
+            }],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "mainnet-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        let mut manager = manager_for_test();
+        manager.primary_rpc_url = "https://soroban-mainnet.stellar.org".into();
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "invalid",
+                false,
+                false,
+                "endpoint-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_invalid_definition_refuses_before_pin() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let rpc = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = testnet_rule_manager(&rpc, &dir);
+        let policy = ContextRulePolicy {
+            policy_address: mainnet_target(),
+            params: ScVal::Void,
+        };
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![policy.clone(), policy],
+        );
+        let result = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "invalid-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(SaError::DeploymentFailed { phase: "build", redacted_reason }) if redacted_reason == "install: policy address listed twice"),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: mainnet_target(),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        let result = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "invalid-external-simulation".into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        assert!(rpc.received_requests().await.unwrap().is_empty());
+
+        let source = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+        let verifier = mainnet_target();
+        let hash = [0x73; 32];
+        let valid_rpc = stellar_agent_test_support::auth_tree_rpc::AuthTreeRpc::new(
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+            testnet_target(),
+        )
+        .account(source)
+        .instance(
+            verifier.clone(),
+            stellar_xdr::ScContractInstance {
+                executable: stellar_xdr::ContractExecutable::Wasm(Hash(hash)),
+                storage: None,
+            },
+        )
+        .latest_ledger(123)
+        .simulated_ledger(123)
+        .tree(|_| None)
+        .returns(|_| ScVal::Void)
+        .start()
+        .await;
+        let path = dir.path().join("valid-audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        let secondary = stellar_agent_test_support::second_loopback_host(&valid_rpc.uri());
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            &valid_rpc.uri(),
+            &secondary,
+            writer.clone(),
+            path,
+            Duration::from_secs(1),
+        );
+        let manager = crate::test_helpers::rule_manager_for_tests(
+            &valid_rpc.uri(),
+            Some(&secondary),
+            signers,
+            writer,
+            Duration::from_secs(1),
+        );
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: verifier.clone(),
+                pubkey_data: vec![4; 81],
+            }],
+            vec![],
+        );
+        let simulation = manager
+            .simulate_install_rule(
+                testnet_target(),
+                definition,
+                source,
+                false,
+                true,
+                "valid-simulation".into(),
+            )
+            .await;
+        let simulation = simulation.expect("a valid definition retains successful simulation");
+        assert_eq!(simulation.latest_ledger, 123);
+        assert_eq!(
+            simulation.pin_result.pinned_verifier_wasm_hashes,
+            vec![(verifier, hash)]
+        );
+        assert!(simulation.pin_result.pinned_policy_wasm_hashes.is_empty());
+        assert_eq!(
+            simulation.pin_result.pinned_verifier_executable_refs,
+            vec![None]
+        );
+        assert!(!simulation.pin_result.mutable_override);
+        assert!(simulation.pin_result.unknown_override);
+        assert_eq!(valid_rpc.simulations(), 1);
+        assert_eq!(valid_rpc.signed_simulations(), 0);
+        assert!(valid_rpc.sent().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_mainnet_precedes_manager_requirement() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let mut manager = manager_for_test();
+        manager.network_passphrase = stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE.into();
+        let path = sandbox.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        manager.signers_manager = Some(Arc::new(
+            SignersManager::new(super::super::signers::SignersManagerConfig::new(
+                manager.primary_rpc_url.clone(),
+                "http://127.0.0.2:1".into(),
+                writer,
+                path,
+                manager.network_passphrase.clone(),
+                "simulation".into(),
+                Duration::from_millis(10),
+                "stellar:mainnet".into(),
+            ))
+            .unwrap(),
+        ));
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![ContextRulePolicy {
+                policy_address: mainnet_target(),
+                params: ScVal::Void,
+            }],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "precedence".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        manager.signers_manager = None;
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition.clone(),
+                "invalid",
+                false,
+                false,
+                "missing-manager".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+        manager.network_passphrase = stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.into();
+        manager.primary_rpc_url = "https://soroban-mainnet.stellar.org".into();
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "invalid",
+                false,
+                false,
+                "endpoint".into(),
+            )
+            .await;
+        assert!(
+            matches!(result, Err(SaError::MainnetWriteForbidden)),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn rule_simulation_local_definition_precedes_pin() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(AuditWriter::open(path.clone(), None).unwrap()));
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            "http://127.0.0.1:1",
+            "http://127.0.0.2:1",
+            writer,
+            path,
+            Duration::from_millis(10),
+        );
+        let mut manager = manager_for_test();
+        manager.signers_manager = Some(signers);
+        let policy = ContextRulePolicy {
+            policy_address: mainnet_target(),
+            params: ScVal::Void,
+        };
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: mainnet_target(),
+            }],
+            vec![policy.clone(), policy],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "local-precedence".into(),
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(SaError::DeploymentFailed { phase: "build", redacted_reason }) if redacted_reason == "install: policy address listed twice"),
+            "{result:?}"
+        );
+        let definition = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: mainnet_target(),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        let result = manager
+            .simulate_install_rule(
+                mainnet_target(),
+                definition,
+                "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+                false,
+                false,
+                "empty-external".into(),
+            )
+            .await;
+        assert!(
+            matches!(
+                result,
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
     }
 
     fn manager_for_test() -> ContextRuleManager {
@@ -7288,450 +8526,346 @@ mod tests {
         serde_json::from_value(v).expect("synthetic sim deserialise")
     }
 
-    /// `sa_error_to_invocation_result` maps DeploymentFailed phases correctly:
-    /// pre-submission phases → PreSubmissionRefused; on-chain phases →
-    /// OnChainRejected. Mirrors the deploy.rs phase-classifier discipline.
+    /// Classifies `SaError` variants, deployment phases, transaction-hash states,
+    /// install rule-ID forms, and timelock failure reasons into `SaInvocationResult`.
     #[test]
-    fn sa_error_to_invocation_result_pre_submission_phases() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for phase in &["build", "simulate", "constructor"] {
-            let err = SaError::DeploymentFailed {
-                phase,
-                redacted_reason: "test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::PreSubmissionRefused
-                ),
-                "phase {phase} must map to PreSubmissionRefused"
-            );
-        }
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_on_chain_phases() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for phase in &["upload", "deploy", "submit", "post_deploy_verification"] {
-            let err = SaError::DeploymentFailed {
-                phase,
-                redacted_reason: "test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::OnChainRejected
-                ),
-                "phase {phase} must map to OnChainRejected"
-            );
-        }
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_pre_submission_for_typed_errors() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let typed = [
-            SaError::AuthEntryConstructionFailed {
-                stage: "auth_payload",
-                redacted_reason: "test".to_owned(),
-            },
-            SaError::RuleIdMismatch {
-                expected_len: 1,
-                observed_len: 0,
-            },
-            SaError::SimulationDivergence {
-                sub_code: crate::error::SimulationDivergenceSubCode::Network,
-                redacted_reason: "test".to_owned(),
-            },
-            SaError::PinCheckUnavailable {
-                rule_id: 4,
-                smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
-                reason: "sa.deployment_failed: rpc unreachable".to_owned(),
-                request_id: "req".to_owned(),
-            },
-        ];
-        for err in &typed {
-            assert!(matches!(
-                sa_error_to_invocation_result(err),
-                SaInvocationResult::PreSubmissionRefused
-            ));
-        }
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_mainnet_refusal_is_pre_submission() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        assert!(matches!(
-            sa_error_to_invocation_result(&SaError::MainnetWriteForbidden),
-            SaInvocationResult::PreSubmissionRefused
-        ));
-    }
-
-    #[test]
-    fn intent_total_epoch_refusals_precede_submission() {
-        for error in [
-            SaError::TotalEpochUnavailable {
-                detail: "検証-é".into(),
-            },
-            SaError::TotalEpochStale,
-            SaError::TotalEpochRetired,
-        ] {
-            assert!(matches!(
-                sa_error_to_invocation_result(&error),
-                stellar_agent_core::audit_log::schema::SaInvocationResult::PreSubmissionRefused
-            ));
-        }
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_auth_entry_binding_mismatch_is_pre_submission() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        assert!(matches!(
-            sa_error_to_invocation_result(&SaError::AuthEntryBindingMismatch {
-                field: "network_id"
-            }),
-            SaInvocationResult::PreSubmissionRefused
-        ));
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_classifies_signer_set_diverged_by_its_transaction() {
+    fn sa_error_to_invocation_result_classifies_every_case() {
+        use crate::error::{
+            SimulationDivergenceSubCode, TimelockCancelFailureReason, TimelockExecuteFailureReason,
+            TimelockScheduleFailureReason,
+        };
         use stellar_agent_core::audit_log::schema::SaInvocationResult;
         use stellar_agent_core::audit_log::signer_set::{SignerSetSnapshotV2, SignerSetView};
 
+        let redacted = || RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ");
+        let empty_view = || {
+            SignerSetView::V2(SignerSetSnapshotV2 {
+                signers: vec![],
+                threshold: None,
+            })
+        };
         let diverged = |tx_hash: Option<String>| SaError::SignerSetDiverged {
             rule_id: 1,
-            expected: SignerSetView::V2(SignerSetSnapshotV2 {
-                signers: vec![],
-                threshold: None,
-            }),
-            observed: SignerSetView::V2(SignerSetSnapshotV2 {
-                signers: vec![],
-                threshold: None,
-            }),
+            expected: empty_view(),
+            observed: empty_view(),
             tx_hash,
-            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+            smart_account_redacted: redacted(),
             request_id: "req".to_owned(),
         };
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&diverged(None)),
-                SaInvocationResult::PreSubmissionRefused
-            ),
-            "a comparison refusal sent nothing"
-        );
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&diverged(Some("ab".repeat(32)))),
-                SaInvocationResult::PostSubmitVerificationFailed
-            ),
-            "a confirmed transaction whose result is not the intended change"
-        );
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_classifies_a_legacy_baseline_as_refused() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let legacy = SaError::SignerSetBaselineLegacy {
+        let baseline_write_failed = |tx_hash: Option<String>| SaError::BaselineWriteFailed {
             rule_id: 1,
-            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
-            request_id: "req".to_owned(),
-        };
-        assert!(matches!(
-            sa_error_to_invocation_result(&legacy),
-            SaInvocationResult::PreSubmissionRefused
-        ));
-    }
-
-    /// An install that confirmed and was not baselined is a post-submit
-    /// verification failure in both rule-id forms.
-    #[test]
-    fn sa_error_to_invocation_result_classifies_install_state_mismatch_after_submission() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for rule_id in [None, Some(3)] {
-            let err = SaError::InstallStateMismatch {
-                rule_id,
-                smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
-                tx_hash: "ab".repeat(32),
-                request_id: "req".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::PostSubmitVerificationFailed
-                ),
-                "{rule_id:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn sa_error_to_invocation_result_classifies_baseline_write_failed_by_its_transaction() {
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let write_failed = |tx_hash: Option<String>| SaError::BaselineWriteFailed {
-            rule_id: 1,
-            smart_account_redacted: RedactedStrkey::from_already_redacted("CAAAA...ZZZZZ"),
+            smart_account_redacted: redacted(),
             tx_hash,
             stage: crate::error::BASELINE_WRITE_STAGE_WRITE,
             reason: "audit writer poisoned".to_owned(),
             request_id: "req".to_owned(),
         };
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&write_failed(None)),
-                SaInvocationResult::PreSubmissionRefused
-            ),
-            "a list or refresh whose baseline row was not written sent nothing"
-        );
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&write_failed(Some("cd".repeat(32)))),
-                SaInvocationResult::PostSubmitVerificationFailed
-            ),
-            "a confirmed signer mutation whose state row was not written"
-        );
-    }
-
-    // ── Timelock failure_reason classifier ───────────────────────────────────
-    //
-    // Covers sa_error_to_invocation_result for all three Timelock*Failed variants
-    // × all named failure_reason discriminants.  Verifies the 3-way taxonomy:
-    //   PreSubmissionRefused / PostSubmitVerificationFailed / OnChainRejected.
-
-    /// `TimelockScheduleFailed` with `SimulationFailed` or `AuditWriterPoisoned` →
-    /// `PreSubmissionRefused` (no tx sent).
-    #[test]
-    fn sa_error_to_invocation_result_timelock_schedule_pre_submission() {
-        use crate::error::TimelockScheduleFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for reason in [R::SimulationFailed, R::AuditWriterPoisoned] {
-            let err = SaError::TimelockScheduleFailed {
-                failure_reason: reason.clone(),
+        let schedule_failed =
+            |failure_reason: TimelockScheduleFailureReason| SaError::TimelockScheduleFailed {
+                failure_reason,
                 redacted_reason: "test".to_owned(),
                 request_id: "req-test".to_owned(),
             };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::PreSubmissionRefused
-                ),
-                "TimelockScheduleFailed {{ reason: {reason:?} }} must map to PreSubmissionRefused"
-            );
-        }
-    }
+        let cancel_failed =
+            |failure_reason: TimelockCancelFailureReason| SaError::TimelockCancelFailed {
+                failure_reason,
+                redacted_reason: "test".to_owned(),
+                request_id: "req-test".to_owned(),
+            };
+        let execute_failed =
+            |failure_reason: TimelockExecuteFailureReason| SaError::TimelockExecuteFailed {
+                failure_reason,
+                redacted_reason: "test".to_owned(),
+                request_id: "req-test".to_owned(),
+            };
 
-    /// `TimelockScheduleFailed` with `EventConfirmationMissing` →
-    /// `PostSubmitVerificationFailed` (tx confirmed; event absent).
-    #[test]
-    fn sa_error_to_invocation_result_timelock_schedule_post_submit_verification_failed() {
-        use crate::error::TimelockScheduleFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let err = SaError::TimelockScheduleFailed {
-            failure_reason: R::EventConfirmationMissing,
-            redacted_reason: "test".to_owned(),
-            request_id: "req-test".to_owned(),
-        };
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&err),
-                SaInvocationResult::PostSubmitVerificationFailed
+        let cases = [
+            (
+                "deployment_failed_build",
+                SaError::DeploymentFailed {
+                    phase: "build",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
             ),
-            "TimelockScheduleFailed {{ reason: EventConfirmationMissing }} must map to \
-             PostSubmitVerificationFailed"
-        );
-    }
-
-    /// `TimelockScheduleFailed` with `Unauthorized`, `OperationAlreadyScheduled`,
-    /// `InsufficientDelay`, or `Other` → `OnChainRejected`.
-    #[test]
-    fn sa_error_to_invocation_result_timelock_schedule_on_chain_rejected() {
-        use crate::error::TimelockScheduleFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for reason in [
-            R::Unauthorized,
-            R::OperationAlreadyScheduled,
-            R::InsufficientDelay,
-            R::Other,
-        ] {
-            let err = SaError::TimelockScheduleFailed {
-                failure_reason: reason.clone(),
-                redacted_reason: "test".to_owned(),
-                request_id: "req-test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::OnChainRejected
-                ),
-                "TimelockScheduleFailed {{ reason: {reason:?} }} must map to OnChainRejected"
-            );
-        }
-    }
-
-    /// `TimelockCancelFailed` with `SimulationFailed` or `AuditWriterPoisoned` →
-    /// `PreSubmissionRefused` (no tx sent).
-    #[test]
-    fn sa_error_to_invocation_result_timelock_cancel_pre_submission() {
-        use crate::error::TimelockCancelFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for reason in [R::SimulationFailed, R::AuditWriterPoisoned] {
-            let err = SaError::TimelockCancelFailed {
-                failure_reason: reason.clone(),
-                redacted_reason: "test".to_owned(),
-                request_id: "req-test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::PreSubmissionRefused
-                ),
-                "TimelockCancelFailed {{ reason: {reason:?} }} must map to PreSubmissionRefused"
-            );
-        }
-    }
-
-    /// `TimelockCancelFailed` with `EventConfirmationMissing` →
-    /// `PostSubmitVerificationFailed`.
-    #[test]
-    fn sa_error_to_invocation_result_timelock_cancel_post_submit_verification_failed() {
-        use crate::error::TimelockCancelFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let err = SaError::TimelockCancelFailed {
-            failure_reason: R::EventConfirmationMissing,
-            redacted_reason: "test".to_owned(),
-            request_id: "req-test".to_owned(),
-        };
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&err),
-                SaInvocationResult::PostSubmitVerificationFailed
+            (
+                "deployment_failed_simulate",
+                SaError::DeploymentFailed {
+                    phase: "simulate",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
             ),
-            "TimelockCancelFailed {{ reason: EventConfirmationMissing }} must map to \
-             PostSubmitVerificationFailed"
-        );
-    }
-
-    /// `TimelockCancelFailed` with `Unauthorized`, `InvalidOperationState`,
-    /// `OperationNotScheduled`, or `Other` → `OnChainRejected`.
-    #[test]
-    fn sa_error_to_invocation_result_timelock_cancel_on_chain_rejected() {
-        use crate::error::TimelockCancelFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for reason in [
-            R::Unauthorized,
-            R::InvalidOperationState,
-            R::OperationNotScheduled,
-            R::Other,
-        ] {
-            let err = SaError::TimelockCancelFailed {
-                failure_reason: reason.clone(),
-                redacted_reason: "test".to_owned(),
-                request_id: "req-test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::OnChainRejected
-                ),
-                "TimelockCancelFailed {{ reason: {reason:?} }} must map to OnChainRejected"
-            );
-        }
-    }
-
-    /// `TimelockExecuteFailed` with `SimulationFailed`, `AuditWriterPoisoned`,
-    /// `OperationNotReady`, or `OperationIdMismatch` → `PreSubmissionRefused`
-    /// (all fire before any tx is signed or sent).
-    #[test]
-    fn sa_error_to_invocation_result_timelock_execute_pre_submission() {
-        use crate::error::TimelockExecuteFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let reasons = [
-            R::SimulationFailed,
-            R::AuditWriterPoisoned,
-            R::OperationNotReady {
-                observed_state: "Waiting".to_owned(),
-                current_ledger: Some(100),
-                ready_ledger: 200,
-            },
-            R::OperationIdMismatch,
+            (
+                "deployment_failed_constructor",
+                SaError::DeploymentFailed {
+                    phase: "constructor",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "deployment_failed_upload",
+                SaError::DeploymentFailed {
+                    phase: "upload",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "deployment_failed_deploy",
+                SaError::DeploymentFailed {
+                    phase: "deploy",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "deployment_failed_submit",
+                SaError::DeploymentFailed {
+                    phase: "submit",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "deployment_failed_post_deploy_verification",
+                SaError::DeploymentFailed {
+                    phase: "post_deploy_verification",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "auth_entry_construction_failed_auth_payload",
+                SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "rule_id_mismatch",
+                SaError::RuleIdMismatch {
+                    expected_len: 1,
+                    observed_len: 0,
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "simulation_divergence_network",
+                SaError::SimulationDivergence {
+                    sub_code: SimulationDivergenceSubCode::Network,
+                    redacted_reason: "test".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "pin_check_unavailable",
+                SaError::PinCheckUnavailable {
+                    rule_id: 4,
+                    smart_account_redacted: redacted(),
+                    reason: "sa.deployment_failed: rpc unreachable".to_owned(),
+                    request_id: "req".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "mainnet_write_forbidden",
+                SaError::MainnetWriteForbidden,
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "total_epoch_unavailable",
+                SaError::TotalEpochUnavailable {
+                    detail: "検証-é".into(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "total_epoch_stale",
+                SaError::TotalEpochStale,
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "total_epoch_retired",
+                SaError::TotalEpochRetired,
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "auth_entry_binding_mismatch_network_id",
+                SaError::AuthEntryBindingMismatch {
+                    field: "network_id",
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "signer_set_diverged_no_tx_hash",
+                diverged(None),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "signer_set_diverged_with_tx_hash",
+                diverged(Some("ab".repeat(32))),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "signer_set_baseline_legacy",
+                SaError::SignerSetBaselineLegacy {
+                    rule_id: 1,
+                    smart_account_redacted: redacted(),
+                    request_id: "req".to_owned(),
+                },
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "install_state_mismatch_no_rule_id",
+                SaError::InstallStateMismatch {
+                    rule_id: None,
+                    smart_account_redacted: redacted(),
+                    tx_hash: "ab".repeat(32),
+                    request_id: "req".to_owned(),
+                },
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "install_state_mismatch_some_rule_id",
+                SaError::InstallStateMismatch {
+                    rule_id: Some(3),
+                    smart_account_redacted: redacted(),
+                    tx_hash: "ab".repeat(32),
+                    request_id: "req".to_owned(),
+                },
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "baseline_write_failed_no_tx_hash",
+                baseline_write_failed(None),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "baseline_write_failed_with_tx_hash",
+                baseline_write_failed(Some("cd".repeat(32))),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "timelock_schedule_simulation_failed",
+                schedule_failed(TimelockScheduleFailureReason::SimulationFailed),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_schedule_audit_writer_poisoned",
+                schedule_failed(TimelockScheduleFailureReason::AuditWriterPoisoned),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_schedule_event_confirmation_missing",
+                schedule_failed(TimelockScheduleFailureReason::EventConfirmationMissing),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "timelock_schedule_unauthorized",
+                schedule_failed(TimelockScheduleFailureReason::Unauthorized),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_schedule_operation_already_scheduled",
+                schedule_failed(TimelockScheduleFailureReason::OperationAlreadyScheduled),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_schedule_insufficient_delay",
+                schedule_failed(TimelockScheduleFailureReason::InsufficientDelay),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_schedule_other",
+                schedule_failed(TimelockScheduleFailureReason::Other),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_cancel_simulation_failed",
+                cancel_failed(TimelockCancelFailureReason::SimulationFailed),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_cancel_audit_writer_poisoned",
+                cancel_failed(TimelockCancelFailureReason::AuditWriterPoisoned),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_cancel_event_confirmation_missing",
+                cancel_failed(TimelockCancelFailureReason::EventConfirmationMissing),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "timelock_cancel_unauthorized",
+                cancel_failed(TimelockCancelFailureReason::Unauthorized),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_cancel_invalid_operation_state",
+                cancel_failed(TimelockCancelFailureReason::InvalidOperationState),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_cancel_operation_not_scheduled",
+                cancel_failed(TimelockCancelFailureReason::OperationNotScheduled),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_cancel_other",
+                cancel_failed(TimelockCancelFailureReason::Other),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_execute_simulation_failed",
+                execute_failed(TimelockExecuteFailureReason::SimulationFailed),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_execute_audit_writer_poisoned",
+                execute_failed(TimelockExecuteFailureReason::AuditWriterPoisoned),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_execute_operation_not_ready",
+                execute_failed(TimelockExecuteFailureReason::OperationNotReady {
+                    observed_state: "Waiting".to_owned(),
+                    current_ledger: Some(100),
+                    ready_ledger: 200,
+                }),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_execute_operation_id_mismatch",
+                execute_failed(TimelockExecuteFailureReason::OperationIdMismatch),
+                SaInvocationResult::PreSubmissionRefused,
+            ),
+            (
+                "timelock_execute_event_confirmation_missing",
+                execute_failed(TimelockExecuteFailureReason::EventConfirmationMissing),
+                SaInvocationResult::PostSubmitVerificationFailed,
+            ),
+            (
+                "timelock_execute_invalid_operation_state",
+                execute_failed(TimelockExecuteFailureReason::InvalidOperationState),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_execute_unexecuted_predecessor",
+                execute_failed(TimelockExecuteFailureReason::UnexecutedPredecessor),
+                SaInvocationResult::OnChainRejected,
+            ),
+            (
+                "timelock_execute_other",
+                execute_failed(TimelockExecuteFailureReason::Other),
+                SaInvocationResult::OnChainRejected,
+            ),
         ];
-        for reason in &reasons {
-            let err = SaError::TimelockExecuteFailed {
-                failure_reason: reason.clone(),
-                redacted_reason: "test".to_owned(),
-                request_id: "req-test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::PreSubmissionRefused
-                ),
-                "TimelockExecuteFailed {{ reason: {reason:?} }} must map to PreSubmissionRefused"
-            );
-        }
-    }
 
-    /// `TimelockExecuteFailed` with `EventConfirmationMissing` →
-    /// `PostSubmitVerificationFailed`.
-    #[test]
-    fn sa_error_to_invocation_result_timelock_execute_post_submit_verification_failed() {
-        use crate::error::TimelockExecuteFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        let err = SaError::TimelockExecuteFailed {
-            failure_reason: R::EventConfirmationMissing,
-            redacted_reason: "test".to_owned(),
-            request_id: "req-test".to_owned(),
-        };
-        assert!(
-            matches!(
-                sa_error_to_invocation_result(&err),
-                SaInvocationResult::PostSubmitVerificationFailed
-            ),
-            "TimelockExecuteFailed {{ reason: EventConfirmationMissing }} must map to \
-             PostSubmitVerificationFailed"
-        );
-    }
-
-    /// `TimelockExecuteFailed` with `InvalidOperationState`, `UnexecutedPredecessor`,
-    /// or `Other` → `OnChainRejected`.
-    ///
-    /// Note: `TimelockExecuteFailureReason` has no `Unauthorized` variant; the
-    /// on-chain rejected discriminants are `InvalidOperationState` (code 4002),
-    /// `UnexecutedPredecessor` (code 4003), and `Other` (unrecognised OZ error).
-    #[test]
-    fn sa_error_to_invocation_result_timelock_execute_on_chain_rejected() {
-        use crate::error::TimelockExecuteFailureReason as R;
-        use stellar_agent_core::audit_log::schema::SaInvocationResult;
-
-        for reason in [R::InvalidOperationState, R::UnexecutedPredecessor, R::Other] {
-            let err = SaError::TimelockExecuteFailed {
-                failure_reason: reason.clone(),
-                redacted_reason: "test".to_owned(),
-                request_id: "req-test".to_owned(),
-            };
-            assert!(
-                matches!(
-                    sa_error_to_invocation_result(&err),
-                    SaInvocationResult::OnChainRejected
-                ),
-                "TimelockExecuteFailed {{ reason: {reason:?} }} must map to OnChainRejected"
-            );
+        for (case, err, expected) in cases {
+            assert_eq!(sa_error_to_invocation_result(&err), expected, "case {case}");
         }
     }
 
@@ -10752,6 +11886,984 @@ mod tests {
         assert_refused_before_key_and_request(result, &signer, &server).await;
     }
 
+    struct LocalPreflightFixture {
+        _sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+        _home: stellar_agent_test_support::StellarAgentHomeGuard,
+        _dir: tempfile::TempDir,
+        audit_path: std::path::PathBuf,
+        server: wiremock::MockServer,
+        secondary: String,
+        writer: Arc<Mutex<AuditWriter>>,
+        signers: Arc<SignersManager>,
+        manager: ContextRuleManager,
+        valid_def: ContextRuleDefinition,
+    }
+
+    async fn local_preflight_fixture() -> LocalPreflightFixture {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(
+            AuditWriter::open(audit_path.clone(), None).unwrap(),
+        ));
+        let secondary = stellar_agent_test_support::second_loopback_host(&server.uri());
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            &server.uri(),
+            &secondary,
+            Arc::clone(&writer),
+            audit_path.clone(),
+            Duration::from_secs(1),
+        );
+        let manager = crate::test_helpers::rule_manager_for_tests(
+            &server.uri(),
+            Some(&secondary),
+            Arc::clone(&signers),
+            Arc::clone(&writer),
+            Duration::from_secs(1),
+        );
+        let valid_def = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    [0x72; 32],
+                )))),
+            }],
+            vec![],
+        );
+        LocalPreflightFixture {
+            _sandbox: sandbox,
+            _home: home,
+            _dir: dir,
+            audit_path,
+            server,
+            secondary,
+            writer,
+            signers,
+            manager,
+            valid_def,
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_mainnet_url() {
+        let fx = local_preflight_fixture().await;
+        let mainnet_url_mgr = crate::test_helpers::rule_manager_for_tests(
+            "https://soroban-mainnet.stellar.org",
+            Some(&fx.secondary),
+            Arc::clone(&fx.signers),
+            Arc::clone(&fx.writer),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            mainnet_url_mgr.check_install_rule_local(
+                &testnet_target(),
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-mainnet-url",
+            ),
+            Err(SaError::MainnetWriteForbidden)
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_unencodable_address() {
+        let fx = local_preflight_fixture().await;
+        let muxed_account = ScAddress::MuxedAccount(stellar_xdr::MuxedEd25519Account {
+            id: 1,
+            ed25519: Uint256([0x11; 32]),
+        });
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &muxed_account,
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-muxed-acct",
+            ),
+            Err(SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ..
+            })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_missing_signers_manager() {
+        let fx = local_preflight_fixture().await;
+        let no_sm = manager_for_test();
+        assert!(matches!(
+            no_sm.check_install_rule_local(
+                &testnet_target(),
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-no-sm",
+            ),
+            Err(SaError::SignersManagerNotConfigured { rule_id: None, .. })
+        ));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_non_c_smart_account() {
+        let fx = local_preflight_fixture().await;
+        let g_account = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+            [0x12; 32],
+        ))));
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &g_account,
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-g-sa",
+            ),
+            Err(SaError::AuthEntryConstructionFailed { .. })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_missing_admission() {
+        let fx = local_preflight_fixture().await;
+        let no_admission = ContextRuleManager::new(
+            ContextRuleManagerConfig::new(
+                fx.server.uri(),
+                "Test SDF Network ; September 2015".to_owned(),
+                Duration::from_secs(1),
+                "stellar:testnet".to_owned(),
+            )
+            .with_secondary_rpc_url(fx.secondary.clone())
+            .with_signers_manager(Arc::clone(&fx.signers))
+            .with_audit_writer(Arc::clone(&fx.writer)),
+        )
+        .unwrap();
+        assert!(matches!(
+            no_admission.check_install_rule_local(
+                &testnet_target(),
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-no-admission",
+            ),
+            Err(SaError::IntentRecordUnavailable {
+                class: "missing_admission"
+            })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_missing_secondary_rpc() {
+        let fx = local_preflight_fixture().await;
+        let no_secondary = crate::test_helpers::rule_manager_for_tests(
+            &fx.server.uri(),
+            None,
+            Arc::clone(&fx.signers),
+            Arc::clone(&fx.writer),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            no_secondary.check_install_rule_local(
+                &testnet_target(),
+                &fx.valid_def,
+                &[ContextRuleId::new(0)],
+                "req-no-secondary",
+            ),
+            Err(SaError::LedgerWitnessUnavailable { .. })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_empty_external_signer() {
+        let fx = local_preflight_fixture().await;
+        let empty_ext = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &testnet_target(),
+                &empty_ext,
+                &[ContextRuleId::new(0)],
+                "req-empty-ext",
+            ),
+            Err(SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ..
+            })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validate_install_definition_local_refuses_empty_external_signer() {
+        let empty_ext = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: ScAddress::Contract(ContractId(Hash([0x44; 32]))),
+                pubkey_data: vec![],
+            }],
+            vec![],
+        );
+        assert!(matches!(
+            validate_install_definition_local(&empty_ext),
+            Err(SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn build_invoke_host_function_preserves_target_entrypoint_and_args() {
+        let target = testnet_target();
+        let arg = ScVal::U32(42);
+        let hf =
+            build_invoke_host_function(&target, "add_context_rule", vec![arg.clone()]).unwrap();
+        let HostFunction::InvokeContract(args) = hf else {
+            panic!("expected InvokeContract");
+        };
+        assert_eq!(args.contract_address, target);
+        assert_eq!(
+            args.function_name,
+            ScSymbol::try_from("add_context_rule").unwrap()
+        );
+        assert_eq!(args.args.as_slice(), &[arg]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_duplicate_policy() {
+        let fx = local_preflight_fixture().await;
+        let pol = ScAddress::Contract(ContractId(Hash([0x55; 32])));
+        let dup_policy = definition_with(
+            vec![],
+            vec![
+                ContextRulePolicy::new(pol.clone(), ScVal::Void),
+                ContextRulePolicy::new(pol, ScVal::Void),
+            ],
+        );
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &testnet_target(),
+                &dup_policy,
+                &[ContextRuleId::new(0)],
+                "req-dup-policy",
+            ),
+            Err(SaError::DeploymentFailed { phase: "build", .. })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_muxed_contract_arg() {
+        let fx = local_preflight_fixture().await;
+        let pol = ScAddress::Contract(ContractId(Hash([0x55; 32])));
+        let muxed = ScAddress::MuxedContract(stellar_xdr::MuxedContract {
+            contract_id: ContractId(Hash([0x66; 32])),
+            id: 9,
+        });
+        let muxed_policy = definition_with(
+            vec![],
+            vec![ContextRulePolicy::new(pol, ScVal::Address(muxed))],
+        );
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &testnet_target(),
+                &muxed_policy,
+                &[ContextRuleId::new(0)],
+                "req-muxed-policy",
+            ),
+            Err(SaError::DeploymentFailed {
+                phase: "submit",
+                ..
+            })
+        ));
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_refuses_missing_nonzero_baseline() {
+        let fx = local_preflight_fixture().await;
+        let target = testnet_target();
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &target,
+                &fx.valid_def,
+                &[ContextRuleId::new(1)],
+                "req-missing-baseline",
+            ),
+            Err(SaError::SignerSetMissingBaseline { .. })
+        ));
+        crate::managers::signers::tests::write_entry_guard_baselines(&fx.signers, &target);
+        assert!(
+            fx.manager
+                .check_install_rule_local(
+                    &target,
+                    &fx.valid_def,
+                    &[ContextRuleId::new(1)],
+                    "req-baselined",
+                )
+                .is_ok()
+        );
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_allows_unbaselined_rule_zero() {
+        let fx = local_preflight_fixture().await;
+        assert!(
+            fx.manager
+                .check_install_rule_local(
+                    &testnet_target(),
+                    &fx.valid_def,
+                    &[ContextRuleId::new(0)],
+                    "req-rule-zero",
+                )
+                .is_ok()
+        );
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_rule_writes_failure_row_on_local_preflight_refusal() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let server = wiremock::MockServer::start().await;
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let writer = Arc::new(Mutex::new(
+            AuditWriter::open(audit_path.clone(), None).unwrap(),
+        ));
+        let secondary = stellar_agent_test_support::second_loopback_host(&server.uri());
+        let signers = crate::test_helpers::signers_manager_for_tests(
+            &server.uri(),
+            &secondary,
+            Arc::clone(&writer),
+            audit_path.clone(),
+            Duration::from_secs(1),
+        );
+        let no_secondary = crate::test_helpers::rule_manager_for_tests(
+            &server.uri(),
+            None,
+            signers,
+            writer,
+            Duration::from_secs(1),
+        );
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x71; 32]);
+        let def = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    [0x72; 32],
+                )))),
+            }],
+            vec![],
+        );
+
+        let err = no_secondary
+            .install_rule(
+                testnet_target(),
+                def,
+                vec![ContextRuleId::new(0)],
+                &signer,
+                None,
+                "req-preflight-audit".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "smart_account.ledger_witness_unavailable");
+        assert_eq!(signer.key_accesses(), 0);
+        assert!(server.received_requests().await.unwrap().is_empty());
+        let log = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(
+            log.contains("smart_account.ledger_witness_unavailable"),
+            "install_rule must write a failure audit row on post-header local preflight refusal: {log}"
+        );
+    }
+
+    /// H4: shared local check preserves install_rule's former relative order
+    /// (definition validation before admission/witness, witness before C-strkey,
+    /// C-strkey before baseline) and network pinning follows all local refusals.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_preserves_former_install_refusal_order() {
+        let fx = local_preflight_fixture().await;
+        let target = testnet_target();
+        let pol = ScAddress::Contract(ContractId(Hash([0x55; 32])));
+        let dup_policy = definition_with(
+            vec![],
+            vec![
+                ContextRulePolicy::new(pol.clone(), ScVal::Void),
+                ContextRulePolicy::new(pol.clone(), ScVal::Void),
+            ],
+        );
+        let muxed = ScAddress::MuxedContract(stellar_xdr::MuxedContract {
+            contract_id: ContractId(Hash([0x66; 32])),
+            id: 9,
+        });
+        let muxed_policy = definition_with(
+            vec![],
+            vec![ContextRulePolicy::new(pol.clone(), ScVal::Address(muxed))],
+        );
+
+        // 1. Definition validation precedes intent admission and witness configuration.
+        let no_admission_no_secondary = ContextRuleManager::new(
+            ContextRuleManagerConfig::new(
+                fx.server.uri(),
+                "Test SDF Network ; September 2015".to_owned(),
+                Duration::from_secs(1),
+                "stellar:testnet".to_owned(),
+            )
+            .with_signers_manager(Arc::clone(&fx.signers))
+            .with_audit_writer(Arc::clone(&fx.writer)),
+        )
+        .unwrap();
+        assert!(matches!(
+            no_admission_no_secondary.check_install_rule_local(
+                &target,
+                &dup_policy,
+                &[ContextRuleId::new(1)],
+                "req-order-def-before-admission-witness",
+            ),
+            Err(SaError::DeploymentFailed { phase: "build", .. })
+        ));
+
+        // 2. Intent admission precedes muxed-arg check and witness configuration.
+        assert!(matches!(
+            no_admission_no_secondary.check_install_rule_local(
+                &target,
+                &muxed_policy,
+                &[ContextRuleId::new(1)],
+                "req-order-admission-before-muxed-witness",
+            ),
+            Err(SaError::IntentRecordUnavailable {
+                class: "missing_admission"
+            })
+        ));
+
+        // 3. Muxed-contract argument check precedes witness configuration.
+        let no_secondary = crate::test_helpers::rule_manager_for_tests(
+            &fx.server.uri(),
+            None,
+            Arc::clone(&fx.signers),
+            Arc::clone(&fx.writer),
+            Duration::from_secs(1),
+        );
+        assert!(matches!(
+            no_secondary.check_install_rule_local(
+                &target,
+                &muxed_policy,
+                &[ContextRuleId::new(1)],
+                "req-order-muxed-before-witness",
+            ),
+            Err(SaError::DeploymentFailed {
+                phase: "submit",
+                ..
+            })
+        ));
+
+        // 4. Witness configuration precedes non-C smart-account validation.
+        let g_account = ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+            [0x12; 32],
+        ))));
+        assert!(matches!(
+            no_secondary.check_install_rule_local(
+                &g_account,
+                &fx.valid_def,
+                &[ContextRuleId::new(1)],
+                "req-order-witness-before-c-strkey",
+            ),
+            Err(SaError::LedgerWitnessUnavailable { .. })
+        ));
+
+        // 5. Non-C smart-account validation precedes baseline reads.
+        assert!(matches!(
+            fx.manager.check_install_rule_local(
+                &g_account,
+                &fx.valid_def,
+                &[ContextRuleId::new(1)],
+                "req-order-c-strkey-before-baseline",
+            ),
+            Err(SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ..
+            })
+        ));
+
+        // 6. In install_rule, local witness refusal fires before network pinning
+        //    even when the rule references a policy contract.
+        let with_policy = definition_with(vec![], vec![ContextRulePolicy::new(pol, ScVal::Void)]);
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x71; 32]);
+        let err = no_secondary
+            .install_rule(
+                target,
+                with_policy,
+                vec![ContextRuleId::new(0)],
+                &signer,
+                None,
+                "req-order-local-before-pin".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "smart_account.ledger_witness_unavailable");
+        assert_eq!(signer.key_accesses(), 0);
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// `validate_install_definition_local` refuses a Delegated signer with a
+    /// non-Account/non-Contract address or an External signer whose verifier
+    /// is not a contract address during encoding, with
+    /// `AuthEntryConstructionFailed` at stage `auth_payload`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn validate_install_definition_local_refuses_undecodable_encoded_signer() {
+        let fx = local_preflight_fixture().await;
+        let muxed_delegated = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: ScAddress::MuxedAccount(stellar_xdr::MuxedEd25519Account {
+                    id: 7,
+                    ed25519: Uint256([0x31; 32]),
+                }),
+            }],
+            vec![],
+        );
+        let account_verifier = definition_with(
+            vec![ContextRuleSignerInput::External {
+                verifier: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    [0x32; 32],
+                )))),
+                pubkey_data: vec![0x01],
+            }],
+            vec![],
+        );
+        for def in [&muxed_delegated, &account_verifier] {
+            match validate_install_definition_local(def) {
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    redacted_reason,
+                }) => assert_eq!(redacted_reason, SignerInputFault::AddressKind.to_string()),
+                other => panic!("expected build decode refusal, got {other:?}"),
+            }
+            assert!(matches!(
+                fx.manager.check_install_rule_local(
+                    &testnet_target(),
+                    def,
+                    &[ContextRuleId::new(0)],
+                    "req-bad-decoded-signer",
+                ),
+                Err(SaError::AuthEntryConstructionFailed {
+                    stage: "auth_payload",
+                    ..
+                })
+            ));
+        }
+        assert!(fx.server.received_requests().await.unwrap().is_empty());
+    }
+
+    /// H3 (`R:4008-4011`): `build_invoke_host_function` refuses an entrypoint
+    /// name longer than `ScSymbol`'s 32-byte bound.
+    #[test]
+    fn build_invoke_host_function_refuses_oversized_symbol() {
+        let oversized = "a".repeat(33);
+        match build_invoke_host_function(&testnet_target(), &oversized, vec![]) {
+            Err(SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                redacted_reason,
+            }) => assert!(
+                redacted_reason.contains("symbol"),
+                "expected symbol encode failure, got: {redacted_reason}"
+            ),
+            other => panic!("expected AuthEntryConstructionFailed, got {other:?}"),
+        }
+    }
+
+    /// H3 (`U:363` / `R:783`): `distinct_rule_ids` sorts ascending and
+    /// removes duplicates.
+    #[test]
+    fn distinct_rule_ids_sorts_and_deduplicates() {
+        assert_eq!(
+            distinct_rule_ids(&[
+                ContextRuleId::new(3),
+                ContextRuleId::new(1),
+                ContextRuleId::new(2),
+                ContextRuleId::new(1),
+                ContextRuleId::new(0),
+                ContextRuleId::new(3),
+            ]),
+            vec![0, 1, 2, 3]
+        );
+        assert_eq!(distinct_rule_ids(&[]), Vec::<u32>::new());
+    }
+
+    /// H3 (`R:783-794`): `check_install_rule_local` accepts a version-1
+    /// baseline under `V1Handling::Compare`, checks every distinct non-zero
+    /// authorizing rule across unsorted/duplicate inputs while skipping rule 0,
+    /// and propagates audit-log integrity errors before any RPC.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_v1_compare_multi_rule_and_audit_integrity() {
+        use stellar_agent_core::audit_log::signer_set::{ObservedSignerSet, SignerPubkey};
+
+        let target = testnet_target();
+        let account = scaddress_to_strkey(&target).unwrap();
+        let redacted = redact_strkey_first5_last5(&account);
+
+        // 1. V1 baseline is accepted under V1Handling::Compare (not refused as legacy).
+        let fx_v1 = local_preflight_fixture().await;
+        let observed_v1 = ObservedSignerSet {
+            signer_count: 1,
+            threshold: 1,
+            signer_ids: vec![0],
+            signer_pubkeys: vec![SignerPubkey::Ed25519 { pubkey: [0x33; 32] }],
+        };
+        let v1_entry = AuditEntry::new_sa_signer_added(
+            1,
+            0,
+            &observed_v1,
+            vec!["33333333".to_owned()],
+            RedactedStrkey::from_already_redacted(&redacted),
+            "stellar:testnet",
+            "req-v1-seed",
+        );
+        fx_v1.writer.lock().unwrap().write_entry(v1_entry).unwrap();
+        assert!(
+            fx_v1
+                .manager
+                .check_install_rule_local(
+                    &target,
+                    &fx_v1.valid_def,
+                    &[ContextRuleId::new(1)],
+                    "req-v1-compare",
+                )
+                .is_ok()
+        );
+        assert!(fx_v1.server.received_requests().await.unwrap().is_empty());
+
+        // 2. Multiple unsorted/duplicate IDs: only rule 1 baselined -> rule 2 misses.
+        let fx_multi = local_preflight_fixture().await;
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_multi.writer, &target, 1);
+        let multi_ids = [
+            ContextRuleId::new(2),
+            ContextRuleId::new(0),
+            ContextRuleId::new(1),
+            ContextRuleId::new(2),
+            ContextRuleId::new(0),
+        ];
+        assert!(matches!(
+            fx_multi.manager.check_install_rule_local(
+                &target,
+                &fx_multi.valid_def,
+                &multi_ids,
+                "req-missing-r2",
+            ),
+            Err(SaError::SignerSetMissingBaseline { .. })
+        ));
+        // Now baseline rule 2 too; rule 0 stays unbaselined and succeeds.
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_multi.writer, &target, 2);
+        assert!(
+            fx_multi
+                .manager
+                .check_install_rule_local(&target, &fx_multi.valid_def, &multi_ids, "req-both-ok")
+                .is_ok()
+        );
+
+        // 3. Only rule 2 baselined -> rule 1 misses even when rule 2 comes first.
+        let fx_r2_only = local_preflight_fixture().await;
+        super::event_reason_tests::write_v2_baseline_for_rule(&fx_r2_only.writer, &target, 2);
+        assert!(matches!(
+            fx_r2_only.manager.check_install_rule_local(
+                &target,
+                &fx_r2_only.valid_def,
+                &multi_ids,
+                "req-missing-r1",
+            ),
+            Err(SaError::SignerSetMissingBaseline { .. })
+        ));
+
+        // 4. Audit-log integrity error propagates as SaError::AuditLog before any RPC.
+        let tampered = std::fs::read_to_string(&fx_multi.audit_path)
+            .unwrap()
+            .replace("req-seed-v2-1", "req-tampered-1");
+        std::fs::write(&fx_multi.audit_path, tampered).unwrap();
+        assert!(matches!(
+            fx_multi.manager.check_install_rule_local(
+                &target,
+                &fx_multi.valid_def,
+                &[ContextRuleId::new(1)],
+                "req-corrupt-audit",
+            ),
+            Err(SaError::AuditLog(_))
+        ));
+        assert!(
+            fx_multi
+                .server
+                .received_requests()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    /// H3 (`R:737-751`): `check_install_rule_local` carries exact redacted
+    /// smart-account strkey and caller `request_id` on preflight refusals.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn check_install_rule_local_carries_exact_redacted_account_and_request_id() {
+        let fx = local_preflight_fixture().await;
+        let target = testnet_target();
+        let expected_redacted = redact_strkey_first5_last5(&scaddress_to_strkey(&target).unwrap());
+
+        match manager_for_test().check_install_rule_local(
+            &target,
+            &fx.valid_def,
+            &[ContextRuleId::new(0)],
+            "req-exact-no-sm",
+        ) {
+            Err(SaError::SignersManagerNotConfigured {
+                rule_id: None,
+                smart_account_redacted,
+                request_id,
+            }) => {
+                assert_eq!(smart_account_redacted.as_str(), expected_redacted);
+                assert_eq!(request_id, "req-exact-no-sm");
+            }
+            other => panic!("expected SignersManagerNotConfigured, got {other:?}"),
+        }
+
+        match fx.manager.check_install_rule_local(
+            &target,
+            &fx.valid_def,
+            &[ContextRuleId::new(1)],
+            "req-exact-missing-bl",
+        ) {
+            Err(SaError::SignerSetMissingBaseline {
+                smart_account_redacted,
+                request_id,
+            }) => {
+                assert_eq!(smart_account_redacted.as_str(), expected_redacted);
+                assert_eq!(request_id, "req-exact-missing-bl");
+            }
+            other => panic!("expected SignerSetMissingBaseline, got {other:?}"),
+        }
+    }
+
+    /// H3 (`R:737-751, 948-967`): `install_rule` records exact redacted
+    /// account, `auth_rule_ids_count`, `wire_code`, and `request_id` on
+    /// post-header preflight refusal, and emits zero audit rows on header
+    /// refusals (mainnet or unencodable smart-account address).
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_rule_audit_row_exact_fields_and_no_row_on_header_refusal() {
+        let fx = local_preflight_fixture().await;
+        let target = testnet_target();
+        let expected_redacted = redact_strkey_first5_last5(&scaddress_to_strkey(&target).unwrap());
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new([0x71; 32]);
+
+        // 1. Header refusal #1 (mainnet URL): zero audit rows emitted.
+        let mainnet_url_mgr = crate::test_helpers::rule_manager_for_tests(
+            "https://soroban-mainnet.stellar.org",
+            Some(&fx.secondary),
+            Arc::clone(&fx.signers),
+            Arc::clone(&fx.writer),
+            Duration::from_secs(1),
+        );
+        let err = mainnet_url_mgr
+            .install_rule(
+                target.clone(),
+                fx.valid_def.clone(),
+                vec![ContextRuleId::new(0)],
+                &signer,
+                None,
+                "req-header-mainnet".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SaError::MainnetWriteForbidden));
+        let log_after_mainnet = std::fs::read_to_string(&fx.audit_path).unwrap_or_default();
+        assert!(
+            log_after_mainnet.is_empty(),
+            "mainnet header refusal must emit no audit row: {log_after_mainnet}"
+        );
+
+        // 2. Header refusal #2 (unencodable MuxedAccount): zero audit rows emitted.
+        let muxed_account = ScAddress::MuxedAccount(stellar_xdr::MuxedEd25519Account {
+            id: 1,
+            ed25519: Uint256([0x11; 32]),
+        });
+        let err = fx
+            .manager
+            .install_rule(
+                muxed_account,
+                fx.valid_def.clone(),
+                vec![ContextRuleId::new(0)],
+                &signer,
+                None,
+                "req-header-muxed".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ..
+            }
+        ));
+        let log_after_muxed = std::fs::read_to_string(&fx.audit_path).unwrap_or_default();
+        assert!(
+            log_after_muxed.is_empty(),
+            "unencodable-address header refusal must emit no audit row: {log_after_muxed}"
+        );
+
+        // 3. Post-header local preflight refusal: one SaRawInvocation row with
+        //    exact smart_account_redacted, auth_rule_ids_count=2, wire_code, request_id.
+        let no_secondary = crate::test_helpers::rule_manager_for_tests(
+            &fx.server.uri(),
+            None,
+            Arc::clone(&fx.signers),
+            Arc::clone(&fx.writer),
+            Duration::from_secs(1),
+        );
+        let err = no_secondary
+            .install_rule(
+                target,
+                fx.valid_def.clone(),
+                vec![ContextRuleId::new(0), ContextRuleId::new(1)],
+                &signer,
+                None,
+                "req-exact-post-header".to_owned(),
+                false,
+                false,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.wire_code(), "smart_account.ledger_witness_unavailable");
+        let log = std::fs::read_to_string(&fx.audit_path).unwrap();
+        let lines: Vec<&str> = log.lines().collect();
+        assert_eq!(lines.len(), 1, "expected exactly one failure row: {log}");
+        let row: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(row["kind"], "sa_raw_invocation");
+        assert_eq!(row["smart_account"], expected_redacted);
+        assert_eq!(row["context_rule_ids_count"], 2);
+        assert_eq!(row["wire_code"], "smart_account.ledger_witness_unavailable");
+        assert_eq!(row["request_id"], "req-exact-post-header");
+    }
+
+    /// H3 (`R:3113`): `ContextRuleManager::submit_signed_invoke` forwards the
+    /// exact target contract, entrypoint symbol, and encoded arguments built
+    /// by `build_invoke_host_function` into the simulated transaction envelope.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn install_rule_submits_exact_target_entrypoint_and_args_via_builder() {
+        use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
+
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let seed = [0x71; 32];
+        let source_g = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let captured_envelope: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let capture_clone = Arc::clone(&captured_envelope);
+
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let result = match body["method"].as_str() {
+                    Some("getLedgerEntries") => {
+                        stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[
+                            source_g.as_str(),
+                        ])
+                    }
+                    Some("simulateTransaction") => {
+                        if let Some(tx_xdr) = body["params"]["transaction"].as_str() {
+                            *capture_clone.lock().unwrap() = Some(tx_xdr.to_owned());
+                        }
+                        serde_json::json!({
+                            "latestLedger": 100,
+                            "error": "stop-after-capture"
+                        })
+                    }
+                    other => panic!("unexpected RPC method: {other:?}"),
+                };
+                wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": result,
+                }))
+            })
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = testnet_rule_manager(&server, &dir);
+        let signer = stellar_agent_network::signing::test_doubles::CountingSigner::new(seed);
+        let def = definition_with(
+            vec![ContextRuleSignerInput::Delegated {
+                address: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    [0x72; 32],
+                )))),
+            }],
+            vec![],
+        );
+        let expected_args = build_add_context_rule_args(&def).unwrap();
+        let _ = manager
+            .install_rule(
+                testnet_target(),
+                def,
+                vec![ContextRuleId::new(0)],
+                &signer,
+                None,
+                "req-submit-builder".to_owned(),
+                false,
+                false,
+            )
+            .await;
+
+        let xdr_b64 = captured_envelope
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("simulateTransaction must receive the built envelope");
+        let envelope = TransactionEnvelope::from_xdr_base64(&xdr_b64, Limits::none()).unwrap();
+        let TransactionEnvelope::Tx(tx) = envelope else {
+            panic!("expected V1 transaction envelope");
+        };
+        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body else {
+            panic!("expected InvokeHostFunction operation");
+        };
+        let HostFunction::InvokeContract(invoke) = &op.host_function else {
+            panic!("expected InvokeContract host function");
+        };
+        assert_eq!(invoke.contract_address, testnet_target());
+        assert_eq!(
+            invoke.function_name,
+            ScSymbol::try_from("add_context_rule").unwrap()
+        );
+        assert_eq!(invoke.args.as_slice(), expected_args.as_slice());
+    }
+
     #[tokio::test]
     async fn add_policy_refuses_mainnet_before_any_key_access_or_request() {
         let server = wiremock::MockServer::start().await;
@@ -12281,5 +14393,41 @@ pub(crate) mod event_reason_tests {
             .get_rule(address(SMART_ACCOUNT), 7, &source)
             .await;
         assert!(matches!(missing, Ok(None)), "{missing:?}");
+    }
+
+    /// Writes a version 2 signer-set baseline row for `rule_id` of `target`.
+    /// It lives in the last test module, which the direct-emit gate exempts.
+    pub(super) fn write_v2_baseline_for_rule(
+        writer: &Arc<Mutex<AuditWriter>>,
+        target: &ScAddress,
+        rule_id: u32,
+    ) {
+        use stellar_agent_core::audit_log::signer_set::{
+            BaselineReason, SignerEntryV2, SignerIdentityV2, SignerSetSnapshotV2, account_digest,
+        };
+        let account = scaddress_to_strkey(target).unwrap();
+        let redacted = redact_strkey_first5_last5(&account);
+        let mut guard = writer.lock().unwrap();
+        let tip = guard.current_chain_tip();
+        let snapshot = SignerSetSnapshotV2 {
+            signers: vec![SignerEntryV2 {
+                id: 0,
+                identity: SignerIdentityV2::Ed25519 { pubkey: [0x71; 32] },
+            }],
+            threshold: None,
+        };
+        let entry = AuditEntry::new_sa_signer_set_baselined_v2(
+            rule_id,
+            &snapshot,
+            100,
+            1_700_000_000_000,
+            BaselineReason::first_observation(),
+            tip,
+            account_digest("Test SDF Network ; September 2015", &account),
+            RedactedStrkey::from_already_redacted(redacted),
+            "stellar:testnet",
+            format!("req-seed-v2-{rule_id}"),
+        );
+        guard.write_entry(entry).unwrap();
     }
 }

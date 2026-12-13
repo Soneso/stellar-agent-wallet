@@ -92,6 +92,8 @@ enum Resimulation {
 enum NetworkAnswer {
     /// Testnet protocols in request order, retaining the final value.
     Protocols(Vec<u32>),
+    /// Passphrases in request order at protocol 29, retaining the final value.
+    Passphrases(Vec<&'static str>),
     /// This passphrase at a supported protocol version.
     Passphrase(&'static str),
     /// This passphrase after a delay.
@@ -124,7 +126,10 @@ pub(crate) struct X402Rpc {
     first: FirstSimulate,
     simulation_ledger: u32,
     health_ledger: u32,
+    health_unhealthy: bool,
+    stale_close_age_secs: u64,
     resimulation: Resimulation,
+    resimulation_delay: std::time::Duration,
     network: NetworkAnswer,
     /// Bytes the unsigned simulate writes over the log, once: a rollback that
     /// lands after the audit pre-flight and before the transmit gate.
@@ -148,7 +153,10 @@ impl X402Rpc {
             first: FirstSimulate::Ok,
             simulation_ledger: LEDGER,
             health_ledger: LEDGER,
+            health_unhealthy: false,
+            stale_close_age_secs: 2,
             resimulation: Resimulation::Ok,
+            resimulation_delay: std::time::Duration::ZERO,
             network: NetworkAnswer::Passphrase(TESTNET_PASSPHRASE),
             roll_back_to: Arc::new(Mutex::new(None)),
             forget_on_first: None,
@@ -229,6 +237,18 @@ impl X402Rpc {
                     serde_json::json!({"passphrase": TESTNET_PASSPHRASE, "protocolVersion": protocol}),
                 )
             }
+            NetworkAnswer::Passphrases(passphrases) => {
+                let count = self
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .methods
+                    .iter()
+                    .filter(|method| *method == "getNetwork")
+                    .count();
+                let passphrase = passphrases[count.saturating_sub(1).min(passphrases.len() - 1)];
+                answer(passphrase)
+            }
             NetworkAnswer::Passphrase(passphrase) => answer(passphrase),
             NetworkAnswer::Delayed(passphrase, delay) => answer(passphrase).set_delay(*delay),
             NetworkAnswer::ErrorObject => ResponseTemplate::new(200)
@@ -237,7 +257,8 @@ impl X402Rpc {
                     "id": req_id,
                     "error": {"code": -32603, "message": "backend unavailable"},
                 }))
-                .insert_header("content-type", "application/json"),
+                .insert_header("content-type", "application/json")
+                .insert_header("connection", "close"),
         }
     }
 }
@@ -259,13 +280,42 @@ impl Respond for X402Rpc {
         match method.as_str() {
             "getNetwork" => return self.network_answer(&req_id),
             "getHealth" => {
+                let status = if self.health_unhealthy {
+                    "unhealthy"
+                } else {
+                    "healthy"
+                };
                 return simulate_result(
                     req_id,
                     serde_json::json!({
-                        "status": "healthy",
+                        "status": status,
                         "latestLedger": self.health_ledger,
                         "oldestLedger": 1,
                         "ledgerRetentionWindow": 17_280,
+                    }),
+                );
+            }
+            "getLedgers" => {
+                let seq = body
+                    .get("params")
+                    .and_then(|params| params.get("startLedger"))
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .unwrap_or(self.health_ledger);
+                let close_time = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    .saturating_sub(self.stale_close_age_secs);
+                return simulate_result(
+                    req_id,
+                    serde_json::json!({
+                        "latestLedger": seq,
+                        "latestLedgerCloseTime": close_time.to_string(),
+                        "oldestLedger": 1,
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": seq.to_string(),
+                        "ledgers": [],
                     }),
                 );
             }
@@ -401,7 +451,7 @@ impl Respond for X402Rpc {
                 serde_json::json!({"error": "no authorization row", "latestLedger": 1000}),
             );
         }
-        match self.resimulation {
+        let response = match self.resimulation {
             Resimulation::Ok => simulate_result(
                 req_id,
                 serde_json::json!({
@@ -483,6 +533,11 @@ impl Respond for X402Rpc {
                     "latestLedger": 1000,
                 }),
             ),
+        };
+        if self.resimulation_delay.is_zero() {
+            response
+        } else {
+            response.set_delay(self.resimulation_delay)
         }
     }
 }
@@ -536,6 +591,14 @@ pub(crate) struct Fixture {
     pub(crate) rpc: X402Rpc,
     _home_guard: StellarAgentHomeGuard,
     _home: stellar_agent_test_support::sandbox::StateSandbox,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(
+            &stellar_agent_core::profile::name::profile_name_for_approval(&self.profile),
+        );
+    }
 }
 
 async fn fixture(
@@ -1833,10 +1896,19 @@ async fn approved_protocol_change(tool: Tool) {
     .to_string()
     .to_string()
     .into();
-    let approved = approval_fixture_with_terms(tool, terms.to_string(), |rpc| {
+    let mut approved = approval_fixture_with_terms(tool, terms.to_string(), |rpc| {
         rpc.network = NetworkAnswer::Protocols(vec![30, 30, 29]);
     })
     .await;
+    let sep10_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sep10_counter = Arc::clone(&sep10_calls);
+    approved
+        .fixture
+        .server
+        .set_x402_identity_probe_for_test(Arc::new(move |_| {
+            sep10_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }));
     let result = proof_call(
         &approved.fixture,
         tool,
@@ -1853,7 +1925,15 @@ async fn approved_protocol_change(tool: Tool) {
     );
     let observed = approved.fixture.rpc.observed.lock().unwrap();
     assert!(observed.transmitted.is_empty());
+    // Call 1 W eligibility (30), Call 2 W eligibility (30), Call 2 pre-admission
+    // entry identity (29) which refuses before operational readiness, SEP-10,
+    // window admission, or simulation.
     assert_eq!(observed.methods, ["getNetwork", "getNetwork", "getNetwork"]);
+    assert_eq!(
+        sep10_calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "{tool:?}: pre-admission entry identity refusal precedes SEP-10"
+    );
     assert!(x402_rows(&approved.fixture.profile).1.is_empty());
     assert!(matches!(
         approved.entry().kind,
@@ -2789,19 +2869,69 @@ async fn the_transmit_gate_sees_the_authorization_the_resimulation_carries() {
 
 // ── Endpoint identity through both tools ─────────────────────────────────────
 
-/// The successful primary sequence of one payment.
-const PAYMENT_METHODS: [&str; 4] = [
-    "getNetwork",
-    "simulateTransaction",
-    "getHealth",
-    "simulateTransaction",
-];
+/// The successful primary sequence of one payment on standard testnet, keyed
+/// explicitly by tool: tool entry identity/readiness before admission (and
+/// before SEP-10 on `AuthenticatedPayment`), then library entry identity and
+/// readiness, unsigned simulation, later readiness, and signed re-simulation.
+fn payment_methods(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::CreatePayment | Tool::AuthenticatedPayment => &[
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "simulateTransaction",
+            "getHealth",
+            "getLedgers",
+            "simulateTransaction",
+        ],
+    }
+}
 
-/// Both tools build exactly one client per payment under a Noop policy, and
-/// every request of the payment goes to it: the identity check first, then
-/// the simulations and the health read.
+/// Primary prefix sent before admission (and before SEP-10 on
+/// `AuthenticatedPayment`).
+fn entry_readiness_methods(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::CreatePayment | Tool::AuthenticatedPayment => {
+            &["getNetwork", "getHealth", "getLedgers"]
+        }
+    }
+}
+
+/// Primary prefix sent before a cross-check witness refusal (precedes later
+/// readiness and signing).
+fn witness_refusal_methods(tool: Tool) -> &'static [&'static str] {
+    match tool {
+        Tool::CreatePayment | Tool::AuthenticatedPayment => &[
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "simulateTransaction",
+        ],
+    }
+}
+
+/// Both tools build exactly one primary client per payment under a Noop policy,
+/// and every request of the payment goes to it: entry readiness first, then
+/// SEP-10 on authenticated payment, then library identity/readiness, unsigned
+/// simulation, later readiness, and signed re-simulation.
 async fn the_primary_client_serves_the_whole_payment(tool: Tool, profile_name: &str, seed: u8) {
-    let fixture = fixture(profile_name, [seed; 32], |_| {}).await;
+    let mut fixture = fixture(profile_name, [seed; 32], |_| {}).await;
+    let sep10_after_methods = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let observed_handle = Arc::clone(&fixture.rpc.observed);
+    let sep10_record = Arc::clone(&sep10_after_methods);
+    fixture
+        .server
+        .set_x402_identity_probe_for_test(Arc::new(move |_| {
+            let count = observed_handle.lock().unwrap().methods.len();
+            sep10_record.lock().unwrap().push(count);
+            Ok(())
+        }));
     let (result, built) = crate::common::clients_built_by(call(&fixture, tool)).await;
     let envelope = result_json(&result);
     assert_ne!(result.is_error, Some(true), "{tool:?}: {envelope}");
@@ -2812,9 +2942,17 @@ async fn the_primary_client_serves_the_whole_payment(tool: Tool, profile_name: &
     assert_eq!(built, 1, "{tool:?}: one client per payment");
     assert_eq!(
         fixture.rpc.observed.lock().unwrap().methods,
-        PAYMENT_METHODS,
-        "{tool:?}: the identity check is the client's first request"
+        payment_methods(tool),
+        "{tool:?}: exact primary sequence"
     );
+    match tool {
+        Tool::CreatePayment => assert!(sep10_after_methods.lock().unwrap().is_empty()),
+        Tool::AuthenticatedPayment => assert_eq!(
+            *sep10_after_methods.lock().unwrap(),
+            vec![entry_readiness_methods(tool).len()],
+            "SEP-10 must run strictly after entry readiness and before library identity"
+        ),
+    }
 }
 
 #[tokio::test]
@@ -2826,12 +2964,18 @@ async fn mcp_x402_tools_share_the_primary_client() {
 }
 
 /// An endpoint that fails the identity check answers its own network code
-/// through both tools: an error result, no payload, no simulation, and no
-/// x402 audit row. The authenticated tool does not collapse it into
-/// `x402.payment_build_failed`.
+/// through both tools under the fixed readiness budget (never shortened by a
+/// 1-second `submit_timeout_seconds`): an error result, no payload, no
+/// simulation, no admitted window spend, and no x402 audit row. The
+/// authenticated tool does not collapse it into `x402.payment_build_failed`.
 #[tokio::test]
 #[serial]
 async fn mcp_x402_identity_errors_keep_network_codes() {
+    use std::time::Duration;
+    use stellar_agent_network::client::take_identity_deadlines_for_test;
+    use stellar_agent_test_support::timing::ClockHold;
+
+    tokio::time::pause();
     let cases = [
         (
             NetworkAnswer::Passphrase(FUTURENET_PASSPHRASE),
@@ -2852,14 +2996,47 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
             seed += 1;
             let profile_name = format!("x402-identity-{seed:x}");
             let answer = network.clone();
-            let fixture = fixture_with_profile(
+            let mut fixture = fixture_with_profile(
                 &profile_name,
                 [seed; 32],
                 |rpc| rpc.network = answer,
                 |profile| profile.submit_timeout_seconds = Some(1),
             )
             .await;
-            let result = call(&fixture, tool).await;
+            fixture
+                .server
+                .set_policy_engine_for_test(Arc::new(cap_engine(&profile_name, 100_000_000)));
+            take_identity_deadlines_for_test();
+            let started = tokio::time::Instant::now();
+            let result = if matches!(network, NetworkAnswer::ErrorObject) {
+                stellar_agent_test_support::timing::drive_call(
+                    call(&fixture, tool),
+                    |probe| async move {
+                        // Advance past the 1s submit_timeout: retries must still be active under
+                        // the 30s readiness cap.
+                        while !probe.finished() {
+                            stellar_agent_test_support::timing::wait_until("retry sleep", || {
+                                probe.parked() || probe.finished()
+                            })
+                            .await;
+                            if probe.finished() {
+                                break;
+                            }
+                            tokio::time::advance(Duration::from_secs(2)).await;
+                        }
+                    },
+                )
+                .await
+            } else {
+                let _clock = ClockHold::new();
+                call(&fixture, tool).await
+            };
+            let deadlines = take_identity_deadlines_for_test();
+            assert_eq!(
+                deadlines,
+                vec![started + Duration::from_secs(30)],
+                "{tool:?} ({code}): identity uses the fixed 30s readiness cap even with 1s submit_timeout and does not restart"
+            );
             let (got, _message, text) = crate::common::assert_business_envelope(&result);
             assert_eq!(got, code, "{tool:?}");
             assert!(!text.contains("paymentSignature"), "{tool:?}: {text}");
@@ -2869,11 +3046,17 @@ async fn mcp_x402_identity_errors_keep_network_codes() {
                 "{tool:?}: no simulation is sent"
             );
             assert!(
-                observed.methods.iter().all(|method| method == "getNetwork"),
+                !observed.methods.is_empty()
+                    && observed.methods.iter().all(|method| method == "getNetwork"),
                 "{tool:?}: {:?}",
                 observed.methods
             );
             drop(observed);
+            assert_eq!(
+                window_state(&fixture.profile, &profile_name),
+                (0, 0),
+                "{tool:?} ({code}): pre-admission identity refusal must not debit window"
+            );
             let (authorized, withheld) = x402_rows(&fixture.profile);
             assert!(
                 authorized.is_empty() && withheld.is_empty(),
@@ -2912,12 +3095,13 @@ async fn mcp_x402_client_construction_failure_is_rpc_unreachable() {
     }
 }
 
-/// The identity check runs under the profile's submit timeout. A configured
-/// one second reaches the RPC client as its identity deadline. The default
-/// is sixty seconds, even under a one-second `maxTimeoutSeconds`.
+/// Identity and readiness preparation share the fixed 30-second readiness
+/// budget regardless of `submit_timeout_seconds` (1 s or default 60 s), even
+/// under a 1-second `maxTimeoutSeconds`, while `submit_timeout_seconds` bounds
+/// the post-sign signed re-simulation phase.
 #[tokio::test]
 #[serial]
-async fn mcp_x402_identity_uses_profile_timeout() {
+async fn mcp_x402_identity_uses_shared_preparation_budget() {
     use std::time::Duration;
     use stellar_agent_network::client::take_identity_deadlines_for_test;
     use stellar_agent_test_support::timing::ClockHold;
@@ -2926,16 +3110,28 @@ async fn mcp_x402_identity_uses_profile_timeout() {
     let _clock = ClockHold::new();
     let mut seed = 0xd5;
     for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
-        for (configured, expected) in [(Some(1), 1), (None, 60)] {
+        for configured in [Some(1), None] {
             seed += 1;
-            let fixture = fixture_with_profile(
+            let mut fixture = fixture_with_profile(
                 &format!("x402-timeout-{seed:x}"),
                 [seed; 32],
                 |_| {},
                 |profile| profile.submit_timeout_seconds = configured,
             )
             .await;
-            // Setup can consume more than the identity timeout before it is armed.
+            let sep10_boundary = Arc::new(Mutex::new(Vec::<usize>::new()));
+            let sep10_record = Arc::clone(&sep10_boundary);
+            let observed_handle = Arc::clone(&fixture.rpc.observed);
+            fixture
+                .server
+                .set_x402_identity_probe_for_test(Arc::new(move |_| {
+                    sep10_record
+                        .lock()
+                        .unwrap()
+                        .push(observed_handle.lock().unwrap().methods.len());
+                    Ok(())
+                }));
+            // Setup can consume time before the tool call is armed.
             tokio::time::advance(Duration::from_secs(4)).await;
             take_identity_deadlines_for_test();
             let started = tokio::time::Instant::now();
@@ -2947,11 +3143,25 @@ async fn mcp_x402_identity_uses_profile_timeout() {
                 }),
             )
             .await;
+            let deadlines = take_identity_deadlines_for_test();
+            // Both entry identity and library identity receive the fixed 30s
+            // readiness cap (never 1s or 60s).
             assert_eq!(
-                take_identity_deadlines_for_test(),
-                vec![started + Duration::from_secs(expected)],
-                "{tool:?}: the client receives the profile identity timeout"
+                deadlines,
+                vec![
+                    started + Duration::from_secs(30),
+                    started + Duration::from_secs(30),
+                ],
+                "{tool:?} submit_timeout={configured:?}: entry and library identity share fixed 30s cap"
             );
+            match tool {
+                Tool::CreatePayment => assert!(sep10_boundary.lock().unwrap().is_empty()),
+                Tool::AuthenticatedPayment => assert_eq!(
+                    *sep10_boundary.lock().unwrap(),
+                    vec![entry_readiness_methods(tool).len()],
+                    "authenticated SEP-10 boundary lies between entry readiness and library identity"
+                ),
+            }
             let envelope = result_json(&result);
             assert_ne!(result.is_error, Some(true), "{tool:?}: {envelope}");
             assert!(
@@ -2959,6 +3169,45 @@ async fn mcp_x402_identity_uses_profile_timeout() {
                 "{tool:?}: {envelope}"
             );
         }
+    }
+
+    // Separately verify `submit_timeout_seconds` bounds the post-sign signed
+    // re-simulation (1s cuts off a 2s signed re-simulation; default 60s allows it).
+    tokio::time::resume();
+    for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
+        seed += 1;
+        let short = fixture_with_profile(
+            &format!("x402-resim-short-{seed:x}"),
+            [seed; 32],
+            |rpc| rpc.resimulation_delay = Duration::from_millis(1_500),
+            |profile| profile.submit_timeout_seconds = Some(1),
+        )
+        .await;
+        let refused = call(&short, tool).await;
+        let (code, _, text) = crate::common::assert_business_envelope(&refused);
+        assert_eq!(
+            code, "network.mainnet_authorization_refused",
+            "{tool:?}: 1s submit_timeout must cut off 1.5s signed re-simulation: {text}"
+        );
+        assert!(!text.contains("paymentSignature"), "{tool:?}");
+        assert_eq!(
+            short.rpc.observed.lock().unwrap().signed,
+            [false, true],
+            "{tool:?}: timeout occurred during signed re-simulation after signing"
+        );
+
+        seed += 1;
+        let default_timeout = fixture_with_profile(
+            &format!("x402-resim-default-{seed:x}"),
+            [seed; 32],
+            |rpc| rpc.resimulation_delay = Duration::from_millis(1_500),
+            |profile| profile.submit_timeout_seconds = None,
+        )
+        .await;
+        let ok = call(&default_timeout, tool).await;
+        let envelope = result_json(&ok);
+        assert_ne!(ok.is_error, Some(true), "{tool:?}: {envelope}");
+        assert!(envelope["data"]["paymentSignature"].is_string());
     }
 }
 
@@ -3621,10 +3870,18 @@ async fn muxed_contract_protocol_table_and_library_mapping() {
     for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
         for protocols in [vec![28], vec![29], vec![30], vec![31], vec![30, 29]] {
             let schedule = protocols.clone();
-            let fixture = fixture("muxed-protocol", [0x46; 32], |rpc| {
+            let mut fixture = fixture("muxed-protocol", [0x46; 32], |rpc| {
                 rpc.network = NetworkAnswer::Protocols(schedule)
             })
             .await;
+            let sep10_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let sep10_counter = Arc::clone(&sep10_calls);
+            fixture
+                .server
+                .set_x402_identity_probe_for_test(Arc::new(move |_| {
+                    sep10_counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Ok(())
+                }));
             let result = call_with(
                 &fixture,
                 tool,
@@ -3635,23 +3892,31 @@ async fn muxed_contract_protocol_table_and_library_mapping() {
             if *protocols.last().unwrap() < 30 {
                 assert_eq!(
                     result["error"]["code"], "x402.muxed_contract_protocol_unsupported",
-                    "{tool:?}: {result}"
+                    "{tool:?} {protocols:?}: {result}"
                 );
                 assert!(fixture.rpc.observed.lock().unwrap().signed.is_empty());
                 let observed = fixture.rpc.observed.lock().unwrap();
-                assert_eq!(observed.methods.len(), protocols.len());
+                let expected: Vec<&str> = vec!["getNetwork"; protocols.len()];
                 assert_eq!(
-                    observed
-                        .methods
-                        .iter()
-                        .filter(|method| *method == "simulateTransaction")
-                        .count(),
-                    0
+                    observed.methods, expected,
+                    "{tool:?} {protocols:?}: refusal must precede readiness and simulation"
+                );
+                assert_eq!(
+                    sep10_calls.load(std::sync::atomic::Ordering::SeqCst),
+                    0,
+                    "{tool:?} {protocols:?}: protocol refusal precedes SEP-10"
                 );
                 assert_eq!(window_state(&fixture.profile, "muxed-protocol"), (0, 0));
             } else {
                 assert_eq!(result["ok"], true, "{tool:?}: {result}");
                 assert_eq!(result["data"]["payTo"], payee.as_str());
+                let mut expected = vec!["getNetwork"];
+                expected.extend_from_slice(payment_methods(tool));
+                assert_eq!(
+                    fixture.rpc.observed.lock().unwrap().methods,
+                    expected,
+                    "{tool:?} {protocols:?}: W probe + full payment sequence"
+                );
             }
         }
     }
@@ -3736,10 +4001,17 @@ async fn window_admission_refusal_precedes_signing() {
         let (code, _message, text) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, "policy.deny.per_period_cap_exceeded", "{tool:?}");
         assert!(!text.contains("paymentSignature"), "{tool:?}: {text}");
-        assert!(
-            fixture.rpc.observed.lock().unwrap().methods.is_empty(),
-            "{tool:?}: admission refuses before any request"
+        let observed = fixture.rpc.observed.lock().unwrap();
+        assert_eq!(
+            observed.methods,
+            entry_readiness_methods(tool),
+            "{tool:?}: entry readiness runs before admission; no simulation or later RPC runs"
         );
+        assert!(
+            observed.signed.is_empty(),
+            "{tool:?}: nothing is simulated or signed"
+        );
+        drop(observed);
         let (authorized, withheld) = x402_rows(&fixture.profile);
         assert!(authorized.is_empty() && withheld.is_empty(), "{tool:?}");
         assert_eq!(
@@ -3750,35 +4022,72 @@ async fn window_admission_refusal_precedes_signing() {
     }
 }
 
-/// A failure after admission keeps the admitted spend: the endpoint identity
-/// check, the first simulation, the sign call, the transmit gate, and the
-/// re-simulation, through both tools.
+/// Pre-admission refusals (entry identity mismatch, entry unready/stale, and
+/// authenticated SEP-10 failure) consume zero window spend, whereas failures
+/// after admission (later library identity mismatch, unsigned simulation,
+/// signing, transmit gate, and signed re-simulation) keep the admitted spend
+/// through both tools.
 #[tokio::test]
 #[serial]
 async fn post_admission_failure_keeps_spend() {
     #[derive(Clone, Copy, Debug)]
     enum Failure {
-        Identity,
+        PreAdmissionIdentity,
+        PreAdmissionUnhealthy,
+        PreAdmissionStale,
+        PreAdmissionSep10,
+        PostAdmissionIdentity,
         Simulation,
         Signing,
         TransmitGate,
         Resimulation,
     }
-    let mut seed = 0xeb;
+    let mut seed: u8 = 0xeb;
     for tool in [Tool::CreatePayment, Tool::AuthenticatedPayment] {
         for failure in [
-            Failure::Identity,
+            Failure::PreAdmissionIdentity,
+            Failure::PreAdmissionUnhealthy,
+            Failure::PreAdmissionStale,
+            Failure::PreAdmissionSep10,
+            Failure::PostAdmissionIdentity,
             Failure::Simulation,
             Failure::Signing,
             Failure::TransmitGate,
             Failure::Resimulation,
         ] {
-            seed += 1;
-            let profile_name = format!("x402-keep-{seed:x}");
+            if matches!(failure, Failure::PreAdmissionSep10) && matches!(tool, Tool::CreatePayment)
+            {
+                continue;
+            }
+            seed = seed.wrapping_add(1);
+            let profile_name = format!("x402-keep-{seed:x}-{}", tool.name());
             let payer = gstrkey_for_seed([seed; 32]);
+            let _budget = if matches!(
+                failure,
+                Failure::PreAdmissionUnhealthy | Failure::PreAdmissionStale
+            ) {
+                Some(
+                    stellar_agent_network::operational::set_readiness_budget_for_test(
+                        std::time::Duration::from_millis(300),
+                    ),
+                )
+            } else {
+                None
+            };
             let mut fixture = fixture(&profile_name, [seed; 32], |rpc| match failure {
-                Failure::Identity => {
+                Failure::PreAdmissionIdentity => {
                     rpc.network = NetworkAnswer::Passphrase(FUTURENET_PASSPHRASE);
+                }
+                Failure::PreAdmissionUnhealthy => {
+                    rpc.health_unhealthy = true;
+                }
+                Failure::PreAdmissionStale => {
+                    rpc.stale_close_age_secs = 120;
+                }
+                Failure::PreAdmissionSep10 => {}
+                Failure::PostAdmissionIdentity => {
+                    rpc.network =
+                        NetworkAnswer::Passphrases(vec![TESTNET_PASSPHRASE, FUTURENET_PASSPHRASE]);
                 }
                 Failure::Simulation => rpc.first = FirstSimulate::Error,
                 Failure::Signing => {
@@ -3788,19 +4097,32 @@ async fn post_admission_failure_keeps_spend() {
                 Failure::TransmitGate => {}
             })
             .await;
+            if matches!(failure, Failure::PreAdmissionSep10) {
+                fixture
+                    .server
+                    .set_x402_identity_probe_for_test(Arc::new(|domain| Err(domain.to_owned())));
+            }
             fixture
                 .server
                 .set_policy_engine_for_test(Arc::new(cap_engine(&profile_name, 100_000_000)));
-            let expected = if let Failure::TransmitGate = failure {
-                // A first payment anchors a non-empty log; the second payment's
-                // unsigned simulate then rolls the log back, so the gate's
-                // strict write refuses.
-                let first = call(&fixture, tool).await;
-                assert_ne!(first.is_error, Some(true), "{}", result_json(&first));
-                *fixture.rpc.roll_back_to.lock().unwrap() = Some(Vec::new());
-                (20_000_000, 2)
-            } else {
-                (10_000_000, 1)
+            let expected = match failure {
+                Failure::PreAdmissionIdentity
+                | Failure::PreAdmissionUnhealthy
+                | Failure::PreAdmissionStale
+                | Failure::PreAdmissionSep10 => (0, 0),
+                Failure::TransmitGate => {
+                    // A first payment anchors a non-empty log; the second payment's
+                    // unsigned simulate then rolls the log back, so the gate's
+                    // strict write refuses.
+                    let first = call(&fixture, tool).await;
+                    assert_ne!(first.is_error, Some(true), "{}", result_json(&first));
+                    *fixture.rpc.roll_back_to.lock().unwrap() = Some(Vec::new());
+                    (20_000_000, 2)
+                }
+                Failure::PostAdmissionIdentity
+                | Failure::Simulation
+                | Failure::Signing
+                | Failure::Resimulation => (10_000_000, 1),
             };
             let result = call(&fixture, tool).await;
             let (code, _message, text) = crate::common::assert_business_envelope(&result);
@@ -3808,10 +4130,25 @@ async fn post_admission_failure_keeps_spend() {
                 !text.contains("paymentSignature"),
                 "{tool:?} {failure:?}: {text}"
             );
+            match failure {
+                Failure::PreAdmissionUnhealthy | Failure::PreAdmissionStale => {
+                    assert_eq!(code, "network.endpoint_not_ready", "{tool:?} {failure:?}");
+                }
+                Failure::PreAdmissionSep10 => {
+                    assert_eq!(code, "identity.home_domain_unresolvable", "{tool:?}");
+                }
+                Failure::PreAdmissionIdentity | Failure::PostAdmissionIdentity => {
+                    assert_eq!(
+                        code, "network.endpoint_network_mismatch",
+                        "{tool:?} {failure:?}"
+                    );
+                }
+                _ => {}
+            }
             assert_eq!(
                 window_state(&fixture.profile, &profile_name),
                 expected,
-                "{tool:?} {failure:?} ({code}): the admitted spend stays: {text}"
+                "{tool:?} {failure:?} ({code}): unexpected window state: {text}"
             );
         }
     }
@@ -4248,8 +4585,8 @@ async fn assert_witness_refusal(
     assert_eq!(observed.signed, [false], "{tool:?}: nothing signed is sent");
     assert_eq!(
         observed.methods,
-        ["getNetwork", "simulateTransaction"],
-        "{tool:?}: the refusal precedes the health read"
+        witness_refusal_methods(tool),
+        "{tool:?}: the refusal precedes later readiness"
     );
     drop(observed);
     let (authorized, withheld) = verified_x402_rows(&witness.fixture.profile);
@@ -4445,7 +4782,7 @@ async fn mcp_x402_tools_build_the_oracle_client_beside_the_primary() {
         assert_eq!(built, 2, "{tool:?}: the primary and the oracle");
         assert_eq!(
             witness.fixture.rpc.observed.lock().unwrap().methods,
-            PAYMENT_METHODS,
+            payment_methods(tool),
             "{tool:?}"
         );
     }

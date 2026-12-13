@@ -65,8 +65,9 @@ pub enum Sep53Error {
     ///
     /// Distinct from [`Sep53Error::VerificationFailed`]: this variant indicates
     /// that the 64 bytes cannot be parsed as a signature structure at all.
-    /// In practice, ed25519-dalek 2.x `Signature::from_bytes` is infallible
-    /// (it always produces a `Signature` from 64 bytes), so this variant is
+    /// In practice, `Signature::from_bytes` of ed25519 3.0.0 (re-exported by
+    /// ed25519-dalek 3.0.0) is infallible (it always produces a `Signature`
+    /// from 64 bytes), so this variant is
     /// reserved for future stricter validation or library changes.
     ///
     /// # Errors

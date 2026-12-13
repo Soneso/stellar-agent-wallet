@@ -60,6 +60,14 @@
 //! - **Connect timeout: 10 seconds** — limits initial TCP+TLS handshake.
 //! - **Request timeout: 30 seconds** — total request budget (defence against
 //!   slowloris-style stall attacks on the challenge or submit endpoints).
+//!
+//! # Body limits
+//!
+//! - **Answer body limit: 64 KiB (65,536 bytes)**: a successful answer above
+//!   this limit is refused before the crossing chunk is buffered; the refusal
+//!   is a [`Sep45Error::JwtParseError`]. A refused answer's error page is read
+//!   under the same cap, with `<unreadable>` standing in when it is over the
+//!   limit or fails to read.
 
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -67,6 +75,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Deserialize;
 
 use stellar_agent_core::error::MAINNET_SIGNING_REFUSAL_DETAIL;
+use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, MAX_ANSWER_BYTES, read_capped};
 use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
 use crate::entries::AuthorizationEntries;
@@ -307,7 +316,9 @@ impl Sep45Client {
     ///
     /// - [`Sep45Error::HttpError`] on network failure or non-200 HTTP status.
     /// - [`Sep45Error::JwtParseError`] if the response is not valid JSON or
-    ///   the expected `authorization_entries` field is absent.
+    ///   the expected `authorization_entries` field is absent. A successful
+    ///   answer above 64 KiB (65,536 bytes) is refused the same way, with the
+    ///   fixed oversized detail.
     /// - Any [`Sep45Error`] variant from [`AuthorizationEntries::parse_and_validate`]
     ///   on challenge validation failure.
     ///
@@ -376,30 +387,18 @@ impl Sep45Client {
 
         let status = response.status();
         if !status.is_success() {
-            // Use .chars().take(512) rather than &body[..512] to avoid a panic
-            // at a multi-byte UTF-8 boundary in a server-controlled error body.
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<unreadable>".to_owned());
-            let truncated = if body.chars().count() > 512 {
-                format!("{}…", body.chars().take(512).collect::<String>())
-            } else {
-                body
-            };
-            return Err(Sep45Error::HttpError {
-                detail: format!("GET {web_auth_endpoint} returned HTTP {status}: {truncated}"),
-            });
+            let detail = error_page_detail(
+                "GET",
+                web_auth_endpoint,
+                status,
+                &mut ResponseChunks(response),
+            )
+            .await;
+            return Err(Sep45Error::HttpError { detail });
         }
 
-        // Fail-closed on JSON parse failure.
-        let challenge_response: ChallengeResponse =
-            response
-                .json()
-                .await
-                .map_err(|e| Sep45Error::JwtParseError {
-                    detail: format!("GET {web_auth_endpoint}: failed to parse JSON response: {e}"),
-                })?;
+        let bytes = read_capped_answer("GET", "challenge", response).await?;
+        let challenge_response: ChallengeResponse = parse_answer("challenge", &bytes)?;
 
         // Verify network passphrase when the server includes it in the response.
         // The spec marks network_passphrase optional (per the SEP-45 GET
@@ -453,7 +452,9 @@ impl Sep45Client {
     ///
     /// - [`Sep45Error::HttpError`] on network failure or non-200 HTTP status.
     /// - [`Sep45Error::JwtParseError`] if the response JSON cannot be parsed or
-    ///   the `token` field is absent or empty.
+    ///   the `token` field is absent or empty. A successful answer above
+    ///   64 KiB (65,536 bytes) is refused the same way, with the fixed
+    ///   oversized detail.
     /// - Any [`Sep45Error`] variant from [`Sep45Session::parse`] if the JWT is
     ///   malformed.
     ///
@@ -481,30 +482,18 @@ impl Sep45Client {
 
         let status = response.status();
         if !status.is_success() {
-            // char-boundary-safe truncation: .chars().take(512) avoids a panic
-            // at a multi-byte UTF-8 boundary in server-controlled response bodies.
-            let body_text = response
-                .text()
-                .await
-                .unwrap_or_else(|_| "<unreadable>".to_owned());
-            let truncated = if body_text.chars().count() > 512 {
-                format!("{}…", body_text.chars().take(512).collect::<String>())
-            } else {
-                body_text
-            };
-            return Err(Sep45Error::HttpError {
-                detail: format!("POST {web_auth_endpoint} returned HTTP {status}: {truncated}"),
-            });
+            let detail = error_page_detail(
+                "POST",
+                web_auth_endpoint,
+                status,
+                &mut ResponseChunks(response),
+            )
+            .await;
+            return Err(Sep45Error::HttpError { detail });
         }
 
-        // Fail-closed on JSON parse failure.
-        let token_response: TokenResponse =
-            response
-                .json()
-                .await
-                .map_err(|e| Sep45Error::JwtParseError {
-                    detail: format!("POST {web_auth_endpoint}: failed to parse JSON response: {e}"),
-                })?;
+        let bytes = read_capped_answer("POST", "token", response).await?;
+        let token_response: TokenResponse = parse_answer("token", &bytes)?;
 
         // Fail-closed on empty token.
         if token_response.token.is_empty() {
@@ -538,6 +527,105 @@ impl std::fmt::Debug for Sep45Client {
             )
             .finish()
     }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Helper: capped answer bodies
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// The [`Sep45Error::HttpError`] for a successful-answer read that failed.
+///
+/// The detail names the method and a fixed class: a timeout or the transport's
+/// error kind. The URL the transport would append is removed first, so neither
+/// the endpoint's path nor its query (the contract id and the home domain)
+/// reaches the text.
+fn transport_failure(method: &str, error: reqwest::Error) -> Sep45Error {
+    let detail = if error.is_timeout() {
+        format!("{method} request timed out")
+    } else {
+        format!("{method} request failed: {}", error.without_url())
+    };
+    Sep45Error::HttpError { detail }
+}
+
+/// Lends a response to each chunk read through [`ChunkSource`].
+struct ResponseChunks(reqwest::Response);
+
+impl ChunkSource for ResponseChunks {
+    type Error = reqwest::Error;
+
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
+        self.0.chunk().await
+    }
+}
+
+/// Reads a successful answer through `read_capped` with
+/// [`MAX_ANSWER_BYTES`].
+///
+/// A body that crosses the limit is a [`Sep45Error::JwtParseError`] with the
+/// phase's fixed oversized text. A chunk that fails to read is the
+/// [`transport_failure`] for `method`, which strips the URL.
+async fn read_capped_answer(
+    method: &str,
+    phase: &str,
+    response: reqwest::Response,
+) -> Result<Vec<u8>, Sep45Error> {
+    read_capped(MAX_ANSWER_BYTES, &mut ResponseChunks(response))
+        .await
+        .map_err(|e| match e {
+            CappedBodyError::TooLarge { .. } => Sep45Error::JwtParseError {
+                detail: format!("{phase} answer exceeds 65536 bytes"),
+            },
+            CappedBodyError::Read(err) => transport_failure(method, err),
+        })
+}
+
+/// Parses a capped answer as JSON.
+///
+/// The refusal appends only the parser's category, line, and column to the
+/// fixed text, so neither the parser's message, the answer content, nor the
+/// endpoint reaches the detail.
+fn parse_answer<T: serde::de::DeserializeOwned>(
+    phase: &str,
+    bytes: &[u8],
+) -> Result<T, Sep45Error> {
+    serde_json::from_slice(bytes).map_err(|e| Sep45Error::JwtParseError {
+        detail: format!(
+            "{phase} answer is not SEP-45 JSON (category={:?}, line={}, column={})",
+            e.classify(),
+            e.line(),
+            e.column()
+        ),
+    })
+}
+
+/// Builds a refused answer's `HttpError` detail from its error page.
+///
+/// The page is read under [`MAX_ANSWER_BYTES`]; a page over the limit or one
+/// that fails to read shows as `<unreadable>`. The text is cut after 512
+/// characters, never inside a multi-byte character.
+async fn error_page_detail<S: ChunkSource>(
+    method: &str,
+    endpoint: &str,
+    status: reqwest::StatusCode,
+    source: &mut S,
+) -> String {
+    let text = match read_capped(MAX_ANSWER_BYTES, source).await {
+        Ok(bytes) => {
+            let page = String::from_utf8_lossy(&bytes);
+            let mut chars = page.chars();
+            let prefix: String = chars.by_ref().take(512).collect();
+            if chars.next().is_some() {
+                format!("{prefix}…")
+            } else {
+                prefix
+            }
+        }
+        Err(CappedBodyError::TooLarge { .. } | CappedBodyError::Read(_)) => {
+            "<unreadable>".to_owned()
+        }
+    };
+    format!("{method} {endpoint} returned HTTP {status}: {text}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -760,11 +848,47 @@ mod tests {
             })
             .await
             .unwrap_err();
-        // Non-JSON response → JwtParseError (JSON parse branch).
         assert!(
-            matches!(err, Sep45Error::JwtParseError { .. }),
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "challenge answer is not SEP-45 JSON \
+                                  (category=Syntax, line=1, column=2)"
+            ),
             "expected JwtParseError for malformed JSON, got {err:?}"
         );
+
+        Mock::given(method("GET"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .fetch_challenge(challenge_request(&secret_endpoint))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "challenge answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+            "account=",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -784,9 +908,45 @@ mod tests {
             .await
             .unwrap_err();
         assert!(
-            matches!(err, Sep45Error::JwtParseError { .. }),
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=23)"
+            ),
             "expected JwtParseError for missing token field, got {err:?}"
         );
+
+        Mock::given(method("POST"))
+            .and(path("/auth/QPATHSECRET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(r#""BODYSECRET""#))
+            .mount(&mock_server)
+            .await;
+
+        let secret_endpoint = format!("{}/auth/QPATHSECRET?tok=QSECRET", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&secret_endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer is not SEP-45 JSON \
+                                  (category=Data, line=1, column=12)"
+            ),
+            "expected JwtParseError for wrong-type JSON, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        for leaked in [
+            "BODYSECRET",
+            "/auth/QPATHSECRET",
+            "QPATHSECRET",
+            "tok=QSECRET",
+            "QSECRET",
+        ] {
+            assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+        }
     }
 
     #[tokio::test]
@@ -959,6 +1119,369 @@ mod tests {
             "expected NetworkPassphraseMismatch for passphrase mismatch, got {err:?}"
         );
         assert_eq!(err.wire_code(), "sep45.network_passphrase_mismatch");
+    }
+
+    // ── Answer body limits ────────────────────────────────────────────────────
+
+    /// Pads `body`, all of whose bytes are ASCII, with trailing spaces to
+    /// `len` bytes. JSON allows trailing whitespace after the top-level
+    /// value, so a padded answer still parses.
+    fn padded(body: &str, len: usize) -> String {
+        assert!(body.len() <= len, "fixture exceeds the padded length");
+        format!("{body}{}", " ".repeat(len - body.len()))
+    }
+
+    /// The passphrase-mismatch answer with a body secret, which no refusal
+    /// detail may leak.
+    const MISMATCH_WITH_NOTE: &str = concat!(
+        r#"{"authorization_entries":"bad_xdr","network_passphrase":"#,
+        r#""Public Global Stellar Network ; September 2015","#,
+        r#""note":"BODYSECRET"}"#
+    );
+
+    fn challenge_request<'a>(endpoint: &'a str) -> ChallengeRequest<'a> {
+        ChallengeRequest {
+            web_auth_endpoint: endpoint,
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+            home_domain: "example.com",
+            expected_web_auth_contract: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+            expected_server_signing_key: "GCHLHDBOKG2JWMJQBTLSL5XG6NO7ESXI2TAQKZXCXWXB5WI2X6W233PR",
+            client_domain: None,
+            web_auth_domain: Some("example.com"),
+            signature_expiration_ledger: 9_999_999,
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_challenge_refuses_an_answer_over_the_body_limit() {
+        for len in [65_537, 4 * 1024 * 1024] {
+            let body = padded(MISMATCH_WITH_NOTE, len);
+            assert_eq!(body.len(), len);
+
+            let mock_server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/auth"))
+                .respond_with(ResponseTemplate::new(200).set_body_string(body))
+                .mount(&mock_server)
+                .await;
+
+            let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+            let endpoint = format!("{}/auth", mock_server.uri());
+            let err = client
+                .fetch_challenge(challenge_request(&endpoint))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    Sep45Error::JwtParseError { ref detail }
+                        if detail == "challenge answer exceeds 65536 bytes"
+                ),
+                "len {len}: expected the oversized refusal, got {err:?}"
+            );
+            let rendered = format!("{err} {err:?}");
+            assert!(!rendered.contains("BODYSECRET"), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn submit_signed_challenge_refuses_an_answer_over_the_body_limit() {
+        let body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_537);
+        assert_eq!(body.len(), 65_537);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == "token answer exceeds 65536 bytes"
+            ),
+            "expected the oversized refusal, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn answers_at_the_body_limit_reach_the_parser() {
+        let get_body = padded(MISMATCH_WITH_NOTE, 65_536);
+        assert_eq!(get_body.len(), 65_536);
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(get_body))
+            .mount(&mock_server)
+            .await;
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .fetch_challenge(challenge_request(&endpoint))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Sep45Error::NetworkPassphraseMismatch { .. }),
+            "expected the passphrase mismatch, got {err:?}"
+        );
+
+        let post_body = padded(r#"{"token":"","note":"BODYSECRET"}"#, 65_536);
+        assert_eq!(post_body.len(), 65_536);
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(post_body))
+            .mount(&mock_server)
+            .await;
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::JwtParseError { ref detail }
+                    if detail == &format!("POST {endpoint}: response 'token' field is empty")
+            ),
+            "expected the empty-token refusal, got {err:?}"
+        );
+    }
+
+    const BROKEN_ANSWER: &[u8] = concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: application/json\r\n",
+        "Content-Length: 10000\r\n",
+        "\r\n",
+        r#"{"note":"BODYSECRET""#,
+    )
+    .as_bytes();
+
+    async fn serve_raw_response(response: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                let mut chunk = [0; 1024];
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert!(count > 0 && request.len() + count <= 4096);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            socket.write_all(response).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        (base_url, server)
+    }
+
+    /// When a successful answer's body fails to read partway, `fetch_challenge`
+    /// and `submit_signed_challenge` return `HttpError`, never `JwtParseError`.
+    /// The detail starts with the method's failure prefix and carries no part
+    /// of the endpoint path, the query, or the answer bytes.
+    #[tokio::test]
+    async fn answer_read_failure_is_an_http_error() {
+        const GUARD: Duration = Duration::from_secs(5);
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+
+        let (get_base, get_server) = serve_raw_response(BROKEN_ANSWER).await;
+        let get_endpoint = format!("{get_base}/auth/QPATHSECRET?tok=QSECRET");
+        let get_err = tokio::time::timeout(
+            GUARD,
+            client.fetch_challenge(challenge_request(&get_endpoint)),
+        )
+        .await
+        .expect("GET call timed out")
+        .unwrap_err();
+        get_server.abort();
+
+        let (post_base, post_server) = serve_raw_response(BROKEN_ANSWER).await;
+        let post_endpoint = format!("{post_base}/auth/QPATHSECRET?tok=QSECRET");
+        let post_err = tokio::time::timeout(
+            GUARD,
+            client.submit_signed_challenge(&post_endpoint, "FAKEXDR"),
+        )
+        .await
+        .expect("POST call timed out")
+        .unwrap_err();
+        post_server.abort();
+
+        for (err, expected) in [
+            (get_err, "GET request failed: error decoding response body"),
+            (
+                post_err,
+                "POST request failed: error decoding response body",
+            ),
+        ] {
+            let Sep45Error::HttpError { ref detail } = err else {
+                panic!("expected HttpError, got {err:?}");
+            };
+            assert_eq!(detail, expected);
+            let rendered = format!("{err} {err:?}");
+            for leaked in ["QPATHSECRET", "QSECRET", "BODYSECRET"] {
+                assert!(!rendered.contains(leaked), "{leaked}: {rendered}");
+            }
+        }
+    }
+
+    struct CountedChunks {
+        chunks: std::collections::VecDeque<Result<Vec<u8>, ()>>,
+        reads: usize,
+    }
+
+    impl CountedChunks {
+        fn new(chunks: Vec<Result<Vec<u8>, ()>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl ChunkSource for CountedChunks {
+        type Error = ();
+
+        async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
+            self.reads += 1;
+            self.chunks.pop_front().transpose()
+        }
+    }
+
+    /// A refused challenge answer's error page is read up to 65,536 bytes and
+    /// cut after 512 characters with an ellipsis. A page that exceeds the limit
+    /// or fails to read renders as `<unreadable>`.
+    #[tokio::test]
+    async fn get_error_body_limit() {
+        let body = padded("BODYSECRET", 4 * 1024 * 1024);
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(401).set_body_string(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .fetch_challenge(challenge_request(&endpoint))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::HttpError { ref detail }
+                    if detail == &format!("GET {endpoint} returned HTTP 401 Unauthorized: <unreadable>")
+            ),
+            "expected the capped error-page refusal, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
+
+        let oversized_chunks: Vec<Result<Vec<u8>, ()>> =
+            (0..256).map(|_| Ok(vec![b'a'; 16 * 1024])).collect();
+        assert_eq!(oversized_chunks.len() * 16 * 1024, 4 * 1024 * 1024);
+        let exact_e = "é".repeat(512);
+        let truncated_e = format!("{exact_e}…");
+        let truncated_a = format!("{}…", "a".repeat(512));
+        let cases = [
+            (
+                "4 MiB in 16 KiB chunks",
+                oversized_chunks,
+                "<unreadable>",
+                5,
+            ),
+            (
+                "fails on second read",
+                vec![Ok(b"partial".to_vec()), Err(()), Ok(b"ignored".to_vec())],
+                "<unreadable>",
+                2,
+            ),
+            ("short page", vec![Ok(b"denied".to_vec())], "denied", 2),
+            (
+                "600 multibyte chars",
+                vec![Ok("é".repeat(600).into_bytes())],
+                truncated_e.as_str(),
+                2,
+            ),
+            (
+                "512 multibyte chars",
+                vec![Ok(exact_e.as_bytes().to_vec())],
+                exact_e.as_str(),
+                2,
+            ),
+            (
+                "65536 ASCII bytes in one chunk",
+                vec![Ok(vec![b'a'; 65_536])],
+                truncated_a.as_str(),
+                2,
+            ),
+            (
+                "65537 ASCII bytes in one chunk",
+                vec![Ok(vec![b'a'; 65_537])],
+                "<unreadable>",
+                1,
+            ),
+        ];
+        for (label, chunks, expected_text, expected_reads) in cases {
+            let mut source = CountedChunks::new(chunks);
+            let detail = error_page_detail(
+                "GET",
+                &endpoint,
+                reqwest::StatusCode::UNAUTHORIZED,
+                &mut source,
+            )
+            .await;
+            assert_eq!(
+                detail,
+                format!("GET {endpoint} returned HTTP 401 Unauthorized: {expected_text}"),
+                "{label}"
+            );
+            assert_eq!(source.reads, expected_reads, "{label}");
+        }
+    }
+
+    #[tokio::test]
+    async fn post_error_body_limit() {
+        let body = padded("BODYSECRET", 4 * 1024 * 1024);
+        assert_eq!(body.len(), 4 * 1024 * 1024);
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/auth"))
+            .respond_with(ResponseTemplate::new(400).set_body_string(body))
+            .mount(&mock_server)
+            .await;
+
+        let client = Sep45Client::new_for_unit_test(TEST_PASSPHRASE).unwrap();
+        let endpoint = format!("{}/auth", mock_server.uri());
+        let err = client
+            .submit_signed_challenge(&endpoint, "FAKEXDR")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep45Error::HttpError { ref detail }
+                    if detail == &format!("POST {endpoint} returned HTTP 400 Bad Request: <unreadable>")
+            ),
+            "expected the capped error-page refusal, got {err:?}"
+        );
+        let rendered = format!("{err} {err:?}");
+        assert!(!rendered.contains("BODYSECRET"), "{rendered}");
     }
 
     // ── camelCase field name compatibility (testanchor quirk) ─────────────────

@@ -1,9 +1,10 @@
 //! MCP stdio server for the Stellar agent wallet.
 //!
 //! Exposes wallet functionality to MCP-aware agents (Claude Code, Cursor) over
-//! stdio JSON-RPC.  Tool dispatch routes through the same command-handler types
-//! as `stellar-agent-cli`; an MCP tool call is therefore a CLI invocation by
-//! another name.
+//! stdio JSON-RPC. The CLI and MCP handlers share the core and network libraries.
+//! Selected-profile configuration checks precede backend initialization and
+//! policy construction. Runtime write admission remains separate from startup,
+//! so halted and feature-off mainnet profiles can start for inspection.
 //!
 //! # Stdout / stderr separation
 //!
@@ -31,7 +32,6 @@
 //! # Non-goals
 //!
 //! - HTTP/SSE transport.
-//! - Write-tool dispatch on mainnet (gated by `NoopPolicyEngine`).
 //!
 //! # Primary consumers
 //!
@@ -691,28 +691,6 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         }
     }
 
-    // ── 3. Initialise platform keyring store ─────────────────────────────────
-    // Registers the OS keyring backend as the process default so signing tools
-    // can resolve it later. It must run before any keyring access.
-    //
-    // A missing backend (for example a headless host with no D-Bus secret
-    // service) is not fatal: the server still starts and serves its read-only
-    // and simulate surface. The default-profile fallback uses the Noop policy
-    // engine, which accepts the absence of a registered store. When a store
-    // exists, owner and policy-pin reads still propagate its errors. Signing tools fail closed with a
-    // keyring error at call time, and a profile that selects the v1 policy
-    // engine fails to start because building it requires the owner key from the
-    // keyring. No key material is exposed and no gate is bypassed by degrading
-    // here, so a read-only deployment does not require a keyring backend.
-    if let Err(err) = init_platform_keyring_store() {
-        tracing::warn!(
-            error = %err,
-            "stellar-agent-mcp: platform keyring store unavailable; read-only and \
-             simulate tools remain available, but signing tools will be refused \
-             until a keyring backend is configured"
-        );
-    }
-
     // ── 4. Load the selected profile ─────────────────────────────────────────
     // The profile is selected by `--profile <name>`, then
     // `STELLAR_AGENT_PROFILE`, then the name `default`. A named profile is
@@ -761,6 +739,9 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
                 ProfileNameSource::Env | ProfileNameSource::Default => PROFILE_ENV_VAR,
             };
             tracing::error!(
+                code = loader::ProfileLoadError::NotFound
+                    .to_validation_error()
+                    .code(),
                 profile_source = resolved_profile.source.as_str(),
                 "stellar-agent-mcp: the profile named by {origin} has no profile file; create \
                  it with `stellar-agent profile init --profile <name>`. A named profile is \
@@ -810,6 +791,7 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
         // Rendered under this surface's own state layout: every per-profile
         // store here keys on the derived name, which is not the CLI's layout.
         tracing::error!(
+            code = "profile.name_mismatch",
             "stellar-agent-mcp: refusing to start: {}",
             mismatch.message(transport::STARTUP_STATE_LAYOUT)
         );
@@ -830,6 +812,30 @@ async fn serve<I: IntoIterator<Item = String>>(display_name: &'static str, args:
             "stellar-agent-mcp: refusing to start: {error}"
         );
         std::process::exit(1);
+    }
+
+    // ── 4d. Initialise platform keyring store ─────────────────────────────────
+    // Registers the OS keyring backend as the process default so signing tools
+    // can resolve it later. It must run before any keyring access.
+    //
+    // A missing backend (for example a headless host with no D-Bus secret
+    // service) is not fatal: the server still starts and serves its read-only
+    // and simulate surface. The default-profile fallback uses the Noop policy
+    // engine, which accepts the absence of a registered store. When a store
+    // exists, owner and policy-pin reads still propagate its errors. Signing tools fail closed with a
+    // keyring error at call time, and a profile that selects the v1 policy
+    // engine fails to start because building it requires the owner key from the
+    // keyring. No key material is exposed and no gate is bypassed by degrading
+    // here, so a read-only deployment does not require a keyring backend.
+    stellar_agent_core::test_trace::record("startup:configuration-admitted");
+    let keyring_result = init_platform_keyring_store();
+    if let Err(err) = keyring_result {
+        tracing::warn!(
+            error = %err,
+            "stellar-agent-mcp: platform keyring store unavailable; read-only and \
+             simulate tools remain available, but signing tools will be refused \
+             until a keyring backend is configured"
+        );
     }
 
     // ── 5. Build the server ──────────────────────────────────────────────────

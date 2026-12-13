@@ -7,23 +7,30 @@ use std::ffi::OsString;
 use std::path::Path;
 
 /// Restores a process environment variable after a serialized fixture.
-pub struct ScopedEnvVar(&'static str, Option<OsString>);
+pub struct ScopedEnvVar(OsString, Option<OsString>);
 
 impl ScopedEnvVar {
     /// Sets or clears a variable until drop.
     /// Callers serialize all access to the variable.
     #[must_use]
-    #[allow(unsafe_code, reason = "serialized test environment fixture")]
     pub fn new(name: &'static str, value: Option<&std::ffi::OsStr>) -> Self {
-        let guard = Self(name, std::env::var_os(name));
+        Self::set_os(OsString::from(name), value)
+    }
+
+    /// Sets or clears a variable named by an owned key until drop.
+    /// Callers serialize all access to the variable.
+    #[must_use]
+    #[allow(unsafe_code, reason = "serialized test environment fixture")]
+    pub fn set_os(name: OsString, value: Option<&std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(&name);
         // SAFETY: callers serialize process environment access.
         unsafe {
             match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
+                Some(value) => std::env::set_var(&name, value),
+                None => std::env::remove_var(&name),
             }
         }
-        guard
+        Self(name, previous)
     }
 }
 
@@ -33,8 +40,8 @@ impl Drop for ScopedEnvVar {
         // SAFETY: callers serialize process environment access.
         unsafe {
             match self.1.take() {
-                Some(value) => std::env::set_var(self.0, value),
-                None => std::env::remove_var(self.0),
+                Some(value) => std::env::set_var(&self.0, value),
+                None => std::env::remove_var(&self.0),
             }
         }
     }
@@ -150,5 +157,28 @@ impl Drop for ProfileEnvVarGuard {
                 std::env::remove_var("STELLAR_AGENT_PROFILE");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    #[serial_test::serial]
+    fn scoped_env_var_set_os_clears_and_restores() {
+        let key = OsString::from("STELLAR_AGENT_SCOPED_OS_TEST");
+        assert_eq!(std::env::var_os(&key), None);
+        {
+            let _outer = ScopedEnvVar::set_os(key.clone(), Some(OsStr::new("before")));
+            assert_eq!(std::env::var_os(&key), Some(OsString::from("before")));
+            {
+                let _cleared = ScopedEnvVar::set_os(key.clone(), None);
+                assert_eq!(std::env::var_os(&key), None);
+            }
+            assert_eq!(std::env::var_os(&key), Some(OsString::from("before")));
+        }
+        assert_eq!(std::env::var_os(&key), None);
     }
 }

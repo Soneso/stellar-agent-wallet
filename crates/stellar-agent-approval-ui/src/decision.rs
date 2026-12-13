@@ -1,11 +1,9 @@
 //! The approve/reject decision seam.
 //!
-//! [`apply_decision`] is the single, authentication-agnostic entry point every
-//! HTTP action handler funnels through. The caller (the HTTP layer) is
-//! responsible for having already authenticated the request (session cookie)
-//! and CSRF-checked it; this function performs no auth of its own. Keeping the
-//! seam this narrow lets a future authenticator slot in front of the HTTP
-//! handlers without reshaping the store/attest logic.
+//! [`apply_decision`] is the entry point for HTTP action handlers. The HTTP
+//! layer authenticates the session and checks CSRF and session proof.
+//! Approve resolves the requester and rechecks remote authorization before
+//! consent admission, then validates the entry's binding to that identity.
 //!
 //! # Concurrency model
 //!
@@ -34,16 +32,16 @@
 //! the keyring prompt waits cannot approve. A credential the current files do
 //! not admit answers [`Outcome::Unauthorized`] with the store unchanged.
 //!
-//! # Mainnet
+//! # Protected consent
 //!
-//! A mainnet consent needs a verified WebAuthn assertion from an approval
+//! Protected consent needs a verified WebAuthn assertion from an approval
 //! credential in the owner-signed policy, which neither a local session nor
-//! a remote listener's allowlist supplies. A remote approve on mainnet
-//! refuses before any read with `approval.mainnet_remote_unsupported`. A
-//! local approve reaches the shared attester, which refuses the standard
-//! authorization on a mainnet binding with `approval.presence_required`
-//! before any row or attestation. Both answer [`Outcome::PresenceRefused`]
-//! with the store unchanged. A loopback reject needs no presence.
+//! a remote listener's allowlist supplies. After requester authentication,
+//! an ordinary remote approve on a protected profile refuses with
+//! `approval.mainnet_remote_unsupported`. A local approve without verified
+//! presence refuses with `approval.presence_required` before opening the
+//! store. Both answer [`Outcome::PresenceRefused`] with the store unchanged.
+//! A loopback reject needs no presence.
 //!
 //! The listener of an owner-signed approval origin decides as
 //! [`RequestIdentity::SignedOrigin`]. Its approve carries verified presence
@@ -52,10 +50,10 @@
 //! The entry binding is the
 //! process UID, as for the local inbox.
 //!
-//! A mainnet payment, claim, trustline or x402 approval also needs durable
+//! A protected payment, claim, trustline or x402 approval also needs durable
 //! consent, which the context's [`ConsentRecording`] completes. A context
 //! without one refuses such an approve with [`Outcome::Unavailable`] before
-//! any row. A mainnet approve takes the shared policy guard before the
+//! any row. A protected approve takes the shared policy guard before the
 //! pending store. After the attestation persists, it releases the audit
 //! writer mutex and verifies the stored proof under that guard. It then
 //! releases the pending store and the guard before it calls
@@ -64,7 +62,10 @@
 //! answers [`Outcome::Unavailable`] and keeps the attested entry. An approve
 //! that finds the entry attested, before or after its keyring wait,
 //! completes the consent the same way before its existing answer. Other
-//! kinds and other chains never call the recording.
+//! kinds never complete durable consent. Standard profiles use its read-only
+//! origin probe for value entries before ordinary consent or blob responses.
+//! Protected value decisions check durable revocation after keyring and writer
+//! waits, before the attestation row, including for unpublished kinds.
 //!
 //! For a kind the recording publishes, the approve reacquires the record's
 //! evidence reservation through [`ConsentRecording::precheck`] before the
@@ -87,7 +88,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use stellar_agent_core::approval::error::ApprovalError;
-use stellar_agent_core::approval::presence::{MAINNET_CHAIN_ID, MainnetPresenceReceipt};
+use stellar_agent_core::approval::presence::MainnetPresenceReceipt;
 use stellar_agent_core::approval::presence_policy::PolicyAdmission;
 use stellar_agent_core::approval::witness::{
     ApprovalExpectation, ApprovalWitness, ApprovedKind, verify_approval_admitted,
@@ -118,9 +119,9 @@ pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 /// The authenticated identity behind a decision, supplied by the HTTP layer
 /// that already performed authentication.
 ///
-/// [`apply_decision`] is authentication-agnostic per the module docs; this
-/// type is the narrow seam a caller uses to say WHO is deciding, without
-/// `apply_decision` itself knowing how that identity was established.
+/// This type identifies the requester and carries any verified presence.
+/// [`apply_decision`] rechecks ordinary remote authorization before consent
+/// admission without repeating the HTTP session and CSRF checks.
 #[derive(Debug)]
 #[allow(
     clippy::large_enum_variant,
@@ -128,9 +129,9 @@ pub const REJECT_TOMBSTONE_TTL_MS: u64 = 3_600_000;
 )]
 #[non_exhaustive]
 pub enum RequestIdentity {
-    /// Verified consent from the owner-signed mainnet policy.
+    /// Verified consent from the owner-signed protected policy.
     Mainnet(stellar_agent_core::approval::VerifiedMainnetPresence),
-    /// Verified consent from the owner-signed mainnet policy, at the listener
+    /// Verified consent from the owner-signed protected policy, at the listener
     /// of its signed approval origin. The decision is attributed to
     /// [`Surface::ServeRemote`] with a mainnet passkey approver; the entry
     /// binding is `ApproverIdentity::OsUid(process_uid_for_attestation())`.
@@ -306,11 +307,22 @@ pub struct VerifiedConsent {
     pub publication: Option<VerifiedConsentPublication>,
 }
 
-/// Durable consent of mainnet value approvals, supplied by the serving binary.
+/// Durable consent of protected value approvals, supplied by the serving binary.
 ///
-/// A mainnet payment, claim, trustline or x402 approval reports its
+/// A protected payment, claim, trustline or x402 approval reports its
 /// attestation only after [`Self::complete`] succeeds.
 pub trait ConsentRecording: Send + Sync {
+    /// Reads authenticated durable origin without reserving or recording evidence.
+    ///
+    /// # Errors
+    /// Integrity and unavailable inspection refuse; only authenticated absence is false.
+    fn has_protected_origin(&self, nonce: &str) -> Result<bool, WalletError>;
+    /// Reads durable revocation before attestation, without reserving evidence.
+    /// Authenticated absence leaves the existing compatibility path unchanged.
+    ///
+    /// # Errors
+    /// Revoked records and unavailable or corrupt durable state refuse.
+    fn check_revocation(&self, nonce: &str) -> Result<(), WalletError>;
     /// Checks that a durable record names this value entry before presence,
     /// and for a published kind again before the row and before
     /// [`Self::complete`], there through [`Self::precheck_completion`]. For a
@@ -364,9 +376,9 @@ pub trait IntentLookup: Send + Sync {
 }
 
 /// Whether consent to `kind` needs a durable record on this context's chain:
-/// a mainnet payment, claim, trustline or x402 approval.
+/// a protected payment, claim, trustline or x402 approval.
 pub(crate) fn needs_durable_consent(ctx: &DecisionContext, kind: &ApprovalKind) -> bool {
-    ctx.context.chain_id == MAINNET_CHAIN_ID
+    ctx.context.requirements().is_protected()
         && matches!(
             kind,
             ApprovalKind::PaymentSimulated { .. }
@@ -385,6 +397,55 @@ fn approved_kind(kind: &ApprovalKind) -> Option<ApprovedKind> {
         ApprovalKind::X402Payment { .. } => Some(ApprovedKind::X402Payment),
         _ => None,
     }
+}
+
+/// Whether retained entry metadata requires protected consent handling.
+/// These markers deny ordinary consent and floor-based collection; they do
+/// not authenticate the entry or authorize an approval.
+#[must_use]
+pub fn has_protected_consent_evidence(entry: &PendingApproval) -> bool {
+    matches!(entry.attestation_version, 5 | 6)
+        || entry.mainnet_presence.is_some()
+        || entry.consent_publication.is_some()
+        || matches!(
+            entry.attested_approver,
+            Some(AttestedApprover::MainnetPasskey { .. })
+        )
+        || entry.subject_kind == stellar_agent_core::approval::subject::SubjectKind::IntentDigest
+}
+
+/// Refuses ordinary consent when retained evidence requires protected handling.
+/// Evidence is a denial signal, never authority to approve.
+///
+/// # Errors
+/// Refuses scope disagreement, unavailable origin inspection and retained protection.
+pub fn check_consent_origin(
+    context: &stellar_agent_core::approval::ApprovalContext,
+    store: &PendingApprovalStore,
+    entry: &PendingApproval,
+    recording: Option<&dyn ConsentRecording>,
+) -> Result<(), WalletError> {
+    context.check_binding()?;
+    let unavailable =
+        || WalletError::Approval(stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable);
+    let origin = store
+        .recovery_requirements(&entry.approval_nonce)
+        .map_err(|error| stellar_agent_core::approval::attest::record_error(&error))?;
+    let durable = if !context.requirements().is_protected() && approved_kind(&entry.kind).is_some()
+    {
+        recording
+            .ok_or_else(unavailable)?
+            .has_protected_origin(&entry.approval_nonce)?
+    } else {
+        false
+    };
+    if origin.is_some_and(|scope| scope != context.requirements())
+        || (!context.requirements().is_protected()
+            && (durable || has_protected_consent_evidence(entry)))
+    {
+        return Err(unavailable());
+    }
+    Ok(())
 }
 
 /// Whether the context's recording publishes consent to `kind`.
@@ -409,6 +470,22 @@ pub(crate) fn precheck_consent(
                 stellar_agent_core::ApprovalFailure::PresenceUnavailable,
             ))?
             .precheck(entry)?;
+    }
+    Ok(())
+}
+
+/// Rechecks revocation for every protected durable kind, including unpublished consent.
+fn check_consent_revocation(
+    ctx: &DecisionContext,
+    entry: &PendingApproval,
+) -> Result<(), WalletError> {
+    if needs_durable_consent(ctx, &entry.kind) {
+        ctx.consent
+            .as_ref()
+            .ok_or(WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+            ))?
+            .check_revocation(&entry.approval_nonce)?;
     }
     Ok(())
 }
@@ -514,14 +591,24 @@ pub(crate) fn complete_consent(
         DEFAULT_RETRY_BACKOFF,
     )
     .map_err(|error| stellar_agent_core::approval::attest::record_error(&error))?;
-    let consent = verified_consent(
+    let consent = check_consent_origin(
         &ctx.context,
         &store,
-        current,
-        nonce,
-        &admission,
-        intent.as_ref(),
+        store.get(nonce).ok_or(WalletError::Approval(
+            stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+        ))?,
+        ctx.consent.as_deref(),
     )
+    .and_then(|()| {
+        verified_consent(
+            &ctx.context,
+            &store,
+            current,
+            nonce,
+            &admission,
+            intent.as_ref(),
+        )
+    })
     .and_then(|mut consent| {
         if let Some(entry) = store
             .get(nonce)
@@ -575,10 +662,12 @@ fn current_policy(
     let authority = ctx.mainnet_authority.as_ref().ok_or(WalletError::Approval(
         stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
     ))?;
-    match admission {
+    let current = match admission {
         Some(admission) => authority.load_admitted(admission),
         None => authority.load_current_compare_only(),
-    }
+    }?;
+    ctx.context.check_policy(&current)?;
+    Ok(current)
 }
 
 /// The immutable inputs [`apply_decision`] needs to act on the store.
@@ -591,7 +680,7 @@ pub struct DecisionContext {
     revocation: Option<Arc<dyn RevocationAccess>>,
     consent: Option<Arc<dyn ConsentRecording>>,
     intent_lookup: Option<Arc<dyn IntentLookup>>,
-    /// Current signed authority for mainnet consent.
+    /// Current signed authority for protected consent.
     pub mainnet_authority: Option<stellar_agent_core::approval::MainnetApprovalAuthority>,
     /// Serving profile context: the store name, the chain id, the endpoint host and
     /// the enrolled signer; its binding enters every attestation.
@@ -617,6 +706,9 @@ pub struct DecisionContext {
 }
 
 impl DecisionContext {
+    pub(crate) fn consent_recording(&self) -> Option<&dyn ConsentRecording> {
+        self.consent.as_deref()
+    }
     /// Installs the authenticated intent source used before opening the inbox.
     #[must_use]
     pub fn with_intent_lookup(mut self, lookup: Arc<dyn IntentLookup>) -> Self {
@@ -651,7 +743,7 @@ impl DecisionContext {
         })
     }
 
-    /// Installs the durable consent of mainnet value approvals. A context
+    /// Installs the durable consent of protected value approvals. A context
     /// without it refuses their consent.
     #[must_use]
     pub fn with_consent_recording(mut self, recording: Arc<dyn ConsentRecording>) -> Self {
@@ -750,7 +842,7 @@ pub enum Outcome {
     /// operator-credential store, remote approval is disabled, or the
     /// authorization cannot be read. Nothing was attested and no row written.
     Unauthorized,
-    /// A mainnet consent this surface cannot record, or an approve on any
+    /// Protected consent this surface cannot record, or an approve on any
     /// chain whose page showed other terms than the current entry holds
     /// (`approval.presence_changed`, see [`consent_changed`]). `code` is the
     /// stable `approval.*` code and `message` its fixed text, both from the
@@ -1034,7 +1126,7 @@ fn apply_revoke(
         return Outcome::Unauthorized;
     }
     let attribution = if let RequestIdentity::SignedOrigin(presence) = requester {
-        if ctx.context.chain_id != MAINNET_CHAIN_ID || presence.approval_nonce() != nonce {
+        if !ctx.context.requirements().is_protected() || presence.approval_nonce() != nonce {
             return Outcome::BindingMismatch;
         }
         let checked = current_policy(ctx, admission).and_then(|current| {
@@ -1284,7 +1376,11 @@ fn apply_approve(
     requester: RequestIdentity,
     admission: Option<PolicyAdmission>,
 ) -> Outcome {
-    if ctx.context.chain_id == MAINNET_CHAIN_ID
+    let resolved = match resolve_requester(&requester) {
+        Ok(resolved) => resolved,
+        Err(outcome) => return outcome,
+    };
+    if ctx.context.requirements().is_protected()
         && matches!(requester, RequestIdentity::Remote { .. })
     {
         return presence_refusal(&WalletError::Approval(
@@ -1296,16 +1392,16 @@ fn apply_approve(
         requester,
         RequestIdentity::Mainnet(_) | RequestIdentity::SignedOrigin(_)
     );
-    if ctx.context.chain_id == MAINNET_CHAIN_ID && !presence_bearing {
+    if ctx.context.requirements().is_protected() && !presence_bearing {
         return presence_refusal(&WalletError::Approval(
             stellar_agent_core::ApprovalFailure::PresenceRequired,
         ))
         .unwrap_or(Outcome::Unavailable);
     }
-    // A mainnet approve reads the policy and verifies consent under one
+    // A protected approve reads the policy and verifies consent under one
     // shared guard, taken before the pending store.
     let admission = match (admission, &ctx.mainnet_authority) {
-        (None, Some(authority)) if ctx.context.chain_id == MAINNET_CHAIN_ID => {
+        (None, Some(authority)) if ctx.context.requirements().is_protected() => {
             match authority.admit() {
                 Ok(admission) => Some(admission),
                 Err(error) => return presence_refusal(&error).unwrap_or(Outcome::Unavailable),
@@ -1313,16 +1409,28 @@ fn apply_approve(
         }
         (admission, _) => admission,
     };
+    if ctx.context.requirements().is_protected()
+        && let Err(error) = current_policy(ctx, admission.as_ref())
+    {
+        return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
+    }
     let store = match open_store(ctx, "approve") {
         Ok(s) => s,
         Err(outcome) => return outcome,
     };
 
-    let resolved = match resolve_requester(&requester) {
-        Ok(resolved) => resolved,
-        Err(outcome) => return outcome,
-    };
-
+    if let Some(entry) = store.get(nonce) {
+        // Missing recording refuses before origin inspection or any key read.
+        if ctx.consent.is_none() && needs_durable_consent(ctx, &entry.kind) {
+            tracing::warn!("approve: no durable consent recording for a protected value approval");
+            return Outcome::Unavailable;
+        }
+        if let Err(error) =
+            check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
+        {
+            return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
+        }
+    }
     let entry = match load_and_validate_entry(
         &store,
         nonce,
@@ -1341,7 +1449,7 @@ fn apply_approve(
                 return Outcome::NotFound;
             }
             if approval_code_is(&e, "approval.already_attested") {
-                if ctx.context.chain_id == MAINNET_CHAIN_ID {
+                if ctx.context.requirements().is_protected() {
                     // A repeated approve of a value entry completes the
                     // durable consent an earlier approve may have left.
                     if store
@@ -1385,13 +1493,11 @@ fn apply_approve(
         Ok(_) => return consent_changed(),
         Err(error) => return entry_outcome(&error),
     }
-    // Without a recording, a value consent could not become durable: refuse
-    // it before any row or attestation.
-    if ctx.consent.is_none() && needs_durable_consent(ctx, &entry.kind) {
-        tracing::warn!("approve: no durable consent recording for a mainnet value approval");
-        return Outcome::Unavailable;
+    if publishes_consent(ctx, &entry.kind)
+        && let Err(error) = precheck_consent(ctx, &entry)
+    {
+        return entry_outcome(&error);
     }
-
     // Release the store lock BEFORE the keyring read: `load_attestation_key`
     // can block on an interactive platform-keychain prompt, and holding the
     // advisory file lock across that wait would starve the agent's own
@@ -1421,6 +1527,12 @@ fn apply_approve(
         Ok(s) => s,
         Err(outcome) => return outcome,
     };
+    if let Some(current) = store.get(nonce)
+        && let Err(error) =
+            check_consent_origin(&ctx.context, &store, current, ctx.consent.as_deref())
+    {
+        return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
+    }
     // A published consent attests only while its evidence reservation still
     // holds: the precheck reacquires it before the row.
     let publishes = publishes_consent(ctx, &entry.kind);
@@ -1449,6 +1561,16 @@ fn apply_approve(
         return outcome;
     }
 
+    if let Some(entry) = store.get(nonce)
+        && let Err(error) =
+            check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
+    {
+        return presence_refusal(&error).unwrap_or_else(|| entry_outcome(&error));
+    }
+    // Keyring and writer waits may outlive a durable revocation.
+    if let Err(error) = check_consent_revocation(ctx, &entry) {
+        return entry_outcome(&error);
+    }
     let grant_override = ctx.grant_store_path_override.clone();
     let profile_name = ctx.context.profile_name.as_str();
     let current = if presence_bearing {
@@ -1631,9 +1753,9 @@ fn apply_reject(
     admission: Option<&PolicyAdmission>,
 ) -> Outcome {
     // A signed-origin reject stands on the assertion that verified for this
-    // entry; one for another entry or off mainnet decides nothing.
+    // entry; one for another entry or without protection decides nothing.
     if let RequestIdentity::SignedOrigin(presence) = requester {
-        if ctx.context.chain_id != MAINNET_CHAIN_ID {
+        if !ctx.context.requirements().is_protected() {
             return Outcome::BindingMismatch;
         }
         if presence.approval_nonce() != nonce {
@@ -1663,6 +1785,13 @@ fn apply_reject(
     };
 
     if already_resolved {
+        if let Some(entry) = &entry
+            && (ctx.context.requirements().is_protected()
+                || check_consent_origin(&ctx.context, &store, entry, ctx.consent.as_deref())
+                    .is_err())
+        {
+            return Outcome::AlreadyResolved { attestation: None };
+        }
         return Outcome::AlreadyResolved {
             attestation: resolved_attestation,
         };
@@ -1849,7 +1978,8 @@ mod tests {
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
             audit_writer,
             Some(grant_path),
-        );
+        )
+        .with_consent_recording(Arc::new(crate::tests::RecordingConsent::default()));
         Fixture {
             _dir: dir,
             ctx,
@@ -1859,6 +1989,303 @@ mod tests {
 
     fn uid() -> String {
         process_uid_for_attestation().expect("uid available on test host")
+    }
+
+    #[test]
+    #[serial]
+    fn retained_protected_evidence_refuses_ordinary_consent() {
+        let storage = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        for evidence in [
+            "intent",
+            "v5",
+            "v6",
+            "missing-probe",
+            "unavailable-probe",
+            "ordinary",
+            "clawback",
+            "clawback-v5",
+        ] {
+            let mut f = fixture("retained-consent");
+            let core = matches!(evidence, "v5" | "v6" | "clawback-v5").then(|| {
+                stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture::on_chain(
+                    "ui-test",
+                    stellar_agent_core::profile::caip2::Caip2::Testnet,
+                )
+            });
+            let mut entry = fixtures::payment_pending(
+                SOURCE_G,
+                DEST_G,
+                "XLM",
+                10,
+                None,
+                100,
+                7,
+                uid(),
+                DEFAULT_TTL_MS,
+            );
+            match evidence {
+                "intent" => {
+                    entry.subject_kind =
+                        stellar_agent_core::approval::subject::SubjectKind::IntentDigest
+                }
+                "clawback" => {
+                    entry = PendingApproval::new_trustline_clawback_opt_in_pending(
+                        "stellar:testnet".into(),
+                        "USD".into(),
+                        DEST_G.into(),
+                        uid(),
+                        DEFAULT_TTL_MS,
+                    )
+                    .unwrap();
+                    f.ctx.consent = None;
+                }
+                "v5" | "v6" | "clawback-v5" => {
+                    let core = core.as_ref().unwrap();
+                    let store = if evidence == "clawback-v5" {
+                        entry = PendingApproval::new_trustline_clawback_opt_in_pending(
+                            "stellar:testnet".into(),
+                            "USD".into(),
+                            DEST_G.into(),
+                            uid(),
+                            DEFAULT_TTL_MS,
+                        )
+                        .unwrap();
+                        core.consent(&entry).0
+                    } else if evidence == "v5" {
+                        entry = core.payment(DEFAULT_TTL_MS);
+                        core.consent(&entry).0
+                    } else {
+                        let (pending, intent) = core.intent_payment(DEFAULT_TTL_MS);
+                        entry = pending;
+                        core.intent_consent(&entry, &intent).0
+                    };
+                    entry = store.get(&entry.approval_nonce).unwrap().clone();
+                    f.ctx.store_path = core.store_path();
+                }
+                "missing-probe" => f.ctx.consent = None,
+                "unavailable-probe" => {
+                    let recording = Arc::new(crate::tests::RecordingConsent::default());
+                    recording
+                        .origin_unavailable
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    f.ctx.consent = Some(recording);
+                }
+                _ => {}
+            }
+            let mut store = PendingApprovalStore::open(f.ctx.store_path.clone()).unwrap();
+            if core.is_none() {
+                store
+                    .insert(entry.clone(), entry.created_at_unix_ms)
+                    .unwrap();
+            }
+            assert_eq!(
+                store
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_version,
+                entry.attestation_version
+            );
+            let result =
+                check_consent_origin(&f.ctx.context, &store, &entry, f.ctx.consent.as_deref());
+            if matches!(evidence, "ordinary" | "clawback") {
+                assert!(result.is_ok());
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "approval.presence_policy_unavailable",
+                    "{evidence}"
+                );
+            }
+            drop(store);
+            let inbox_before = std::fs::read(&f.ctx.store_path).unwrap();
+            let audit_path = f._dir.path().join("audit.log");
+            let audit_before = std::fs::read(&audit_path).unwrap_or_default();
+            let outcome = apply_decision(
+                &f.ctx,
+                Decision::Approve {
+                    nonce: entry.approval_nonce.clone(),
+                    shown_view_digest: approval_view_digest(&entry, &f.ctx.context.binding()).ok(),
+                },
+                RequestIdentity::Local,
+            );
+            if matches!(evidence, "ordinary" | "clawback") {
+                assert!(matches!(outcome, Outcome::Attested { .. }), "{outcome:?}");
+            } else {
+                assert!(
+                    matches!(
+                        outcome,
+                        Outcome::PresenceRefused {
+                            code: "approval.presence_policy_unavailable",
+                            ..
+                        }
+                    ),
+                    "{evidence}: {outcome:?}"
+                );
+                assert_eq!(std::fs::read(&audit_path).unwrap_or_default(), audit_before);
+                assert_eq!(std::fs::read(&f.ctx.store_path).unwrap(), inbox_before);
+            }
+        }
+    }
+
+    fn retained_marker_case(markers: &[&str]) {
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::approval::{
+            ApprovalContext, mainnet_fixtures::MainnetConsentFixture,
+        };
+        let core = MainnetConsentFixture::on_chain("origin-markers", Caip2::Testnet);
+        let ordinary = core.payment(DEFAULT_TTL_MS);
+        let (store, _) = core.consent(&ordinary);
+        let receipt = store
+            .get(&ordinary.approval_nonce)
+            .unwrap()
+            .mainnet_presence
+            .clone();
+        drop(store);
+        let path = core.home().join("marker-probe.toml");
+        let mut store = PendingApprovalStore::open(path).unwrap();
+        let standard = stellar_agent_core::profile::Profile::builder_testnet(
+            "svc", "default", "nonce", "default",
+        )
+        .build();
+        let context = ApprovalContext::from_profile(core.name(), &standard);
+        let recorder = crate::tests::RecordingConsent::default();
+        for &marker in markers {
+            let mut entry = ordinary.clone();
+            recorder
+                .origin_protected
+                .store(marker == "durable", Ordering::SeqCst);
+            if marker.starts_with("clawback") {
+                entry.kind = ApprovalKind::TrustlineClawbackOptIn {
+                    network: Caip2::Testnet.caip2_str().into(),
+                    code: "USD".into(),
+                    issuer: DEST_G.into(),
+                };
+            }
+            match marker {
+                "v5" => entry.attestation_version = 5,
+                "v6" => entry.attestation_version = 6,
+                "presence" => entry.mainnet_presence = receipt.clone(),
+                "passkey" | "clawback-passkey" => entry.attested_approver = Some(AttestedApprover::MainnetPasskey { credential_id_b64url: "retained".into() }),
+                "publication" => entry.consent_publication = Some(serde_json::from_value(serde_json::json!({
+                    "v": 1, "sink": "direct_anchored", "subject": "00".repeat(32), "tag": "00".repeat(32),
+                })).unwrap()),
+                "intent" => entry.subject_kind = stellar_agent_core::approval::subject::SubjectKind::IntentDigest,
+                _ => {}
+            }
+            let result = check_consent_origin(&context, &store, &entry, Some(&recorder));
+            if matches!(marker, "ordinary" | "clawback") {
+                assert!(result.is_ok(), "{marker}: {result:?}");
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code(),
+                    "approval.presence_policy_unavailable",
+                    "{marker}"
+                );
+            }
+        }
+        let protected = ApprovalContext::from_profile(core.name(), core.profile());
+        recorder.origin_unavailable.store(true, Ordering::SeqCst);
+        let calls = recorder.origin_calls.load(Ordering::SeqCst);
+        assert!(check_consent_origin(&protected, &store, &ordinary, Some(&recorder)).is_ok());
+        assert_eq!(
+            recorder.origin_calls.load(Ordering::SeqCst),
+            calls,
+            "protected admission skips origin lookup"
+        );
+        assert!(check_consent_origin(&protected, &store, &ordinary, None).is_ok());
+        let policy = core.current_policy();
+        let recovered = store
+            .bind_payment(
+                stellar_agent_core::approval::store::PaymentRecoveryContext {
+                    profile: core.name(),
+                    chain: Caip2::Testnet,
+                    requirements: core.profile().protection_requirements(),
+                    policy: &policy,
+                    operation: Some(([7; 16], ordinary.expires_at_unix_ms + 1)),
+                },
+                ordinary.clone(),
+                ordinary.created_at_unix_ms,
+            )
+            .unwrap();
+        recorder.origin_unavailable.store(false, Ordering::SeqCst);
+        recorder.origin_protected.store(false, Ordering::SeqCst);
+        assert_eq!(
+            check_consent_origin(&context, &store, &recovered, Some(&recorder))
+                .unwrap_err()
+                .code(),
+            "approval.presence_policy_unavailable"
+        );
+        assert!(check_consent_origin(&protected, &store, &recovered, None).is_ok());
+    }
+
+    #[test]
+    #[serial]
+    fn retained_origin_scope() {
+        retained_marker_case(&["ordinary", "clawback"]);
+    }
+
+    macro_rules! retained_marker {
+        ($name:ident, $marker:literal) => {
+            #[test]
+            #[serial]
+            fn $name() {
+                retained_marker_case(&[$marker]);
+            }
+        };
+    }
+    retained_marker!(retained_v5, "v5");
+    retained_marker!(retained_v6, "v6");
+    retained_marker!(retained_presence, "presence");
+    retained_marker!(retained_passkey, "passkey");
+    retained_marker!(retained_publication, "publication");
+    retained_marker!(retained_intent, "intent");
+    retained_marker!(retained_durable, "durable");
+    retained_marker!(retained_clawback_passkey, "clawback-passkey");
+
+    #[test]
+    #[serial]
+    fn remote_authentication_precedes_consent_admission() {
+        let storage = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(storage.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        for chain in ["standard", "protected-testnet", "mainnet"] {
+            let mut f = fixture("remote-admission");
+            if chain != "standard" {
+                let profile = if chain == "mainnet" {
+                    stellar_agent_core::profile::Profile::builder_mainnet(
+                        "https://rpc.example.invalid",
+                        "svc",
+                        "default",
+                        "nonce",
+                        "default",
+                    )
+                    .build()
+                } else {
+                    stellar_agent_core::profile::Profile::builder_testnet(
+                        "svc", "default", "nonce", "default",
+                    )
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+                    .build()
+                };
+                f.ctx.context = stellar_agent_core::approval::ApprovalContext::from_profile(
+                    "ui-test", &profile,
+                );
+            }
+            allow(&f, &[]);
+            enroll(&f, &credential_id(1));
+            f.ctx.consent = None;
+            let nonce = insert(&f.ctx, payment_entry(DEFAULT_TTL_MS));
+            let before = std::fs::read(&f.ctx.store_path).unwrap();
+            let outcome = apply_decision(
+                &f.ctx,
+                approve_shown(&f.ctx, nonce.clone()),
+                remote_requester(&f, &credential_id(1), &nonce),
+            );
+            assert_eq!(outcome, Outcome::Unauthorized, "{chain}");
+            assert_eq!(std::fs::read(&f.ctx.store_path).unwrap(), before);
+        }
     }
 
     #[test]
@@ -2277,9 +2704,8 @@ mod tests {
         );
     }
 
-    /// A local approve on mainnet reaches the shared attester, which refuses
-    /// the standard authorization: the decision answers the presence
-    /// refusal, and neither an attestation nor a row is persisted.
+    /// A local approve without verified presence refuses before opening
+    /// the store; neither an attestation nor a row is persisted.
     #[test]
     #[serial]
     fn a_local_mainnet_approve_is_refused_and_records_nothing() {
@@ -2288,7 +2714,17 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let mut fx = fixture("payment-mainnet");
-        fx.ctx.context.chain_id = "stellar:mainnet".to_owned();
+        fx.ctx.context = stellar_agent_core::approval::ApprovalContext::from_profile(
+            "ui-test",
+            &stellar_agent_core::profile::Profile::builder_mainnet(
+                "https://rpc.example.invalid",
+                "svc",
+                "default",
+                "nonce",
+                "default",
+            )
+            .build(),
+        );
         let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
 
         let outcome = apply_decision(
@@ -3365,9 +3801,9 @@ mod tests {
         );
     }
 
-    /// A remote approve on mainnet refuses as unsupported before the store,
-    /// the authorization or the key is read, even for an admitted
-    /// credential, and records nothing. A remote reject stays available.
+    /// An authenticated remote approve on mainnet refuses as unsupported
+    /// before the store or key is read and records nothing.
+    /// A remote reject stays available.
     #[test]
     #[serial]
     fn a_remote_mainnet_approve_is_refused_as_unsupported() {
@@ -3376,7 +3812,17 @@ mod tests {
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         stellar_agent_test_support::keyring_mock::install().unwrap();
         let mut fx = fixture("remote-mainnet");
-        fx.ctx.context.chain_id = "stellar:mainnet".to_owned();
+        fx.ctx.context = stellar_agent_core::approval::ApprovalContext::from_profile(
+            "ui-test",
+            &stellar_agent_core::profile::Profile::builder_mainnet(
+                "https://rpc.example.invalid",
+                "svc",
+                "default",
+                "nonce",
+                "default",
+            )
+            .build(),
+        );
         allow(&fx, &[credential_id(1)]);
         enroll(&fx, &credential_id(1));
         let nonce = insert(&fx.ctx, payment_entry(DEFAULT_TTL_MS));
@@ -3989,7 +4435,10 @@ mod tests {
             // A published competitor attests strictly and stores its handoff.
             wait_hook::install(move || {
                 let mut store = PendingApprovalStore::open(path).unwrap();
-                let binding = AttestationBinding::new(&name, MAINNET_CHAIN_ID);
+                let binding = AttestationBinding::new(
+                    &name,
+                    stellar_agent_core::approval::presence::MAINNET_CHAIN_ID,
+                );
                 let mut writer = writer.lock().unwrap();
                 let audit = ConsentAudit::Writer(&mut writer);
                 let authorization = ConsentAuthorization::Mainnet {
@@ -4058,7 +4507,35 @@ mod tests {
         }
     }
 
-    /// Off mainnet, an approve and its repeat never call the consent
+    #[test]
+    #[serial]
+    fn durable_revocation_after_keyring_wait_writes_no_attestation() {
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::profile::caip2::Caip2;
+        for chain in [Caip2::Mainnet, Caip2::Testnet] {
+            let fixture = MainnetConsentFixture::on_chain("revocation-wait", chain);
+            let entry = fixture.payment(DEFAULT_TTL_MS);
+            let recording = Arc::new(crate::tests::RecordingConsent::default());
+            let ctx = mainnet_context(&fixture).with_consent_recording(recording.clone());
+            insert(&ctx, entry.clone());
+            let before = std::fs::read(fixture.store_path()).unwrap();
+            let changed = recording.clone();
+            wait_hook::install(move || {
+                assert_eq!(changed.revocation_calls.load(Ordering::SeqCst), 0);
+                changed.revoked.store(true, Ordering::SeqCst);
+            });
+            assert_eq!(
+                mainnet_approve(&ctx, &fixture, &entry),
+                Outcome::Unavailable
+            );
+            assert_eq!(recording.revocation_calls.load(Ordering::SeqCst), 1);
+            assert!(recording.calls().is_empty());
+            assert_eq!(rows_of_kind(&fixture.audit_path(), "approval_attested"), 0);
+            assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+        }
+    }
+
+    /// On standard testnet, an approve and its repeat never call the consent
     /// recording and keep their outcomes.
     #[test]
     #[serial]
@@ -4101,6 +4578,12 @@ mod tests {
             }
         );
         assert!(recording.calls().is_empty());
+        assert_eq!(
+            recording
+                .revocation_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
     }
 
     /// A mainnet trustline clawback opt-in keeps its consent path with and

@@ -34,6 +34,7 @@ use serde_json::json;
 use stellar_agent_core::error::{NetworkError, WalletError};
 use stellar_agent_network::{Asset, AssetType, StellarRpcClient, fetch_account};
 use stellar_agent_test_support::EchoIdResponder;
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer};
 
@@ -49,24 +50,8 @@ const FUNDED_ACCOUNT_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0Zfqp
 /// The test account address matching `FUNDED_ACCOUNT_XDR`.
 const FUNDED_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 
-/// A valid G-strkey that is almost certainly unfunded on testnet.
-/// Derived from key bytes [0xfe, 0x00, ..., 0x00] — a valid public key
-/// but not associated with any real account.
+/// Address for which the mock RPC answers as if the account does not exist.
 const UNFUNDED_ADDRESS: &str = "GD7AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA2HQ";
-
-/// Builds the XDR-base64 `LedgerKey::Account` for an address.
-fn account_ledger_key_xdr(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
 
 /// Builds the XDR-base64 `LedgerKey::Trustline` for an account + asset.
 fn trustline_ledger_key_xdr(
@@ -99,11 +84,8 @@ fn trustline_ledger_key_xdr(
     key.to_xdr_base64(Limits::none()).expect("valid XDR")
 }
 
-/// Builds a minimal XDR-base64 `LedgerEntryData::Trustline` for a given balance.
-///
-/// The Stellar RPC `getLedgerEntries` returns `LedgerEntryResult { key, xdr }` where
-/// `xdr` is the `LedgerEntryData` XDR — NOT a full `LedgerEntry`.  This helper
-/// constructs only the `LedgerEntryData` portion, matching what the RPC returns.
+/// Encodes a trustline's balance and limit as base64 `LedgerEntryData::Trustline` XDR.
+/// The RPC `xdr` field contains this union; the full `LedgerEntry` wrapper is omitted.
 fn trustline_entry_xdr(
     account_address: &str,
     asset_code: &str,
@@ -310,9 +292,8 @@ async fn fetch_account_with_trustlines_present_included_absent_omitted() {
         10_000_000_000,
     );
 
-    // The response contains only the account entry and the USDC trustline.
-    // The EURC key was "requested" (we build the key) but the RPC does not return it —
-    // simulating an absent trustline.
+    // Omit the requested EURC key to model an absent trustline;
+    // the response includes only the account and USDC entries.
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(EchoIdResponder::new(json!({

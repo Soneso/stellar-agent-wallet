@@ -4,6 +4,9 @@
 //! the outer gate's outcome composes with the routed rule, a composed
 //! approval requirement queues before any nonce or send, and the grant lease
 //! holds off every grant and installation writer until submission returns.
+//! Every submitting commit here runs on an unprotected Testnet profile in
+//! both builds, so it keeps the lease in its own scope through the awaited
+//! submission and its outcome report.
 
 #![allow(
     clippy::unwrap_used,
@@ -51,16 +54,46 @@ const DEST_G: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 const AMOUNT: i64 = 10_000_000;
 const KEY: [u8; 32] = [0x42; 32];
 
+/// The requirements of the standard testnet profile every grant here binds.
+fn testnet_requirements() -> stellar_agent_core::profile::ProtectionRequirements {
+    stellar_agent_core::profile::ProtectionRequirements::derive(
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+        None,
+    )
+    .unwrap()
+}
+
 /// Answers each tool with its configured decision, `Allow` otherwise, and
-/// records every evaluated tool name and its arguments.
+/// records every evaluated tool name and its arguments, the instant of each
+/// evaluation, and which evaluations were provisional.
 #[derive(Clone, Default)]
-struct PerToolEngine {
+pub(super) struct PerToolEngine {
     decisions: Arc<Mutex<HashMap<&'static str, Decision>>>,
     evaluated: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+    instants: Arc<Mutex<Vec<u64>>>,
+    /// The indices in `evaluated` of the provisional evaluations.
+    provisional: Arc<Mutex<Vec<usize>>>,
+    /// Advances the scripted wall clock after early admission.
+    advance_after_provisional: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl PerToolEngine {
-    fn decide(&self, tool: &'static str, decision: Decision) {
+    /// Each evaluation of `tool`, in order: whether it was provisional and
+    /// its instant.
+    fn modes_for(&self, tool: &str) -> Vec<(bool, u64)> {
+        let provisional = self.provisional.lock().unwrap();
+        let instants = self.instants.lock().unwrap();
+        self.evaluated
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter(|(_, (name, _))| name == tool)
+            .map(|(at, _)| (provisional.contains(&at), instants[at]))
+            .collect()
+    }
+
+    pub(super) fn decide(&self, tool: &'static str, decision: Decision) {
         self.decisions.lock().unwrap().insert(tool, decision);
     }
 
@@ -74,7 +107,7 @@ impl PerToolEngine {
             .collect()
     }
 
-    fn evaluations(&self) -> Vec<String> {
+    pub(super) fn evaluations(&self) -> Vec<String> {
         self.evaluated
             .lock()
             .unwrap()
@@ -83,8 +116,10 @@ impl PerToolEngine {
             .collect()
     }
 
-    fn clear(&self) {
+    pub(super) fn clear(&self) {
         self.evaluated.lock().unwrap().clear();
+        self.instants.lock().unwrap().clear();
+        self.provisional.lock().unwrap().clear();
     }
 }
 
@@ -125,12 +160,13 @@ impl PolicyEngine for PerToolEngine {
         _counterparty_cache: Option<&dyn CounterpartyCacheView>,
         _sep10_sessions: Option<&dyn Sep10SessionView>,
         _sep45_sessions: Option<&dyn Sep45SessionView>,
-        _now_ms: u64,
+        now_ms: u64,
     ) -> Result<Decision, PolicyError> {
         self.evaluated
             .lock()
             .unwrap()
             .push((tool.name.clone(), args.clone()));
+        self.instants.lock().unwrap().push(now_ms);
         Ok(self
             .decisions
             .lock()
@@ -138,6 +174,39 @@ impl PolicyEngine for PerToolEngine {
             .get(tool.name.as_str())
             .cloned()
             .unwrap_or(Decision::Allow))
+    }
+
+    fn evaluate_provisional(
+        &self,
+        tool: &ToolDescriptor,
+        args: &serde_json::Value,
+        profile: &Profile,
+        value: stellar_agent_core::policy::v1::ValueClass,
+        account_view: Option<&dyn AccountReservesView>,
+        identity_view: Option<&dyn AccountIdentityView>,
+        counterparty_cache: Option<&dyn CounterpartyCacheView>,
+        sep10_sessions: Option<&dyn Sep10SessionView>,
+        sep45_sessions: Option<&dyn Sep45SessionView>,
+        now_ms: u64,
+    ) -> Result<stellar_agent_core::policy::Evaluation, PolicyError> {
+        let at = self.evaluated.lock().unwrap().len();
+        self.provisional.lock().unwrap().push(at);
+        let result = self.evaluate_with_value_full(
+            tool,
+            args,
+            profile,
+            value,
+            account_view,
+            identity_view,
+            counterparty_cache,
+            sep10_sessions,
+            sep45_sessions,
+            now_ms,
+        );
+        if let Some(clock) = &self.advance_after_provisional {
+            clock.fetch_add(1_000, std::sync::atomic::Ordering::SeqCst);
+        }
+        result
     }
 }
 
@@ -372,6 +441,7 @@ fn lock_child(role: &str) {
                 profile_name: &name,
                 attestation_key: &KEY,
                 attestation_binding: &binding,
+                requirements: testnet_requirements(),
                 authoritative_destination: DEST_G,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: AMOUNT,
@@ -394,6 +464,7 @@ fn lock_child(role: &str) {
                 profile_name: &name,
                 attestation_key: &KEY,
                 attestation_binding: &binding,
+                requirements: testnet_requirements(),
                 authoritative_destination: DEST_G,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: AMOUNT,
@@ -663,6 +734,7 @@ impl Harness {
             profile_name: &self.name,
             attestation_key: &KEY,
             attestation_binding: &AttestationBinding::new(&self.name, "stellar:testnet"),
+            requirements: self.profile.protection_requirements(),
             authoritative_destination: destination,
             authoritative_asset: "XLM",
             authoritative_amount_stroops: amount,
@@ -716,6 +788,49 @@ impl Harness {
             .await
             .unwrap();
         serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap()
+    }
+
+    async fn protocol_prepare(&self, destination: &str, amount: i64) -> serde_json::Value {
+        let mut client = super::proof_rows::ProofClient::connect(self.server.clone()).await;
+        let response = client
+            .request(
+                "tools/call",
+                json!({
+                    "name": "stellar_toolset_invoke",
+                    "arguments": {
+                        "toolset": TOOLSET,
+                        "action": "stellar_pay",
+                        "chain_id": "stellar:testnet",
+                        "args": {
+                            "chain_id": "stellar:testnet",
+                            "source": self.source,
+                            "destination": destination,
+                            "asset": "native",
+                            "amount_in_stroops": amount.to_string(),
+                        },
+                    },
+                }),
+            )
+            .await;
+        let text = response["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("prepare response: {response}"));
+        let body: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+        body["data"].clone()
+    }
+
+    async fn prepare_for_origin(
+        &self,
+        toolset_origin: bool,
+        destination: &str,
+        amount: i64,
+    ) -> serde_json::Value {
+        if toolset_origin {
+            self.protocol_prepare(destination, amount).await
+        } else {
+            self.prepare(destination, amount).await
+        }
     }
 
     async fn protocol_commit(&self, args: &serde_json::Value) -> serde_json::Value {
@@ -822,6 +937,191 @@ fn code(body: &serde_json::Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+/// The strict outer evaluation adds no execution route. Off mainnet an
+/// early outer denial still refuses both toolset payment actions before the
+/// routed evaluation, the routed account read, grant work, approval, nonce
+/// use or send, and evaluates the outer rule once. On a protected testnet
+/// profile, and on mainnet in a build without `mainnet-write`, the direct
+/// and toolset payment calls refuse before any policy evaluation, account
+/// read or send. An admitted toolset preparation evaluates the outer rule
+/// twice, first provisionally, and its direct twin not at all.
+#[tokio::test]
+#[serial]
+async fn toolset_outer_change_preserves_execution_boundaries() {
+    use stellar_agent_core::profile::ProtectionSetting;
+    let account_reads = |requests: &[wiremock::Request]| {
+        requests
+            .iter()
+            .filter(|request| {
+                serde_json::from_slice::<serde_json::Value>(&request.body)
+                    .is_ok_and(|body| body["method"] == "getLedgerEntries")
+            })
+            .count()
+    };
+    let h = Harness::new("boundary-early-denial").await;
+    let prepared = h.prepare(DEST_G, AMOUNT).await;
+    let commit = h.commit_args(&prepared, DEST_G, AMOUNT);
+    h.engine.clear();
+    h.engine.decide(
+        "stellar_toolset_invoke",
+        Decision::Deny(DenyReason::ExplicitRuleDeny),
+    );
+    let grant_bytes = std::fs::read(&h.grants).unwrap();
+    for (action, args) in [
+        (
+            "stellar_pay",
+            json!({"chain_id": "stellar:testnet", "source": h.source, "destination": DEST_G,
+                "asset": "native", "amount_in_stroops": AMOUNT.to_string()}),
+        ),
+        (ACTION, commit.clone()),
+    ] {
+        let reads = account_reads(&h.rpc.received_requests().await.unwrap());
+        let result = h
+            .server
+            .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                toolset: TOOLSET.into(),
+                action: action.into(),
+                chain_id: Some("stellar:testnet".into()),
+                args,
+            })
+            .await
+            .unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+        assert_eq!(
+            code(&body),
+            "policy.deny.explicit_rule_deny",
+            "{action}: {body}"
+        );
+        assert_eq!(
+            h.engine.evaluations(),
+            ["stellar_toolset_invoke"],
+            "{action}: only the early outer gate evaluates"
+        );
+        assert_eq!(
+            account_reads(&h.rpc.received_requests().await.unwrap()),
+            reads,
+            "{action}: no routed account read"
+        );
+        h.engine.clear();
+    }
+    assert!(h.pending().is_empty());
+    assert_eq!(std::fs::read(&h.grants).unwrap(), grant_bytes);
+    assert_eq!(h.sends().await, 0);
+
+    // An admitted preparation: two outer evaluations on the toolset route,
+    // none on the direct route.
+    h.engine.decide("stellar_toolset_invoke", Decision::Allow);
+    h.prepare(DEST_G, AMOUNT).await;
+    assert!(
+        h.engine.modes_for("stellar_toolset_invoke").is_empty(),
+        "a direct payment evaluates no outer rule"
+    );
+    let result = h
+        .server
+        .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+            toolset: TOOLSET.into(),
+            action: "stellar_pay".into(),
+            chain_id: Some("stellar:testnet".into()),
+            args: json!({"chain_id": "stellar:testnet", "source": h.source,
+                "destination": DEST_G, "asset": "native", "amount_in_stroops": AMOUNT.to_string()}),
+        })
+        .await
+        .unwrap();
+    assert_eq!(result.is_error, Some(false), "{result:?}");
+    assert_eq!(
+        h.engine
+            .modes_for("stellar_toolset_invoke")
+            .iter()
+            .map(|(provisional, _)| *provisional)
+            .collect::<Vec<_>>(),
+        [true, false]
+    );
+
+    // Profiles the admission latches refuse.
+    let mut cases = vec![(
+        "protected testnet",
+        Profile::builder_testnet_named(
+            "boundary-protected",
+            "svc",
+            "boundary-protected",
+            "n-svc",
+            "n-acct",
+        )
+        .rpc_url(h.rpc.uri())
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build(),
+        "stellar:testnet",
+    )];
+    // The build marker that the server's mainnet refusal reads.
+    if !stellar_agent_core::build_info::MAINNET_WRITE {
+        let mainnet =
+            Profile::builder_mainnet(h.rpc.uri(), "svc", "boundary-mainnet", "n-svc", "n-acct")
+                .with_noop_engine()
+                .build();
+        cases.push(("mainnet without mainnet-write", mainnet, "stellar:mainnet"));
+    }
+    for (label, profile, chain) in cases {
+        let engine = PerToolEngine::default();
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_policy_engine_for_test(Arc::new(engine.clone()));
+        server.set_approval_dir_for_test(h.approval.path().to_path_buf());
+        server.set_grant_store_path_for_test(h.grants.clone());
+        server.set_toolsets_root_for_test(h.toolsets.path().to_path_buf());
+        server.set_toolset_pin_key_for_test(crate::common::toolset_pin_key());
+        let requests = h.rpc.received_requests().await.unwrap().len();
+        let mut prepare = json!({"chain_id": chain, "source": h.source, "destination": DEST_G,
+            "asset": "native", "amount_in_stroops": AMOUNT.to_string()});
+        let mut commit = commit.clone();
+        commit["chain_id"] = json!(chain);
+        let answers = [
+            server
+                .call_stellar_pay(serde_json::from_value(prepare.clone()).unwrap())
+                .await,
+            server
+                .call_stellar_pay_commit(serde_json::from_value(commit.clone()).unwrap())
+                .await,
+            server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.into(),
+                    action: "stellar_pay".into(),
+                    chain_id: Some(chain.into()),
+                    args: std::mem::take(&mut prepare),
+                })
+                .await,
+            server
+                .call_stellar_toolset_invoke(StellarToolsetInvokeArgs {
+                    toolset: TOOLSET.into(),
+                    action: ACTION.into(),
+                    chain_id: Some(chain.into()),
+                    args: commit,
+                })
+                .await,
+        ];
+        for answer in answers {
+            let answer = answer.unwrap();
+            assert_eq!(answer.is_error, Some(true), "{label}: {answer:?}");
+            if chain == "stellar:mainnet" {
+                let body: serde_json::Value =
+                    serde_json::from_str(&answer.content[0].as_text().unwrap().text).unwrap();
+                assert_eq!(
+                    code(&body),
+                    "network.mainnet_write_forbidden",
+                    "{label}: {body}"
+                );
+            }
+        }
+        assert!(engine.evaluations().is_empty(), "{label}: no evaluation");
+        assert_eq!(
+            h.rpc.received_requests().await.unwrap().len(),
+            requests,
+            "{label}: no request"
+        );
+    }
+    assert!(h.pending().is_empty());
+}
+
 /// A context binds the exact invocation it was resolved for: a G grant
 /// covers the G, M0, and M`u64::MAX` spellings as distinct leases, and a
 /// context resolved for one spelling refuses another's envelope with
@@ -908,17 +1208,32 @@ async fn direct_commit_after_a_context_commit_equals_a_fresh_server() {
 /// Off mainnet the outer gate's own outcome takes part: an outer approval
 /// requirement over a routed `Allow` queues the outer rule's request, and an
 /// outer `Allow` submits once without approval. The outer rule evaluates
-/// once, at the outer gate, over the raw names.
+/// provisionally over raw names, then strictly over authoritative payment
+/// facts and the same raw names in the routed snapshot.
 #[tokio::test]
 #[serial]
 async fn carried_outer_outcome_governs_off_mainnet() {
+    fn distinct_instants(h: &mut Harness) -> (u64, stellar_agent_core::timefmt::test_clock::Guard) {
+        let early = now_unix_ms().unwrap();
+        let clock = Arc::new(std::sync::atomic::AtomicU64::new(early));
+        h.engine.advance_after_provisional = Some(Arc::clone(&clock));
+        h.server
+            .set_policy_engine_for_test(Arc::new(h.engine.clone()));
+        let guard = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                Ok(clock.load(std::sync::atomic::Ordering::SeqCst))
+            }),
+        ));
+        (early, guard)
+    }
     for required in [true, false] {
-        let h = Harness::new(if required {
+        let mut h = Harness::new(if required {
             "carried-proposal-approval"
         } else {
             "carried-proposal-allow"
         })
         .await;
+        let (early, _clock) = distinct_instants(&mut h);
         if required {
             h.engine
                 .decide("stellar_toolset_invoke", approval("outer-proposal", 300));
@@ -945,10 +1260,38 @@ async fn carried_outer_outcome_governs_off_mainnet() {
             !required,
             "the carried outer preparation requirement governs consent: {body}"
         );
+        let mut strict_args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            body["data"]["envelope_xdr"].as_str().unwrap(),
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        strict_args["chain_id"] = json!("stellar:testnet");
+        strict_args["toolset"] = json!(TOOLSET);
+        strict_args["action"] = json!("stellar_pay");
         assert_eq!(
             h.engine.arguments_for("stellar_toolset_invoke"),
-            vec![json!({ "toolset": TOOLSET, "action": "stellar_pay" })],
-            "the provisional outer outcome is evaluated exactly once"
+            vec![
+                json!({ "toolset": TOOLSET, "action": "stellar_pay" }),
+                strict_args
+            ],
+            "early admission is followed by strict governing evaluation"
+        );
+        let outer = h.engine.modes_for("stellar_toolset_invoke");
+        let routed = h.engine.modes_for("stellar_pay");
+        assert_eq!(
+            outer
+                .iter()
+                .map(|(provisional, _)| *provisional)
+                .collect::<Vec<_>>(),
+            [true, false],
+            "the early evaluation is provisional and the governing one strict"
+        );
+        assert_eq!(routed.len(), 1, "one routed preparation evaluation");
+        assert_eq!(outer[0].1, early, "early admission snapshot");
+        assert_eq!(routed[0].1, early + 1_000, "later routed snapshot");
+        assert_eq!(
+            outer[1].1, routed[0].1,
+            "the strict outer evaluation shares the routed instant"
         );
         let pending = h.pending();
         assert_eq!(pending.len(), usize::from(required));
@@ -963,10 +1306,11 @@ async fn carried_outer_outcome_governs_off_mainnet() {
         assert_eq!(std::fs::read(&h.grants).unwrap(), grant_bytes);
     }
 
-    let h = Harness::new("carried-outer").await;
+    let mut h = Harness::new("carried-outer").await;
     let prepared = h.prepare(DEST_G, AMOUNT).await;
     let args = h.commit_args(&prepared, DEST_G, AMOUNT);
     h.engine.clear();
+    let (early, clock) = distinct_instants(&mut h);
     h.engine
         .decide("stellar_toolset_invoke", approval("outer-rule", 300));
     let body = h.protocol_commit(&args).await;
@@ -974,11 +1318,37 @@ async fn carried_outer_outcome_governs_off_mainnet() {
     let pending = h.pending();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].reason.as_deref(), Some("outer-rule"));
+    let mut strict_args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+        args["envelope_xdr"].as_str().unwrap(),
+        "stellar_pay_commit",
+    )
+    .unwrap();
+    strict_args["chain_id"] = json!("stellar:testnet");
+    strict_args["toolset"] = json!(TOOLSET);
+    strict_args["action"] = json!(ACTION);
     assert_eq!(
         h.engine.arguments_for("stellar_toolset_invoke"),
-        vec![json!({ "toolset": TOOLSET, "action": ACTION })]
+        vec![json!({ "toolset": TOOLSET, "action": ACTION }), strict_args]
+    );
+    let outer = h.engine.modes_for("stellar_toolset_invoke");
+    let routed = h.engine.modes_for(ACTION);
+    assert_eq!(
+        outer
+            .iter()
+            .map(|(provisional, _)| *provisional)
+            .collect::<Vec<_>>(),
+        [true, false],
+        "the early commit evaluation is provisional and the governing one strict"
+    );
+    assert_eq!(routed.len(), 1, "one routed commit evaluation");
+    assert_eq!(outer[0].1, early, "early commit admission snapshot");
+    assert_eq!(routed[0].1, early + 1_000, "later routed commit snapshot");
+    assert_eq!(
+        outer[1].1, routed[0].1,
+        "the strict outer evaluation shares the routed commit instant"
     );
     assert_eq!(h.sends().await, 0);
+    drop(clock);
 
     let control = Harness::new("carried-outer-allow").await;
     let prepared = control.prepare(DEST_G, AMOUNT).await;
@@ -1159,58 +1529,89 @@ async fn direct_approval_queues_only_under_a_verified_policy() {
     assert_eq!(pending[0].reason.as_deref(), Some("direct"));
 }
 
-/// An approved context commit leaves its approval unconsumed on disk while
-/// the restriction holds the grant lease, and consumes it after the lease
-/// drops, before the commit returns.
+/// An approved `stellar_toolset_invoke` commit from either preparation origin
+/// leaves its approval unconsumed on disk while the restriction holds the
+/// grant lease, and consumes it after the lease drops, before the commit
+/// returns.
 #[tokio::test]
 #[serial]
 async fn approved_context_commit_consumes_its_approval_after_the_lease_drops() {
-    let mut h = Harness::build("lease-then-consume", true).await;
-    let _clock = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
-        now_unix_ms().unwrap(),
-    );
-    let prepared = h.prepare(DEST_G, AMOUNT).await;
-    let mut args = h.commit_args(&prepared, DEST_G, AMOUNT);
-    h.engine
-        .decide("stellar_pay_commit", approval("routed", 300));
-    h.engine
-        .decide("stellar_toolset_invoke", approval("outer", 120));
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
-    assert_eq!(code(&body), "policy.approval_required", "{body}");
-    let nonce = h.pending()[0].approval_nonce.clone();
-    args["approval_nonce"] = json!(nonce);
-    args["approval_attestation"] =
-        json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
-    let store = h.approval.path().join(format!("{}.toml", h.name));
-    let consumed = move |nonce: &str| {
-        PendingApprovalStore::open(store.clone())
-            .unwrap()
-            .get(nonce)
-            .is_some_and(|entry| matches!(entry.kind, ApprovalKind::Consumed { .. }))
-    };
-    let at_release = Arc::new(Mutex::new(Vec::new()));
-    let probe = {
-        let at_release = Arc::clone(&at_release);
-        let consumed = consumed.clone();
-        let nonce = nonce.clone();
-        move || at_release.lock().unwrap().push(consumed(&nonce))
-    };
-    h.server
-        .set_toolset_lease_release_probe_for_test(Arc::new(probe));
+    for toolset_origin in [false, true] {
+        let origin = if toolset_origin { "toolset" } else { "direct" };
+        let mut h = Harness::build(
+            if toolset_origin {
+                "lease-then-consume-toolset"
+            } else {
+                "lease-then-consume-direct"
+            },
+            true,
+        )
+        .await;
+        let _clock = stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
+            now_unix_ms().unwrap(),
+        );
+        let prepared = h.prepare_for_origin(toolset_origin, DEST_G, AMOUNT).await;
+        let mut args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        h.engine
+            .decide("stellar_pay_commit", approval("routed", 300));
+        h.engine
+            .decide("stellar_toolset_invoke", approval("outer", 120));
+        let body = h.protocol_commit(&args).await;
+        assert_eq!(code(&body), "policy.approval_required", "{origin}: {body}");
+        let nonce = h.pending()[0].approval_nonce.clone();
+        args["approval_nonce"] = json!(nonce);
+        args["approval_attestation"] =
+            json!(h.attest(&nonce, prepared["envelope_xdr"].as_str().unwrap()));
+        let store = h.approval.path().join(format!("{}.toml", h.name));
+        let consumed = move |nonce: &str| {
+            PendingApprovalStore::open(store.clone())
+                .unwrap()
+                .get(nonce)
+                .is_some_and(|entry| matches!(entry.kind, ApprovalKind::Consumed { .. }))
+        };
+        let at_release = Arc::new(Mutex::new(Vec::new()));
+        let probe = {
+            let at_release = Arc::clone(&at_release);
+            let consumed = consumed.clone();
+            let nonce = nonce.clone();
+            let grants = h.grants.clone();
+            let root = h.toolsets.path().to_path_buf();
+            move || {
+                let revoke = ToolsetGrantStore::open(grants.clone(), now_unix_ms().unwrap())
+                    .and_then(|mut store| store.revoke_toolset(TOOLSET));
+                at_release.lock().unwrap().push((
+                    consumed(&nonce),
+                    matches!(revoke, Err(ApprovalError::WriterLocked)),
+                    matches!(lock_toolsets(&root), Err(ToolsetInstallError::Busy)),
+                ));
+            }
+        };
+        h.server
+            .set_toolset_lease_release_probe_for_test(Arc::new(probe));
 
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
+        let body = h.protocol_commit(&args).await;
 
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(h.sends().await, 1);
-    assert_eq!(
-        *at_release.lock().unwrap(),
-        [false],
-        "the approval is unconsumed while the restriction holds its lease"
-    );
-    assert!(
-        consumed(&nonce),
-        "the approval is consumed after the lease drops"
-    );
+        assert_eq!(body["ok"], true, "{origin}: {body}");
+        assert_eq!(h.sends().await, 1, "{origin}");
+        assert_eq!(
+            *at_release.lock().unwrap(),
+            [(false, true, true)],
+            "{origin}: the approval stays unconsumed while the restriction holds its lease"
+        );
+        assert!(
+            consumed(&nonce),
+            "{origin}: the approval is consumed after the lease drops"
+        );
+        assert_eq!(
+            ToolsetGrantStore::open(h.grants.clone(), now_unix_ms().unwrap())
+                .unwrap()
+                .revoke_toolset(TOOLSET)
+                .unwrap(),
+            1,
+            "{origin}: revocation succeeds after return"
+        );
+        drop(lock_toolsets(h.toolsets.path()).unwrap());
+    }
 }
 
 /// An attested legacy approval with no recovery binding remains usable
@@ -1262,9 +1663,12 @@ async fn legacy_unbound_approval_is_accepted_when_policy_requires_it() {
     assert_eq!(h.sends().await, 1);
 }
 
-/// The grant lease holds off grant insertion, revocation, and the install
-/// lock, with unchanged bytes, while the payment is sent; each succeeds once
-/// the commit returns.
+/// A `stellar_toolset_invoke` payment commit from either preparation origin
+/// holds off grant insertion, revocation, and the install lock, with
+/// unchanged bytes, while the payment is sent. The caller's restriction drops
+/// once, after the awaited outcome report finalized the receipt, with
+/// revocation and the install lock still refused at that moment; each writer
+/// succeeds once the commit returns.
 #[tokio::test]
 #[serial]
 async fn lease_holds_toolset_writers_off_until_submission_returns() {
@@ -1272,26 +1676,65 @@ async fn lease_holds_toolset_writers_off_until_submission_returns() {
         lock_child(&role);
         return;
     }
-    let h = Harness::new("lease-interval").await;
-    let prepared = h.prepare(DEST_G, AMOUNT).await;
-    let args = h.commit_args(&prepared, DEST_G, AMOUNT);
-    let writers = h.arm_writers();
-    let body = h.commit(&args, DEST_G, AMOUNT).await;
-    assert_eq!(body["ok"], true, "{body}");
-    assert_eq!(
-        *h.nonce_lease_seen.lock().unwrap(),
-        vec![true],
-        "the successful recorder receives the lease held during nonce HMAC access"
-    );
-    assert_eq!(
-        *writers.seen.lock().unwrap(),
-        vec![[true, true]],
-        "the lease holds off every writer, with unchanged bytes, during the send"
-    );
-    *h.writers.lock().unwrap() = None;
-    let mut peer = writers.peer.lock().unwrap().take().unwrap();
-    peer.release();
-    peer.finish();
+    for toolset_origin in [false, true] {
+        let origin = if toolset_origin { "toolset" } else { "direct" };
+        let mut h = Harness::new(if toolset_origin {
+            "lease-interval-toolset"
+        } else {
+            "lease-interval-direct"
+        })
+        .await;
+        let prepared = h.prepare_for_origin(toolset_origin, DEST_G, AMOUNT).await;
+        let args = h.commit_args(&prepared, DEST_G, AMOUNT);
+        let writers = h.arm_writers();
+        let at_release = Arc::new(Mutex::new(Vec::new()));
+        let probe = {
+            let at_release = Arc::clone(&at_release);
+            let (name, grants, root) = (h.name.clone(), h.grants.clone(), writers.root.clone());
+            move || {
+                let finalized = stellar_agent_core::profile::receipt::ReceiptStore::open(&name)
+                    .unwrap()
+                    .all()
+                    .unwrap()
+                    .iter()
+                    .any(|receipt| {
+                        receipt.submitted
+                            && receipt.status
+                                == stellar_agent_core::profile::receipt::ReceiptStatus::Success
+                    });
+                let revoke = ToolsetGrantStore::open(grants.clone(), now_unix_ms().unwrap())
+                    .and_then(|mut store| store.revoke_toolset(TOOLSET));
+                at_release.lock().unwrap().push([
+                    finalized,
+                    matches!(revoke, Err(ApprovalError::WriterLocked)),
+                    matches!(lock_toolsets(&root), Err(ToolsetInstallError::Busy)),
+                ]);
+            }
+        };
+        h.server
+            .set_toolset_lease_release_probe_for_test(Arc::new(probe));
+        let body = h.protocol_commit(&args).await;
+        assert_eq!(body["ok"], true, "{origin}: {body}");
+        assert_eq!(
+            *at_release.lock().unwrap(),
+            vec![[true, true, true]],
+            "{origin}: the restriction drops once, after the outcome finalized the receipt, while it still holds"
+        );
+        assert_eq!(
+            *h.nonce_lease_seen.lock().unwrap(),
+            vec![true],
+            "{origin}: the successful recorder receives the lease held during nonce HMAC access"
+        );
+        assert_eq!(
+            *writers.seen.lock().unwrap(),
+            vec![[true, true]],
+            "{origin}: the lease holds off every writer, with unchanged bytes, during the send"
+        );
+        *h.writers.lock().unwrap() = None;
+        let mut peer = writers.peer.lock().unwrap().take().unwrap();
+        peer.release();
+        peer.finish();
+    }
 
     let h = Harness::new("lease-process-exit").await;
     let writers = h.arm_writers();
@@ -1361,24 +1804,41 @@ async fn changed_or_expired_grant_refuses_before_the_nonce() {
 
 /// A grant whose end passes between lease acquisition and nonce recording
 /// refuses `toolset.grant_expired` under the replay mutex and records no
-/// nonce; the same commit then submits on a current clock.
+/// nonce; the same commit then submits on a current clock. Each commit
+/// acquires the lease once and drops it once.
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
 async fn grant_end_is_checked_again_at_the_nonce() {
     use stellar_agent_core::approval::TOOLSET_GRANT_DEFAULT_TTL_MS;
-    let h = Harness::new("lease-nonce-end").await;
+    let mut h = Harness::new("lease-nonce-end").await;
+    let releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = Arc::clone(&releases);
+    h.server
+        .set_toolset_lease_release_probe_for_test(Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
     let prepared = h.prepare(DEST_G, AMOUNT).await;
     let args = h.commit_args(&prepared, DEST_G, AMOUNT);
     let later = now_unix_ms().unwrap() + TOOLSET_GRANT_DEFAULT_TTL_MS + 60_000;
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(later);
+    let clock = stellar_agent_network::clock::set_now_ms_for_test(later);
     let body = h.protocol_commit(&args).await;
     assert_eq!(code(&body), "toolset.grant_expired", "{body}");
     assert_eq!(h.sends().await, 0);
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused commit acquired and dropped one lease"
+    );
     drop(clock);
     let body = h.protocol_commit(&args).await;
     assert_eq!(body["ok"], true, "{body}");
     assert_eq!(h.sends().await, 1);
+    assert_eq!(
+        releases.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the submitting commit acquired and dropped one more lease"
+    );
 }
 
 /// A composed consent's proof is used only inside its interval: at a policy

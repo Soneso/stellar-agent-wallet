@@ -16,7 +16,7 @@ authors = ["Soneso"]
 # it, so the workspace only carries dependencies it actually uses.
 [workspace.dependencies]
 bip39 = { version = "2.2.2", default-features = false, features = ["std"] }
-ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["zeroize", "rand_core"] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["zeroize"] }
 hex = { version = "=0.4.3", default-features = false, features = ["std"] }
 hmac = { version = "=0.13.0", default-features = false, features = ["zeroize"] }
 secrecy = { version = "0.10.3", default-features = false }
@@ -169,7 +169,6 @@ webbrowser = { version = "=1.2.4", default-features = false }
 # rpassword: terminal input without echo for `profile enroll-rpc-credential`.
 rpassword = { version = "=7.5.4", default-features = false }
 stellar-agent-pool = { path = "crates/stellar-agent-pool", version = "0.2.0-alpha.1" }
-stellar-agent-cli = { path = "crates/stellar-agent-cli", version = "0.2.0-alpha.1" }
 stellar-agent-claimable = { path = "crates/stellar-agent-claimable", version = "0.2.0-alpha.1" }
 
 [workspace.lints.rust]

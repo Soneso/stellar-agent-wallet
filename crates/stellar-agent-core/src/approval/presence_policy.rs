@@ -1,10 +1,10 @@
-//! The current owner-signed mainnet approval policy of a named profile.
+//! The current owner-signed protected approval policy of a named profile.
 //!
-//! [`MainnetApprovalAuthority`] names a persisted mainnet profile;
+//! [`MainnetApprovalAuthority`] names a persisted protected profile;
 //! [`MainnetApprovalAuthority::load_current`] reads that profile's owner key,
 //! signed policy, pin and enablement from the wallet's own locations and
 //! returns the verified policy whose `mainnet.approval_credentials` decide
-//! which assertions are mainnet consent. No HTTP request, overlay, or caller
+//! which assertions are protected consent on its actual chain. No HTTP request, overlay, or caller
 //! path enters the load, and no constructor accepts a path or a key.
 //!
 //! # When it is read
@@ -12,7 +12,7 @@
 //! A consent surface reads the policy before it issues a challenge, again
 //! after every browser, keyring, or audit wait and before it persists, and
 //! the commit witness reads it once more. Each read compares the sequence,
-//! digest, and owner with the policy the challenge bound; any difference
+//! digest, owner and checked scope with the policy the challenge bound; any difference
 //! requires a fresh consent, even when the same credential appears in both.
 //!
 //! # Locks
@@ -49,7 +49,7 @@ use crate::policy::v1::verified::{
 };
 use crate::profile::schema::{PolicyEngineKind, Profile};
 
-/// The profile whose owner-signed mainnet policy holds the approval
+/// The profile whose owner-signed protected policy holds the approval
 /// credentials.
 ///
 /// `Debug` shows the profile name only.
@@ -66,7 +66,7 @@ impl std::fmt::Debug for MainnetApprovalAuthority {
     }
 }
 
-/// A verified mainnet policy with the persisted profile it was loaded for.
+/// A verified protected policy with the persisted profile it was loaded for.
 #[derive(Debug, Clone)]
 pub struct CurrentMainnetApprovalPolicy {
     profile: Profile,
@@ -92,7 +92,7 @@ impl CurrentMainnetApprovalPolicy {
         self.policy
     }
 
-    /// Whether this policy is `other`: the same sequence, digest, and owner.
+    /// Whether this policy is `other`: the same sequence, digest, owner and scope.
     #[must_use]
     pub fn is(&self, other: &VerifiedPolicy) -> bool {
         same_policy(&self.policy, other)
@@ -149,10 +149,38 @@ enum PinRead<'a> {
     Held(&'a PolicyAdmission),
 }
 
-/// Whether two verified policies have the same sequence, digest, and owner.
+/// Whether two verified policies have the same sequence, digest, owner and scope.
 #[must_use]
 pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
-    a.sequence() == b.sequence() && a.digest() == b.digest() && a.owner() == b.owner()
+    a.sequence() == b.sequence()
+        && a.digest() == b.digest()
+        && a.owner() == b.owner()
+        && a.checked_requirements() == b.checked_requirements()
+}
+
+/// Checks a protected policy's loader-retained scope before interpreting consent.
+pub(crate) fn require_policy_scope(
+    policy: &VerifiedPolicy,
+    binding: &super::AttestationBinding<'_>,
+) -> Result<(), WalletError> {
+    let chain = binding
+        .chain_id
+        .parse::<crate::profile::caip2::Caip2>()
+        .map_err(|_| {
+            WalletError::Approval(ApprovalFailure::BindingMismatch {
+                detail: "the approval binding names an unsupported chain".to_owned(),
+            })
+        })?;
+    if policy
+        .checked_requirements()
+        .is_none_or(|scope| !scope.is_protected() || scope.chain() != chain)
+        || policy.mainnet().is_none_or(|body| {
+            body.profile != binding.profile_name || body.approval_credentials.is_empty()
+        })
+    {
+        return Err(unavailable("policy.scope"));
+    }
+    Ok(())
 }
 
 fn unavailable(code: &str) -> WalletError {
@@ -293,7 +321,7 @@ impl MainnetApprovalAuthority {
 
     /// The persisted profile and its directory, after the profile checks
     /// every load makes before it reads the policy.
-    fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
+    pub(super) fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
         let name = self.profile_name.as_str();
         let profile_dir = crate::profile::schema::default_profile_dir()
             .map_err(|_| unavailable("profile.state_dir"))?;
@@ -303,7 +331,7 @@ impl MainnetApprovalAuthority {
         if crate::profile::name::derive_profile_name_from_owner_key(&profile) != Some(name) {
             return Err(unavailable("profile.owner_namespace"));
         }
-        if !profile.chain_id.is_mainnet() {
+        if !profile.protection_requirements().is_protected() {
             return Err(unavailable("profile.chain"));
         }
         if profile.policy.engine != PolicyEngineKind::V1 {
@@ -317,8 +345,9 @@ impl MainnetApprovalAuthority {
         Ok((profile, profile_dir))
     }
 
-    /// The profile, owner key and paths a load or an admission reads.
-    fn load_inputs(&self) -> Result<LoadInputs, WalletError> {
+    /// The profile, owner key and paths a load, admission or inspection reads.
+    /// This does not acquire the policy-state lock.
+    pub(super) fn load_inputs(&self) -> Result<LoadInputs, WalletError> {
         let name = self.profile_name.as_str();
         let (profile, profile_dir) = self.persisted_profile()?;
         let owner = read_owner_key(&profile)?;
@@ -374,16 +403,16 @@ impl MainnetApprovalAuthority {
 }
 
 /// What a load reads besides the policy file and the pin.
-struct LoadInputs {
-    profile: Profile,
-    profile_dir: std::path::PathBuf,
+pub(super) struct LoadInputs {
+    pub(super) profile: Profile,
+    pub(super) profile_dir: std::path::PathBuf,
     owner: [u8; 32],
     policy_path: std::path::PathBuf,
     window_path: std::path::PathBuf,
 }
 
 impl LoadInputs {
-    fn policy_load<'a>(&'a self, name: &'a str) -> PolicyLoad<'a> {
+    pub(super) fn policy_load<'a>(&'a self, name: &'a str) -> PolicyLoad<'a> {
         PolicyLoad {
             path: &self.policy_path,
             profile: &self.profile,

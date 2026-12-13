@@ -104,6 +104,7 @@ fn unlistable(dir: &Path) -> Box<dyn FnOnce()> {
 /// with the same audit key under another log path has its own scope, and a
 /// scope of one profile is ready.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn readiness_enumerates_the_scope() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -186,6 +187,7 @@ fn readiness_enumerates_the_scope() {
 /// consent without delivery facts refuses admission of a Payment request in
 /// its scope and writes nothing. A window that fails authentication refuses.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn migration_readiness_preserves_all_live_grants() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -208,8 +210,19 @@ fn migration_readiness_preserves_all_live_grants() {
         for _ in 0..2 {
             ready(&fx, &outbox).unwrap_or_else(|e| panic!("{grant}: {e}"));
         }
-        assert_eq!((fx.bytes(), outbox.evidence().unwrap()), (window, evidence));
-        admit(&fx, &mut writer, &outbox).unwrap_or_else(|e| panic!("{grant}: {e}"));
+        assert_eq!(
+            (fx.bytes(), outbox.evidence().unwrap()),
+            (window.clone(), evidence.clone())
+        );
+        if grant == "consumed" {
+            assert_eq!(
+                admit(&fx, &mut writer, &outbox).unwrap_err().code(),
+                "approval.consumed"
+            );
+            assert_eq!((fx.bytes(), outbox.evidence().unwrap()), (window, evidence));
+        } else {
+            admit(&fx, &mut writer, &outbox).unwrap_or_else(|e| panic!("{grant}: {e}"));
+        }
     }
 
     for end in ["clock", "revoked", "terminal"] {
@@ -402,6 +415,7 @@ fn fill(fx: &Fx, free: usize) {
 /// live grant whose conservative deadline overflows refuses with `expiry
 /// overflow` and adopts nothing.
 #[test]
+#[serial(mainnet_clock)]
 #[serial]
 fn exact_pin_adoption_at_capacity() {
     let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -466,6 +480,7 @@ fn exact_pin_adoption_at_capacity() {
                 payload.receipt = serde_json::from_value(receipt).unwrap();
                 consent.receipt_sha256 = payload.receipt.digest().unwrap();
             });
+            fx.clock.set(u64::MAX - facts.rule_ttl_ms);
         }
         fill(
             &fx,
@@ -499,13 +514,17 @@ fn exact_pin_adoption_at_capacity() {
         } else {
             let before = outbox.evidence().unwrap();
             let error = reacquire().expect_err(case);
-            assert_eq!(error.code(), "audit.outbox_evidence_unusable", "{case}");
-            let reason = match case {
-                "conflict" => "conflicting reservation",
-                "overflow" => "expiry overflow",
-                _ => "unresolved migration pin",
-            };
-            assert!(error.to_string().contains(reason), "{case}: {error}");
+            if case == "ended" {
+                assert_eq!(error.code(), "approval.expired", "{case}");
+            } else {
+                assert_eq!(error.code(), "audit.outbox_evidence_unusable", "{case}");
+                let reason = match case {
+                    "conflict" => "conflicting reservation",
+                    "overflow" => "expiry overflow",
+                    _ => "unresolved migration pin",
+                };
+                assert!(error.to_string().contains(reason), "{case}: {error}");
+            }
             assert_eq!(outbox.evidence().unwrap(), before, "{case}: the pin stays");
             assert!(before.unwrap().holds_migration_pin(&pinned), "{case}");
         }

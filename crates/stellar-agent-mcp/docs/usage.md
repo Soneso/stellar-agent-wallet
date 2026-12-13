@@ -10,9 +10,10 @@ for build configuration, admitted operations, and exclusions.
 > live tool `instructions` returned in the `initialize` response.
 
 Startup checks the selected profile's keyring scope after reconciling its name.
-A mainnet conflict exits with `profile.key_scope_conflict` on stderr. Testnet
-logs a warning and starts. Unreadable siblings warn on both chains and are
-skipped. `profile show` displays a conflicting document for diagnosis.
+A conflict on a protected profile (mainnet or protected testnet) exits with
+`profile.key_scope_conflict` on stderr. Standard testnet logs a warning and
+starts. Unreadable siblings warn on every chain and are skipped. `profile show`
+displays a conflicting document for diagnosis.
 Stop the MCP server before `profile reset-window-state`: it holds the profile's
 audit writer, and the reset refuses while that writer is held.
 
@@ -71,11 +72,20 @@ requires the signed cap. The resolver independently reevaluates effective fees
 and thresholds. An admitted mainnet prepare probes endpoint identity before
 action reads, as does commit before consuming its nonce.
 
-Every classic prepare, on any network, checks that the endpoint reports a
-healthy status and that its latest ledger closed within 60 seconds of the host
-clock, before it reads the account it signs against. A failed check refuses with
-`network.endpoint_not_ready`. The prepare result carries the observed ledger as
-`operational`: `{latest_ledger, close_time_unix, close_lag_seconds}`.
+In builds without `mainnet-write`, the four classic prepares, their commits, and
+both x402 payment tools refuse a mainnet profile at entry with
+`network.mainnet_write_forbidden`, before endpoint requests, key access, or
+state writes. Protected testnet writes remain latched with
+`profile.protected_writes_unavailable`.
+On standard testnet and in builds with `mainnet-write`, each classic prepare,
+each classic commit (both supplied-envelope and canonical routes), and both x402
+payment tools run the shared operational readiness check (healthy status and
+latest ledger closed within 60 seconds of the host clock) before operating reads,
+SEP-10/window admission, or signing, and classic commits and x402 re-check
+readiness before signing. A failed check refuses with
+`network.endpoint_not_ready` (or `wallet.clock_error` when the host clock cannot
+be read). The prepare result carries the observed ledger as `operational`:
+`{latest_ledger, close_time_unix, close_lag_seconds}`.
 
 Endpoint refusals preserve `network.endpoint_network_mismatch`,
 `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`,
@@ -100,6 +110,9 @@ same `business_id` returns that stored outcome; a retry under another
 
 Ordinary signing and submission refuse mainnet. Authorized entry points check
 sealed authority independently. Durable consumption precedes sending.
+Checked Mainnet and protected-Testnet library submission share one workflow.
+Public protected-Testnet writes remain latched.
+In library submission on either chain, a primary failure counts only when the oracle at the signed oracle host confirms it; every negative outcome retains exposure.
 Classic MCP authorization refusal renders
 `the mainnet write was refused before submission; nothing was sent`.
 Classic MCP uses this message at both signing and submission boundaries.
@@ -119,9 +132,13 @@ Fetches the native XLM balance and trustlines for a Stellar account.
 - `chain_id` (string, required): CAIP-2 chain identifier. Accepted values: `stellar:testnet`, `stellar:mainnet`.
 - `account_id` (string, required): Stellar G-strkey, or M-strkey whose G base account is read; the response echoes the address as given.
 
-- `assets` (array, optional): Non-native trustlines to include. Each element is `{ "code": "USDC", "issuer": "GA5Z..." }`. Returns the native XLM balance plus any trustlines listed in the optional `assets` argument. Up to 100 trustline assets may be queried per call; assets the account does not currently trust are omitted from the returned `balances` list.
+- `assets` (array, optional): Non-native trustlines to include. Each element is `{ "code": "USDC", "issuer": "GA5Z..." }`. Returns the native XLM balance plus any trustlines listed in the optional `assets` argument. Up to 100 raw entries may be queried per call, including repeats; assets the account does not currently trust are omitted from the returned `balances` list.
 
-**Returns:** JSON envelope identical to `stellar-agent balances --account <G>`.
+**Returns:** JSON envelope identical to `stellar-agent balances --account <G_OR_M>`.
+The 100-entry cap counts duplicates. Invalid accounts, excess entries, and invalid assets return protocol `invalid_params` after admission.
+Policy Deny can refuse a read; RequireApproval proceeds without publishing an approval.
+Fetch failures return tool-error envelopes.
+Account reads accept each requested ledger key at most once. Native trustline entries, substituted accounts or assets, and unrequested, duplicate, or conflicting entries return `network.rpc_response_malformed`.
 In each `balances` entry, `asset.asset_type` is `native`, `credit_alphanum4`,
 or `credit_alphanum12`. Credit assets carry `asset.code` and `asset.issuer`;
 native XLM omits both. Codes of 1 to 4 characters use `credit_alphanum4`;
@@ -187,7 +204,7 @@ Commit step: verifies the nonce, re-builds the envelope for divergence check, si
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. A confirmed success is recorded on the receipt as a report, and no network answer releases the reservation. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Fee cap:** Before signing, the presented envelope's per-operation fee is
 checked against the effective signed/profile `classic_max_fee_per_op_stroops`. A fee above the
@@ -242,6 +259,9 @@ invocation refuses first. Without a valid `asset` its code is
 memo, `validation.contract_payment_unavailable` once proven for `asset`, and
 `validation.contract_payment_invalid` when not proven. On mainnet the commit's
 admission and freshness refusals come first.
+In builds without `mainnet-write`, `stellar_pay` also answers
+`network.mainnet_write_forbidden` at entry on a mainnet profile, before the
+C or W contract refusal.
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=false`.
 
@@ -258,7 +278,9 @@ percentile, an explicit `fee` argument, or the profile's
 
 ## stellar_pay_commit
 
-Commit step: verifies the nonce, re-builds the Payment envelope for divergence check, signs via the profile keyring, and submits the transaction. A mainnet commit of an intent stored under `business_id` needs no `nonce`, `expires_at_unix_ms` or `envelope_xdr`: it rebuilds the envelope from that intent with a fresh sequence and deadline at the fee per operation of the prepared envelope, and verifies no nonce. A payment through a toolset keeps the three fields. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch, so a wrongly-configured endpoint does not consume the nonce. The submit layer then verifies every signature on the envelope against the network the endpoint reported.
+Commit step: checks the retained transaction, signs via the profile keyring, and submits it. A direct Mainnet canonical commit under `business_id` needs no preparation nonce, expiry or envelope. A canonical toolset continuation rebuilds with a fresh sequence and bounded deadline at the stored prepared fee, keeping the original envelope, nonce and expiry as proof. Exact-envelope commits retain byte equality. Configured mainnet writes require a feature-enabled build and per-action authorization. Before the nonce is burned, the tool establishes which network the RPC endpoint actually serves and refuses a mismatch. The submit layer verifies every signature against that network.
+
+Canonical commits obtain one witness over the final rebuilt envelope. A witness or final cap, margin or grant refusal before nonce consumption leaves the original nonce usable; a later resolver or revalidation failure after consumption leaves it spent even if nothing is signed.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
@@ -271,9 +293,9 @@ Commit step: verifies the nonce, re-builds the Payment envelope for divergence c
 - `asset` (string, required): Asset descriptor (same as simulate).
 - `memo_text` / `memo_id` / `memo_hash_hex` / `memo_return_hex` (optional, same as simulate).
 - `business_id` (string, required on `stellar:mainnet`): The business id the simulate step named. Another id refuses with `operation.business_id_mismatch`.
-- `nonce` (string): Base64 nonce from the simulate step. Required except on a mainnet commit of an intent stored under `business_id`.
-- `expires_at_unix_ms` (number): Expiry from the simulate step. Required as `nonce` is.
-- `envelope_xdr` (string): Base64 envelope from the simulate step. Required as `nonce` is.
+- `nonce` (string): Required except for a direct Mainnet canonical commit under `business_id`; a canonical toolset continuation authenticates the original preparation nonce.
+- `expires_at_unix_ms` (number): Required with `nonce` and retains the original preparation expiry on a canonical toolset continuation.
+- `envelope_xdr` (string): Required with `nonce`; on a canonical toolset continuation it is the original preparation envelope authenticated as proof, while the rebuilt envelope is signed.
 - `approval_nonce` (string, optional): Approval nonce from the simulate step's `approval` block. Required, with `approval_attestation`, when the simulate step reported that approval is required.
 - `approval_attestation` (string, optional): URL-safe base64 attestation that `stellar-agent approve` writes after the operator confirms.
 
@@ -281,7 +303,7 @@ Commit step: verifies the nonce, re-builds the Payment envelope for divergence c
 
 **Annotations:** `readOnlyHint=false`, `destructiveHint=true`.
 
-**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. A confirmed success is recorded on the receipt as a report, and no network answer releases the reservation. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
+**Submission record:** Before the transaction is sent, the wallet records it as submitted with an unknown outcome: a submission receipt, a spending-window reservation under a policy with a stateful criterion, and a `value_action_pending` audit row. On testnet, success is recorded as a report and an endpoint answer alone releases no reservation. On mainnet, a primary-only success answer is an observation: the receipt stays `pending` without a final ledger and the operation stays `sent_outcome_unknown` until checked recovery establishes the outcome, and an unresolved source and sequence refuses before signing with `submission.tx_already_submitted` carrying only the blocking owner's `error.details.tx_hash`. A submission that ends without a confirmed outcome keeps the record and returns `submission.tx_timeout`. On that code the outcome is unknown: pass `error.details.tx_hash` to `stellar_transaction_status`, and never resubmit. See "Unresolved submissions" below.
 
 **Destination read:** Only an absent destination account counts as absent; any
 other failed destination read refuses with the read's own code.
@@ -339,7 +361,28 @@ Commit step for `stellar_claim`: verifies the nonce, re-builds the `ClaimClaimab
 **Returns:** `{tx_hash, ledger, cross_check}` on success.
 
 `stellar_claim_commit` witnesses the source account and complete fresh
-claimable-balance record. It does not re-read the source trustline at commit.
+claimable-balance record and the current issued-asset trustline.
+Both canonical and legacy commits check trustline existence, authorization and
+headroom before signing and before legacy nonce consumption.
+
+Canonical claim preparation witnesses the complete record before storing or
+offering approval. Repeated preparation witnesses a fresh candidate and retains
+the original approval challenge. Every rebuild and final signing check compares
+the stored intent with the witnessed facts.
+Different facts refuse with `simulation.divergence`, preserving the original
+operation and approval. Use a new business ID for changed facts.
+The envelope identifies the balance; its asset and amount come from the ledger
+entry. Standalone `approve --id` and inbox consent show stored ledger-entry facts
+without a witness read. The wallet checks them against the second endpoint before
+signing. A witness does not guarantee eventual ledger execution.
+
+Wrong response keys, internal IDs, entry kinds, malformed XDR and extra entries
+refuse with `protocol.xdr_codec_failed` on ordinary claim reads.
+Asset codes require nonempty ASCII alphanumeric text with trailing zero padding:
+1-4 characters in four bytes or 5-12 in twelve bytes.
+This check precedes trustline lookup and witnessing.
+Ordinary testnet keeps skipped comparisons; legacy preparation obtains no witness.
+Protected-testnet public execution remains unavailable.
 
 The commit obtains its unvalued witness before nonce consumption and signer
 loading. `cross_check` reports `passed` with provider and ledger, or `skipped`
@@ -436,24 +479,24 @@ Clawback re-check refusals use `trustline.gate_refused` or
 
 ## stellar_transaction_status
 
-Reconciles one submitted transaction against the chain and records a reported success on the wallet's record of it.
+Reconciles one submitted transaction against the chain; for an ordinary testnet exposure it records a reported success on the wallet's record of it.
 
 **Arguments:**
 - `chain_id` (string, required): CAIP-2 chain identifier.
 - `tx_hash` (string, optional when `business_id` is given): 64 lowercase hex characters: the `details.tx_hash` a `submission.tx_timeout` response carries.
-- `business_id` (string, optional when `tx_hash` is given): business id of a mainnet operation. With `tx_hash`, both must name the same operation. On testnet it is checked for shape and echoed.
-- `retry_recovery` (boolean, optional, default `false`): starts one new bounded evidence run for this hash's stopped mainnet attempt, also before its retry time or after `RetriesExhausted`. It never resubmits.
+- `business_id` (string, optional when `tx_hash` is given): business id of a retained operation, on either network. With `tx_hash`, both must name the same operation. An unknown id returns `operation.unknown`.
+- `retry_recovery` (boolean, optional, default `false`): starts one new bounded evidence run for this hash's stopped mainnet attempt, also before its retry time or after `RetriesExhausted`. It never resubmits and has no effect on testnet.
 
-**Returns:** `{tx_hash, chain_status, ledger, record, reservation, operation}`, plus `business_id` when supplied and `recovery` for a managed mainnet attempt or a recovery refusal. `operation` is the stored operation projection, or `null` for an unrecorded hash and on testnet. A mainnet call with `business_id` alone and no exposed hash returns the five hash fields as `null`. A testnet call with `business_id` alone returns `{business_id, operation, chain, receipt, reservation}`, the last four `null`. `chain_status` is what the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`); for a managed mainnet attempt, the cached recovery result or `UNKNOWN`.
+**Returns:** `{tx_hash, chain_status, ledger, record, reservation, operation}`, plus `business_id` when supplied and `recovery` for a managed mainnet attempt, a protected testnet target, a detached mainnet subject, or a recovery refusal. The selectors resolve from the authenticated window before settlement readiness or any client. `operation` is the stored operation projection, or `null` for a hash that no retained operation exposed. A call with `business_id` alone and no exposed hash returns the five hash fields as `null` and reads no network. For an ordinary testnet exposure, `chain_status` is what the endpoint reported (`SUCCESS`, `FAILED` or `NOT_FOUND`). On mainnet, every wallet-owned subject without a checked decision reports `UNKNOWN` (including orphan receipts, cleared receipts, claims without receipts, and unenabled mainnet profiles); on mainnet only an unrecorded hash uses the primary lookup. A testnet operation or tombstone that opened with `mainnet-equivalent` protections answers from its cached results, `UNKNOWN` without a checked decision, with no primary lookup; this server defers its settlement and paired recovery.
 
-- `recovery` is `{attempts, refusal}`. Each attempt carries `operation_id`, `attempt_index`, `tx_hash`, `result` (`Included`, `NeverApplicable` or `NeedsEvidence`) and its fields, `settlement_commit_id` (the authenticated decision's commit identifier, or `null`), `last_reason` (the underlying reason of `RetriesExhausted`, or `null`), `class`, `earliest_retry_ms`, `reservations` and `next_unread`. `refusal` is `{code, state_unavailable}` or `null`.
+- `recovery` is `{attempts, refusal}`, plus `subject` when a detached wallet-owned mainnet subject is present. Each attempt carries `operation_id`, `attempt_index`, `tx_hash`, `result` (`Included`, `NeverApplicable` or `NeedsEvidence`) and its fields, `settlement_commit_id` (the authenticated decision's commit identifier, or `null`), `last_reason` (the underlying reason of `RetriesExhausted`, or `null`), `class`, `earliest_retry_ms`, `reservations` and `next_unread`. `refusal` is `{code, state_unavailable}` or `null`.
 
 - `record` is the wallet's record of the submission, or `null` when it holds none: `settlement_evidence`, `settlement_decision_id`, `envelope_hash`, `status`, `failure_code`, `release_code`, `ledger`, `source_redacted`, `sequence`, `submitted` and `reservation_open`. The record is display data. `settlement_evidence` is always `"unavailable"`, and `settlement_decision_id` only locates an authenticated accounting decision. Once the reservation's accounting horizon has passed, a `pending` or `ambiguous` receipt reads `ambiguous` with `release_code` `submission.accounting_expired`, the outcome unknown. A receipt with any other status keeps its status and code, and every receipt the expiry projects onto carries its `settlement_decision_id`. A receipt can also carry `submission.sequence_consumed` or `submission.time_bound_passed`, which name an observation and release nothing. Read `status` and `release_code`, not `reservation_open`.
-- `reservation` is a hold that remains after reconciliation, `{envelope_hash, operator_required}`, or `null`. `operator_required: true` marks a reservation whose receipt is missing and whose submission ledger is below the endpoint's retention floor: no endpoint answer resolves it. A time-bounded one ends at its accounting horizon; otherwise only the operator's `stellar-agent tx receipt clear` resolves it.
+- `reservation` is a hold that remains after reconciliation, `{envelope_hash, operator_required}`, or `null`. In legacy testnet reconciliation, `operator_required: true` marks a reservation whose receipt is missing and whose submission ledger is below the endpoint's retention floor. An endpoint answer alone does not resolve that hold. A time-bounded one ends at its accounting horizon; an untimed one needs the operator's `stellar-agent tx receipt clear`. Managed mainnet attempts follow checked recovery decisions. Legacy reconciliation asks the primary only about an ordinary testnet hold. It keeps a hold pending when the operation that exposed it opened protected, and when no operation links it while the profile, its stored profile file, the window or a witness anchor shows protection.
 
 The tool reconciles a submission by its receipt, or by its reservation when the receipt is missing, and sends nothing.
 
-**Annotations:** `readOnlyHint=false`, `destructiveHint=false`. The pairing is deliberate: the call moves no value, and it does change the wallet's record. It records a success report on the receipt and in the spending window, and ends a reservation whose accounting horizon has passed. A failure report leaves the receipt and the reservation as they were. No receipt status writes an audit row: a reported success writes no submitted row, and an accounting expiry writes no `value_action_failed` row.
+**Annotations:** `readOnlyHint=false`, `destructiveHint=false`. The call moves no value and can change the wallet's record. Legacy testnet reconciliation records success reports and accounting expiry; a failure report leaves the receipt and reservation unchanged. Managed mainnet recovery appends the `operation_transition` audit row before committing the decision and aborts on an append failure. Only the receipt projection can remain pending after the commit. Receipt display data alone selects no audit row.
 
 **Error codes:** `validation.address_invalid`, `validation.usage_error`, `operation.unknown`, `network.mainnet_write_forbidden`, `submission.record_unavailable`, `network.rpc_unreachable`, `audit.chain_key_unavailable`, `audit.tip_anchor_mismatch`.
 
@@ -464,31 +507,34 @@ Three error codes describe a submission whose outcome the wallet cannot settle o
 | Code | What happened |
 |---|---|
 | `submission.tx_timeout` | The submission ended without a confirmed outcome: the confirmation deadline passed, the endpoint reported an unexpected status, or a transport failure struck during or after the send. It may still apply; settle it by its transaction hash. |
-| `submission.tx_already_submitted` | A pending record already holds this transaction's source account and sequence, or, under a policy with a stateful criterion, the spending window already holds these signed bytes. Nothing was sent. |
+| `submission.tx_already_submitted` | On standard testnet, a pending record already holds this transaction's source account and sequence, or, under a policy with a stateful criterion, the spending window already holds these signed bytes. On mainnet, any unresolved owner (receipt or claimed authorization without checked release evidence) holds that source and sequence, refusing before signing with only the blocking owner's `details.tx_hash` and `retry_time_unavailable: "MissingBound"`. Nothing was sent. |
 | `submission.hash_mismatch` | The endpoint reported a transaction hash that does not describe the transaction that was sent. |
 
 `details` carries:
 
 - `tx_hash`: the transaction to reconcile, 64 lowercase hex characters, in full.
-- `envelope_hash`: the submission record's identity, which `stellar-agent tx receipt clear` takes. Present where the reporting surface holds the signed bytes, the DeFi verbs included. Recover it from `stellar_transaction_status`'s `record.envelope_hash` when it is absent.
+- `envelope_hash`: the submission record's identity, which `stellar-agent tx receipt clear` takes. Present where the reporting surface holds signed bytes matching `tx_hash`, the DeFi verbs included; omitted on sequence conflicts. Recover it from `stellar_transaction_status`'s `record.envelope_hash` when it is absent.
 - `timeout_seconds`: present on `submission.tx_timeout`.
 - `server_tx_hash`: present on `submission.hash_mismatch`.
-- `recovery`: `result: "NeedsEvidence"`, `reason: "RecoveryRequired"`, `next_action: "TargetedStatus"`, and `earliest_retry_ms` (six seconds after the envelope's maxTime, in Unix milliseconds) or, without a finite bound, `retry_time_unavailable` (`MissingBound` or `Overflow`).
+- `recovery`: `result: "NeedsEvidence"`, `reason: "RecoveryRequired"`, `next_action: "TargetedStatus"`, and `earliest_retry_ms` (six seconds after the matching signed envelope's maxTime, in Unix milliseconds) or, without a matching finite bound, `retry_time_unavailable` (`MissingBound` or `Overflow`).
 - `outcome`: always `"unknown"`.
 - `reconcile_with`: `"stellar_transaction_status"`.
 
-**Recovery protocol.** Call `stellar_transaction_status` with `details.tx_hash`. Do not re-simulate, rebuild, or resubmit the payment: the transaction may still apply, and the sequence number it consumes may already be spent by it. A second submission at that sequence is refused with `submission.tx_already_submitted` while the first one's receipt remains pending. `stellar_transaction_status` reports what the endpoint says and records a success as a report. A reported failure or missing transaction does not release possible spending:
+**Recovery protocol.** Call `stellar_transaction_status` with `details.tx_hash`. Do not re-simulate, rebuild, or resubmit the payment: the transaction may still apply, and the sequence number it consumes may already be spent by it. On standard testnet, a second submission at that sequence is refused with `submission.tx_already_submitted` while the first one's receipt remains pending. On mainnet, any unresolved owner at that source and sequence refuses before signing until checked recovery establishes release, even after a primary-only success report, failure report, accounting expiry, or operator clear. The following endpoint-reporting rules describe legacy reconciliation of an ordinary testnet exposure. A reported failure or missing transaction alone does not release possible spending:
 
-- `SUCCESS`: the endpoint reports that the transaction applied. The receipt records `success`, unless it belongs to an untimed reservation and already records another network answer, which it keeps. A time-bounded reservation keeps counting through its accounting horizon. An untimed one has no horizon, and a testnet classic commit that reserved spending makes one: it stays open, with `record.reservation_open: true`, until the operator runs `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`. A commit whose policy produced no window entries holds nothing and answers `record.reservation_open: false`. No submitted row is written, and the pending row stays open.
+- `SUCCESS`: the endpoint reports that the transaction applied. The receipt records `success`, unless it belongs to an untimed reservation and already records another outcome, which it keeps. A time-bounded reservation keeps counting through its accounting horizon. An untimed one has no horizon, and a testnet classic commit that reserved spending makes one: it stays open, with `record.reservation_open: true`, until the operator runs `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`. A commit whose policy produced no window entries holds nothing and answers `record.reservation_open: false`. No submitted row is written, and the pending row stays open.
 - `FAILED`: the endpoint reports that the transaction applied and failed. The report changes neither the reservation nor the receipt, and no `value_action_failed` row is owed.
 - `NOT_FOUND`: the endpoint has no record of it. Within the retention window, an observed ledger close time strictly past its time bound, or a source account sequence that has reached the transaction's, is followed by a second transaction lookup. Neither observation proves that the transaction can no longer apply. A second `NOT_FOUND` keeps the reservation, and a `SUCCESS` is recorded as above. Without such an observation the record stands: call again later.
 
-Accounting expiry ends a reservation whatever the endpoint reports. The accounting horizon is the later of the signed time bound and a recorded success observation, plus each affected window's duration. Once it has passed on this host's clock, the reservation ends with the outcome unknown. A `pending` or `ambiguous` receipt then reads `ambiguous` with `release_code` `submission.accounting_expired`. A receipt with any other status keeps its status and code, and every projected receipt carries the decision identifier. An absent receipt is rebuilt from the committed expiry. The expiry owes one `submission_accounting_expired` audit event, which the call delivers from the authenticated window state. Repeated calls append no second event, and no `value_action_failed` row is written. A reservation without a time bound has no accounting horizon.
+Accounting expiry ends a reservation whatever the endpoint reports. Timed exposure's accounting-expiry horizon starts with the later of its recorded execution bound and first local success observation. Add the longer of the admitted and stored windows, then retain any longer recorded accounting horizon. A queried window can lengthen counting only while the exposure remains open. Once every affected stored horizon has passed, accounting expiry removes the exposure from all windows; `total_budget` stays charged. Expiry uses this host's clock and leaves the chain outcome unknown. A `pending` or `ambiguous` receipt then reads `ambiguous` with `release_code` `submission.accounting_expired`. A receipt with any other status keeps its status and code, and every projected receipt carries the decision identifier. An absent receipt is rebuilt from the committed expiry. The expiry owes one `submission_accounting_expired` audit event, which the call delivers from the authenticated window state. Repeated calls append no second event, and no `value_action_failed` row is written. A reservation without a time bound has no accounting horizon.
 
 Mainnet outcome recovery for authenticated classic attempts uses checked evidence from the primary RPC and settlement oracle through the committed recovery driver.
 The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 For an authenticated classic attempt, transaction status reports cached recovery evidence or `UNKNOWN` without an additional transaction lookup.
-For an unmanaged mainnet record, transaction status queries only the primary; its answer does not settle the reservation.
+A committed checked success projects a `success` receipt; checked failure projects `failed`, and checked non-inclusion projects `ambiguous` with `accounting.released_on_evidence`.
+These decisions govern the attempt's accounting and audit obligations; the legacy reporting-only rules above do not describe them.
+For every wallet-owned mainnet subject without a checked decision, including orphan receipts, cleared receipts, claims without receipts, and unenabled profiles, transaction status reports `UNKNOWN` without falling back to a primary-only answer. On mainnet only a hash the wallet never recorded uses the primary lookup.
+A testnet operation or tombstone that opened with `mainnet-equivalent` protections follows the same rule from its cached results, whatever the profile's current setting: an attempt without a checked decision reports `NeedsEvidence` with its stored reason, and a compacted tombstone without one reports `UNKNOWN` with no `recovery` object. Its paired recovery and its settlement through this server are deferred, so no endpoint answer settles it here.
 Accounting expiry runs before the legacy pass considers any chain request, so an expired reservation ends without an endpoint lookup.
 
 On a mainnet profile the wallet's commit tools build classic envelopes with
@@ -506,18 +552,18 @@ holds the profile's audit writer, the call still answers. It logs the refusal,
 and the event stays owed until a later call delivers it.
 
 Automatic reconciliation applies the same checks when the receipts file is
-absent. A success report or an accounting expiry restores the receipt's
+absent. A testnet success report or an accounting expiry restores the receipt's
 transaction identity from its authenticated reservation.
 An approval nonce is held durably in its submission receipt before sending. If
 the approval-store consumption write fails, the commit gate still reports
 `policy.approval_consumed`; a status call completes the owed write. Repeating
 status is safe.
 
-No endpoint answer establishes the outcome of a submission whose ledger has fallen outside the endpoint's retention window. When the endpoint answers `NOT_FOUND` for it, `stellar_transaction_status` reports a `pending` or `ambiguous` receipt as `ambiguous` without adding a `release_code`. When its receipt is missing and no success is recorded on the reservation, it reports a `reservation` with `operator_required: true`. A `SUCCESS` is recorded as above, and an untimed reservation's receipt that already records a network answer keeps it. A time-bounded reservation still ends at its accounting horizon without an operator clear. Once its execution bound has passed, an eligible receipt clears with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge`, and the bounded spend stays charged through the horizon. An untimed hold clears with `--acknowledge --acknowledge-unbounded`.
+In legacy reconciliation of an ordinary testnet exposure, no endpoint answer establishes the outcome of a submission whose ledger has fallen outside the endpoint's retention window. When the endpoint answers `NOT_FOUND` for it, `stellar_transaction_status` reports a `pending` or `ambiguous` receipt as `ambiguous` without adding a `release_code`. When its receipt is missing and no success is recorded on the reservation, it reports a `reservation` with `operator_required: true`. A `SUCCESS` is recorded as above, and an untimed reservation's receipt that already records an outcome keeps it. A time-bounded reservation still ends at its accounting horizon without an operator clear. Once its execution bound has passed, an eligible receipt clears with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge`, and the bounded spend stays charged through the horizon. An untimed hold clears with `--acknowledge --acknowledge-unbounded`.
 
-On a testnet profile, a send the endpoint refused outright returns the refusal's code at the send, not `submission.tx_timeout`. When `sendTransaction` answers `ERROR` with a transaction result, the endpoint has reported a validation error for the envelope. The commit returns that error's code, and the wallet never sends those bytes again. The bytes did leave the wallet, so the receipt stays `pending`. The pending row and the reservation stand through the accounting horizon, and an operator clear of the receipt keeps a bounded spend charged until then. A reservation without a time bound has no accounting horizon, so the clear needs `--acknowledge --acknowledge-unbounded`. A copy relayed elsewhere that later becomes valid counts against the window while the reservation stands.
+On a standard testnet profile, a send the endpoint refused outright returns the refusal's code at the send, not `submission.tx_timeout`. When `sendTransaction` answers `ERROR` with a transaction result, the endpoint has reported a validation error for the envelope. The commit returns that error's code, and the wallet never sends those bytes again. The bytes did leave the wallet, so the receipt stays `pending`. The pending row and the reservation stand through the accounting horizon, and an operator clear of the receipt keeps a bounded spend charged until then. A reservation without a time bound has no accounting horizon, so the clear needs `--acknowledge --acknowledge-unbounded`. A copy relayed elsewhere that later becomes valid counts against the window while the reservation stands.
 
-On a mainnet profile no second endpoint confirms a refusal at the send, so the commit returns `submission.tx_timeout`. The receipt, the pending row and the reservation stand until checked recovery or accounting expiry resolves the managed attempt's exposure. A consumed sequence releases nothing. A refused envelope without a time bound keeps its reservation until the operator clears it with `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.
+On a mainnet profile no second endpoint confirms a refusal at the send, so the commit returns `submission.tx_timeout`. The receipt, the pending row and the reservation stand until checked recovery establishes the outcome; accounting expiry ends rolling window counting without establishing chain outcome or sequence release, and an operator clear permanently cancels the business operation without proving sequence release while keeping its unknown exposure recoverable through checked recovery. A consumed sequence alone releases no spending. Untimed exposure has no accounting horizon. Checked mainnet recovery cannot prove its non-inclusion. It stays counted until checked recovery proves inclusion or an operator clears it with `tx receipt clear --acknowledge --acknowledge-unbounded`. After checked inclusion, confirmed debit or fee records age out of their recorded windows.
 
 No recovery path sends a transaction again.
 

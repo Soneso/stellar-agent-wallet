@@ -85,8 +85,7 @@
 //! newline and synced. A failure after a write truncates the file back to its
 //! length before the row. A failed truncation is logged as such; a complete
 //! line can then remain, and it is never reported queued. Truncation is
-//! always in place: the writer refuses to open beside a `*.tmp` file in the
-//! audit directory.
+//! always in place.
 //!
 //! # Bounds
 //!

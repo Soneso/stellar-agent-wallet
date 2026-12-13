@@ -183,7 +183,7 @@ async fn t11_audit_log_missing_fires_on_rpc_drop() {
     let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
 
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
 
@@ -263,7 +263,7 @@ async fn t11b_no_audit_log_missing_when_in_sync() {
     let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
 
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
 

@@ -22,10 +22,13 @@
 #       Each distinct "toolchain target" pair of the manifest, one per line.
 #   --rebuild-needed --repo-root <dir> --event <name> --base <rev> --head <rev>
 #       Prints true or false: whether the change can affect a rebuild.
-#   --gate <check-result> <rebuild> <cli-25-result> <cli-28-result> <rebuild-result> <ref-type>
+#   --gate <check-result> <rebuild> <cli-25-result> <cli-28-result> <rebuild-result> <portability-result> <ref-type>
 #       Exits 0 only for a passing combination of the workflow's job results.
-#       <ref-type> is publication, or the run's github.ref_type: branch, tag,
-#       or empty. A tag or publication run passes only with a rebuild, so it
+#       Rebuild, portability, and both CLI jobs must succeed when a rebuild
+#       is needed and must be skipped otherwise. Every gate message names
+#       the portability result.
+#       <ref-type> is the run's github.ref_type: branch, tag,
+#       or empty. A tag run passes only with a rebuild, so it
 #       never publishes Wasm files that this run did not rebuild and compare.
 #   --exec --dir <dir> -- <command...>
 #       Applies the environment refusals for <dir>, then runs the command in
@@ -165,7 +168,7 @@ usage:
       --stellar-28 <binary> --work <dir>
   rebuild-vendored-wasm.sh --list-toolchains
   rebuild-vendored-wasm.sh --rebuild-needed --repo-root <dir> --event <name> --base <rev> --head <rev>
-  rebuild-vendored-wasm.sh --gate <check-result> <rebuild> <cli-25-result> <cli-28-result> <rebuild-result> \
+  rebuild-vendored-wasm.sh --gate <check-result> <rebuild> <cli-25-result> <cli-28-result> <rebuild-result> <portability-result> \
       <ref-type>
   rebuild-vendored-wasm.sh --exec --dir <dir> -- <command...>
 EOF
@@ -1403,43 +1406,43 @@ mode_rebuild_needed() {
 }
 
 mode_gate() {
-  [ $# -eq 6 ] || usage
-  local check=$1 rebuild=$2 cli25=$3 cli28=$4 rebuilt=$5 ref_type=$6
-  echo "check=$check rebuild=$rebuild stellar-cli-25=$cli25 stellar-cli-28=$cli28 rebuild-job=$rebuilt ref-type=$ref_type"
+  [ $# -eq 7 ] || usage
+  local check=$1 rebuild=$2 cli25=$3 cli28=$4 rebuilt=$5 portability=$6 ref_type=$7
+  echo "check=$check rebuild=$rebuild stellar-cli-25=$cli25 stellar-cli-28=$cli28 rebuild-job=$rebuilt macos-portability=$portability ref-type=$ref_type"
   case "$ref_type" in
-    branch | tag | publication | '') ;;
+    branch | tag | '') ;;
     *)
-      echo "$NAME: gate FAIL: the ref type is '$ref_type', not branch, tag, publication, or empty"
+      echo "$NAME: gate FAIL: the ref type is '$ref_type', not branch, tag, or empty; macos-portability=$portability"
       return 1
       ;;
   esac
   if [ "$check" != success ]; then
-    echo "$NAME: gate FAIL: the check job reported '$check', not success"
+    echo "$NAME: gate FAIL: the check job reported '$check', not success; macos-portability=$portability"
     return 1
   fi
   case "$rebuild" in
     true)
-      if [ "$cli25" = success ] && [ "$cli28" = success ] && [ "$rebuilt" = success ]; then
-        echo "$NAME: gate PASS: the vendored Wasm files were rebuilt and matched"
+      if [ "$cli25" = success ] && [ "$cli28" = success ] && [ "$rebuilt" = success ] && [ "$portability" = success ]; then
+        echo "$NAME: gate PASS: the vendored Wasm files were rebuilt and matched; macos-portability=$portability"
         return 0
       fi
-      echo "$NAME: gate FAIL: a rebuild was needed, and the macOS jobs reported '$cli25', '$cli28', and '$rebuilt', not success"
+      echo "$NAME: gate FAIL: a rebuild was needed, and the macOS jobs reported '$cli25', '$cli28', and '$rebuilt'; macos-portability=$portability; all must be success"
       return 1
       ;;
     false)
-      if [ "$ref_type" = tag ] || [ "$ref_type" = publication ]; then
-        echo "$NAME: gate FAIL: a $ref_type run must rebuild the vendored Wasm files"
+      if [ "$ref_type" = tag ]; then
+        echo "$NAME: gate FAIL: a $ref_type run must rebuild the vendored Wasm files; macos-portability=$portability"
         return 1
       fi
-      if [ "$cli25" = skipped ] && [ "$cli28" = skipped ] && [ "$rebuilt" = skipped ]; then
-        echo "$NAME: gate PASS: no rebuild was needed, and the tree check passed"
+      if [ "$cli25" = skipped ] && [ "$cli28" = skipped ] && [ "$rebuilt" = skipped ] && [ "$portability" = skipped ]; then
+        echo "$NAME: gate PASS: no rebuild was needed, and the tree check passed; macos-portability=$portability"
         return 0
       fi
-      echo "$NAME: gate FAIL: no rebuild was needed, and the macOS jobs reported '$cli25', '$cli28', and '$rebuilt', not skipped"
+      echo "$NAME: gate FAIL: no rebuild was needed, and the macOS jobs reported '$cli25', '$cli28', and '$rebuilt'; macos-portability=$portability; all must be skipped"
       return 1
       ;;
     *)
-      echo "$NAME: gate FAIL: the rebuild decision is '$rebuild', not true or false"
+      echo "$NAME: gate FAIL: the rebuild decision is '$rebuild', not true or false; macos-portability=$portability"
       return 1
       ;;
   esac
@@ -1697,7 +1700,9 @@ mode_full() {
 # _CS_DARWIN_USER_TEMP_DIR (mktemp(1)), which a sandbox can deny.
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/$NAME.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 [ $# -gt 0 ] || usage
 case "$1" in
@@ -1725,3 +1730,4 @@ case "$1" in
   --repo-root | --oz-clone | --stellar-25 | --stellar-28 | --work) mode_full "$@" ;;
   *) usage ;;
 esac
+DONE=1

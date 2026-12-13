@@ -1,0 +1,2 @@
+- Keep mainnet receipts unresolved after a primary-only success report until checked evidence establishes the outcome. Refuse signing or sending a new operation at an unresolved source and sequence until checked evidence permits reuse.
+- Advance the window state format to version 22 whenever pair ownership, envelope identity, detached recovery, or checked pair-release fields are written. Retain a committed version-22 floor across compaction, pruning, reset, and prepared successors; older binaries refuse version-22 files with `UnsupportedVersion`.

@@ -1,24 +1,26 @@
-//! Profile configuration schema — version 2.
+//! Profile configuration schema (versions 2 and 3).
 //!
 //! The [`Profile`] struct is the single source of truth for per-profile
-//! configuration.  It is loaded by [`super::loader`], migrated by
+//! configuration. It is loaded by [`super::loader`], migrated by
 //! [`super::migrate`], and consumed by the MCP server, CLI commands, and the
 //! policy engine.
 //!
 //! # Schema versioning
 //!
-//! Every profile TOML carries a top-level `version` field.  The loader
-//! dispatches on this field so old wallets reading new profiles fail fast with
-//! `ProfileLoadError::VersionUnsupported` rather than silently
+//! Every profile TOML carries a top-level `version` field. The loader
+//! dispatches on this field so binaries that know only older versions fail
+//! fast with `ProfileLoadError::VersionUnsupported` rather than silently
 //! using defaults.
 //!
 //! Supported versions:
-//! - `1` — baseline schema (no security substrate fields).
-//! - `2` — current schema: adds `audit_log_hash_chain_key_id`,
-//!   `policy_owner_key_id`, `attestation_key_id`, `counterparty_cache_key_id`,
-//!   `oracle_provider_url`, `policy.engine`, the optional
-//!   `classic_fee_per_op_stroops` classic-operation fee override, and
-//!   `classic_max_fee_per_op_stroops` optional fee cap.
+//! - `1`: baseline schema (must be migrated with `profile migrate`).
+//! - `2`: standard testnet profiles and mainnet profiles. Adds
+//!   `audit_log_hash_chain_key_id`, `policy_owner_key_id`,
+//!   `attestation_key_id`, `counterparty_cache_key_id`, `oracle_provider_url`,
+//!   `policy.engine`, `classic_fee_per_op_stroops`, and
+//!   `classic_max_fee_per_op_stroops`.
+//! - `3`: protected testnet profiles (`protections = "mainnet-equivalent"`).
+//!   A wallet binary that knows only version `2` refuses a version `3` file.
 //!
 //! # Secret-material discipline
 //!
@@ -39,30 +41,26 @@ use url::Url;
 
 use super::caip2::Caip2;
 use super::name::{OWNER_KEY_SERVICE_PREFIX, windows_reserved_device_refusal};
+use super::protections::{ProtectionRequirements, ProtectionSetting, STANDARD_SCHEMA_VERSION};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // MINIMUM_FLOOR
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Minimum effective cross-check threshold, expressed in stroops.
+/// Native profile-threshold floor and unsigned protected fallback, in stroops.
 ///
 /// Represents 1 000 XLM × 10 000 000 stroops/XLM = 10 000 000 000 stroops.
 ///
-/// The resolver caps the effective threshold at
-/// `max(profile.cross_check_threshold_stroops, MINIMUM_FLOOR)` regardless of
-/// the profile value.  A profile with `cross_check_threshold_stroops = 0`
-/// therefore behaves as if it had `cross_check_threshold_stroops =
-/// MINIMUM_FLOOR`.
-///
-/// The floor ensures an agent cannot be configured to permit all operations
-/// without a meaningful threshold check.  1 000 XLM is a conservative
-/// constant.
+/// The profile accessor returns `max(profile.cross_check_threshold_stroops, MINIMUM_FLOOR)`.
+/// Witness selection also applies signed thresholds and effective protections.
+/// A protected native threshold cannot exceed its signed value, or this fallback
+/// when no signed value exists. A signed value below this floor still governs.
 ///
 /// # Security note
 ///
-/// The high-value independent-RPC cross-check fires when
-/// `value_stroops >= effective_cross_check_threshold_stroops()`.  The
-/// constant is `10_000_000_000` (10^10 stroops = 1 000 XLM).
+/// Amount equality with the composed threshold requires an independent witness.
+/// Memo checks and unvalued operations also require one.
+/// The constant is `10_000_000_000` (10^10 stroops = 1 000 XLM).
 pub const MINIMUM_FLOOR: u64 = 10_000_000_000; // 1 000 XLM in stroops
 
 /// The submit timeout, in seconds, of a profile whose
@@ -620,22 +618,24 @@ const fn default_unlock_ttl_seconds() -> u32 {
 // Profile
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Per-profile wallet configuration (schema version 2).
+/// Per-profile wallet configuration (schema versions 2 and 3).
 ///
-/// Every profile maps a CAIP-2 chain ID to an RPC URL, network passphrase,
-/// signer keyring reference, nonce-key keyring reference, and behavioural
-/// thresholds.  Schema version 2 adds security substrate fields and optional
-/// classic-operation fee shaping.
+/// Every profile maps a CAIP-2 chain ID and protection level to an RPC URL,
+/// network passphrase, signer keyring reference, nonce-key keyring reference,
+/// and behavioral thresholds.
 ///
 /// The struct is `#[non_exhaustive]` so fields can be added in future schema
 /// versions without breaking existing serde round-trips.
 ///
 /// # Schema versioning
 ///
-/// `version` MUST be `2` for this struct to load successfully.  A TOML file
-/// with `version = 1` is migrated via `migrate_v1_to_v2` before loading.  A
-/// TOML file with `version > 2` returns
-/// `ProfileLoadError::VersionUnsupported`.
+/// `version` MUST be `2` for a standard testnet profile or a mainnet profile,
+/// and `3` for a protected testnet profile
+/// (`protections = "mainnet-equivalent"`). A TOML file with `version = 1` is
+/// migrated via `migrate_v1_to_v2` before loading. A TOML file with any
+/// version other than `2` or `3` returns `ProfileLoadError::VersionUnsupported`,
+/// and a mismatch between `version`, `chain_id`, and `protections` returns
+/// `ProfileLoadError::ProtectionsVersionMismatch`.
 ///
 /// # Secret-material note
 ///
@@ -684,23 +684,31 @@ const fn default_unlock_ttl_seconds() -> u32 {
 /// ```
 /// `Debug` redacts every URL-typed field: `rpc_url`, `secondary_rpc_url`,
 /// and `oracle_provider_url`. Other persisted fields use their derived `Debug` output.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Profile {
     /// Top-level fields supplied by the loader overlay; never persisted.
     #[serde(skip)]
     pub(crate) overlaid_fields: Vec<&'static str>,
 
-    /// Schema version.  Must be `2`.
+    /// Schema version: `2` for standard testnet and mainnet profiles; `3` for
+    /// protected testnet profiles (`protections = "mainnet-equivalent"`).
     ///
-    /// Forward-compatibility: a wallet reading a profile with `version > 2`
-    /// fails fast rather than silently applying stale defaults.
+    /// A wallet binary that knows only version `2` refuses a version `3` file
+    /// rather than reading it as a standard profile.
     pub version: u32,
 
     /// CAIP-2 chain identifier (`stellar:testnet` or `stellar:mainnet`).
     ///
     /// Drives network-passphrase resolution and the mainnet write-tools gate.
     pub chain_id: Caip2,
+
+    /// Stored protection setting from the profile file, if present.
+    ///
+    /// Call [`Profile::protection_requirements`] for the effective protection
+    /// rules derived from `chain_id` and this setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) protections: Option<ProtectionSetting>,
 
     /// Soroban RPC endpoint URL.
     ///
@@ -709,7 +717,7 @@ pub struct Profile {
     /// file without `rpc_url` refuses to load with
     /// [`ProfileLoadError::MainnetRpcUrlRequired`](crate::profile::loader::ProfileLoadError::MainnetRpcUrlRequired).
     ///
-    /// The loader checks the value with [`check_endpoint_url`] and refuses a
+    /// The loader checks the value with [`check_endpoint_url_for_requirements`] and refuses a
     /// value that breaks the endpoint rule with
     /// [`ProfileLoadError::InvalidEndpointUrl`](crate::profile::loader::ProfileLoadError::InvalidEndpointUrl).
     pub rpc_url: String,
@@ -737,17 +745,18 @@ pub struct Profile {
 
     /// Native cross-check threshold in stroops; the witness runs at or above the effective value.
     ///
-    /// The effective threshold is `max(cross_check_threshold_stroops,
-    /// MINIMUM_FLOOR)` — callers MUST call
-    /// [`Profile::effective_cross_check_threshold_stroops`] rather than
-    /// reading this field directly.
+    /// [`Profile::effective_cross_check_threshold_stroops`] supplies the profile
+    /// threshold as `max(cross_check_threshold_stroops, MINIMUM_FLOOR)`.
+    /// Witness selection uses [`crate::cross_check::ThresholdSet::threshold_for_requirements`]
+    /// to combine it with signed thresholds and effective protections.
     ///
-    /// The floor ([`MINIMUM_FLOOR`]) is 1 000 XLM (10^10 stroops)
-    /// and cannot be configured below this value. MCP payment and account-creation
-    /// commits at or above the threshold require a witness. Memo-less payments
-    /// with an oracle require one at any value. Testnet warns when the oracle is absent.
-    /// A required missing oracle refuses on mainnet, which also requires its
-    /// provider attestation and a `[providers.primary]` record.
+    /// The profile floor ([`MINIMUM_FLOOR`]) is 1 000 XLM (10^10 stroops).
+    /// A lower signed threshold still governs. MCP payment and account-creation
+    /// commits at or above the composed threshold require a witness.
+    /// Memo-less payments with an oracle require one at any value.
+    /// Standard testnet warns when a required oracle is absent.
+    /// Protected profiles refuse a required missing oracle and require its
+    /// provider attestation and a `[providers.primary]` record when consumed.
     #[serde(alias = "usd_threshold")]
     pub cross_check_threshold_stroops: u64,
 
@@ -848,7 +857,7 @@ pub struct Profile {
     pub counterparty_cache_key_id: KeyringEntryRef,
 
     /// Oracle RPC endpoint for high-value native-XLM rebuilds and MCP SEP-29 reads.
-    /// Mainnet requires a matching `providers.oracle` record asserting independent
+    /// Protected profiles require a matching `providers.oracle` record asserting independent
     /// administration and a host distinct from the primary, and a
     /// `[providers.primary]` record.
     /// An absent URL skips these second-endpoint checks at load. Mainnet
@@ -857,8 +866,9 @@ pub struct Profile {
     /// [`require_mainnet_oracle`](crate::mainnet::oracle::require_mainnet_oracle).
     /// A high-value rebuild mismatch reports `simulation.divergence`.
     ///
-    /// The loader checks a configured value with [`check_endpoint_url`].
-    /// Mainnet reads it from the profile file only. Debug redacts the URL.
+    /// The loader checks a configured value with [`check_endpoint_url_for_requirements`].
+    /// Protected testnet and mainnet require HTTPS without userinfo in both builds.
+    /// Both read it from the profile file only. Debug redacts the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oracle_provider_url: Option<Url>,
 
@@ -927,10 +937,10 @@ pub struct Profile {
     /// the profile's network; absence returns
     /// [`crate::profile::loader::ProfileLoadError::MulticallRequiresSecondaryRpc`].
     ///
-    /// Mainnet requires `providers.secondary`, its independence assertion,
+    /// Protected profiles require `providers.secondary`, its independence assertion,
     /// and a host distinct from the primary, and a `[providers.primary]` record.
     /// Host difference is a naming convention; the operator attests separate administration.
-    /// The loader applies [`check_endpoint_url`] and reads mainnet URLs from the file only.
+    /// The loader applies [`check_endpoint_url_for_requirements`]. Protected URLs are file-only.
     /// Debug redacts the URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_rpc_url: Option<String>,
@@ -1027,6 +1037,8 @@ pub struct RedactedProfile {
     pub version: u32,
     /// Operator-facing value of [`Profile::chain_id`].
     pub chain_id: Caip2,
+    /// Effective protection level derived from [`Profile::protection_requirements`].
+    pub protections: ProtectionSetting,
     /// Scheme, host, and port of [`Profile::rpc_url`].
     pub rpc_url: String,
     /// Operator-facing value of [`Profile::network_passphrase`].
@@ -1415,6 +1427,7 @@ impl std::fmt::Debug for Profile {
         f.debug_struct("Profile")
             .field("version", &self.version)
             .field("chain_id", &self.chain_id)
+            .field("protections", &self.protections)
             .field("rpc_url", &"[redacted]")
             .field("network_passphrase", &self.network_passphrase)
             .field("mcp_signer_default", &self.mcp_signer_default)
@@ -1492,6 +1505,21 @@ pub(crate) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
 ];
 
 impl Profile {
+    /// Returns the effective protection requirements derived from `chain_id`
+    /// and the stored `protections` setting.
+    ///
+    /// A mainnet chain is always protected, whatever the stored field holds.
+    #[must_use]
+    pub fn protection_requirements(&self) -> ProtectionRequirements {
+        ProtectionRequirements::effective(self.chain_id, self.protections)
+    }
+
+    /// Returns the `protections` value stored in the profile file, if any.
+    #[must_use]
+    pub fn stored_protections(&self) -> Option<ProtectionSetting> {
+        self.protections
+    }
+
     /// Whether a loader overlay (environment or programmatic) set this top-level
     /// key; an alias is reported as written.
     #[must_use]
@@ -1532,11 +1560,13 @@ impl Profile {
     /// Returns the operator-facing view with URL credentials and paths removed.
     #[must_use]
     pub fn redacted(&self) -> RedactedProfile {
+        let effective_protections = self.protection_requirements().setting();
         // Persisted fields are cloned with URL redaction. Overlay provenance stays internal.
         let Self {
             overlaid_fields: _,
             version,
             chain_id,
+            protections: _,
             rpc_url,
             network_passphrase,
             mcp_signer_default,
@@ -1569,6 +1599,7 @@ impl Profile {
         RedactedProfile {
             version: *version,
             chain_id: *chain_id,
+            protections: effective_protections,
             rpc_url: crate::redact::redact_url_authority(rpc_url),
             network_passphrase: network_passphrase.clone(),
             mcp_signer_default: mcp_signer_default.clone(),
@@ -1666,7 +1697,7 @@ impl Profile {
     }
 
     /// Checks the three endpoint fields against the endpoint rule of
-    /// [`check_endpoint_url`] for this profile's chain: `rpc_url`, then
+    /// [`check_endpoint_url_for_requirements`] for this profile: `rpc_url`, then
     /// `secondary_rpc_url` and `oracle_provider_url` when present.
     ///
     /// `profile init` and `profile migrate` apply this check before they write
@@ -1697,12 +1728,17 @@ impl Profile {
     /// # }
     /// ```
     pub fn validate_endpoint_urls(&self) -> Result<(), EndpointUrlError> {
-        check_endpoint_url("rpc_url", &self.rpc_url, self.chain_id)?;
+        let requirements = self.protection_requirements();
+        check_endpoint_url_for_requirements("rpc_url", &self.rpc_url, requirements)?;
         if let Some(secondary) = self.secondary_rpc_url.as_deref() {
-            check_endpoint_url("secondary_rpc_url", secondary, self.chain_id)?;
+            check_endpoint_url_for_requirements("secondary_rpc_url", secondary, requirements)?;
         }
         if let Some(oracle) = &self.oracle_provider_url {
-            check_endpoint_url("oracle_provider_url", oracle.as_str(), self.chain_id)?;
+            check_endpoint_url_for_requirements(
+                "oracle_provider_url",
+                oracle.as_str(),
+                requirements,
+            )?;
         }
         Ok(())
     }
@@ -1742,42 +1778,13 @@ impl Profile {
         nonce_service: impl Into<String>,
         nonce_account: impl Into<String>,
     ) -> ProfileBuilder {
-        use super::caip2::{TESTNET_PASSPHRASE, TESTNET_RPC_URL};
-        let signer_account = signer_account.into();
-        // Use signer_account as the profile-name base for v2 key derivation.
-        // Callers that supply a distinct profile name should call
-        // `with_profile_name` on the returned builder.
-        let derived_name = signer_account.clone();
-        ProfileBuilder {
-            version: 2,
-            chain_id: Caip2::Testnet,
-            rpc_url: TESTNET_RPC_URL.to_owned(),
-            network_passphrase: TESTNET_PASSPHRASE.to_owned(),
-            mcp_signer_default: KeyringEntryRef::new(signer_service, signer_account),
-            mcp_nonce_key_alias: KeyringEntryRef::new(nonce_service, nonce_account),
-            cross_check_threshold_stroops: MINIMUM_FLOOR,
-            cross_check_thresholds: CrossCheckThresholds::default(),
-            classic_fee_per_op_stroops: None,
-            classic_max_fee_per_op_stroops: None,
-            submit_timeout_seconds: None,
-            audit_log_path: None,
-            mcp_disabled: false,
-            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
-            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
-            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
-            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
-            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
-                &derived_name,
-            ),
-            oracle_provider_url: None,
-            providers: None,
-            policy: PolicyConfig::default(),
-            wallet: WalletConfig::default(),
-            smart_account_max_context_rule_scan_id: None,
-            session_rule_max_horizon_ledgers: None,
-            secondary_rpc_url: None,
-            profile_name: derived_name,
-        }
+        use super::caip2::TESTNET_RPC_URL;
+        ProfileBuilder::for_chain(
+            Caip2::Testnet,
+            TESTNET_RPC_URL.to_owned(),
+            KeyringEntryRef::new(signer_service, signer_account),
+            KeyringEntryRef::new(nonce_service, nonce_account),
+        )
     }
 
     /// Constructs a testnet [`ProfileBuilder`] with an explicit profile name.
@@ -1833,39 +1840,12 @@ impl Profile {
         nonce_service: impl Into<String>,
         nonce_account: impl Into<String>,
     ) -> ProfileBuilder {
-        use super::caip2::MAINNET_PASSPHRASE;
-        let signer_account = signer_account.into();
-        let derived_name = signer_account.clone();
-        ProfileBuilder {
-            version: 2,
-            chain_id: Caip2::Mainnet,
-            rpc_url: rpc_url.into(),
-            network_passphrase: MAINNET_PASSPHRASE.to_owned(),
-            mcp_signer_default: KeyringEntryRef::new(signer_service, signer_account),
-            mcp_nonce_key_alias: KeyringEntryRef::new(nonce_service, nonce_account),
-            cross_check_threshold_stroops: MINIMUM_FLOOR,
-            cross_check_thresholds: CrossCheckThresholds::default(),
-            classic_fee_per_op_stroops: None,
-            classic_max_fee_per_op_stroops: None,
-            submit_timeout_seconds: None,
-            audit_log_path: None,
-            mcp_disabled: false,
-            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
-            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
-            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
-            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
-            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
-                &derived_name,
-            ),
-            oracle_provider_url: None,
-            providers: None,
-            policy: PolicyConfig::default(),
-            wallet: WalletConfig::default(),
-            smart_account_max_context_rule_scan_id: None,
-            session_rule_max_horizon_ledgers: None,
-            secondary_rpc_url: None,
-            profile_name: derived_name,
-        }
+        ProfileBuilder::for_chain(
+            Caip2::Mainnet,
+            rpc_url.into(),
+            KeyringEntryRef::new(signer_service, signer_account),
+            KeyringEntryRef::new(nonce_service, nonce_account),
+        )
     }
 
     /// Mainnet equivalent of [`Profile::builder_testnet_named`], taking the RPC
@@ -1910,9 +1890,10 @@ impl Profile {
 ///
 /// No separate host check exists: the `url` crate refuses an `http` or
 /// `https` URL with an empty host at parse time, so every URL that passes the
-/// first two checks has a host.  Mainnet has no plaintext exception, loopback
-/// included; a local development endpoint belongs on a testnet profile.  A
-/// testnet endpoint may use `http` and may carry userinfo.
+/// first two checks has a host. Mainnet has no plaintext exception, loopback
+/// included. This chain-only compatibility API uses standard protections for
+/// testnet, allowing HTTP and userinfo. Profile callers use
+/// [`check_endpoint_url_for_requirements`] to enforce effective protections.
 ///
 /// `field` names the profile field in the error.  The error never carries the
 /// URL or any part of it, because the URL may hold a credential.
@@ -1939,12 +1920,27 @@ pub fn check_endpoint_url(
     raw: &str,
     chain: Caip2,
 ) -> Result<Url, EndpointUrlError> {
+    check_endpoint_url_for_requirements(field, raw, ProtectionRequirements::effective(chain, None))
+}
+
+/// Checks a profile endpoint against its effective protection requirements.
+///
+/// Protected profiles require HTTPS without userinfo. All profiles require
+/// an absolute HTTP or HTTPS URL. Errors contain no part of the URL.
+///
+/// # Errors
+/// Returns the first parse, scheme, HTTPS, or userinfo refusal, in that order.
+pub fn check_endpoint_url_for_requirements(
+    field: &'static str,
+    raw: &str,
+    requirements: ProtectionRequirements,
+) -> Result<Url, EndpointUrlError> {
     let reject = |reason| EndpointUrlError { field, reason };
     let url = Url::parse(raw).map_err(|error| reject(EndpointUrlRejection::Unparseable(error)))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(reject(EndpointUrlRejection::UnsupportedScheme));
     }
-    if chain.is_mainnet() {
+    if requirements.is_protected() {
         if url.scheme() != "https" {
             return Err(reject(EndpointUrlRejection::MainnetRequiresHttps));
         }
@@ -2321,6 +2317,171 @@ pub fn provider_operator_fold(name: &str) -> String {
     name.trim().to_uppercase().to_lowercase()
 }
 
+/// Normalizes a provider record `host` string with one trailing dot removed.
+pub(crate) fn normalized_record_host(raw: &str) -> Option<String> {
+    let host = url::Host::parse(raw).ok()?.to_string();
+    let host = host.strip_suffix('.').unwrap_or(&host);
+    (!host.is_empty()).then(|| host.to_owned())
+}
+
+const fn attestation_err(
+    field: &'static str,
+    reason: ProviderAttestationRejection,
+) -> ProviderAttestationError {
+    ProviderAttestationError { field, reason }
+}
+
+/// Checks a provider record's operator and host against its endpoint URL.
+pub(crate) fn check_provider_record_operator_and_host(
+    role: ProviderRole,
+    operator: &str,
+    host: &str,
+    url: &str,
+) -> Result<(), ProviderAttestationError> {
+    if operator.trim().is_empty() {
+        return Err(attestation_err(
+            role.operator_field(),
+            ProviderAttestationRejection::EmptyOperator,
+        ));
+    }
+    if !matches!(
+        (normalized_record_host(host), provider_host(url)),
+        (Some(record_host), Some(url_host)) if record_host == url_host
+    ) {
+        return Err(attestation_err(
+            role.host_field(),
+            ProviderAttestationRejection::HostMismatch {
+                url_field: role.url_field(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Checks independence and distinct primary host for a secondary or oracle record.
+pub(crate) fn check_provider_record_independence(
+    role: ProviderRole,
+    independent_of_primary: bool,
+    url: &str,
+    primary_url: &str,
+    requirements: ProtectionRequirements,
+) -> Result<(), ProviderAttestationError> {
+    if requirements.is_protected() && !independent_of_primary {
+        return Err(attestation_err(
+            role.independence_field(),
+            ProviderAttestationRejection::IndependenceRequired,
+        ));
+    }
+    if independent_of_primary && same_provider_host(url, primary_url) {
+        return Err(attestation_err(
+            role.url_field(),
+            ProviderAttestationRejection::SamePrimaryHost {
+                record_field: role.record_field(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Checks that a secondary or oracle record names an operator distinct from primary.
+pub(crate) fn check_provider_operator_distinct(
+    role: ProviderRole,
+    operator: &str,
+    primary_operator: &str,
+) -> Result<(), ProviderAttestationError> {
+    if same_provider_operator(operator, primary_operator) {
+        return Err(attestation_err(
+            role.operator_field(),
+            ProviderAttestationRejection::SharedOperator,
+        ));
+    }
+    Ok(())
+}
+
+/// Refusal from validating a profile's URLs and provider records for one role.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum RoleProviderValidationError {
+    /// An endpoint URL breaks the profile's endpoint rule.
+    #[error(transparent)]
+    EndpointUrl(#[from] EndpointUrlError),
+    /// A provider record breaks the protected provider rules.
+    #[error(transparent)]
+    ProviderAttestation(#[from] ProviderAttestationError),
+}
+
+impl RoleProviderValidationError {
+    /// Maps this refusal to its operator-facing [`crate::error::ValidationError`].
+    #[must_use]
+    pub fn to_validation_error(&self, profile_name: &str) -> crate::error::ValidationError {
+        match self {
+            Self::EndpointUrl(error) => error.to_validation_error(),
+            Self::ProviderAttestation(source) => {
+                crate::error::ValidationError::ProviderAttestationInvalid {
+                    name: profile_name.to_owned(),
+                    source: source.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// Validates endpoint URLs and protected provider records for one consumed role.
+///
+/// # Errors
+/// Returns [`RoleProviderValidationError::EndpointUrl`] or
+/// [`RoleProviderValidationError::ProviderAttestation`] on the first violation.
+pub fn check_profile_role_provider(
+    profile: &Profile,
+    role: ProviderRole,
+    role_url: &str,
+) -> Result<(), RoleProviderValidationError> {
+    use ProviderAttestationRejection as Reason;
+    let requirements = profile.protection_requirements();
+    check_endpoint_url_for_requirements("rpc_url", &profile.rpc_url, requirements)?;
+    if role != ProviderRole::Primary {
+        check_endpoint_url_for_requirements(role.url_field(), role_url, requirements)?;
+    }
+    if !requirements.is_protected() {
+        return Ok(());
+    }
+    let providers = profile.providers.as_ref();
+    let primary = providers.and_then(|p| p.primary.as_ref());
+    if let Some(p) = primary {
+        check_provider_record_operator_and_host(
+            ProviderRole::Primary,
+            &p.operator,
+            &p.host,
+            &profile.rpc_url,
+        )?;
+    }
+    let record = match role {
+        ProviderRole::Primary => return Ok(()),
+        ProviderRole::Secondary => providers.and_then(|p| p.secondary.as_ref()),
+        ProviderRole::Oracle => providers.and_then(|p| p.oracle.as_ref()),
+    };
+    let record = record.ok_or_else(|| {
+        attestation_err(
+            role.record_field(),
+            Reason::MissingRecord {
+                url_field: role.url_field(),
+            },
+        )
+    })?;
+    check_provider_record_operator_and_host(role, &record.operator, &record.host, role_url)?;
+    check_provider_record_independence(
+        role,
+        record.independent_of_primary,
+        role_url,
+        &profile.rpc_url,
+        requirements,
+    )?;
+    let primary = primary
+        .ok_or_else(|| attestation_err("providers.primary", Reason::PrimaryRecordRequired))?;
+    check_provider_operator_distinct(role, &record.operator, &primary.operator)?;
+    Ok(())
+}
+
 /// The most bytes an RPC credential value may hold.
 pub const MAX_RPC_CREDENTIAL_BYTES: usize = 1024;
 
@@ -2659,6 +2820,8 @@ fn is_loopback_endpoint(url: &Url) -> bool {
 /// `https` unless its host is a loopback address, and a query placement's
 /// name repeats no parameter of the URL's query, compared byte for byte
 /// after decoding.
+/// This pure check accesses no wallet file, secret, client or request and runs in
+/// acceptance preflight before credential resolution.
 ///
 /// # Errors
 ///
@@ -2666,7 +2829,7 @@ fn is_loopback_endpoint(url: &Url) -> bool {
 /// [`ProviderAttestationRejection::InsecureCredentialEndpoint`] on the role's
 /// URL field, or [`ProviderAttestationRejection::InvalidQueryParameterName`]
 /// on the placement name. A URL that does not parse refuses as insecure.
-pub(crate) fn check_rpc_credential_endpoint(
+pub fn check_rpc_credential_endpoint(
     role: ProviderRole,
     url: &str,
     placement: &RpcCredentialPlacement,
@@ -2821,9 +2984,9 @@ pub enum ProviderAttestationRejection {
         /// Static name of the endpoint field.
         url_field: &'static str,
     },
-    /// A mainnet endpoint has no corresponding record.
+    /// A protected profile endpoint has no corresponding record.
     #[error(
-        "is required on mainnet while `{url_field}` is set; add this table with \
+        "is required on a protected profile while `{url_field}` is set; add this table with \
          operator, host, and independent_of_primary = true in the profile file"
     )]
     MissingRecord {
@@ -2857,9 +3020,9 @@ pub enum ProviderAttestationRejection {
          use http); correct the URL in the profile file or the environment overlay"
     )]
     InsecureCredentialEndpoint,
-    /// A mainnet record does not attest independence.
+    /// A protected profile record does not attest independence.
     #[error(
-        "must be true on mainnet; confirm separate administration from the primary, \
+        "must be true on a protected profile; confirm separate administration from the primary, \
          then set this field in the profile file"
     )]
     IndependenceRequired,
@@ -2872,22 +3035,22 @@ pub enum ProviderAttestationRejection {
         /// Static name of the provider table.
         record_field: &'static str,
     },
-    /// A mainnet profile with a second endpoint has no primary record.
+    /// A protected profile with a second endpoint has no primary record.
     #[error(
-        "is required on mainnet while `secondary_rpc_url` or `oracle_provider_url` is set; \
+        "is required on a protected profile while `secondary_rpc_url` or `oracle_provider_url` is set; \
          add this table with operator and host in the profile file"
     )]
     PrimaryRecordRequired,
-    /// A mainnet secondary or oracle record names the primary's operator.
+    /// A protected profile secondary or oracle record names the primary's operator.
     #[error(
-        "names the operator of the primary endpoint; on mainnet this endpoint needs another \
+        "names the operator of the primary endpoint; on a protected profile this endpoint needs another \
          operator: choose such an endpoint, or correct the operator, in the profile file"
     )]
     SharedOperator,
 }
 
 /// A profile endpoint field that breaks the endpoint rule of
-/// [`check_endpoint_url`].
+/// [`check_endpoint_url_for_requirements`].
 ///
 /// Names the field and the check it failed.  Neither `Display` nor `Debug`
 /// echoes the URL or any part of it: the URL may carry a credential.
@@ -2900,7 +3063,29 @@ pub struct EndpointUrlError {
     pub reason: EndpointUrlRejection,
 }
 
-/// The check an endpoint URL failed; see [`check_endpoint_url`].
+impl EndpointUrlError {
+    /// Maps this URL error to `validation.config_invalid` with fixed field and
+    /// rule text, omitting the URL, userinfo, query, and parser diagnostic.
+    #[must_use]
+    pub fn to_validation_error(&self) -> crate::error::ValidationError {
+        let summary = match self.reason {
+            EndpointUrlRejection::Unparseable(_) => "is not a valid URL",
+            EndpointUrlRejection::UnsupportedScheme => "must be an http or https URL",
+            EndpointUrlRejection::MainnetRequiresHttps => {
+                "must be an https URL on a protected profile"
+            }
+            EndpointUrlRejection::MainnetCredentialInUrl => {
+                "carries a username or password, which a protected profile does not accept"
+            }
+        };
+        crate::error::ValidationError::ConfigInvalid {
+            component: "profile",
+            reason: format!("profile field `{}` {summary}", self.field),
+        }
+    }
+}
+
+/// The check an endpoint URL failed; see [`check_endpoint_url_for_requirements`].
 ///
 /// No variant holds any part of the refused URL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -2913,12 +3098,12 @@ pub enum EndpointUrlRejection {
     /// The scheme is neither `http` nor `https`.
     #[error("must be an http or https URL")]
     UnsupportedScheme,
-    /// A mainnet endpoint uses a scheme other than `https`.
-    #[error("must be an https URL on a mainnet profile")]
+    /// A protected profile endpoint uses a scheme other than `https`.
+    #[error("must be an https URL on a protected profile")]
     MainnetRequiresHttps,
-    /// A mainnet endpoint carries a username or a password.
+    /// A protected profile endpoint carries a username or a password.
     #[error(
-        "carries a username or password, which a mainnet profile does not accept; \
+        "carries a username or password, which a protected profile does not accept; \
          remove the userinfo from the URL in the profile file"
     )]
     MainnetCredentialInUrl,
@@ -2934,8 +3119,8 @@ pub enum EndpointUrlRejection {
 /// [`Profile::builder_mainnet`].
 #[must_use]
 pub struct ProfileBuilder {
-    version: u32,
     chain_id: Caip2,
+    protections: Option<ProtectionSetting>,
     rpc_url: String,
     network_passphrase: String,
     mcp_signer_default: KeyringEntryRef,
@@ -2963,6 +3148,56 @@ pub struct ProfileBuilder {
 }
 
 impl ProfileBuilder {
+    /// Shared default initialization for both chain builders.
+    fn for_chain(
+        chain_id: Caip2,
+        rpc_url: String,
+        signer: KeyringEntryRef,
+        nonce: KeyringEntryRef,
+    ) -> Self {
+        let derived_name = signer.account.clone();
+        Self {
+            chain_id,
+            protections: None,
+            rpc_url,
+            network_passphrase: chain_id.network_passphrase().to_owned(),
+            mcp_signer_default: signer,
+            mcp_nonce_key_alias: nonce,
+            cross_check_threshold_stroops: MINIMUM_FLOOR,
+            cross_check_thresholds: CrossCheckThresholds::default(),
+            classic_fee_per_op_stroops: None,
+            classic_max_fee_per_op_stroops: None,
+            submit_timeout_seconds: None,
+            audit_log_path: None,
+            mcp_disabled: false,
+            audit_log_hash_chain_key_id: KeyringEntryRef::default_audit_key(&derived_name),
+            policy_owner_key_id: KeyringEntryRef::default_owner_key(&derived_name),
+            attestation_key_id: KeyringEntryRef::default_attestation_key(&derived_name),
+            counterparty_cache_key_id: KeyringEntryRef::default_counterparty_key(&derived_name),
+            policy_window_state_key_id: KeyringEntryRef::default_policy_window_state_key(
+                &derived_name,
+            ),
+            oracle_provider_url: None,
+            providers: None,
+            policy: PolicyConfig::default(),
+            wallet: WalletConfig::default(),
+            smart_account_max_context_rule_scan_id: None,
+            session_rule_max_horizon_ledgers: None,
+            secondary_rpc_url: None,
+            profile_name: derived_name,
+        }
+    }
+
+    /// Sets or clears the stored protection level.
+    ///
+    /// The builder does not validate the combination of chain and setting;
+    /// the loader and `profile init` refuse `Standard` on mainnet.
+    #[must_use = "builder setters return the updated builder by value"]
+    pub fn protections(mut self, setting: impl Into<Option<ProtectionSetting>>) -> Self {
+        self.protections = setting.into();
+        self
+    }
+
     /// Re-derives the v2 keyring entry references from an explicit profile name.
     ///
     /// Use this when the profile name differs from the `signer_account` value
@@ -3221,10 +3456,15 @@ impl ProfileBuilder {
         let audit_log_path = self
             .audit_log_path
             .unwrap_or_else(|| default_audit_log_path_for(&self.profile_name));
+        let version = ProtectionRequirements::derive(self.chain_id, self.protections).map_or(
+            STANDARD_SCHEMA_VERSION,
+            ProtectionRequirements::schema_version,
+        );
         Profile {
             overlaid_fields: Vec::new(),
-            version: self.version,
+            version,
             chain_id: self.chain_id,
+            protections: self.protections,
             rpc_url: self.rpc_url,
             network_passphrase: self.network_passphrase,
             mcp_signer_default: self.mcp_signer_default,
@@ -3824,6 +4064,7 @@ mod tests {
             overlaid_fields: _,
             version: _,
             chain_id: _,
+            protections: _,
             rpc_url: _,
             network_passphrase: _,
             mcp_signer_default,
@@ -3923,25 +4164,108 @@ mod tests {
         );
     }
 
+    /// `Profile::builder_testnet` sets the expected default network identity,
+    /// version, derived keyring coordinates, policy engine, wallet unlock TTL,
+    /// and absent optional fields.
     #[test]
     #[serial_test::serial]
-    fn testnet_builder_chain_id() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.chain_id, crate::profile::caip2::Caip2::Testnet);
-        assert!(!p.chain_id.is_mainnet());
-    }
+    fn testnet_builder_defaults() {
+        type DefaultCheck = fn(&Profile, &str);
+        let cases: &[(&str, DefaultCheck)] = &[
+            ("chain_id", |p, case| {
+                assert_eq!(
+                    p.chain_id,
+                    crate::profile::caip2::Caip2::Testnet,
+                    "case {case}"
+                );
+                assert!(!p.chain_id.is_mainnet(), "case {case}");
+            }),
+            ("passphrase_derived_from_chain_id", |p, case| {
+                assert_eq!(p.network_passphrase, TESTNET_PASSPHRASE, "case {case}");
+            }),
+            ("mcp_disabled_default_false", |p, case| {
+                assert!(!p.mcp_disabled, "case {case}");
+            }),
+            ("classic_fee_per_op_default_none", |p, case| {
+                assert_eq!(p.classic_fee_per_op_stroops, None, "case {case}");
+            }),
+            ("version_is_2", |p, case| {
+                assert_eq!(p.version, 2, "case {case}");
+            }),
+            ("audit_key_default_derived_name", |p, case| {
+                assert_eq!(
+                    p.audit_log_hash_chain_key_id.service, "stellar-agent-audit-test-profile",
+                    "case {case}"
+                );
+                assert_eq!(
+                    p.audit_log_hash_chain_key_id.account, "default",
+                    "case {case}"
+                );
+            }),
+            ("owner_key_default_derived_name", |p, case| {
+                assert_eq!(
+                    p.policy_owner_key_id.service, "stellar-agent-owner-test-profile",
+                    "case {case}"
+                );
+                assert_eq!(p.policy_owner_key_id.account, "default", "case {case}");
+            }),
+            ("attestation_key_default_derived_name", |p, case| {
+                assert_eq!(
+                    p.attestation_key_id.service, "stellar-agent-attestation-test-profile",
+                    "case {case}"
+                );
+                assert_eq!(p.attestation_key_id.account, "default", "case {case}");
+            }),
+            ("counterparty_key_default_derived_name", |p, case| {
+                assert_eq!(
+                    p.counterparty_cache_key_id.service, "stellar-agent-counterparty-test-profile",
+                    "case {case}"
+                );
+                assert_eq!(
+                    p.counterparty_cache_key_id.account, "default",
+                    "case {case}"
+                );
+            }),
+            ("oracle_provider_url_default_none", |p, case| {
+                assert_eq!(p.oracle_provider_url, None, "case {case}");
+            }),
+            ("policy_engine_default_v1_for_new_profiles", |p, case| {
+                assert_eq!(
+                    p.policy.engine,
+                    PolicyEngineKind::V1,
+                    "case {case}: new profiles must default to V1"
+                );
+            }),
+            ("wallet_config_default_unlock_ttl_is_30", |p, case| {
+                assert_eq!(p.wallet.unlock_ttl_seconds, 30, "case {case}");
+            }),
+            ("pool_fields_none_in_new_profile", |p, case| {
+                assert!(
+                    p.pool_master_key_id.is_none(),
+                    "case {case}: pool_master_key_id must be None in a newly built profile"
+                );
+                assert!(
+                    p.pool_config.is_none(),
+                    "case {case}: pool_config must be None in a newly built profile"
+                );
+            }),
+            ("smart_account_max_scan_id_defaults_to_none", |p, case| {
+                assert_eq!(
+                    p.smart_account_max_context_rule_scan_id, None,
+                    "case {case}"
+                );
+            }),
+        ];
 
-    #[test]
-    #[serial_test::serial]
-    fn testnet_builder_passphrase_derived_from_chain_id() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.network_passphrase, TESTNET_PASSPHRASE);
+        for &(case, check) in cases {
+            let sandbox_msg = format!("case {case}: create state sandbox");
+            let storage_sandbox =
+                stellar_agent_test_support::sandbox::StateSandbox::new().expect(&sandbox_msg);
+            let _storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            let p = make_testnet_profile();
+            check(&p, case);
+        }
     }
 
     #[test]
@@ -4117,6 +4441,26 @@ mod tests {
     }
 
     #[test]
+    fn chain_only_endpoint_url_keeps_default_requirements() {
+        assert!(check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Testnet).is_ok());
+        assert_eq!(
+            check_endpoint_url("rpc_url", "http://user@example.com", Caip2::Mainnet)
+                .unwrap_err()
+                .reason,
+            EndpointUrlRejection::MainnetRequiresHttps
+        );
+        assert_eq!(
+            check_endpoint_url("rpc_url", "https://user@example.com", Caip2::Mainnet)
+                .unwrap_err()
+                .reason,
+            EndpointUrlRejection::MainnetCredentialInUrl
+        );
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            assert!(check_endpoint_url("rpc_url", "https://example.com", chain).is_ok());
+        }
+    }
+
+    #[test]
     #[serial_test::serial]
     fn validate_endpoint_urls_invalid() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -4213,16 +4557,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn mcp_disabled_default_false() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert!(!p.mcp_disabled);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn mcp_disabled_builder() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -4231,16 +4565,6 @@ mod tests {
             .mcp_disabled()
             .build();
         assert!(p.mcp_disabled);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn classic_fee_per_op_default_none() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.classic_fee_per_op_stroops, None);
     }
 
     #[test]
@@ -4333,30 +4657,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn version_is_2() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.version, 2);
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn audit_key_default_derived_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(
-            p.audit_log_hash_chain_key_id.service,
-            "stellar-agent-audit-test-profile"
-        );
-        assert_eq!(p.audit_log_hash_chain_key_id.account, "default");
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn default_audit_log_path_for_appends_profile_log_under_audit() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -4415,75 +4715,6 @@ mod tests {
         let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
         let path = default_audit_log_path_for("profile/fixture");
         assert_eq!(path, sandbox.path().join("audit/profile_fixture.jsonl"));
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn owner_key_default_derived_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(
-            p.policy_owner_key_id.service,
-            "stellar-agent-owner-test-profile"
-        );
-        assert_eq!(p.policy_owner_key_id.account, "default");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn attestation_key_default_derived_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(
-            p.attestation_key_id.service,
-            "stellar-agent-attestation-test-profile"
-        );
-        assert_eq!(p.attestation_key_id.account, "default");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn counterparty_key_default_derived_name() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(
-            p.counterparty_cache_key_id.service,
-            "stellar-agent-counterparty-test-profile"
-        );
-        assert_eq!(p.counterparty_cache_key_id.account, "default");
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn oracle_provider_url_default_none() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.oracle_provider_url, None);
-    }
-
-    /// New profiles minted via the builder default to `V1`.  Migrated profiles
-    /// retain `Noop` — see `migrate_v1_to_v2_produces_noop_engine` in
-    /// `migrate.rs`.
-    #[test]
-    #[serial_test::serial]
-    fn policy_engine_default_v1_for_new_profiles() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(
-            p.policy.engine,
-            PolicyEngineKind::V1,
-            "new profiles must default to V1"
-        );
     }
 
     /// Both testnet and mainnet builder-produced profiles default to `V1`.
@@ -4782,6 +5013,7 @@ mod tests {
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
         let mut profile = Profile::builder_testnet("svc", "acct", "nonce", "acct")
+            .protections(ProtectionSetting::MainnetEquivalent)
             .rpc_url("https://user:SENTINEL-PRIMARY@primary.example:8443/v1/SENTINEL-PRIMARY-PATH?key=SENTINEL-PRIMARY-QUERY")
             .oracle_provider_url(Url::parse("https://user:SENTINEL-ORACLE@oracle.example/SENTINEL-ORACLE-PATH?key=SENTINEL-ORACLE-QUERY").unwrap())
             .build();
@@ -5085,16 +5317,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn wallet_config_default_unlock_ttl_is_30() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.wallet.unlock_ttl_seconds, 30);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn builder_session_rule_max_horizon_ledgers_some_and_none() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -5176,25 +5398,6 @@ mod tests {
         assert_eq!(
             restored.secondary_rpc_url.as_deref(),
             Some("https://secondary.example.com")
-        );
-    }
-
-    // ── Pool fields are None in freshly built profiles ────────────────────────
-
-    #[test]
-    #[serial_test::serial]
-    fn pool_fields_none_in_new_profile() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert!(
-            p.pool_master_key_id.is_none(),
-            "pool_master_key_id must be None in a newly built profile"
-        );
-        assert!(
-            p.pool_config.is_none(),
-            "pool_config must be None in a newly built profile"
         );
     }
 
@@ -5604,16 +5807,6 @@ mod tests {
     }
 
     // ── smart_account_max_context_rule_scan_id ────────────────────────────────
-
-    #[test]
-    #[serial_test::serial]
-    fn smart_account_max_scan_id_defaults_to_none() {
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let p = make_testnet_profile();
-        assert_eq!(p.smart_account_max_context_rule_scan_id, None);
-    }
 
     #[test]
     #[serial_test::serial]
@@ -6150,5 +6343,419 @@ mod tests {
                 "{rendered}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_two_chain_builders_differ_only_in_chain_fields() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let url = "https://shared-rpc.example";
+        let testnet = Profile::builder_testnet("sig-svc", "acct", "nonce-svc", "nonce-acct")
+            .rpc_url(url)
+            .build();
+        let mainnet =
+            Profile::builder_mainnet(url, "sig-svc", "acct", "nonce-svc", "nonce-acct").build();
+
+        let mut testnet_doc: toml::Table =
+            toml::from_str(&toml::to_string(&testnet).unwrap()).unwrap();
+        let mut mainnet_doc: toml::Table =
+            toml::from_str(&toml::to_string(&mainnet).unwrap()).unwrap();
+        for key in ["chain_id", "network_passphrase"] {
+            assert!(testnet_doc.remove(key).is_some(), "missing {key}");
+            assert!(mainnet_doc.remove(key).is_some(), "missing {key}");
+        }
+        assert_eq!(testnet_doc, mainnet_doc);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_builder_sets_the_version_from_the_setting() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let protected_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(protected_testnet.version, 3);
+        assert_eq!(
+            protected_testnet.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+        assert!(protected_testnet.protection_requirements().is_protected());
+
+        let standard_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::Standard)
+            .build();
+        assert_eq!(standard_testnet.version, 2);
+        assert_eq!(
+            standard_testnet.stored_protections(),
+            Some(ProtectionSetting::Standard)
+        );
+        assert!(!standard_testnet.protection_requirements().is_protected());
+
+        let default_testnet = Profile::builder_testnet("s", "a", "n", "a").build();
+        assert_eq!(default_testnet.version, 2);
+        assert_eq!(default_testnet.stored_protections(), None);
+
+        let default_mainnet =
+            Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a").build();
+        assert_eq!(default_mainnet.version, 2);
+        assert_eq!(default_mainnet.stored_protections(), None);
+
+        let explicit_mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(explicit_mainnet.version, 2);
+        assert_eq!(
+            explicit_mainnet.stored_protections(),
+            Some(ProtectionSetting::MainnetEquivalent)
+        );
+
+        let invalid_mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a")
+            .protections(ProtectionSetting::Standard)
+            .build();
+        assert_eq!(invalid_mainnet.version, 2);
+        assert_eq!(
+            invalid_mainnet.stored_protections(),
+            Some(ProtectionSetting::Standard)
+        );
+        assert!(invalid_mainnet.protection_requirements().is_protected());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn redacted_profile_reports_the_effective_protections() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let default_testnet = Profile::builder_testnet("s", "a", "n", "a").build();
+        assert_eq!(
+            default_testnet.redacted().protections,
+            ProtectionSetting::Standard
+        );
+        assert!(format!("{default_testnet:?}").contains("protections: None"));
+
+        let protected_testnet = Profile::builder_testnet("s", "a", "n", "a")
+            .protections(ProtectionSetting::MainnetEquivalent)
+            .build();
+        assert_eq!(
+            protected_testnet.redacted().protections,
+            ProtectionSetting::MainnetEquivalent
+        );
+        assert!(format!("{protected_testnet:?}").contains("protections: Some(MainnetEquivalent)"));
+
+        let mainnet = Profile::builder_mainnet("https://rpc.example", "s", "a", "n", "a").build();
+        assert_eq!(
+            mainnet.redacted().protections,
+            ProtectionSetting::MainnetEquivalent
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn protected_role_provider_validation_matrix() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+
+        let valid_profile = |chain: Caip2| {
+            let mut p = if chain == Caip2::Mainnet {
+                Profile::builder_mainnet_named(
+                    "prot",
+                    "https://PRIMARY.example:8443/v1/rpc",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .build()
+            } else {
+                Profile::builder_testnet_named("prot", "s", "a", "n", "a")
+                    .protections(ProtectionSetting::MainnetEquivalent)
+                    .rpc_url("https://PRIMARY.example:8443/v1/rpc")
+                    .build()
+            };
+            p.secondary_rpc_url = Some("https://shared.example./rpc".to_owned());
+            p.oracle_provider_url = Some("https://shared.example/oracle".parse().unwrap());
+            p.providers = Some(Providers {
+                primary: Some(PrimaryProviderRecord::new("Primary Op", "primary.example.")),
+                secondary: Some(ProviderRecord::new("Shared Op", "SHARED.EXAMPLE", true)),
+                oracle: Some(ProviderRecord::new("Shared Op", "shared.example.", true)),
+            });
+            p
+        };
+
+        // Positive controls: case, trailing dot, port, path, and secondary/oracle sharing pass.
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            let profile = valid_profile(chain);
+            assert!(
+                check_profile_role_provider(
+                    &profile,
+                    ProviderRole::Secondary,
+                    profile.secondary_rpc_url.as_deref().unwrap()
+                )
+                .is_ok()
+            );
+            assert!(
+                check_profile_role_provider(
+                    &profile,
+                    ProviderRole::Oracle,
+                    profile.oracle_provider_url.as_ref().unwrap().as_str()
+                )
+                .is_ok()
+            );
+        }
+
+        // URL rule checks with secret sentinel scrubbed from Display and Debug.
+        let sentinel = "SECRET_SENTINEL_77";
+        let url_cases = [
+            (
+                format!("not a url {sentinel}"),
+                EndpointUrlRejection::Unparseable(url::ParseError::RelativeUrlWithoutBase),
+            ),
+            (
+                format!("ftp://host.example/{sentinel}"),
+                EndpointUrlRejection::UnsupportedScheme,
+            ),
+            (
+                format!("http://host.example/{sentinel}"),
+                EndpointUrlRejection::MainnetRequiresHttps,
+            ),
+            (
+                format!("https://{sentinel}:pw@host.example/rpc?k={sentinel}"),
+                EndpointUrlRejection::MainnetCredentialInUrl,
+            ),
+        ];
+        for (bad_url, expected) in &url_cases {
+            for role in [ProviderRole::Secondary, ProviderRole::Oracle] {
+                let profile = valid_profile(Caip2::Testnet);
+                let err = check_profile_role_provider(&profile, role, bad_url).unwrap_err();
+                assert!(
+                    matches!(
+                        (&err, expected),
+                        (
+                            RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                                field,
+                                reason: EndpointUrlRejection::Unparseable(_),
+                            }),
+                            EndpointUrlRejection::Unparseable(_),
+                        ) if *field == role.url_field()
+                    ) || matches!(
+                        &err,
+                        RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                            field,
+                            reason,
+                        }) if *field == role.url_field() && reason == expected
+                    ),
+                    "unexpected {err:?}"
+                );
+                let validation = err.to_validation_error("prot");
+                assert_eq!(validation.code(), "validation.config_invalid");
+                assert!(!validation.to_string().contains(sentinel));
+                assert!(!format!("{validation:?}").contains(sentinel));
+            }
+            // Primary URL is also validated before provider records.
+            let mut primary_bad = valid_profile(Caip2::Testnet);
+            primary_bad.rpc_url = bad_url.clone();
+            let err = check_profile_role_provider(
+                &primary_bad,
+                ProviderRole::Oracle,
+                "https://shared.example/oracle",
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                RoleProviderValidationError::EndpointUrl(EndpointUrlError {
+                    field: "rpc_url",
+                    ..
+                })
+            ));
+        }
+
+        // Provider attestation matrix on protected testnet and mainnet.
+        for chain in [Caip2::Testnet, Caip2::Mainnet] {
+            for role in [ProviderRole::Secondary, ProviderRole::Oracle] {
+                let url = if role == ProviderRole::Secondary {
+                    "https://shared.example/rpc"
+                } else {
+                    "https://shared.example/oracle"
+                };
+
+                // Missing consumed role record.
+                let mut p = valid_profile(chain);
+                if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary = None;
+                } else {
+                    p.providers.as_mut().unwrap().oracle = None;
+                }
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.record_field(),
+                        reason: ProviderAttestationRejection::MissingRecord {
+                            url_field: role.url_field(),
+                        },
+                    })
+                );
+                let val = err.to_validation_error("prot");
+                assert_eq!(val.code(), "validation.provider_attestation_invalid");
+
+                // Empty operator on primary and on consumed role.
+                let mut p = valid_profile(chain);
+                p.providers
+                    .as_mut()
+                    .unwrap()
+                    .primary
+                    .as_mut()
+                    .unwrap()
+                    .operator = " \t ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary.operator",
+                        reason: ProviderAttestationRejection::EmptyOperator,
+                    })
+                );
+
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.operator = "   ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.operator_field(),
+                        reason: ProviderAttestationRejection::EmptyOperator,
+                    })
+                );
+
+                // Host mismatch on consumed role and on primary.
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.host = "other.example".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.host_field(),
+                        reason: ProviderAttestationRejection::HostMismatch {
+                            url_field: role.url_field(),
+                        },
+                    })
+                );
+
+                let mut p = valid_profile(chain);
+                p.providers.as_mut().unwrap().primary.as_mut().unwrap().host =
+                    "other.example".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary.host",
+                        reason: ProviderAttestationRejection::HostMismatch {
+                            url_field: "rpc_url",
+                        },
+                    })
+                );
+
+                // IndependenceRequired.
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.independent_of_primary = false;
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.independence_field(),
+                        reason: ProviderAttestationRejection::IndependenceRequired,
+                    })
+                );
+
+                // SamePrimaryHost (with case + trailing dot normalization).
+                let mut p = valid_profile(chain);
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.host = "primary.example".into();
+                let err = check_profile_role_provider(&p, role, "https://primary.example/alt")
+                    .unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.url_field(),
+                        reason: ProviderAttestationRejection::SamePrimaryHost {
+                            record_field: role.record_field(),
+                        },
+                    })
+                );
+
+                // PrimaryRecordRequired.
+                let mut p = valid_profile(chain);
+                p.providers.as_mut().unwrap().primary = None;
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: "providers.primary",
+                        reason: ProviderAttestationRejection::PrimaryRecordRequired,
+                    })
+                );
+
+                // SharedOperator (with whitespace and case/sharp-s folding).
+                let mut p = valid_profile(chain);
+                p.providers
+                    .as_mut()
+                    .unwrap()
+                    .primary
+                    .as_mut()
+                    .unwrap()
+                    .operator = "Straße Ops".into();
+                let rec = if role == ProviderRole::Secondary {
+                    p.providers.as_mut().unwrap().secondary.as_mut().unwrap()
+                } else {
+                    p.providers.as_mut().unwrap().oracle.as_mut().unwrap()
+                };
+                rec.operator = "  STRASSE OPS  ".into();
+                let err = check_profile_role_provider(&p, role, url).unwrap_err();
+                assert_eq!(
+                    err,
+                    RoleProviderValidationError::ProviderAttestation(ProviderAttestationError {
+                        field: role.operator_field(),
+                        reason: ProviderAttestationRejection::SharedOperator,
+                    })
+                );
+            }
+        }
+
+        // Standard testnet control permits HTTP/userinfo and omits provider records.
+        let std_profile = Profile::builder_testnet_named("std", "s", "a", "n", "a")
+            .rpc_url("http://user:pw@127.0.0.1:8000")
+            .build();
+        assert!(
+            check_profile_role_provider(
+                &std_profile,
+                ProviderRole::Oracle,
+                "http://user:pw@127.0.0.1:8000"
+            )
+            .is_ok()
+        );
     }
 }

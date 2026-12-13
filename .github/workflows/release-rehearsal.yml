@@ -13,11 +13,10 @@ name: Release rehearsal
 # attested, or published.
 #
 # Each verify-packaged leg unpacks one archive on a runner of its target,
-# the Intel macOS archive under Rosetta 2, and checks the mainnet-write
-# marker of both binaries. The verify-crates job packages every workspace
+# the Intel macOS archive under Rosetta 2, and checks each name, version,
+# and mainnet-write marker. The verify-crates job packages every workspace
 # crate with RELEASE_TOOLCHAIN, the toolchain publish.yml packages with, and
-# checks the markers of the binaries that cargo's package verification
-# builds.
+# checks the resulting binaries' names, workspace versions, and markers.
 #
 # The workflow holds no credential: every job's token reads the repository
 # contents and nothing else, and no job uses an environment, a secret, or the
@@ -35,7 +34,7 @@ env:
   # The expected mainnet-write state is on.
   EXPECTED_MAINNET_WRITE: "on"
   # The toolchain publish.yml packages with.
-  RELEASE_TOOLCHAIN: "1.99.0"
+  RELEASE_TOOLCHAIN: "1.100.0"
 
 jobs:
   build:
@@ -83,7 +82,8 @@ jobs:
       # image, which carries its own cross-compiled libudev.
       - name: Install libudev (Linux hidapi)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
 
       - name: Install cross (for aarch64-unknown-linux-gnu)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -110,6 +110,21 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: bash .github/scripts/release/build.sh "$TARGET"
+
+      - name: Verify optimized Wasm identity and deployment security
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account \
+            --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- \
+            vendored_wasm_tests deployment::deploy::tests:: \
+            vendored_table_entries embedded_wasm_constants digest_constants \
+            verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes \
+            deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run \
+            deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run \
+            deploy_timelock_controller_dry_run deploy_policy_dry_run 2>&1 | tee optimized-tests.log
+          python3 .github/scripts/check-test-results.py optimized-tests.log --results 2 --expect stellar_agent_smart_account=lib --expect vendored_wasm_release_cfg=test:vendored_wasm_release_cfg --require-prefix stellar_agent_smart_account=lib=vendored_wasm_tests:: --require-prefix stellar_agent_smart_account=lib=deployment::deploy::tests:: --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=vendored_table_entries --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=embedded_wasm_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=digest_constants --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=verifier_allowlist_ --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=weighted_threshold_policy_hashes --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_smart_account_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_webauthn_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_ed25519_verifier_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_spending_limit_policy_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_timelock_controller_dry_run --require-prefix vendored_wasm_release_cfg=test:vendored_wasm_release_cfg=deploy_policy_dry_run
 
       - name: Read the workspace version
         id: version
@@ -231,11 +246,22 @@ jobs:
       - name: Pin the toolchain for every later step
         run: echo "RUSTUP_TOOLCHAIN=$RELEASE_TOOLCHAIN" >> "$GITHUB_ENV"
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Read workspace version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          version_re='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$'
+          [[ "$version" =~ $version_re ]] || { echo 'invalid workspace version' >&2; exit 2; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
       - name: Build and package every crate
         run: |
           mkdir -p target
           touch target/package-verification-start
           cargo package --workspace --locked
       - name: Verify packaged feature state
-        run: bash .github/scripts/check-packaged-markers.sh target target/package-verification-start "$EXPECTED_MAINNET_WRITE"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash .github/scripts/check-packaged-markers.sh target target/package-verification-start "$EXPECTED_MAINNET_WRITE" "$VERSION"

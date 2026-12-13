@@ -1,0 +1,1 @@
+- `smart-account rules create` now validates each `--signer-ed25519` entry's hex encoding and 32-byte key length before resolving or parsing its verifier, in input order, matching `smart-account signers set-signer-weight` and `smart-account signers batch-add`.

@@ -4,13 +4,15 @@
 Usage: check-docs-reads.py [--root ROOT] [--registry FILE] [--list]
 
 The check scans the Rust sources of every workspace member for reads of a
-documentation path, the paths .github/scripts/classify-docs-only.py treats as
-documentation:
+documentation path under the shared is_documentation rule:
 
 - ``docs/**/*.md``
 - ``*.md`` at the repository root
 - ``changelog.d/*.md``
 - ``skills/stellar-agent-wallet/**/*.md``
+
+The classifier also accepts exactly ``.github/PULL_REQUEST_TEMPLATE.md``
+for docs-only CI. That exception does not extend this check's scope.
 
 The documentation directories are ``docs``, ``changelog.d``, and ``skills``
 with their subdirectories.
@@ -65,19 +67,23 @@ These forms stay invisible to the check:
 - a proc macro that reads a documentation file while it expands, and an
   embedding crate that takes a directory, such as ``include_dir!``.
 
-The full suite still covers them, as the workflow triggers set it: every
-pull request into ``main`` runs the full ``ci.yml`` suite (``ci.yml:26-27``);
-every push to ``mainnet-write`` or ``main`` runs the workspace tests of the
-Coverage workflow, whose push trigger has no paths filter and whose
-measuring jobs run on every push (``coverage.yml:21-22``, ``:48``); a push that
-changes a path other than Markdown, ``LICENSE``, or ``.claude-plugin/**``
-runs ``ci.yml`` (``ci.yml:15-25``). A push that changes only Markdown skips
-``ci.yml``.
+Every pull request and push into ``main`` runs the full ``ci.yml`` suite.
+On ``next``, documentation-only changes run the documentation tests.
+Coverage measures every main pull request and push, next pull requests with
+the ``coverage`` label, schedules, and dispatches.
+Unlabeled next pull requests defer measurement to the push after merge.
+Pushes to next measure unless classification proves the change is docs-only.
+Opening, pushing to, or reopening a pull request evaluates coverage.
+The ``coverage`` label takes effect on the next push or reopen.
+Editing or labeling a pull request starts no Coverage run.
 
 The registry ``.github/docs-tests.tsv`` holds one row per test: package,
 target, and the exact test name with its module path. The target is ``lib``,
 ``bin:<name>``, ``test:<name>``, or ``doc`` for the doctests of a crate whose
 crate docs include a documentation file; a ``doc`` row has ``-`` as its name.
+Every row names a scanned read, or immediately follows ``# manual: reason``
+declaring a read the scanner cannot see. A declaration covers one row only.
+Duplicate rows and empty, orphaned, or ambiguous declarations are invalid.
 
 The rules:
 
@@ -104,6 +110,8 @@ import sys
 import tomllib
 from pathlib import Path
 
+from docs_paths import is_documentation
+
 REGISTRY = ".github/docs-tests.tsv"
 DOC_DIRS = ("docs", "changelog.d", "skills")
 TEST_ATTR = re.compile(r"^(?:[\w:]+::)?(?:test|rstest|test_case|wasm_bindgen_test)\b")
@@ -113,22 +121,6 @@ KEYWORDS = {"if", "while", "for", "match", "loop", "return", "fn", "let", "mut",
             "Some", "None", "Ok", "Err", "assert", "assert_eq", "assert_ne", "format", "vec", "println",
             "panic", "matches", "concat", "env", "include_str", "include_bytes", "include", "cfg"}
 INCLUDES = ("include_str", "include_bytes")
-
-
-def is_documentation(path):
-    """Whether one normalized repository-relative path is a documentation path."""
-    if not path.endswith(".md"):
-        return False
-    parts = path.split("/")
-    if any(part in ("", ".", "..") for part in parts):
-        return False
-    if len(parts) == 1:
-        return True
-    if parts[0] == "docs":
-        return True
-    if parts[0] == "changelog.d":
-        return len(parts) == 2
-    return parts[:2] == ["skills", "stellar-agent-wallet"] and len(parts) > 2
 
 
 def is_documentation_dir(path):
@@ -602,20 +594,42 @@ def reaching_tests(read, holders):
 
 def load_registry(path):
     rows, problems = [], []
+    seen, pending = set(), None
     for number, raw in enumerate(path.read_text().splitlines(), 1):
+        marker = raw.strip().startswith("# manual")
+        if pending is not None and (marker or not raw.strip() or raw.lstrip().startswith("#")):
+            problems.append(f"{path.name}:{pending}: orphan manual declaration")
+            pending = None
+        if marker:
+            reason = re.fullmatch(r"# manual:\s*(\S.*)", raw.strip())
+            if reason is None:
+                problems.append(f"{path.name}:{number}: manual declaration needs a reason")
+            else:
+                pending = number
+            continue
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
         fields = line.split("\t")
         if len(fields) != 3 or not all(fields):
             problems.append(f"{path.name}:{number}: expected package, target, and test name separated by tabs")
+            if pending is not None:
+                problems.append(f"{path.name}:{pending}: orphan manual declaration")
+                pending = None
             continue
         package, target, name = fields
         if not (target in ("lib", "doc") or re.fullmatch(r"(bin|test):[\w-]+", target)):
             problems.append(f"{path.name}:{number}: unknown target {target}")
         if (target == "doc") != (name == "-"):
             problems.append(f"{path.name}:{number}: a doc row, and only a doc row, has - as its test name")
-        rows.append((package, target, name, number))
+        key = (package, target, name)
+        if key in seen:
+            problems.append(f"{path.name}:{number}: duplicate row")
+        seen.add(key)
+        rows.append((package, target, name, number, pending is not None))
+        pending = None
+    if pending is not None:
+        problems.append(f"{path.name}:{pending}: orphan manual declaration")
     return rows, problems
 
 
@@ -632,27 +646,33 @@ def check(root, registry_path, listing=False):
         return 2
     names = {p.name for p in packages}
     registered = {(r[0], r[1], r[2]) for r in rows}
-    for package, _, _, number in rows:
+    for package, _, _, number, _ in rows:
         if package not in names:
             problems.append(f"{registry_path.name}:{number}: {package} is not a workspace member")
     # A file that several targets compile yields one read per target; a test
-    # is covered when one of its targets has its row.
+    # is covered when one of its targets has its row. Suggestions are unique
+    # in first-seen order; unreachable or untested reads name affected packages
+    # in sorted order.
     grouped = {}
     for read in reads:
         grouped.setdefault((read.file, read.line, read.path, read.kind), []).append(read)
     uncovered = []
+    legitimate = set()
     for (file, line, path, kind), instances in grouped.items():
         where = f"{file}:{line}"
-        package = instances[0].package
+        packages = ", ".join(sorted({read.package.name for read in instances}))
         if kind == "crate-doc include":
-            if (package.name, "doc", "-") not in registered:
-                uncovered.append(f"{where}: crate docs include {path}; add: {package.name}\tdoc\t-")
+            legitimate.update((read.package.name, "doc", "-") for read in instances)
+            covered = [read for read in instances if (read.package.name, "doc", "-") in registered]
+            if not covered:
+                wanted = "; ".join(dict.fromkeys(f"{read.package.name}\tdoc\t-" for read in instances))
+                uncovered.append(f"{where}: crate docs include {path}; add: {wanted}")
             elif listing:
-                print(f"{where}: {path}: doctests of {package.name}")
+                print(f"{where}: {path}: doctests of {covered[0].package.name}")
             continue
         if kind != "string literal" and not any(r.in_test for r in instances):
             uncovered.append(f"{where}: {kind} of {path} outside test code; a documentation change must "
-                             f"never change a built artifact")
+                             f"never change a built artifact (packages: {packages})")
             continue
         tests = {}
         for read in instances:
@@ -660,16 +680,23 @@ def check(root, registry_path, listing=False):
                 tests.setdefault((test.file, test.line, test.name), []).append(test)
         if not tests:
             holder = instances[0].holder.name if instances[0].holder else "module scope"
-            uncovered.append(f"{where}: {kind} of {path} in {holder}, which no test of {package.name} reaches")
+            uncovered.append(f"{where}: {kind} of {path} in {holder}, which no test of {packages} reaches")
             continue
         for (test_file, test_line, test_name), variants in sorted(tests.items()):
-            if any((package.name, v.target, v.full) in registered for v in variants):
+            legitimate.update((v.package.name, v.target, v.full) for v in variants)
+            covered = [v for v in variants if (v.package.name, v.target, v.full) in registered]
+            if covered:
                 if listing:
-                    print(f"{where}: {path}: {package.name} {variants[0].target} {variants[0].full}")
+                    v = covered[0]
+                    print(f"{where}: {path}: {v.package.name} {v.target} {v.full}")
                 continue
-            wanted = "; ".join(f"{package.name}\t{v.target}\t{v.full}" for v in variants)
+            wanted = "; ".join(dict.fromkeys(f"{v.package.name}\t{v.target}\t{v.full}" for v in variants))
             uncovered.append(f"{where}: {kind} of {path} in test {test_name} ({test_file}:{test_line}) "
                              f"has no registry row; add: {wanted}")
+    for package, target, name, number, manual in rows:
+        if not manual and (package, target, name) not in legitimate:
+            problems.append(f"{registry_path.name}:{number}: row has no scanned documentation read: "
+                            f"{package}\t{target}\t{name}; declare an invisible read with # manual: reason")
     for problem in problems:
         print(problem)
     for problem in sorted(set(uncovered)):

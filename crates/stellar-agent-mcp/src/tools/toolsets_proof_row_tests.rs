@@ -74,9 +74,11 @@ fn effects(run: &Run) -> (u32, usize, usize) {
 /// presence-verified proof sends once, and a repeat sends nothing more. A
 /// consent given before a policy re-sign authorizes nothing after it: the
 /// running server refuses mainnet writes, and a server started on the
-/// re-signed policy refuses the proof uniformly.
+/// re-signed policy refuses the reused business id with a canonical identity
+/// conflict before proof verification.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_policy() {
     use crate::tools::mainnet_presence_tests::{
@@ -125,20 +127,27 @@ async fn the_toolset_commit_needs_a_presence_verified_approval_of_the_signed_pol
     assert_eq!(effects(&run), before, "the running server signs nothing");
     run.restart();
     let refused = run.commit_route(stale, true).await;
-    assert_uniform("re-signed policy", &refused);
-    diagnostics.assert_refused_with("re-signed policy", "approval.presence_policy_unavailable");
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        refused["error"]["code"], "operation.business_id_conflict",
+        "re-signed policy: {refused}"
+    );
     assert_eq!(effects(&run), before, "the restarted server signs nothing");
+    assert_eq!(
+        durable(&run, &entry.approval_nonce).state,
+        ApprovalState::Pending,
+        "re-signed policy consumes no approval"
+    );
 }
 
-/// A toolset-first record binds the exact envelope text. The toolset
-/// preparation opens an envelope record, and both its inbox entry and its
-/// durable approval record bind the subject of the prepared envelope, not an
-/// intent digest. The attested toolset commit signs that envelope's
-/// transaction unchanged and sends it once.
+/// A toolset-first record retains canonical intent. Both its inbox entry and its
+/// durable approval record bind the lasting intent. A fresh sequence changes
+/// the committed transaction while retaining its operations and memo.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-async fn a_toolset_first_record_binds_the_exact_envelope_text() {
+async fn a_toolset_first_record_binds_the_stored_intent() {
     let run = outer_consent_run().await;
     let args = Tool::Pay.prepare_args(&run.f);
     let prepared = run.prepare_route(&args, true).await;
@@ -148,26 +157,24 @@ async fn a_toolset_first_record_binds_the_exact_envelope_text() {
         .unwrap()
         .to_owned();
     let view = operation(&run, &args);
-    assert_eq!(view.slot_kind, SlotKind::Envelope, "a toolset-first record");
+    assert_eq!(
+        view.slot_kind,
+        SlotKind::Canonical,
+        "a toolset-first record"
+    );
     let entries = run.pending();
     assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].subject_kind, SubjectKind::EnvelopeText);
+    assert_eq!(entries[0].subject_kind, SubjectKind::IntentDigest);
     let record = ApprovalStatus::new(&run.f.server.window_store, run.f.server.security_profile())
         .find_by_nonce(&entries[0].approval_nonce)
         .unwrap()
         .expect("the preparation opens the durable record")
         .record;
     assert_eq!(record.operation_id, view.operation_id);
-    assert_eq!(record.subject_kind, SubjectKind::EnvelopeText);
-    assert_eq!(
-        record.subject,
-        approval_subject_classic(&envelope),
-        "the record binds the prepared envelope text"
-    );
-    assert_ne!(
-        record.subject, view.intent_digest,
-        "the record binds no intent digest"
-    );
+    assert_eq!(record.subject_kind, SubjectKind::IntentDigest);
+    assert_eq!(record.subject, view.intent_digest);
+    assert_ne!(record.subject, approval_subject_classic(&envelope));
+    run.source_sequence(8);
 
     run.grant(args["destination"].as_str().unwrap());
     let mut commit = run.commit_args(args, &prepared);
@@ -177,11 +184,11 @@ async fn a_toolset_first_record_binds_the_exact_envelope_text() {
     assert_eq!(sent["ok"], true, "{sent}");
     let sent = run.control.sent();
     assert_eq!(sent.len(), 1);
-    assert_eq!(
-        transaction(&sent[0]),
-        transaction(&envelope),
-        "the commit signs the bound envelope's transaction"
-    );
+    let sent_tx = transaction(&sent[0]);
+    let prepared_tx = transaction(&envelope);
+    assert_eq!(sent_tx.seq_num.0, 9);
+    assert_eq!(sent_tx.operations, prepared_tx.operations);
+    assert_eq!(sent_tx.memo, prepared_tx.memo);
 }
 
 /// The durable approval record of `nonce` on the running server of `run`.
@@ -211,7 +218,8 @@ fn windows(record: &stellar_agent_network::policy_state::WireApproval) -> (u64, 
 /// toolset route. The consumed record keeps both windows across another
 /// restart, and a repeat then sends nothing.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_toolset_approval_keeps_its_state_and_windows_across_restart() {
     let mut run = outer_consent_run().await;
@@ -293,7 +301,8 @@ fn value_rows(run: &Run) -> Vec<Value> {
 /// The revocation's audit row is written by `approve revoke`, which the
 /// cell's CLI ref drives.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_revoked_approval_refuses_the_toolset_commit() {
     use stellar_agent_network::policy_state::approvals::ApprovalRecorder;
@@ -342,7 +351,8 @@ async fn a_revoked_approval_refuses_the_toolset_commit() {
 /// operation, protocol nonce, approval, authorization, hold, receipt, value
 /// row, seed read or send.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
     use stellar_agent_network::policy_state::{
@@ -354,14 +364,14 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
     ] {
         let run = Run::new("allow", "allow", &["propose-transaction", "sign-payment"]).await;
         let f = &run.f;
-        let now = stellar_agent_network::mainnet::clock::now_ms().unwrap();
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let now = stellar_agent_network::clock::now_ms().unwrap();
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let old_id = BusinessId::parse("toolset-settlement-before-refusal").unwrap();
         f.server
             .operation_step(|recorder| {
                 recorder
                     .open(&OpenRequest {
-                        business_id: old_id.clone(),
+                        business_id: Some(old_id.clone()),
                         tool: OperationTool::StellarPay,
                         kind: OperationKind::Pay,
                         intent: stellar_agent_network::operation_entry::envelope_slot(
@@ -376,7 +386,7 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
                     .map_err(stellar_agent_network::operation_entry::operation_refusal)
             })
             .unwrap();
-        let _later = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now + 2);
+        let _later = stellar_agent_network::clock::set_now_ms_for_test(now + 2);
         let args = Tool::Pay.prepare_args(f);
         *run.control.refused_key.lock().unwrap() = Some((
             stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
@@ -443,7 +453,8 @@ async fn a_refused_toolset_preparation_preserves_the_prior_settlement() {
 /// at that origin on the remote surface, and the toolset commit with that
 /// attestation sends once and spends the approval.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_consent_at_the_signed_origin_commits_the_toolset_payment() {
     use crate::tools::mainnet_presence_tests::{signed_origin_consent, signed_origin_policy};
@@ -509,7 +520,8 @@ async fn operation_status(run: &Run, business_id: &str) -> Value {
 /// `sent_outcome_unknown`, one attempt with the sent hash, that transition,
 /// and the attempt's recovery result with its next action, `TargetedStatus`.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_reports_its_operation_and_next_step() {
     let run = Run::with_policy(
@@ -646,7 +658,8 @@ async fn assert_refused_before_the_nonce(run: &Run, case: &str, nonce_reads: u32
 /// send the lock is still busy and the nonce is used; after it the lock is
 /// free.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_takes_its_locks_across_processes_in_order() {
     use std::io::Write as _;
@@ -863,7 +876,8 @@ fn bucket_rows(run: &Run) -> std::collections::BTreeMap<String, usize> {
 /// `account.floor_refused`. Every bucket keeps the one record of the sent
 /// commit, and the refusal adds none.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn the_toolset_commit_sizes_its_second_payment_from_persisted_accounting() {
     let mut failures = Vec::new();

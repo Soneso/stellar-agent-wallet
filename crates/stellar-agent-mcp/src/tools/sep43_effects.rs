@@ -903,13 +903,16 @@ impl WalletServer {
     /// Spends the verified approval `nonce` on the signed envelope of a
     /// sign-only call before its signature is returned.
     ///
-    /// The store's writer lock covers the liveness check and the tombstone,
-    /// so one approval releases one signature.
+    /// The writer lock covers the liveness check, protected consumption marker
+    /// and tombstone, so one approval releases one signature.
     ///
     /// # Errors
     ///
     /// `submission.record_unavailable` when the hash, the store or the
-    /// tombstone fails, or the entry is no longer live.
+    /// tombstone fails, or the entry is absent. Expiry returns
+    /// `policy.approval_required`, a live rejection `policy.approval_rejected`,
+    /// and consumption `policy.approval_consumed`. An unavailable protected
+    /// record refuses with `approval.spent_record_unavailable`.
     pub(crate) fn sep43_spend_approval(
         &self,
         nonce: &str,
@@ -937,17 +940,32 @@ impl WalletServer {
             .resolve_approval_dir()
             .map_err(|error| unavailable(error.to_string()))?
             .join(format!("{}.toml", self.profile_name_for_approval()));
+        let mut spent = self
+            .lock_approval_spent(nonce)
+            .map_err(|err| err.into_result(crate::tools::common::approval_consumed_error))?;
         let mut store = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF)
             .map_err(|error| unavailable(error.to_string()))?;
-        let live = store.get(nonce).is_some_and(|entry| {
-            !matches!(
-                entry.kind,
-                ApprovalKind::Consumed { .. } | ApprovalKind::Rejected { .. }
-            )
-        });
-        if !live {
-            return Err(unavailable("the approval is no longer pending".to_owned()));
+        let entry = store
+            .get(nonce)
+            .ok_or_else(|| unavailable("the approval is no longer pending".to_owned()))?;
+        let now = self
+            .clock
+            .now_unix_ms()
+            .map_err(|error| unavailable(error.to_string()))?;
+        spent.check_expiry(entry.expires_at_unix_ms)?;
+        if entry.is_expired(now) {
+            return Err(crate::tools::common::approval_required_indistinguishable(
+                &self.profile_name_for_approval(),
+            ));
         }
+        if matches!(entry.kind, ApprovalKind::Rejected { .. }) {
+            return Err(crate::tools::common::approval_rejected_error());
+        }
+        if matches!(entry.kind, ApprovalKind::Consumed { .. }) {
+            return Err(crate::tools::common::approval_consumed_error());
+        }
+        let expiry = entry.expires_at_unix_ms;
+        spent.record(None, expiry, now)?;
         #[cfg(test)]
         if tests::SPEND_FAULT.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(unavailable("injected tombstone fault".to_owned()));
@@ -1002,19 +1020,30 @@ impl WalletServer {
             .checked_sub(resource)
             .ok_or_else(|| invalid_xdr("the resource fee exceeds the transaction fee"))?;
         let per_op = inclusion.div_ceil(u64::from(fee.operation_count));
-        match u32::try_from(per_op) {
-            Ok(per_op) => self
-                .check_write_fee(per_op, FeeSource::Envelope)
-                .map_err(|error| refusal(ledger_err_result(&error)))?,
-            Err(_) => {
-                let profile = self.security_profile();
-                let cap = match self.signed_classic_fee_cap() {
-                    Some(signed) => Some(stellar_agent_network::fees::effective_classic_fee_cap(
-                        profile, signed,
-                    )),
-                    None => profile.classic_max_fee_per_op_stroops,
-                };
-                if let Some(cap) = cap {
+        let cap = stellar_agent_network::fees::select_signed_classic_fee_cap(
+            self.security_profile(),
+            self.signed_classic_fee_cap(),
+        )
+        .map_err(|error| refusal(ledger_err_result(&error)))?;
+        if let Some(cap) = cap
+            && per_op > u64::from(cap)
+        {
+            match u32::try_from(per_op) {
+                Ok(per_op) => {
+                    return Err(refusal(ledger_err_result(
+                        &stellar_agent_core::WalletError::Validation(
+                            stellar_agent_core::error::ValidationError::FeeAboveCap {
+                                per_op: stellar_agent_core::error::DerivedFee::new(
+                                    per_op,
+                                    &FeeSource::Envelope,
+                                ),
+                                cap,
+                                fee_source: FeeSource::Envelope,
+                            },
+                        ),
+                    )));
+                }
+                Err(_) => {
                     return Err(refusal(business_error_result(
                         "fees.percentile_exceeds_cap",
                         format!(
@@ -1027,8 +1056,8 @@ impl WalletServer {
             }
         }
         if fee.resource_fee_stroops.is_some() {
-            let cap = stellar_agent_network::contract_transfer_fee_cap(
-                self.context.chain_id,
+            let cap = stellar_agent_network::contract_transfer_fee_cap_for_requirements(
+                self.security_profile().protection_requirements(),
                 self.verified_policy.as_deref(),
             )
             .and_then(|cap| {
@@ -1037,6 +1066,24 @@ impl WalletServer {
             cap.map_err(|error| refusal(ledger_err_result(&error)))?;
         }
         Ok(())
+    }
+}
+
+#[cfg(feature = "test-helpers")]
+impl WalletServer {
+    /// Spends `nonce` on `signed_xdr` through the SEP-43 sign-only spend, for
+    /// tests outside this crate.
+    ///
+    /// # Errors
+    ///
+    /// As the spend before a sign-only signature is returned.
+    #[doc(hidden)]
+    pub fn sep43_spend_approval_for_test(
+        &self,
+        nonce: &str,
+        signed_xdr: &str,
+    ) -> Result<(), CallToolResult> {
+        self.sep43_spend_approval(nonce, signed_xdr)
     }
 }
 

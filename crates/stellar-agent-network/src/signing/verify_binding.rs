@@ -3,12 +3,11 @@
 //! A Stellar signature commits to a network: the SEP-23
 //! `TransactionSignaturePayload` hashed by the signer carries
 //! `network_id = SHA-256(passphrase)`, so the same transaction signed for two
-//! networks produces two different signatures. Nothing in the wire format
-//! records which network a signature was made for — it can only be recovered
-//! by re-deriving the payload under a candidate network id and checking the
-//! signature against it.
+//! networks produces two different signatures. The wire format does not record
+//! the signature's network. Verification tests a candidate passphrase by
+//! hashing its payload and checking the signature against it.
 //!
-//! [`verify_signature_network_binding`] performs that check for every
+//! `verify_signature_network_binding` performs that check for every
 //! decorated signature on an envelope, against the ed25519 signers of the
 //! accounts whose authority the transaction actually invokes. It is the
 //! reason an envelope signed for one network cannot be submitted under
@@ -18,8 +17,9 @@
 //!
 //! - Every decorated signature must verify under the network the endpoint
 //!   serves, against some ed25519 signer of the relevant source accounts.
-//! - A signature that instead verifies under the mainnet network id is a
-//!   mainnet authorisation and is refused, whatever endpoint it was relayed to.
+//! - Endpoint-hash verification succeeds first, including for a mainnet endpoint.
+//!   Otherwise, a signature that verifies under the mainnet hash is refused
+//!   as `NetworkError::EnvelopeSignedForMainnet`.
 //! - A signature that verifies under neither is refused: an envelope carrying
 //!   a signature this layer cannot account for is not submitted.
 //! - A signature set with no signatures at all is refused before the round
@@ -34,13 +34,13 @@
 //! inner signatures to the inner transaction's sources. Muxed accounts resolve
 //! to the underlying G-account, which is where the signer set lives.
 //!
-//! An operation source that an earlier operation of the same transaction
-//! creates is absent from the ledger when the envelope is submitted and
-//! present when the operation applies. Its signer set at apply time is exactly
-//! its own master key, which is the account id, so it is derived locally
-//! rather than read. The CAP-33 sponsored-creation sandwich is built this way:
-//! the new account signs the `EndSponsoringFutureReserves` operation that
-//! names it as source, in the same transaction that creates it.
+//! The network checks every operation's signatures before applying the first operation.
+//! A source account absent then requires its account ID's own key.
+//! An earlier `SetOptions` in the same transaction does not change that requirement.
+//! For an operation source created earlier in the transaction, this verifier
+//! uses that key locally instead of fetching a ledger entry.
+//! This covers the new account's `EndSponsoringFutureReserves` signature in a
+//! CAP-33 sponsored-creation transaction.
 //!
 //! Legacy `TxV0` envelopes are refused, matching the signing path.
 
@@ -48,14 +48,14 @@ use ed25519_dalek::{Signature as DalekSignature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use stellar_agent_core::error::{NetworkError, ProtocolError, WalletError};
 use stellar_xdr::{
-    DecoratedSignature, FeeBumpTransactionInnerTx, Hash, Limits, MuxedAccount, Transaction,
-    TransactionEnvelope, TransactionSignaturePayload, TransactionSignaturePayloadTaggedTransaction,
-    WriteXdr,
+    DecoratedSignature, FeeBumpTransactionInnerTx, Hash, MuxedAccount, Transaction,
+    TransactionEnvelope, TransactionSignaturePayloadTaggedTransaction,
 };
 use tokio::time::Instant;
 
 use crate::account::fetch_account_signers;
 use crate::client::StellarRpcClient;
+use crate::signing::payload::tagged_hash_for_network_id;
 use crate::submit::MAINNET_PASSPHRASE;
 
 /// The `Display` detail used when a legacy V0 envelope reaches a path that
@@ -168,8 +168,8 @@ pub(crate) async fn verify_signature_network_binding(
             }
         }
 
-        let endpoint_hash = payload_hash(&endpoint_network_id, &group.tagged)?;
-        let mainnet_hash = payload_hash(&mainnet_network_id, &group.tagged)?;
+        let endpoint_hash = tagged_hash_for_network_id(&endpoint_network_id, &group.tagged)?;
+        let mainnet_hash = tagged_hash_for_network_id(&mainnet_network_id, &group.tagged)?;
 
         for signature in group.signatures {
             verify_one_signature(signature, &candidate_keys, &endpoint_hash, &mainnet_hash)?;
@@ -215,8 +215,8 @@ fn signature_groups(
 /// Returns the transaction's source account followed by every distinct
 /// operation-level source account.
 ///
-/// The transaction source always exists before the transaction applies — it
-/// supplies the sequence number — so it is never marked as created here.
+/// The transaction source supplies the sequence number and must already exist.
+/// It is never marked as created here.
 fn transaction_source_accounts(tx: &Transaction) -> Vec<AccountRef> {
     let mut accounts = vec![account_ref(&tx.source_account, false)];
     for (index, op) in tx.operations.iter().enumerate() {
@@ -272,24 +272,6 @@ fn network_id(passphrase: &str) -> Hash {
     Hash(Sha256::digest(passphrase.as_bytes()).into())
 }
 
-/// Rebuilds the SEP-23 signing payload under `network_id` and returns its
-/// SHA-256 hash — the exact bytes an ed25519 signature covers.
-fn payload_hash(
-    network_id: &Hash,
-    tagged: &TransactionSignaturePayloadTaggedTransaction,
-) -> Result<[u8; 32], WalletError> {
-    let payload = TransactionSignaturePayload {
-        network_id: network_id.clone(),
-        tagged_transaction: tagged.clone(),
-    };
-    let bytes = payload.to_xdr(Limits::none()).map_err(|e| {
-        WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("TransactionSignaturePayload XDR encode failed: {e}"),
-        })
-    })?;
-    Ok(Sha256::digest(&bytes).into())
-}
-
 /// Classifies one decorated signature against the candidate signer keys.
 ///
 /// The hint narrows the candidates to keys whose last four bytes match; a hint
@@ -308,7 +290,7 @@ fn verify_one_signature(
 
     let candidates: Vec<&[u8; 32]> = candidate_keys
         .iter()
-        .filter(|key| key[28..32] == hint)
+        .filter(|key| key[key.len() - hint.len()..] == hint)
         .collect();
     if candidates.is_empty() {
         return Err(unverifiable());
@@ -348,7 +330,11 @@ fn verify_one_signature(
 ///
 /// Uses the strict verification of [`verify_signature_network_binding`], so a
 /// small-order or non-canonical key never verifies.
-pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: &[u8; 64]) -> bool {
+pub(in crate::signing) fn signature_verifies(
+    key: &[u8; 32],
+    payload: &[u8; 32],
+    signature: &[u8; 64],
+) -> bool {
     VerifyingKey::from_bytes(key).is_ok_and(|verifying_key| {
         verifying_key
             .verify_strict(payload, &DalekSignature::from_bytes(signature))
@@ -357,9 +343,9 @@ pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: 
 }
 
 /// Whether one signature on a `Tx` envelope is `signer_key`'s signature over
-/// the transaction's mainnet payload.
+/// the transaction's payload on the authorized network.
 ///
-/// The check a mainnet submit grant adds to
+/// The check a checked-chain submit grant adds to
 /// [`verify_signature_network_binding`], which has already accounted for
 /// every signature on the envelope: the grant's signer must be among them.
 /// Only signatures whose hint matches the key are tried. Any other envelope
@@ -371,16 +357,17 @@ pub(crate) fn signature_verifies(key: &[u8; 32], payload: &[u8; 32], signature: 
 pub(crate) fn grant_signer_signed(
     envelope: &TransactionEnvelope,
     signer_key: &[u8; 32],
+    network_passphrase: &str,
 ) -> Result<bool, WalletError> {
     let TransactionEnvelope::Tx(v1) = envelope else {
         return Ok(false);
     };
-    let payload = payload_hash(
-        &network_id(MAINNET_PASSPHRASE),
+    let payload = tagged_hash_for_network_id(
+        &network_id(network_passphrase),
         &TransactionSignaturePayloadTaggedTransaction::Tx(v1.tx.clone()),
     )?;
     Ok(v1.signatures.iter().any(|signature| {
-        signature.hint.0 == signer_key[28..32]
+        signature.hint.0 == signer_key[signer_key.len() - signature.hint.0.len()..]
             && <[u8; 64]>::try_from(signature.signature.0.as_slice())
                 .is_ok_and(|bytes| signature_verifies(signer_key, &payload, &bytes))
     }))

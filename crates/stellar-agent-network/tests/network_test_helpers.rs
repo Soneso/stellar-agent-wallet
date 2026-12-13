@@ -18,3 +18,5 @@ mod counterparty_concurrent_first_fetch;
 mod counterparty_fetch_extended_integration;
 #[path = "network_test_helpers/counterparty_fetch_integration.rs"]
 mod counterparty_fetch_integration;
+#[path = "network_test_helpers/raw_http_server.rs"]
+mod raw_http_server;

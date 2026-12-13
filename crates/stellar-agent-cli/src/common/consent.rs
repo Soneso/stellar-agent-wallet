@@ -2,12 +2,12 @@
 //! the approval surfaces, and the halt and resume rows of `profile halt` and
 //! `profile resume`.
 
-use crate::commands::value_audit::{KeyedAcquireError, is_binding_refusal};
+use crate::commands::value_audit::KeyedAcquireError;
 use std::sync::{Arc, Mutex};
 use stellar_agent_core::approval::{DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF};
 use stellar_agent_core::audit_log::{
     AuditOutbox, BindingCheck, KeyedAuditAccess, drain_lock_is_held,
-    writer::{AuditWriter, AuditWriterRegistry, WriterError},
+    writer::{AuditWriter, WriterError},
 };
 use stellar_agent_core::{error::WalletError, profile::schema::Profile};
 
@@ -20,11 +20,8 @@ pub(crate) fn consent_outbox(profile: &Profile, name: &str) -> Result<AuditOutbo
     )
 }
 
-/// Verifies the original receipt and handoff while admitted, then releases
-/// both guards before constructing the durable publication. An entry whose
-/// operation stores an authenticated canonical intent verifies as a consent
-/// to that intent, any other entry as a consent to the record's envelope
-/// subject.
+/// Verifies the original receipt and handoff under the held admission.
+/// Both guards are released before the caller can commit the completion.
 pub(crate) fn publication_completion(
     pending: stellar_agent_core::approval::PendingApprovalStore,
     profile: &Profile,
@@ -33,84 +30,13 @@ pub(crate) fn publication_completion(
     policy: &stellar_agent_core::mainnet::verified_policy::VerifiedPolicy,
     admission: stellar_agent_core::approval::presence_policy::PolicyAdmission,
 ) -> Result<stellar_agent_network::operation_entry::ConsentCompletion, WalletError> {
-    use stellar_agent_core::approval::{
-        AttestationBinding, load_attestation_key, verify_consent_publication,
-        witness::{ApprovalExpectation, verify_approval_admitted, verify_intent_consent_admitted},
-    };
-    use stellar_agent_network::operation_entry::{
-        consent_intent, operation_refusal, persisted_attestation, witnessed_publication_completion,
-    };
-    use stellar_agent_network::policy_state::{
-        ApprovalStatus, ConsentPayload, ConsentRow, PersistedWindowStore,
-    };
-    let absent = || {
-        WalletError::Approval(stellar_agent_core::ApprovalFailure::NotFound {
-            detail: "the consent has no durable record or inbox entry".to_owned(),
-        })
-    };
-    let window = PersistedWindowStore::for_profile(name);
-    let record = ApprovalStatus::new(&window, profile)
-        .find_by_nonce(nonce)
-        .map_err(operation_refusal)?
-        .ok_or_else(absent)?
-        .record;
-    let entry = pending.get(nonce).ok_or_else(absent)?;
-    let attestation = persisted_attestation(&pending, nonce)?;
-    let receipt = entry.mainnet_presence.clone().ok_or(WalletError::Approval(
-        stellar_agent_core::ApprovalFailure::PresenceRequired,
-    ))?;
-    let now = stellar_agent_core::timefmt::now_unix_ms().map_err(|error| {
-        WalletError::Approval(stellar_agent_core::ApprovalFailure::ClockError {
-            detail: error.to_string(),
-        })
-    })?;
-    // An authenticated stored intent verifies as an intent consent, as the
-    // unpublished completion does; any other entry as an envelope consent.
-    let witness = match consent_intent(&window, profile, entry, policy)? {
-        Some(intent) => verify_intent_consent_admitted(
-            &pending,
-            profile,
-            name,
-            nonce,
-            &attestation,
-            &intent,
-            policy,
-            now,
-            &admission,
-        )?,
-        None => verify_approval_admitted(
-            &pending,
-            profile,
-            name,
-            nonce,
-            &attestation,
-            &ApprovalExpectation {
-                kind: record.kind,
-                subject: record.subject,
-            },
-            policy,
-            now,
-            &admission,
-        )?,
-    };
-    let key = load_attestation_key(
-        &profile.attestation_key_id,
-        &stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile(name, profile),
-    )?;
-    let publication = verify_consent_publication(
-        entry,
-        &key,
-        &AttestationBinding::new(name, profile.chain_id.caip2_str()),
-    )?;
-    let payload = ConsentPayload::new(
-        attestation,
-        receipt,
-        entry.process_uid.clone(),
-        ConsentRow::Written,
+    let window = stellar_agent_network::policy_state::PersistedWindowStore::for_profile(name);
+    let completion = stellar_agent_network::operation_entry::publication_completion_admitted(
+        &pending, &window, profile, name, nonce, policy, &admission,
     );
     drop(pending);
     drop(admission);
-    witnessed_publication_completion(&window, profile, witness, payload, &publication)
+    completion
 }
 
 /// The sink an operator row is written through: the consent row of
@@ -154,41 +80,22 @@ pub(crate) fn acquire_operator_row_sink(
     profile: &Profile,
     profile_name: &str,
 ) -> Result<OperatorRowSink, WalletError> {
-    let access = stellar_agent_network::keyring::keyed_audit_access(
+    let access = stellar_agent_network::audit_acquisition::keyed_access(
         profile,
         profile_name,
         BindingCheck::Enforce,
     )
-    .map_err(|error| {
-        let refusal = if is_binding_refusal(&error) {
-            tracing::warn!(
-                profile = %profile_name,
-                code = %error.code(),
-                "value audit: audit binding differs; refusing"
-            );
-            KeyedAcquireError::BindingChanged(error)
-        } else {
-            tracing::warn!(
-                profile = %profile_name,
-                error = %error,
-                "value audit: cannot load audit chain key; refusing"
-            );
-            KeyedAcquireError::KeyUnavailable
-        };
-        refusal.into_wallet_error(profile_name)
-    })?;
+    .map_err(|error| error.into_wallet_error(profile_name))?;
     let history = access.binding_history();
     let (key, anchor) = access.into_parts();
     let mut attempt = 0_u32;
     let contention = loop {
         attempt += 1;
-        match AuditWriterRegistry::get_or_open_keyed(
+        match stellar_agent_network::audit_acquisition::open_keyed(
+            profile,
             profile_name,
-            &profile.audit_log_path,
             KeyedAuditAccess::new(key.clone(), Arc::clone(&anchor)).with_binding_history(history),
-        )
-        .map_err(KeyedAcquireError::Writer)
-        {
+        ) {
             Ok(writer) => return Ok(OperatorRowSink::Writer(writer)),
             Err(error) if is_sidecar_contention(&error) => {
                 if attempt >= DEFAULT_RETRY_ATTEMPTS {
@@ -218,7 +125,59 @@ pub(crate) fn acquire_operator_row_sink(
 
 #[cfg(test)]
 mod tests {
+    use stellar_agent_core::audit_log::AuditWriterRegistry;
+
     use super::*;
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn publication_adapter_reaches_shared_refusal_and_releases_guards() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        let fixture = MainnetConsentFixture::new("completion-delegate");
+        let policy = fixture.current_policy();
+        for canonical in [false, true] {
+            let (entry, pending) = if canonical {
+                let (entry, intent) = fixture.intent_payment(300_000);
+                let (pending, _) = fixture.intent_consent(&entry, &intent);
+                (entry, pending)
+            } else {
+                let entry = fixture.payment(300_000);
+                let (pending, _) = fixture.consent(&entry);
+                (entry, pending)
+            };
+            let before = std::fs::read(fixture.store_path()).unwrap();
+            let admission = fixture.authority().admit().unwrap();
+            let fault = refuse_once(fixture.name(), Stage::Completion);
+            assert_eq!(
+                publication_completion(
+                    pending,
+                    fixture.profile(),
+                    fixture.name(),
+                    &entry.approval_nonce,
+                    &policy,
+                    admission,
+                )
+                .unwrap_err()
+                .code(),
+                "approval.presence_changed"
+            );
+            assert!(fault.was_used());
+            let _admission = fixture.authority().admit().unwrap();
+            let reopened =
+                stellar_agent_core::approval::PendingApprovalStore::open(fixture.store_path())
+                    .unwrap();
+            assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+            assert!(
+                reopened
+                    .get(&entry.approval_nonce)
+                    .unwrap()
+                    .attestation_blob_b64
+                    .is_some()
+            );
+        }
+    }
 
     #[test]
     #[serial_test::serial]
@@ -435,7 +394,11 @@ mod tests {
             WriterError::FileLocked
         )));
         for refused in [
-            KeyedAcquireError::KeyUnavailable,
+            KeyedAcquireError::KeyUnavailable(WalletError::Auth(
+                stellar_agent_core::error::AuthError::KeyringNotFound {
+                    cause: stellar_agent_core::error::KeyringMissingCause::MissingEntry,
+                },
+            )),
             KeyedAcquireError::BindingChanged(WalletError::Validation(
                 stellar_agent_core::error::ValidationError::AuditLogBindingChanged {
                     profile: "p".to_owned(),
@@ -461,5 +424,95 @@ mod tests {
         ] {
             assert!(!is_sidecar_contention(&refused), "{refused:?}");
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn acquire_operator_row_sink_maps_access_and_non_contention_writer_errors() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Unminted audit key maps through keyed_access -> into_wallet_error.
+        let mut unminted = Profile::builder_testnet_named(
+            "sink-unminted",
+            "fixture",
+            "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+            "nonce-fixture",
+            "nonce-account",
+        )
+        .with_noop_engine()
+        .build();
+        unminted.audit_log_path = dir.path().join("unminted.jsonl");
+        let unminted_err = acquire_operator_row_sink(&unminted, "sink-unminted")
+            .err()
+            .unwrap();
+        assert_eq!(unminted_err.code(), "audit.chain_key_unavailable");
+        assert!(matches!(
+            unminted_err,
+            WalletError::Validation(
+                stellar_agent_core::error::ValidationError::AuditChainKeyUnavailable { .. }
+            )
+        ));
+
+        // 2. Changed audit binding maps through keyed_access -> into_wallet_error.
+        let mut repointed = keyed_profile("sink-binding", &dir);
+        let binding = stellar_agent_core::audit_log::AuditBinding::for_profile(&repointed);
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile("sink-binding")
+            .store(&binding)
+            .unwrap();
+        repointed.audit_log_path = dir.path().join("repointed.jsonl");
+        let binding_err = acquire_operator_row_sink(&repointed, "sink-binding")
+            .err()
+            .unwrap();
+        assert_eq!(binding_err.code(), "audit.log_binding_changed");
+
+        // 3. Non-contention writer error (directory at log path) returns immediately
+        // without falling back to the outbox.
+        let mut bad_path = keyed_profile("sink-non-contention", &dir);
+        bad_path.audit_log_path = dir.path().join("is-a-dir");
+        std::fs::create_dir(&bad_path.audit_log_path).unwrap();
+        let writer_err = acquire_operator_row_sink(&bad_path, "sink-non-contention")
+            .err()
+            .unwrap();
+        assert_eq!(writer_err.code(), "audit.chain_key_unavailable");
+        assert!(matches!(
+            writer_err,
+            WalletError::Validation(
+                stellar_agent_core::error::ValidationError::AuditLogUnusable { .. }
+            )
+        ));
+    }
+
+    /// The operator row sink loads its access under `BindingCheck::Enforce`:
+    /// on a persisted profile with a seeded key, acquiring the sink records the
+    /// absent audit binding.
+    #[test]
+    #[serial_test::serial]
+    #[allow(clippy::unwrap_used, reason = "test assertions")]
+    fn acquire_operator_row_sink_records_an_absent_binding() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let name = "sink-records-binding";
+        let profile = keyed_profile(name, &dir);
+
+        let sink = acquire_operator_row_sink(&profile, name).unwrap();
+        assert!(matches!(sink, OperatorRowSink::Writer(_)));
+        assert_eq!(
+            stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(name)
+                .load_raw()
+                .unwrap(),
+            Some(
+                stellar_agent_core::audit_log::AuditBinding::for_profile(&profile)
+                    .to_keyring_value()
+            ),
+            "the operator row sink records an absent binding"
+        );
     }
 }

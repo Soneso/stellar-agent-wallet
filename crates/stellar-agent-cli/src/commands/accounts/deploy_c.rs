@@ -38,11 +38,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::{ArgGroup, Args};
 use rand_core::{OsRng, RngCore};
-use stellar_agent_core::audit_log::writer::{AuditWriter, AuditWriterRegistry};
+use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, NetworkError, ValidationError, WalletError};
 use stellar_agent_core::profile::schema::Profile;
@@ -54,7 +52,9 @@ use stellar_agent_network::{
 use stellar_agent_smart_account::deployment::{
     DeploymentArgs, DeploymentResult, ResolvedFeePerOp, deploy_smart_account,
 };
-use stellar_agent_smart_account::managers::credentials::CredentialsManager;
+use stellar_agent_smart_account::managers::credentials::{
+    CredentialsManager, webauthn_signer_key_data,
+};
 use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
 use stellar_agent_smart_account::managers::signers::build_external_signer_scval;
 use tracing::info;
@@ -550,8 +550,8 @@ where
 /// CLI supplies a writer only when `--profile <name>` is provided.
 /// The network and signer controls always use the resolved profile.
 ///
-/// Delegates to [`AuditWriterRegistry::get_or_open_keyed`] so the same
-/// `Arc<Mutex<AuditWriter>>` is returned for every call with the same
+/// Delegates to [`stellar_agent_network::audit_acquisition::acquire_keyed`] so
+/// the same `Arc<Mutex<AuditWriter>>` is returned for every call with the same
 /// `profile_name` within the process, preventing multiple writers from racing
 /// to open the same file (single-writer invariant).
 fn resolve_audit_writer<InitKeyring>(
@@ -571,31 +571,32 @@ where
     open_profile_audit_writer_via_registry(profile_name, profile).map(Some)
 }
 
-/// Opens or retrieves the cached audit writer for `profile_name` via the
-/// [`AuditWriterRegistry`], loading the HMAC key from keyring first.
+/// Opens or retrieves the cached audit writer for `profile_name` through
+/// [`stellar_agent_network::audit_acquisition::acquire_keyed`].
 ///
-/// Using the registry instead of `AuditWriter::open` directly ensures the
-/// single-writer invariant: if another call site in
-/// the same process already holds an `Arc<Mutex<AuditWriter>>` for this
-/// profile, the same handle is returned rather than a second open attempt that
-/// would receive `FileLocked`.
+/// Using the shared acquisition owner preserves the single-writer invariant: if
+/// another call site in the same process already holds an
+/// `Arc<Mutex<AuditWriter>>` for this profile, the same handle is returned
+/// rather than a second open attempt that would receive `FileLocked`.
 fn open_profile_audit_writer_via_registry(
     profile_name: &str,
     profile: &Profile,
 ) -> Result<Arc<Mutex<AuditWriter>>, WalletError> {
-    let access = stellar_agent_network::keyring::keyed_audit_access(
+    stellar_agent_network::audit_acquisition::acquire_keyed(
         profile,
         profile_name,
         stellar_agent_core::audit_log::BindingCheck::Enforce,
-    )?;
-    AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access).map_err(
-        |e| {
+    )
+    .map_err(|error| match error {
+        stellar_agent_network::audit_acquisition::KeyedAcquireError::KeyUnavailable(e)
+        | stellar_agent_network::audit_acquisition::KeyedAcquireError::BindingChanged(e) => e,
+        stellar_agent_network::audit_acquisition::KeyedAcquireError::Writer(e) => {
             tracing::debug!(error = %e, "deploy-c audit writer open failed");
             WalletError::Internal(InternalError::UnexpectedState {
                 detail: format!("audit.writer_open_failed: {e}"),
             })
-        },
-    )
+        }
+    })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -662,36 +663,11 @@ async fn resolve_genesis_signer_source(
         let metadata = creds_mgr.show(credential_name).map_err(|_| {
             WalletError::Validation(ValidationError::address_check("--signer-webauthn names a passkey credential that cannot be read; `stellar-agent credentials list` shows the registered credentials"))
         })?;
-        if metadata.public_key_sec1_b64.is_empty() {
-            return Err(WalletError::Validation(ValidationError::address_check(
-                "--signer-webauthn: credential is missing public_key_sec1_b64 (delete and re-register)",
-            )));
-        }
-        let pubkey_bytes = URL_SAFE_NO_PAD
-            .decode(&metadata.public_key_sec1_b64)
-            .map_err(|_| {
-                WalletError::Validation(ValidationError::address_check(
-                    "--signer-webauthn: public_key_sec1_b64 is not valid base64url",
-                ))
-            })?;
-        if pubkey_bytes.len() != 65 {
-            return Err(WalletError::Validation(ValidationError::address_check(
-                format!(
-                    "--signer-webauthn: public_key_sec1_b64 decodes to {} bytes, expected 65",
-                    pubkey_bytes.len()
-                ),
-            )));
-        }
-        let credential_id_bytes = URL_SAFE_NO_PAD
-            .decode(&metadata.credential_id_b64url)
-            .map_err(|_| {
-                WalletError::Validation(ValidationError::address_check(
-                    "--signer-webauthn: credential_id_b64url is not valid base64url",
-                ))
-            })?;
-        let mut key_data = Vec::with_capacity(65 + credential_id_bytes.len());
-        key_data.extend_from_slice(&pubkey_bytes);
-        key_data.extend_from_slice(&credential_id_bytes);
+        let key_data = webauthn_signer_key_data(&metadata).map_err(|error| {
+            WalletError::Validation(ValidationError::address_check(format!(
+                "--signer-webauthn: {error}"
+            )))
+        })?;
 
         let scval = build_external_signer_scval(verifier_sc_addr, &key_data).map_err(|e| {
             WalletError::SmartAccount {
@@ -911,6 +887,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+    use base64::Engine as _;
 
     const INITIAL_SIGNER_G: &str = "GAAH4OT36RRCCAGKARGPN2HLHT2NOBVFHO4GUHA6CF7UKQ4MMV24WQ4N";
 
@@ -1181,6 +1158,61 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial]
+    fn open_profile_audit_writer_preserves_access_and_writer_error_mapping() {
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        let dir = TempDir::new().unwrap();
+        let unminted_name = "deploy-c-unminted-key";
+        let unminted_profile =
+            profile_with_audit_path(unminted_name, dir.path().join("unminted.jsonl"));
+        let expected_code = stellar_agent_network::keyring::keyed_audit_access(
+            &unminted_profile,
+            unminted_name,
+            stellar_agent_core::audit_log::BindingCheck::Enforce,
+        )
+        .unwrap_err()
+        .code();
+        let err =
+            open_profile_audit_writer_via_registry(unminted_name, &unminted_profile).unwrap_err();
+        assert_eq!(err.code(), expected_code);
+
+        let bound_name = "deploy-c-binding-changed";
+        let mut bound_profile = profile_with_audit_path(bound_name, dir.path().join("bound.jsonl"));
+        install_audit_key(&bound_profile);
+        stellar_agent_network::keyring::KeyringAuditBindingStore::for_profile(bound_name)
+            .store(&stellar_agent_core::audit_log::AuditBinding::for_profile(
+                &bound_profile,
+            ))
+            .unwrap();
+        bound_profile.audit_log_path = dir.path().join("repointed").join("bound.jsonl");
+        let binding_err =
+            open_profile_audit_writer_via_registry(bound_name, &bound_profile).unwrap_err();
+        assert_eq!(binding_err.code(), "audit.log_binding_changed");
+
+        let locked_name = "deploy-c-locked-writer";
+        let locked_profile = profile_with_audit_path(locked_name, dir.path().join("locked.jsonl"));
+        install_audit_key(&locked_profile);
+        let access = stellar_agent_network::keyring::keyed_audit_access(
+            &locked_profile,
+            locked_name,
+            stellar_agent_core::audit_log::BindingCheck::Enforce,
+        )
+        .unwrap();
+        let _holder =
+            AuditWriter::open(locked_profile.audit_log_path.clone(), Some(access)).unwrap();
+        let locked_err =
+            open_profile_audit_writer_via_registry(locked_name, &locked_profile).unwrap_err();
+        assert!(
+            locked_err.message().contains("audit.writer_open_failed"),
+            "{locked_err}"
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn deploy_c_dry_run_with_profile_opens_writer_but_emits_no_entries() {
@@ -1306,6 +1338,116 @@ mod tests {
             .await;
             assert_eq!(calls.get(), 1, "the command loads its profile exactly once");
             assert_eq!(code, 0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn deploy_c_webauthn_source_enforces_key_and_id_bounds() {
+        use stellar_agent_smart_account::verifiers::VerifierRegistry;
+        use stellar_xdr::{ScBytes, ScVal, ScVec};
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let profile_name = "deploy-c-bounds";
+        let profile = audit_key_test_profile(profile_name);
+        let net_ctx = NetworkContext::from_profile(&profile);
+        let verifier_str = stellar_strkey::Contract([0x35; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let expected_verifier = parse_c_strkey_to_smart_account(&verifier_str).unwrap();
+
+        let mut registry = VerifierRegistry::open_at(sandbox.path().join("networks.toml")).unwrap();
+        registry
+            .record_webauthn_verifier(net_ctx.network_passphrase(), verifier_str, "h".into())
+            .unwrap();
+        registry.persist().unwrap();
+
+        let write_cred = |key_b64: Option<&str>, id_b64: &str| {
+            let dir = sandbox.path().join("passkeys");
+            fs::create_dir_all(&dir).unwrap();
+            let mut toml = format!(
+                "[[credentials]]\ncredential_name = \"genesis-pk\"\ncredential_id_b64url = \
+                 \"{id_b64}\"\nrp_id = \"localhost\"\ntransports = \"\"\nregistered_at_unix_ms = 0\n"
+            );
+            if let Some(key) = key_b64 {
+                toml.push_str(&format!("public_key_sec1_b64 = \"{key}\"\n"));
+            }
+            fs::write(dir.join(format!("{profile_name}.toml")), toml).unwrap();
+        };
+
+        let (mut args, _seed) = deploy_args(Some(profile_name.to_owned()), true);
+        args.initial_signer = None;
+        args.signer_webauthn = Some("genesis-pk".to_owned());
+
+        let mut valid_key = [0x55_u8; 65];
+        valid_key[0] = 0x04;
+        let valid_key_b64 = URL_SAFE_NO_PAD.encode(valid_key);
+
+        for id_len in [1_usize, 191_usize] {
+            let id = vec![0x68_u8; id_len];
+            let id_b64 = URL_SAFE_NO_PAD.encode(&id);
+            let expected_bytes = [valid_key.as_slice(), id.as_slice()].concat();
+            write_cred(Some(&valid_key_b64), &id_b64);
+
+            let (label, scval_opt) = resolve_genesis_signer_source(&args, &net_ctx, profile_name)
+                .await
+                .unwrap();
+            assert_eq!(label, "genesis-pk");
+            let elems = match scval_opt.expect("External ScVal") {
+                ScVal::Vec(Some(ScVec(elems))) => Some(elems),
+                _ => None,
+            }
+            .expect("deploy-c External signer must be ScVal::Vec");
+            assert!(
+                matches!(&elems[0], ScVal::Symbol(s) if s.to_utf8_string_lossy() == "External")
+            );
+            assert!(matches!(&elems[1], ScVal::Address(a) if *a == expected_verifier));
+            assert!(
+                matches!(&elems[2], ScVal::Bytes(ScBytes(b)) if b.as_slice() == expected_bytes.as_slice()),
+                "deploy-c id_len={id_len}"
+            );
+        }
+
+        let bad_marker = {
+            let mut k = [0x55_u8; 65];
+            k[0] = 0x02;
+            URL_SAFE_NO_PAD.encode(k)
+        };
+        let id_16 = URL_SAFE_NO_PAD.encode([0x68_u8; 16]);
+        let id_192 = URL_SAFE_NO_PAD.encode([0x68_u8; 192]);
+        for (key_b64, id_b64, expected_text) in [
+            (
+                None,
+                id_16.as_str(),
+                "credential is missing public_key_sec1_b64 (delete and re-register)",
+            ),
+            (
+                Some(bad_marker.as_str()),
+                id_16.as_str(),
+                "public_key_sec1_b64 is not an uncompressed SEC1 point (first byte must be 0x04)",
+            ),
+            (
+                Some(valid_key_b64.as_str()),
+                "",
+                "credential_id_b64url is empty (corrupted credential store entry; delete and re-register)",
+            ),
+            (
+                Some(valid_key_b64.as_str()),
+                id_192.as_str(),
+                "resolved pubkey_data is 257 bytes, max is 256 (OZ MAX_EXTERNAL_KEY_SIZE)",
+            ),
+        ] {
+            write_cred(key_b64, id_b64);
+            let err = resolve_genesis_signer_source(&args, &net_ctx, profile_name)
+                .await
+                .expect_err("deploy-c must reject malformed passkey");
+            assert_eq!(err.code(), "validation.address_invalid");
+            assert_eq!(
+                err.to_string(),
+                format!("--signer-webauthn: {expected_text}")
+            );
         }
     }
 }

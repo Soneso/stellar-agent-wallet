@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "policy.deny.memo_binding_mismatch",
+    "message": "policy denied this operation: {\"MemoBindingMismatch\":{\"kind\":\"id\"}}"
+  },
+  "request_id": "REQUEST_ID"
+}

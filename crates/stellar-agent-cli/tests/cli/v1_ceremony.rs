@@ -60,6 +60,8 @@ const REMOVED_ENV: &[&str] = &[
     "STELLAR_AGENT_ORACLE_PROVIDER_URL",
     "STELLAR_AGENT_MCP_SIGNER_DEFAULT",
     "STELLAR_AGENT_TEST_OWNER_PUBKEY_FILE",
+    "STELLAR_AGENT_TEST_POLICY_NOW_MS",
+    "STELLAR_AGENT_TEST_COUNT_SIGNS",
     SIGNER_SECRET_ENV,
     OWNER_SECRET_ENV,
     MULTICALL_SIGNER_ENV,
@@ -232,6 +234,13 @@ impl IsolatedHome {
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|row| row["kind"] == kind)
             .collect()
+    }
+
+    #[must_use]
+    pub fn sign_requests(&self) -> usize {
+        std::fs::read_to_string(self.path().join("sign-requests"))
+            .map(|body| body.lines().count())
+            .unwrap_or(0)
     }
 
     /// The `stellar-agent` command with the isolated environment applied.

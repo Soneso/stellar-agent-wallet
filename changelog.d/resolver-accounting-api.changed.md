@@ -1,0 +1,1 @@
+- Make `FloorSource::checked_floor`, `CheckedFloor::for_mint`, and `invalidate_unconsumed` generic over checked chains in both builds. Public protected Testnet execution remains latched, and Mainnet execution still requires `mainnet-write`.

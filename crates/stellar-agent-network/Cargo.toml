@@ -19,38 +19,40 @@ live-platform-keyring = ["test-helpers"]
 # of network. Disabled by default.
 mainnet-write = ["stellar-agent-core/mainnet-write"]
 
-# Enables `validate_friendbot_url_allowing_loopback` for cross-crate integration
-# tests that need to point a wiremock server at 127.0.0.1. Never enable this
-# feature in production or release builds — the loopback escape is intentionally
-# absent from the production allow-list.
+# Enables `friendbot::fund_with_friendbot_allowing_loopback`,
+# `validate_rpc_url_allowing_loopback`, and loopback addresses in the
+# counterparty fetch address check, for cross-crate tests that point a
+# wiremock server at loopback. Never enable this feature in production or
+# release builds: loopback hosts stay outside the production allow-list.
 test-loopback = []
 
 # Exposes `keyring::PANIC_AFTER_LOAD` and `keyring::DROP_COUNTER` for integration
 # tests that exercise the panic-injection path inside
-# `sign_payload_verifying_pubkey`, and `client::constructions_on_this_thread`,
+# `sign_payload_verifying_pubkey_checked`, and `client::constructions_on_this_thread`,
 # the per-thread count of `StellarRpcClient` constructions that shows whether a
 # command reads and sends through one client. These items are gated on this
-# feature and never included in non-test builds. The opt-in send counter of
+# feature and absent when `test-hooks` is disabled. The opt-in send counter of
 # an acceptance child resolves its home through
 # `stellar_agent_core::profile::schema::sandboxed_override`, so the feature
 # enables `stellar-agent-core/test-helpers`. Enable only in
 # `[dev-dependencies]` or via `cargo test --features test-hooks`.
 test-hooks = ["stellar-agent-core/test-helpers"]
 
-# Exposes test-only public helpers (e.g. `cache::read_cache_entry`,
-# `NoopCounterpartyResolver`) gated behind this feature so they do not appear in
-# production builds. Enable only in dev-dependencies or
-# `cargo test --features test-helpers`.
+# Exposes test-only public helpers (e.g. `counterparty::cache::read_cache_entry`,
+# gated with `#[cfg(any(test, feature = "test-helpers"))]`) so they do not
+# appear in production builds. Enable only in `[dev-dependencies]` or via
+# `cargo test --features test-helpers`; never enable in production or release
+# builds.
 test-helpers = ["dep:stellar-agent-test-support", "dep:wiremock", "stellar-agent-core/test-helpers", "stellar-agent-headless-keyring/test-helpers"]
 
-# Gate end-to-end testnet acceptance tests for the fee-bump path.
-# Run with: cargo test -p stellar-agent-network --features testnet-acceptance
+# Gate live testnet acceptance tests (`oracle_outcome_testnet_acceptance`).
+# Run with: cargo test -p stellar-agent-network --features testnet-acceptance,test-hooks
 testnet-acceptance = ["test-helpers"]
 
 [dependencies]
 stellar-agent-core = { workspace = true }
-# The accessors of a Soroban authorization preimage, which the mainnet intent
-# check reads its network id and invocation through.
+# The accessors of a Soroban authorization preimage, which the checked-chain
+# intent check reads its network id and invocation through.
 stellar-agent-soroban-auth = { workspace = true }
 stellar-agent-xdr-limits = { workspace = true }
 # jsonrpsee-core issues the raw `getTransaction` request through the RPC
@@ -95,11 +97,11 @@ sha2 = { workspace = true }
 # URL parsing for friendbot endpoint validation.
 url = { workspace = true }
 # Cross-platform keyring access; platform backends are conditional deps below
-# that initialise the default store at startup via `init_platform_keyring_store`.
+# that initialize the default store at startup via `init_platform_keyring_store`.
 keyring-core = { workspace = true }
 # HMAC-SHA-256 for counterparty-cache integrity.
 hmac = { workspace = true }
-# Constant-time comparison for HMAC tag verification (timing side-channel defence).
+# Constant-time comparison for HMAC tag verification (timing side-channel defense).
 subtle = { workspace = true }
 # Atomic temp-file writes for the cache write path (temp + rename).
 tempfile = { workspace = true }
@@ -135,10 +137,11 @@ workspace = true
 optional = true
 
 [dev-dependencies]
+toml = { workspace = true }
 # Path-only self-reference: enables this crate's own test helpers for its
 # integration tests, which build window-store fixtures at explicit paths.
 # Naming no version, it is stripped from the published manifest.
-stellar-agent-network = { path = ".", features = ["test-helpers"] }
+stellar-agent-network = { path = ".", features = ["test-helpers", "test-loopback"] }
 stellar-agent-core = { path = "../stellar-agent-core", features = ["test-helpers"] }
 syn = { workspace = true, features = ["visit"] }
 proc-macro2 = { workspace = true, features = ["span-locations"] }
@@ -146,6 +149,10 @@ stellar-agent-test-support = { path = "../stellar-agent-test-support", features 
 # STELLAR_AGENT_HOME override on headless_keyring_path, for the
 # headless-dispatch test and scoped DPAPI protect-result injection.
 stellar-agent-headless-keyring = { path = "../stellar-agent-headless-keyring", features = ["test-helpers"] }
+# The runtime's real toolset grant lease and the installation writers it
+# excludes, for the restricted submission tests of the checked resolver.
+stellar-agent-toolsets-install = { path = "../stellar-agent-toolsets-install", features = ["test-helpers"] }
+stellar-agent-toolsets-runtime = { path = "../stellar-agent-toolsets-runtime", features = ["test-helpers"] }
 wiremock = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread", "test-util"] }
 # CaptureWriter-backed subscriber in tests/network/redaction_audit.rs.
@@ -157,8 +164,9 @@ tracing-log = { workspace = true }
 # ledger-transport 0.10) so the types are one instance, not two.
 ledger-apdu = "=0.10.0"
 # Keyring integration tests share a process-global default store; #[serial]
-# serialises them so parallel runs do not race on the global state.
+# serializes them so parallel runs do not race on the global state.
 serial_test = { workspace = true }
+trybuild = { workspace = true }
 
 [[test]]
 name = "network_test_helpers"
@@ -177,12 +185,8 @@ name = "recovery_outcomes"
 required-features = ["mainnet-write", "test-helpers"]
 
 [[test]]
-name = "fee_bump_testnet"
-required-features = ["testnet-acceptance"]
-
-[[test]]
-name = "fee_bump_idempotent_testnet"
-required-features = ["testnet-acceptance"]
+name = "oracle_outcome_testnet_acceptance"
+required-features = ["testnet-acceptance", "test-hooks"]
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 ---
 name: stellar-agent-wallet
-description: Operate the Stellar Agent Wallet through MCP tools for agent payments, account creation, trustlines, and claims with two-phase operator approval. Use the CLI for reads, setup, and operator ceremonies; CLI signing exceptions have separate policy and on-chain checks. Use when an agent needs Stellar account state, XLM or asset payments, smart-account governance, DeFi, SEP, x402, or sponsored MPP charges. Covers signed policy limits, shell access and approval authority, chain_id, the JSON result envelope, and configured mainnet authorization. The audit log records submissions, signed authorizations, approvals, and explicit key-management and lifecycle events. Testnet approval is available through the operator's CLI, local inbox, or remote approver; mainnet consent requires an owner-pinned passkey through the local browser or signed-origin HTTPS listener.
+description: Operate the Stellar Agent Wallet through MCP tools for agent payments, account creation, trustlines, and claims with two-phase operator approval. Use the CLI for reads, setup, and operator ceremonies; CLI signing exceptions have separate policy and on-chain checks. Use when an agent needs Stellar account state, XLM or asset payments, smart-account governance, DeFi, SEP, x402, or sponsored MPP charges. Covers signed policy limits, shell access and approval authority, chain_id, the JSON result envelope, and configured mainnet authorization. The audit log records submissions, signed authorizations, approvals, and explicit key-management and lifecycle events. Standard testnet approval is available through the operator's CLI, local inbox, or remote approver; mainnet consent requires an owner-pinned passkey through the local browser or signed-origin HTTPS listener.
 license: Apache-2.0
 compatibility: Requires the stellar-agent executable, which also runs the stellar-agent-mcp server (v0.2.0-alpha.1 public alpha; install from crates.io with a pinned version, for example cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.1, or build from source). Targets Stellar testnet (default) and mainnet.
 metadata:
@@ -35,7 +35,7 @@ Leave operator approvals and key ceremonies to the operator.
 An MCP-only agent receives no operator approval tool. A process that runs as
 the operator's OS user holds the operator's authority; the wallet does not
 distinguish it from the operator.
-On testnet, CLI approval checks the local OS identity; it reads consent from
+On standard testnet, CLI approval checks the local OS identity; it reads consent from
 standard input or `--yes` and does not establish that a human confirmed. On
 mainnet it refuses `--yes` and terminal input and runs the passkey ceremony.
 Shell permission rules are guard rails for a cooperative agent, not a boundary.
@@ -111,8 +111,8 @@ Point your MCP client at the server name:
 The server serves the `default` profile unless another is named: pass
 `"args": ["--profile", "alice"]`, or set `STELLAR_AGENT_PROFILE` in the
 environment the client spawns it with. The flag wins over the variable. A
-mainnet profile loads only with `--profile <NAME>`, including `--profile
-default`; `STELLAR_AGENT_PROFILE` never selects one. The selected profile binds at startup and stays bound; keys are resolved from the
+mainnet profile or a protected testnet profile loads only with `--profile <NAME>`,
+including `--profile default`; `STELLAR_AGENT_PROFILE` never selects one. The selected profile binds at startup and stays bound; keys are resolved from the
 platform keyring that profile names. After connecting, the client issues
 `initialize`, then
 `tools/list` and `resources/list`. The schemas returned by `tools/list` are the
@@ -178,10 +178,10 @@ profile; it selects the router from it and reads through the profile's RPC.
 
 ## 2. Reading account state
 
-Read-only tools never sign and are safe to call freely.
+Read-only tools never sign. Profile admission and each tool's input prerequisites still apply.
 
 ```json
-// stellar_balances — native XLM plus optional trustline balances
+// stellar_balances: native XLM plus optional trustline balances
 { "chain_id": "stellar:testnet", "account_id": "GABC...WXYZ" }
 ```
 
@@ -189,7 +189,10 @@ Read-only tools never sign and are safe to call freely.
 on-chain Soroswap quote. On testnet, fund a fresh account with `stellar_friendbot`.
 
 `stellar_rules_list` and `stellar_rules_get` read the agent's own context rules,
-including spending-limit budget and expiry. Their `baseline` field reports
+including spending-limit budget and expiry. Both require an exact `source_account` G-strkey under protection, including protected testnet.
+Standard testnet permits omission or null and uses the interop deployer. Invalid sources refuse before full handler dispatch, audit opening and RPC work.
+List scans `[0, 50)`; get uses the profile scan bound, default 50, and refuses incomplete scans.
+Their `baseline` field reports
 `none`, `v1`, `v2`, `unreadable`, or `unknown`. A non-zero rule reporting `none`
 refuses every signature until the operator runs `signers list` at the CLI.
 A rule reporting `v1` signs the agent's commits through the version 1 projection.
@@ -345,14 +348,25 @@ commit actions. See `references/toolsets-feature.md`.
 ## 9. Safety model
 
 - The operator can halt a profile with `stellar-agent profile halt <name>`, the
-  emergency stop. While it is halted, every tool that is not read-only refuses
-  with `profile.halted`, and so does every CLI verb that signs or submits. The
+  emergency stop. Classic CLI mode and build refusals run first, then network
+  and endpoint flags, then the write halt check. Protected profiles refuse RPC
+  endpoint flags, including equal values. MCP classic, x402 and toolset payment
+  entries check build capability before halt. Calls that reach the halt check
+  refuse with `profile.halted` while halted. The
   halt takes effect on the next call of a running server. A halt marker that
   cannot be read refuses with `profile.halt_unreadable`. Read-only tools and
   the resources keep answering, and `mcp-resource://profiles/<name>` reports
   `halted`. On either code, stop and report the message to the operator. Never
   run `stellar-agent profile resume` yourself, and do not retry under another
   profile; the halt is the operator's decision.
+- A protected testnet profile (`protections = "mainnet-equivalent"`, schema
+  `version = 3`) refuses every runtime CLI verb that signs or submits, and every MCP
+  tool that is not read-only, with `profile.protected_writes_unavailable`.
+  Read-only tools and resources keep answering. Stop and report the message to
+  the operator.
+- Protected testnet V1 initialization authors an actual-chain unsigned draft.
+  Enrollment, enablement and consent work in both builds; runtime writes remain latched.
+  Explicit `--engine noop` retains its no-policy behavior.
 - Builds with default features carry `mainnet-write`, and `--version` reports
   the compiled state. The four classic full-mode CLI operations sign `Allow` without
   a passkey ceremony; `RequireApproval` runs one. Setup and policy minimums remain required.
@@ -370,17 +384,19 @@ commit actions. See `references/toolsets-feature.md`.
   own risk. Before the first mainnet write of a session, confirm that
   the operator intends mainnet, and suggest a testnet run and a small amount.
 
-- `profile.key_scope_conflict` refuses mainnet startup or CLI reconciliation
-  for shared or invalid key scope; testnet logs a warning. Do not retry under
-  another profile. Follow the named recovery in
-  [troubleshooting](references/troubleshooting.md).
+- `profile.key_scope_conflict` refuses protected-profile startup or CLI
+  reconciliation (mainnet and protected testnet) for shared or invalid key
+  scope; standard testnet logs a warning. Do not retry under another profile.
+  Follow the named recovery in [troubleshooting](references/troubleshooting.md).
 - The submit layer does not trust the declared network. It asks the RPC endpoint
   which network it serves and which protocol it runs, binds the submission to
   that answer, then verifies every signature on the envelope against it. The
   classic payment, sponsored account creation, trustline, claim, and pool paths
-  ask the same question earlier, before the first read whose answer they sign
-  or gate on. They ask on the client that sends, and the MCP simulate tools ask
-  on their own client.
+  ask the same question before the first read whose answer they sign or gate on,
+  after entry admission. They ask on the client that sends; MCP simulate tools
+  ask on their own client on testnet and in builds with `mainnet-write`.
+  Without that feature, the four classic MCP prepares refuse a mainnet profile
+  at entry with `network.mainnet_write_forbidden`, before any endpoint request.
   Eight codes carry those refusals:
   - `network.endpoint_network_mismatch`: the endpoint serves a different
     network than declared.
@@ -391,18 +407,21 @@ commit actions. See `references/toolsets-feature.md`.
     nothing was sent.
   - `network.rpc_credential_refused`: the endpoint answered a
     request with HTTP 401 or 403, or the stored RPC credential is unusable.
-  - `network.unsupported_protocol_version`: a mainnet endpoint reports a version
-    outside the supported range. Authorized mainnet paths enforce this check.
+  - `network.unsupported_protocol_version`: a protected profile probe reports a
+    version outside the supported range on its actual chain.
   - `network.envelope_signed_for_mainnet`: a signature fails under the endpoint
     network but verifies under mainnet.
   - `network.envelope_signature_unverifiable`: a signature does not verify.
   - `network.envelope_unsigned`: a required signature set is empty.
 
-  `network.endpoint_not_ready` reports an endpoint that is not healthy or whose
-  latest ledger closed more than 60 seconds from the host clock. The classic MCP
-  prepare tools and the CLI `pay`, `claim`, sponsored `accounts create`, and
-  `trustline` verbs check this before they sign, so nothing was sent. Report
-  the reason to the operator; do not switch to a different endpoint on your own.
+  `network.endpoint_not_ready` reports an endpoint that is not healthy, failed a
+  bounded ledger read, or whose latest ledger closed more than 60 seconds from
+  the host clock. Classic MCP prepares and commits, CLI `pay`, `claim`,
+  sponsored `accounts create`, and `trustline`, and both x402 payment tools
+  check this before operating reads, SEP-10/admission, and signing (and
+  protected/mainnet x402 can also return it on an in-budget post-sign headroom
+  read error before transmission or exposure). Report the reason to the
+  operator; do not switch to a different endpoint on your own.
 
   `network.witness_unavailable` separately reports an unavailable required oracle
   witness for all four classic MCP commits and CLI `pay`, `claim`, sponsored
@@ -432,6 +451,9 @@ commit actions. See `references/toolsets-feature.md`.
   rule creation remains excluded. On an admitted mainnet server, an x402 payment
   under Allow returns the payment in one call. Under RequireApproval it takes
   two calls.
+- In builds without `mainnet-write`, the four classic prepare tools also refuse
+  a mainnet profile at entry with `network.mainnet_write_forbidden`, before
+  endpoint requests, key access, or state writes.
 - Every MPP tool refuses `stellar:mainnet` at handler entry with
   `mpp.network_forbidden`. Branch on all three codes,
   `network.mainnet_write_forbidden`, `policy.engine_required`, and
@@ -473,13 +495,16 @@ with a unit), not a JSON number. `asset` is `"native"` or `"XLM"` for XLM, or
 a nonce. It signs nothing. Funds move only when `stellar_pay_commit` succeeds.
 Do not treat a successful `stellar_pay` as a sent payment.
 
-**The envelope is authoritative at commit.** `stellar_pay_commit` decodes the
-destination, asset, and amount from `envelope_xdr`, not from re-supplied
-arguments. Altered commits are refused. An early policy or envelope-divergence
+**The signing candidate is authoritative at commit.** Canonical mainnet
+`stellar_pay_commit` rebuilds from stored intent and evaluates the candidate's
+decoded arguments. Envelope-only commits decode the presented envelope.
+Altered commits are refused. An early policy or envelope-divergence
 refusal returns before submission audit recording.
 
-**Each build mints a fresh single-use nonce.** You cannot reuse a `nonce` across
-commits or call commit twice with the same one. Build again to get a new nonce.
+**Each build mints a fresh single-use nonce.** Envelope-only and canonical
+toolset commits verify the original invocation nonce before signing.
+Direct canonical mainnet commits need no nonce. Keep the business ID when
+checking or retrying a retained operation; a replay creates no second payment.
 
 **An MPP credential is one-shot.** Never retry MPP commit, replace its stored
 terms, switch transport, or create an x402/classic fallback after an ambiguous
@@ -503,15 +528,29 @@ Report authorization refusal to the operator. Do not switch networks. A retry
 needs fresh preparation and approval. Restart MCP after enablement or policy
 signing; stale startup bindings report the restart requirement.
 
-**The endpoint binds the network.** Prepare and commit probe the client before
-its first action read. Submission checks it again before send. A network
+**The endpoint binds the network.** In builds without `mainnet-write`, the four
+classic prepares refuse a mainnet profile at entry with
+`network.mainnet_write_forbidden`, before endpoint requests, key access, or
+state writes.
+On testnet and in builds with `mainnet-write`, prepare and commit probe the
+client before its first action read. Submission checks it again before send. A network
 mismatch uses `network.endpoint_network_mismatch`; unavailable identity uses
-`network.endpoint_identity_unavailable`. A read before the send that outlasts
-the 30-second pre-send budget uses `network.pre_send_timeout`, and nothing is
-sent. A prepare refuses an endpoint that is
+`network.endpoint_identity_unavailable`, including a standalone prepare or
+commit probe timeout. Inside submission, identity and signer-set reads share
+a fresh 30-second pre-send budget. Exhausting it returns
+`network.pre_send_timeout` before any send. On authorized mainnet submission,
+an earlier signed send-by deadline ends it first with
+`network.mainnet_authorization_refused`. The mainnet authorization resolver's
+separate probe timeout also returns `network.mainnet_authorization_refused`.
+Before authorization resolution, a readiness check or source-account read that
+exceeds its readiness deadline returns `network.endpoint_not_ready`.
+The mainnet authorization resolver maps failed floor readiness or account reads
+to `network.mainnet_authorization_refused`. A prepare refuses an endpoint that is
 not healthy or not current with `network.endpoint_not_ready`, and its result
 names the observed ledger as `operational`. Credential refusals use
-`network.rpc_credential_refused`. Authorized mainnet operations require protocol 29 or 30.
+`network.rpc_credential_refused`. Protected profile probes require protocol 29 or 30.
+Standard testnet and matching custom-passphrase probes warn outside this range.
+Protected-testnet runtime writes remain latched.
 Signatures must verify under the endpoint network. See
 [network-binding codes](references/troubleshooting.md#network-binding-codes-submit-layer).
 A submission timeout requires reconciliation, not a new payment attempt.

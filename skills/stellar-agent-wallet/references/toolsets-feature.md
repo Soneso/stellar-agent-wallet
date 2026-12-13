@@ -295,34 +295,53 @@ A pending request without these fields cannot be approved; invoke again to reque
 fresh consent.
 
 A matching grant suppresses the first-invoke re-prompt. The routed payment and
-outer invocation policies compose: `Allow` submits unattended, while either
+outer invocation policies compose; off mainnet the outer rule is checked early,
+then strictly with the routed account read, so an outer floor or reserve
+applies. `Allow` submits unattended, while either
 policy's `RequireApproval` requires consent bound to the executed envelope,
-or on mainnet to the stored intent of a payment that `stellar_pay` prepared.
+or on mainnet to the stored intent retained by either payment preparation route.
 Preparation requires `propose-transaction` without a signing grant. Commit
-checks its own grant, retains its lease through submission, and stops at the
-earliest policy or grant end. Limits from both policies account for one payment.
-On mainnet one payment has one record per business ID, and its first
-preparation decides its kind: `stellar_pay` stores the intent, a toolset
-preparation the exact envelope. Either route resumes that record, with its
-bound consent and original interval. Only a `stellar_pay` payment on mainnet,
-committed directly, commits after the prepared envelope's deadline. A toolset
-commit keeps the 120-second nonce lifetime, and on a `stellar_pay` record it
-signs only an envelope of that record's intent; any other refuses
-`operation.business_id_conflict`. A `stellar_pay` preparation stores an
-envelope whose deadline lies before its decision's end. When the authority
-a toolset commit adds ends at or before that deadline, the toolset commit of
-a direct-first payment refuses with `network.mainnet_authorization_refused`
-and sends nothing; commit the record directly instead. A payment rule shorter
-than 120 seconds already caps the stored deadline, so a short outer consent
-can still sign. A composed decision whose lifetime differs from the one the
+checks its own grant under the profile's protection requirements, which the
+recheck requires unchanged. It retains its lease until submission returns,
+after the send, any oracle reads and the outcome report, and releases it before
+later recovery. Its signing authority stops at the earliest policy or grant
+end; the lease neither renews that end nor stops the clock. Limits from both
+policies account for one payment.
+Both direct and toolset mainnet payment preparations store canonical intent.
+Either route resumes the same record and retains its approval interval.
+A toolset commit probes the endpoint before resolving its business ID.
+A matching live preparation already consumed returns `nonce.replayed` when its canonical operation resumes, before envelope binding and queueing.
+Otherwise its original envelope must belong to that record.
+Proofless queueing also requires the nonce's prepared operation to equal the supplied operation target.
+Identical envelopes under different business IDs do not satisfy this check.
+An unreadable nonce-lookup clock returns `wallet.clock_error` without queueing or consuming the nonce.
+An unreadable approval-insertion clock returns the same code before any approval write.
+The original envelope, nonce and expiry remain required invocation proof,
+with the original 120-second nonce lifetime and replay checks.
+The commit rebuilds from stored intent with the current sequence and prepared
+fee, subject to the approved fee bound and current caps.
+Its fresh deadline ends strictly before authority, retained execution and grant
+expiry, within 120 seconds of rebuilding and with more than 30 seconds to send.
+The grant lease spans nonce consumption, final resolution and submission.
+Submission holds it through the send, any oracle reads and the complete outcome report.
+Final resolution independently checks intent, exact grant facts and grant expiry.
+The commit reuses the catch-up source account and obtains one witness over the
+final rebuilt bytes. A witness or final cap, margin or grant refusal before
+nonce consumption leaves the original nonce usable. A later resolver or
+revalidation failure after consumption leaves it spent even if nothing is signed.
+
+Legacy envelope-only records retain their original bound and byte equality.
+A sendable legacy record can still commit; it receives no intent conversion.
+An unsendable record signs nothing. Inspect its status and recovery before
+preparing again, to avoid duplicating an exposed payment.
+A composed decision whose lifetime differs from the one the
 record's approval took refuses that approval with `policy.approval_required`;
 commit the record directly instead.
 Keep the same business ID for recovery; reconcile an uncertain send by its hash.
 
-A gated payment call that meets an install, uninstall, or grant write in
-progress answers the business code `toolset.coordination_busy`. A gated
-rule-creation call in that state answers an internal error. Its message starts
-`toolset.enforcement_error:` and holds the nested `toolset.coordination_busy`.
+A gated payment or rule-creation call that meets an install, uninstall, or
+grant write in progress answers the business code `toolset.coordination_busy`.
+Rule-creation grant lookups share a read lock and do not block each other.
 Retry the call once that write ends.
 
 ## How an agent invokes a toolset action
@@ -355,7 +374,9 @@ non-destructive.
 Annotated destructive (`destructiveHint = true`, `readOnlyHint = false`): its
 signing actions route to the signing commit tools. Enabled mainnet setup admits
 only exact `stellar_pay` and `stellar_pay_commit` actions. The signed outer rule
-must meet payment minimums; incomplete setup and other actions refuse.
+must meet payment minimums; incomplete setup and other actions refuse. On
+testnet the outer rule is evaluated provisionally before routing and strictly,
+with the raw names and authoritative payment facts, in the routed stage.
 
 | Field | Meaning |
 |---|---|
@@ -518,7 +539,9 @@ stellar-agent toolsets uninstall balance-reporter
 | `toolset.tool_not_allowed` | Resolved tool is excluded by the toolset's `allowed_tools` narrowing. |
 | `toolset.first_invoke_approval_required` | Gated payment or rule-create commit has no current matching grant; returns an approval nonce for `stellar-agent approve --id <nonce> --profile <name>`. |
 | `toolset.coordination_busy` | An install, uninstall, or grant writer holds a lock. Retry once that write ends. |
-| `toolset.grant_invocation_mismatch` | The invocation differs from the one the grant was verified for. |
+| `toolset.binding_mismatch` | The grant's attestation binding names another profile, or another chain than the profile's protection requirements. Refused before any lock, store, or clock read. At resolution, MCP returns it inside a `toolset.enforcement_error:` internal error; at the commit's recheck, as a business code. |
+| `toolset.grant_invocation_mismatch` | The invocation or the protection requirements differ from the ones the grant was verified for. Invoke again to resolve under the current ones. |
 | `toolset.grant_changed` | The installation changed, or the grant was revoked, replaced, or no longer verifies. |
 | `toolset.grant_expired` | The clock reads at or after the grant's stored expiry. |
+| `wallet.clock_error` | Either payment commit lease clock read fails. No lease is returned, nonce consumed, transaction signed, or transaction sent. |
 | `toolsets.install_failed` | CLI `toolsets install` refused; the detail is in `error.message`. |

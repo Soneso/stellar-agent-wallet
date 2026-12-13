@@ -9,7 +9,8 @@
 //! consumes it as it consumes a resolved grant.
 //!
 //! The fixture fixes the process-wide mainnet clock and installs the
-//! in-memory keyring while it lives, so tests that use it run serially.
+//! in-memory keyring while it lives. Every caller holds the `mainnet_clock`
+//! serial key beside its other serial keys.
 //! A fixture that cannot be set up or inspected panics with the cause, so
 //! the calling test fails.
 
@@ -36,6 +37,72 @@ pub struct AuthorizedSubmissionFixture {
     fx: LedgerFixture,
 }
 
+#[cfg(test)]
+pub(super) async fn authorization_restriction_contract() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
+    struct Evidence {
+        drops: Arc<AtomicUsize>,
+        drop_clock: Arc<AtomicUsize>,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    }
+    impl ToolsetGrantEvidence for Evidence {
+        fn facts(&self) -> ToolsetGrantFacts<'_> {
+            panic!("local refusal reads no restriction facts")
+        }
+        fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+            self.requirements
+        }
+    }
+    impl Drop for Evidence {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::SeqCst);
+            self.drop_clock
+                .store(crate::clock::test_reads::count(), Ordering::SeqCst);
+        }
+    }
+    let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().expect("sandbox");
+    let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+    let f = AuthorizedSubmissionFixture::new("authorization-restriction", 10_000);
+    let client = StellarRpcClient::new("https://rpc.example.invalid").expect("client");
+    let envelope = f.envelope(10, 1_000);
+    let drops = Arc::new(AtomicUsize::new(0));
+    let drop_clock = Arc::new(AtomicUsize::new(0));
+    let restriction = super::restriction::ToolsetRestriction::new(Box::new(Evidence {
+        drops: Arc::clone(&drops),
+        drop_clock: Arc::clone(&drop_clock),
+        requirements: f.fx.profile.protection_requirements(),
+    }));
+    let (id, grant) = f.restricted_grant(&envelope, &client, "restriction", restriction);
+    let MainnetSubmitGrant::Tx(auth) = &grant;
+    assert_eq!(auth.id(), id);
+    assert!(auth.payload._restriction.is_some());
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    let clock_reads = crate::clock::test_reads::count();
+    let recorder = f.recorder(None, f.writer());
+    let result = crate::submit::authorized_submission(
+        &client,
+        None,
+        envelope.signed.envelope_xdr(),
+        std::time::Duration::from_secs(1),
+        stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        None,
+        &recorder,
+        super::MainnetConsumer::CliPay,
+        grant,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(super::refusal::AuthorizedPathError::Refused(
+            super::MainnetPrecondition::ChainNotMainnet
+        ))
+    ));
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    assert!(drop_clock.load(Ordering::SeqCst) > clock_reads);
+    assert!(f.is_open(id));
+}
+
 impl std::fmt::Debug for AuthorizedSubmissionFixture {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthorizedSubmissionFixture")
@@ -53,7 +120,7 @@ impl std::fmt::Debug for AuthorizedSubmissionFixture {
 /// # Errors
 ///
 /// Every refusal of
-/// [`crate::policy_state::PersistedWindowStore::consume_authorization`].
+/// `crate::policy_state::PersistedWindowStore::consume_authorization`.
 pub fn consume_minted(
     store: &crate::policy_state::PersistedWindowStore,
     profile: &stellar_agent_core::profile::schema::Profile,
@@ -89,6 +156,22 @@ pub fn consume_minted(
     store
         .consume_authorization(profile, minted.id, &expect, binding)
         .map(|_| ())
+}
+
+/// Durably claims `minted`, the window store's mint record for `request`, as
+/// its signing boundary does before a signature is attached.
+///
+/// # Errors
+///
+/// Every refusal of
+/// `crate::policy_state::PersistedWindowStore::claim_authorization`.
+pub fn claim_minted(
+    store: &crate::policy_state::PersistedWindowStore,
+    profile: &stellar_agent_core::profile::schema::Profile,
+    request: &crate::policy_state::MintRequest,
+    minted: &crate::policy_state::MintedRecord,
+) -> Result<u64, crate::policy_state::WindowStoreError> {
+    store.claim_minted_for_test(profile, request, minted)
 }
 
 /// The signed envelope a test submits and the unsigned envelope a grant
@@ -192,6 +275,52 @@ impl AuthorizedSubmissionFixture {
         (authorization.id(), MainnetSubmitGrant::Tx(authorization))
     }
 
+    /// [`Self::grant`] returning the underlying store error rather than panicking.
+    ///
+    /// # Errors
+    /// Returns every refusal from [`crate::policy_state::PersistedWindowStore::mint_authorization`].
+    pub fn try_grant(
+        &self,
+        envelope: &FixtureEnvelope,
+        client: &StellarRpcClient,
+        hold_stroops: Option<i128>,
+        nonce: &str,
+    ) -> Result<(AuthorizationId, MainnetSubmitGrant), crate::policy_state::WindowStoreError> {
+        let binding = fixtures::tx_binding(
+            envelope.unsigned.envelope_xdr(),
+            envelope.unsigned.tx_hash_hex(),
+        );
+        let authorization = self.fx.try_mint(
+            binding,
+            &self.holds(hold_stroops),
+            Some((client.url.authority(), client.id())),
+            nonce,
+        )?;
+        Ok((authorization.id(), MainnetSubmitGrant::Tx(authorization)))
+    }
+
+    /// Seeds an authenticated legacy v21 snapshot with an open grant legitimately
+    /// representable before v22 pair ownership, for testing later-stage recorder defenses.
+    #[must_use]
+    pub fn seed_legacy_v21_grant(
+        &self,
+        envelope: &FixtureEnvelope,
+        client: &StellarRpcClient,
+        hold_stroops: Option<i128>,
+    ) -> (AuthorizationId, MainnetSubmitGrant) {
+        let binding = fixtures::tx_binding(
+            envelope.unsigned.envelope_xdr(),
+            envelope.unsigned.tx_hash_hex(),
+        );
+        let authorization = self.fx.seed_legacy_v21_grant(
+            binding,
+            &self.holds(hold_stroops),
+            Some((client.url.authority(), client.id())),
+            None,
+        );
+        (authorization.id(), MainnetSubmitGrant::Tx(authorization))
+    }
+
     /// [`Self::grant`] whose authorization holds `restriction`, as a
     /// restricted resolution leaves it.
     #[must_use]
@@ -204,7 +333,7 @@ impl AuthorizedSubmissionFixture {
     ) -> (AuthorizationId, MainnetSubmitGrant) {
         let (id, MainnetSubmitGrant::Tx(mut authorization)) =
             self.grant(envelope, client, None, nonce);
-        authorization.0._restriction = Some(restriction);
+        authorization.payload._restriction = Some(restriction);
         (id, MainnetSubmitGrant::Tx(authorization))
     }
 

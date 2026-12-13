@@ -113,6 +113,7 @@ pub struct PresenceClient {
     cookie: String,
     proof: String,
     data: Value,
+    html: String,
 }
 
 /// The session a bootstrap exchange opened: its address, cookie, proof and
@@ -203,6 +204,7 @@ impl PresenceClient {
             cookie: session.cookie,
             proof: session.proof,
             data,
+            html: reply.body,
         })
     }
 
@@ -225,6 +227,12 @@ impl PresenceClient {
     #[must_use]
     pub fn data(&self) -> &Value {
         &self.data
+    }
+
+    /// The consent page loaded by this browser session.
+    #[must_use]
+    pub fn html(&self) -> &str {
+        &self.html
     }
 
     /// Sends one authorized request to a presence action.

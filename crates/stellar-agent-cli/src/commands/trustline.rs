@@ -13,13 +13,13 @@
 //!    serving another network is refused before it answers any read.
 //! 3. Live issuer account fetch via `fetch_account` → `AccountFlagsView`
 //!    (for the clawback gate).
-//! 4. Source account fetch via `fetch_account` (for the policy gate's
-//!    `account_view`; sequence number consumed at envelope-build time).
+//! 4. Source account fetch via `fetch_account` for the envelope sequence.
+//!    Policy reuses it unless a matched floor requires another observed read.
 //! 5. Fee resolution, with the profile's per-operation fee as the default
 //!    source, and the unsigned `ChangeTrust` envelope via
 //!    `ClassicOpBuilder::change_trust`, so the policy counts the fee.
 //! 6. Operator policy evaluation: the shared
-//!    [`crate::commands::policy_engine::build_v1_policy_engine`]
+//!    [`crate::commands::policy_engine::load_policy_engine`]
 //!    (V1 `NoopPolicyEngine` / `PolicyEngineV1`; fail-closed on build
 //!    failures), once both views from steps 3-4 are populated, with the
 //!    envelope's total fee in the arguments. A denial is a clean refusal that
@@ -57,13 +57,15 @@
 //!
 //! # Policy engine
 //!
-//! Uses `commands::policy_engine::build_v1_policy_engine`, shared with the
-//! `vault` and `trade` CLI commands. Policy evaluation uses
+//! Uses `commands::policy_engine::load_policy_engine`, shared with the
+//! classic CLI verbs. Policy evaluation uses
 //! `evaluate_value_moving_policy`; `derive_value_class` derives the `Trustline`
 //! leg from `policy_args`. `commands::policy_engine::trustline_policy_args`
 //! builds those arguments with the MCP `stellar_trustline` tool's
 //! `{from, asset}` dispatch fields.
-//! `account_view` is the fetched source account; `identity_view` is `None`
+//! A matched balance floor supplies an observed source read with retained
+//! reservations and the requested trustline as `account_view`.
+//! Otherwise, policy uses the original source read. `identity_view` is `None`
 //! (the issuer's on-chain `home_domain` is self-asserted and must not feed
 //! allowlist matching, so identity-class criteria configured on this verb
 //! fail closed).
@@ -118,8 +120,9 @@ use stellar_agent_network::mainnet::MainnetConsumer;
 use stellar_agent_network::{ClassicFeeChoice, MainnetEndpointFlags};
 
 use crate::commands::policy_engine::{
-    build_v1_policy_engine, effective_classic_fee_cap, envelope_total_fee, evaluate_mainnet_policy,
-    evaluate_value_moving_policy, load_mainnet_policy_engine, mainnet_floor_source_requesting,
+    FloorRequest, classic_floor_source_requesting, effective_classic_fee_cap, envelope_total_fee,
+    evaluate_mainnet_policy, evaluate_value_moving_policy, floor_error_envelope,
+    load_mainnet_policy_engine, load_policy_engine, mainnet_floor_source_requesting,
     reload_mainnet_policy_engine, trustline_policy_args, with_total_fee,
 };
 
@@ -286,9 +289,10 @@ where
     //
     // A load failure keeps this verb's own `trustline.profile_load_failed`
     // code. The protected refusals keep their typed codes: a protected
-    // overlay, an implicit mainnet selection, a mainnet profile without
-    // `rpc_url`, an endpoint URL that breaks the endpoint rule, or an invalid
-    // provider attestation.
+    // overlay, an implicit protected-profile selection, a mainnet profile
+    // without `rpc_url`, an endpoint URL that breaks the endpoint rule, an
+    // invalid provider attestation, or a `protections` setting or `version`
+    // that does not fit the chain.
     // A name mismatch reports the shared `profile.name_mismatch`, the same
     // code every other CLI surface emits for it.
     let profile = match reconcile_loaded_profile(load_profile(&profile_name), &resolved) {
@@ -305,9 +309,14 @@ where
         }
     };
 
-    // ── Halt check ────────────────────────────────────────────────────────────
-    // Before the keyring store, the signer, and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&profile_name) {
+    if profile.chain_id.is_mainnet()
+        && let Some(e) = crate::common::mainnet_write::mainnet_write_build_refusal()
+    {
+        return write_envelope(out, &Envelope::<()>::err(&e), 1);
+    }
+    if let Err(e) =
+        crate::common::profile_access::ensure_cli_write_admitted(&profile, &profile_name)
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
 
@@ -319,6 +328,20 @@ where
         return run_mainnet_pipeline(args, &resolved, &profile, init_keyring, out).await;
     }
 
+    run_non_mainnet(context, args, profile_name, profile, init_keyring, out).await
+}
+
+async fn run_non_mainnet<InitKeyring>(
+    context: NetworkContext,
+    args: &TrustlineArgs,
+    profile_name: String,
+    profile: Profile,
+    init_keyring: InitKeyring,
+    out: &mut dyn Write,
+) -> i32
+where
+    InitKeyring: Fn() -> Result<(), WalletError>,
+{
     // ── Initialise platform keyring store ─────────────────────────────────────
     // The keyring signer loaded before signing requires the process-global
     // default store.  Ordered after the profile load so a missing profile never
@@ -388,7 +411,14 @@ where
     // identity check and the readiness check each get their own pre-send
     // budget.
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&rpc_client, &context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &rpc_client,
+        &context,
+        profile.protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     if let Err(e) = check_endpoint_ready(
@@ -428,8 +458,8 @@ where
         .as_ref()
         .and_then(|v| v.account_flags.clone());
 
-    // ── GATE 3: Fetch source account (feeds the policy gate's account_view;
-    // sequence number also consumed by the envelope build below) ────────────
+    // Fetch the source for the envelope sequence and the policy's fallback view.
+    // A matched balance floor supplies a separate observed source read.
     let requested = Asset::trustline_request(&resolved.code, &resolved.issuer);
     let source_account_view = match fetch_account(&rpc_client, &args.from, &requested).await {
         Ok(v) => v,
@@ -491,41 +521,55 @@ where
     // `stellar_trustline` twin, which derives its `Trustline` leg from the
     // dispatch args via `derive_value_class` rather than a typed builder) ────
     crate::commands::submission_record::observe_intents(&profile, &profile_name).await;
-    let policy_engine = match build_v1_policy_engine(
-        "trustline",
-        &profile.policy.engine,
-        &profile,
-        &profile_name,
-    ) {
-        Ok(pe) => pe,
-        Err(msg) => {
-            return write_envelope(
-                out,
-                &Envelope::<()>::err_raw(
-                    msg.code_or("trustline.policy_engine_unavailable"),
-                    msg.to_string(),
-                ),
-                1,
-            );
-        }
+    let loaded =
+        match load_policy_engine("trustline", &profile.policy.engine, &profile, &profile_name) {
+            Ok(loaded) => loaded,
+            Err(msg) => {
+                return write_envelope(
+                    out,
+                    &Envelope::<()>::err_raw(
+                        msg.code_or("trustline.policy_engine_unavailable"),
+                        msg.to_string(),
+                    ),
+                    1,
+                );
+            }
+        };
+    let floor = match classic_floor_source_requesting(
+        loaded.v1.as_deref(),
+        FloorRequest {
+            client: &rpc_client,
+            profile: &profile,
+            profile_name: &profile_name,
+            chain_id,
+            tool_name: "stellar_trustline",
+            source: &source_account_view.account_id,
+            trustline_assets: &requested,
+        },
+    )
+    .await
+    {
+        Ok(floor) => floor,
+        Err(e) => return write_envelope(out, &floor_error_envelope(&e, "trustline"), 1),
     };
     // The leg names the asset the envelope carries: the resolved code and issuer.
     let leg_asset = format!("{}:{}", resolved.code, resolved.issuer);
     let policy_args = with_total_fee(trustline_policy_args(&args.from, &leg_asset), total_fee);
-    // `account_view` is the fetched source account (feeds `minimum_reserve`).
+    // A matched balance floor supplies account_view with the requested trustline.
+    // Otherwise, minimum_reserve uses the original source account read.
     // `identity_view` stays `None`, matching the MCP twin: the issuer's
     // self-asserted `home_domain` must not feed allowlist matching, so
     // identity-class criteria configured on this verb fail closed.
     let source_adapter = AccountViewAdapter::new(&source_account_view);
     let trustline_effects = match evaluate_value_moving_policy(
-        policy_engine.as_ref(),
+        loaded.engine.as_ref(),
         &profile,
         "stellar_trustline",
         stellar_agent_core::policy::ToolValueKind::MovesValue,
         chain_id,
         &policy_args,
         "trustline",
-        Some(&source_adapter),
+        Some(FloorSource::view_or(floor.as_ref(), &source_adapter)),
         None,
     ) {
         Ok(effects) => effects,
@@ -716,14 +760,7 @@ where
     // spending-window reservation before the bytes leave. It records a
     // reported success on the receipt and in the reservation, and every other
     // answer leaves all three standing.
-    let submission_failure = |e: WalletError| {
-        crate::commands::submission_record::error_envelope_with_fallback(
-            &e,
-            &signed_xdr,
-            "trustline",
-            "trustline.submit_failed",
-        )
-    };
+    let submission_failure = |e: WalletError| trustline_submission_error(&e, &signed_xdr);
     let recorder = crate::commands::submission_record::build_recorder(
         crate::commands::submission_record::SubmitRecord {
             unvalued: None,
@@ -777,6 +814,23 @@ where
         cross_check: Some(cross_check.view()),
         business_id: args.business_id.clone(),
     })
+}
+
+/// Preserves the no-send timeout envelope so callers can distinguish it from
+/// an unknown submission outcome.
+fn trustline_submission_error(error: &WalletError, signed_xdr: &str) -> Envelope<()> {
+    if matches!(
+        error,
+        WalletError::Network(NetworkError::PreSendTimeout { .. })
+    ) {
+        return crate::commands::submission_record::error_envelope(error, signed_xdr, "trustline");
+    }
+    crate::commands::submission_record::error_envelope_with_fallback(
+        error,
+        signed_xdr,
+        "trustline",
+        "trustline.submit_failed",
+    )
 }
 
 /// A built, unsigned `ChangeTrust` envelope and the fee it pays.
@@ -838,8 +892,9 @@ async fn build_change_trust(
     builder
         .change_trust(&asset, args.limit_stroops)
         .map_err(envelope_build_failed)?;
+    // Effective protection selects fresh bounds; the chain retains the actual network.
     builder
-        .with_mainnet_deadline()
+        .with_protection_deadline(profile.protection_requirements())
         .map_err(envelope_build_failed)?;
     let envelope_xdr = builder.build().map_err(envelope_build_failed)?;
 
@@ -1324,7 +1379,14 @@ where
         }
     };
     let budget = stellar_agent_network::PRE_SEND_BUDGET;
-    if let Err(e) = check_endpoint_identity(&client, &net_context, budget).await {
+    if let Err(e) = check_endpoint_identity(
+        &client,
+        &net_context,
+        context.profile().protection_requirements(),
+        budget,
+    )
+    .await
+    {
         return write_envelope(out, &Envelope::<()>::err(&e), 1);
     }
     // The check precedes the issuer and source reads, and the source read
@@ -1464,7 +1526,7 @@ where
     .await
     {
         Ok(floor) => floor,
-        Err(e) => return write_envelope(out, &Envelope::<()>::err(&e), 1),
+        Err(e) => return write_envelope(out, &floor_error_envelope(&e, "trustline"), 1),
     };
     let source_adapter = AccountViewAdapter::new(&source_account_view);
     let evaluation = match evaluate_mainnet_policy(
@@ -1613,7 +1675,269 @@ pub(crate) mod tests {
         reason = "test-only fixture construction"
     )]
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn loaded_protection_survives_missing_or_downgraded_profile() {
+        use stellar_agent_core::profile::{ProtectionSetting, halt, loader};
+        for state in [
+            "missing",
+            "downgraded",
+            "disk-protected",
+            "halted",
+            "unreadable",
+        ] {
+            for stage in 0..1 {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                    .rpc_url("https://rpc.example.invalid")
+                    .protections(if state == "disk-protected" {
+                        ProtectionSetting::Standard
+                    } else {
+                        ProtectionSetting::MainnetEquivalent
+                    })
+                    .with_noop_engine()
+                    .build();
+                if state == "downgraded" || state == "disk-protected" {
+                    let stored = Profile::builder_testnet_named("entry", "s", "a", "n", "a")
+                        .rpc_url("https://rpc.example.invalid")
+                        .protections(if state == "downgraded" {
+                            ProtectionSetting::Standard
+                        } else {
+                            ProtectionSetting::MainnetEquivalent
+                        })
+                        .with_noop_engine()
+                        .build();
+                    loader::save_to_dir("entry", &stored, &home.path().join("profiles")).unwrap();
+                }
+                if state == "halted" {
+                    halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                        .unwrap();
+                } else if state == "unreadable" {
+                    std::fs::create_dir_all(home.path().join("profiles/entry.halt")).unwrap();
+                }
+                let mut args = TrustlineArgs {
+                    profile: None,
+                    from: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".into(),
+                    asset: "USDC".into(),
+                    limit_stroops: None,
+                    classic_base: None,
+                    timeout_seconds: None,
+                    business_id: None,
+                };
+                args.profile = Some("entry".into());
+                args.business_id = Some("admission-control".into());
+
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                assert_eq!(exit, 1);
+                let expected = match state {
+                    "halted" => "profile.halted",
+                    "unreadable" => "profile.halt_unreadable",
+                    _ => "profile.protected_writes_unavailable",
+                };
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "{state} stage {stage}: {result}"
+                );
+                assert_eq!(init.get(), 0);
+                for path in ["policies", "approvals", "operations", "headless-keyring"] {
+                    assert!(
+                        !home.path().join(path).exists(),
+                        "entry must create no {path}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_trustline_build_uses_profile_bounds() {
+        use crate::test_rpc::bounds;
+        let _home = crate::test_rpc::zero_config();
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(bounds::NOW);
+        let mut profile = Profile::builder_testnet("s", "a", "n", "a")
+            .with_noop_engine()
+            .build();
+        let from = bounds::source();
+        let issuer = bounds::destination();
+        let mut args = TrustlineArgs {
+            profile: None,
+            from: from.clone(),
+            asset: format!("USD:{issuer}"),
+            limit_stroops: None,
+            classic_base: Some("137".into()),
+            timeout_seconds: None,
+            business_id: None,
+        };
+        let resolved = resolve_denomination(
+            DenominationInput::CodeAndIssuer {
+                code: "USD".into(),
+                issuer,
+            },
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let client = StellarRpcClient::new("http://127.0.0.1:9").unwrap();
+        let source = AccountView::new(
+            from,
+            91,
+            0,
+            vec![],
+            stellar_agent_network::ThresholdsView::new(1, 0, 0, 0),
+            vec![],
+            None,
+            None,
+        );
+        for limit in [None, Some(12345), Some(0)] {
+            args.limit_stroops = limit;
+            profile = bounds::profile(false, &args.from, "https://rpc.example");
+            let standard = build_change_trust(
+                &args,
+                &profile,
+                &client,
+                profile.chain_id,
+                &resolved,
+                &source,
+            )
+            .await
+            .unwrap();
+            profile = bounds::profile(true, &args.from, "https://rpc.example");
+            let protected = build_change_trust(
+                &args,
+                &profile,
+                &client,
+                profile.chain_id,
+                &resolved,
+                &source,
+            )
+            .await
+            .unwrap();
+            bounds::terms(&standard.envelope_xdr, &protected.envelope_xdr);
+        }
+        drop(clock);
+        let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+        let failure = build_change_trust(
+            &args,
+            &profile,
+            &client,
+            profile.chain_id,
+            &resolved,
+            &source,
+        )
+        .await
+        .err()
+        .unwrap();
+        let value = serde_json::to_value(failure).unwrap();
+        assert_eq!(value["error"]["code"], "trustline.envelope_build_failed");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn classic_structural_refusal_precedes_halt() {
+        use stellar_agent_core::profile::halt;
+        for stage in 0..1 {
+            for bad_flags in [false, true] {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let profile = Profile::builder_mainnet_named(
+                    "entry",
+                    "https://rpc.example.invalid",
+                    "s",
+                    "a",
+                    "n",
+                    "a",
+                )
+                .with_noop_engine()
+                .build();
+                halt::write_halt(home.path(), "entry", &halt::HaltMarker::now(None).unwrap())
+                    .unwrap();
+                let mut args = TrustlineArgs {
+                    profile: None,
+                    from: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN".into(),
+                    asset: "USDC".into(),
+                    limit_stroops: None,
+                    classic_base: None,
+                    timeout_seconds: None,
+                    business_id: None,
+                };
+                args.profile = Some("entry".into());
+
+                let _ = bad_flags;
+                let init = std::cell::Cell::new(0);
+                let mut output = Vec::new();
+                let exit = run_with_dependencies(
+                    &args,
+                    |_| Ok(profile.clone()),
+                    || {
+                        init.set(init.get() + 1);
+                        Err(WalletError::Network(
+                            stellar_agent_core::error::NetworkError::MainnetWriteForbidden,
+                        ))
+                    },
+                    &mut output,
+                )
+                .await;
+                let result: serde_json::Value = serde_json::from_slice(&output).unwrap();
+                let expected = if !stellar_agent_core::build_info::MAINNET_WRITE {
+                    "network.mainnet_write_forbidden"
+                } else {
+                    "profile.halted"
+                };
+                assert_eq!(exit, 1);
+                assert_eq!(
+                    result["error"]["code"], expected,
+                    "stage {stage}, flags {bad_flags}: {result}"
+                );
+                if expected == "network.mainnet_write_forbidden" {
+                    assert_eq!(
+                        result["error"]["message"],
+                        "this mainnet write is structurally refused"
+                    );
+                }
+                assert_eq!(init.get(), 0);
+            }
+        }
+    }
+
     use super::*;
+
+    #[test]
+    fn pre_send_timeout_preserves_classic_value_envelope() {
+        let error = WalletError::Network(NetworkError::PreSendTimeout {
+            read: "signer-set read".to_owned(),
+            budget_secs: 30,
+        });
+        let envelope = trustline_submission_error(&error, "");
+        let detail = envelope.error.as_ref().unwrap();
+        assert_eq!(detail.code, "network.pre_send_timeout");
+        assert!(detail.details.is_none());
+        for verb in ["pay", "claim", "accounts create"] {
+            let mut expected = crate::commands::submission_record::error_envelope(&error, "", verb);
+            // Each envelope gets a fresh correlation ID.
+            expected.request_id.clone_from(&envelope.request_id);
+            assert_eq!(
+                serde_json::to_value(&envelope).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+                "trustline must preserve the same envelope as {verb}"
+            );
+        }
+    }
 
     // ── attestation-key read is fail-closed ───────────────────────────────────
 
@@ -1852,8 +2176,8 @@ pub(crate) mod tests {
         (code, rendered, requests, calls.get())
     }
 
-    /// Without `mainnet-write` a mainnet profile is refused at the write
-    /// context, before the keyring initializer and before any request.
+    /// Without `mainnet-write` a mainnet profile is refused at entry,
+    /// before halt, the keyring initializer and any request.
     #[cfg(not(feature = "mainnet-write"))]
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial]
@@ -2079,6 +2403,28 @@ pub(crate) mod tests {
         }
     }
 
+    /// Returns only the account entries from `accounts` whose ledger keys the
+    /// `getLedgerEntries` request `body` asked for.
+    fn requested_ledger_entries_for(
+        body: &serde_json::Value,
+        accounts: &[&str],
+    ) -> serde_json::Value {
+        let requested: Vec<&str> = body["params"]["keys"]
+            .as_array()
+            .map(|keys| keys.iter().filter_map(serde_json::Value::as_str).collect())
+            .unwrap_or_default();
+        let mut result =
+            stellar_agent_test_support::signed_envelope::ledger_entries_result_for(accounts);
+        if let Some(entries) = result["entries"].as_array_mut() {
+            entries.retain(|entry| {
+                entry["key"]
+                    .as_str()
+                    .is_some_and(|key| requested.contains(&key))
+            });
+        }
+        result
+    }
+
     /// Runs a `USDC` trustline of profile `name` with `--fee fee` against a
     /// mocked endpoint, under a profile fee cap of 1000 stroops, and returns
     /// the one envelope it printed and the methods the endpoint received.
@@ -2096,12 +2442,10 @@ pub(crate) mod tests {
             .respond_with(|request: &wiremock::Request| {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let result = match body["method"].as_str().unwrap_or("") {
-                    "getLedgerEntries" => {
-                        stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[
-                            ONE_ENVELOPE_FROM,
-                            ONE_ENVELOPE_ISSUER,
-                        ])
-                    }
+                    "getLedgerEntries" => requested_ledger_entries_for(
+                        &body,
+                        &[ONE_ENVELOPE_FROM, ONE_ENVELOPE_ISSUER],
+                    ),
                     "getNetwork" => {
                         stellar_agent_test_support::signed_envelope::get_network_result(
                             stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
@@ -2690,11 +3034,7 @@ pub(crate) mod tests {
                 .respond_with(|request: &wiremock::Request| {
                     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                     let result = match body["method"].as_str().unwrap_or("") {
-                        "getLedgerEntries" => {
-                            stellar_agent_test_support::signed_envelope::ledger_entries_result_for(
-                                &[FROM, ISSUER],
-                            )
-                        }
+                        "getLedgerEntries" => requested_ledger_entries_for(&body, &[FROM, ISSUER]),
                         "getNetwork" => {
                             stellar_agent_test_support::signed_envelope::get_network_result(
                                 stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
@@ -3172,6 +3512,119 @@ pub(crate) mod tests {
             }
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_primary_success_keeps_receipt_unresolved() {
+            use stellar_agent_core::profile::receipt::{ReceiptStatus, ReceiptStore};
+            let oracle = ledger(true, 0).with_script(|method, _, body| {
+                (method == "getTransaction").then(|| {
+                    serde_json::json!({
+                        "status": "NOT_FOUND",
+                        "txHash": body["params"]["hash"],
+                        "latestLedger": 2000,
+                        "oldestLedger": 1
+                    })
+                })
+            });
+            let fixture = Spec::new("trustline-primary-observation")
+                .primary(ledger(true, 0))
+                .oracle(oracle)
+                .rules(vec![trustline_rule("allow", "")])
+                .build()
+                .await;
+            let result = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(result.code, 0, "{}", result.envelope);
+            let tx_hash = result.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+            let receipts = ReceiptStore::open(fixture.name).unwrap().all().unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].status, ReceiptStatus::Pending);
+            assert_eq!(receipts[0].ledger, None);
+            assert!(receipts[0].submitted);
+            assert_eq!(receipts[0].tx_hash, tx_hash);
+            assert_eq!(receipts[0].sequence, ACCOUNT_SEQUENCE + 1);
+            assert!(receipts[0].unsigned_envelope_sha256.is_some());
+            assert_eq!(
+                fixture.window_body()["operations"]["records"][0]["state"],
+                "sent_outcome_unknown"
+            );
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn cli_unresolved_pair_refuses_before_signing() {
+            let primary = ledger(true, 0);
+            let oracle = ledger(true, 0).with_script(|method, _, body| {
+                (method == "getTransaction").then(|| {
+                    serde_json::json!({
+                        "status": "NOT_FOUND",
+                        "txHash": body["params"]["hash"],
+                        "latestLedger": 2000,
+                        "oldestLedger": 1
+                    })
+                })
+            });
+            let fixture = Spec::new("trustline-unresolved-pair")
+                .primary(primary.clone())
+                .oracle(oracle)
+                .rules(vec![trustline_rule("allow", "")])
+                .build()
+                .await;
+            let base_ms = now() + crate::common::mainnet_write_fixture::CLOCK_LEAD_MS;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+            let first = run(&fixture, &mainnet_args(&fixture)).await;
+            assert_eq!(first.code, 0, "{}", first.envelope);
+            let a_tx_hash = first.envelope["data"]["tx_hash"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            primary.advance_sequence(&agent(), -1);
+            clock.set(base_ms + 5_000);
+            let signers_before = signer_resolutions_on_this_thread();
+
+            let mut second = mainnet_args(&fixture);
+            second.limit_stroops = Some(50_000_000);
+            let refused = run(&fixture, &second).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "submission.tx_already_submitted",
+                "{}",
+                refused.envelope
+            );
+            assert_eq!(
+                refused.envelope["error"]["details"]["tx_hash"], a_tx_hash,
+                "{}",
+                refused.envelope
+            );
+            assert!(
+                refused.envelope["error"]["details"]
+                    .get("envelope_hash")
+                    .is_none()
+            );
+            assert!(
+                refused.envelope["error"]["details"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+            assert!(
+                refused.envelope["error"]["details"]["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+            assert_eq!(
+                refused.envelope["error"]["details"]["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert_eq!(signer_resolutions_on_this_thread(), signers_before);
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+        }
+
         /// A real browser listener gates the signer, authorization, and submission.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -3420,9 +3873,8 @@ pub(crate) mod tests {
         async fn mainnet_time_bounds_trustline() {
             let fixture = spec("mainnet-trustline-accept").build().await;
 
-            let built_at_ms =
-                stellar_agent_network::mainnet::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(built_at_ms);
+            let built_at_ms = stellar_agent_network::clock::now_ms().unwrap() + CLOCK_LEAD_MS;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(built_at_ms);
             let run = run(&fixture, &mainnet_args(&fixture)).await;
 
             assert_eq!(run.code, 0, "{}", run.envelope);
@@ -3451,7 +3903,7 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_time_bounds_trustline_elapsed_rebuilds_after_consent() {
             let mut fixture = spec("mainnet-trustline-elapsed").build().await;
-            let clock = Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Rc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 now() + CLOCK_LEAD_MS,
             ));
             fixture.present_past_the_deadline(Rc::clone(&clock));
@@ -3461,7 +3913,7 @@ pub(crate) mod tests {
 
             let run = run(&fixture, &args).await;
 
-            let confirmed_at_ms = stellar_agent_network::mainnet::clock::now_ms().unwrap();
+            let confirmed_at_ms = stellar_agent_network::clock::now_ms().unwrap();
             drop(clock);
             assert_eq!(run.code, 0, "{}", run.envelope);
             assert!(refusal_warnings(&capture, "resolve_canonical_tx_sign").is_empty());
@@ -3735,21 +4187,20 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn a_submit_refusal_renders_the_after_signing_text() {
             let started_at = now();
-            let clock = Arc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
                 started_at,
             ));
             let _wall_clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
                 stellar_agent_core::timefmt::MockClock::new(|| {
-                    Ok(stellar_agent_network::mainnet::clock::now_ms().unwrap())
+                    Ok(stellar_agent_network::clock::now_ms().unwrap())
                 }),
             ));
             // The script lives on in the pooled mock server after the test,
             // so it holds the clock weakly: the override ends with `clock`.
             let advance = Arc::downgrade(&clock);
             let endpoint = || {
-                ledger(true, 0).with_close_clock(|| {
-                    stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000
-                })
+                ledger(true, 0)
+                    .with_close_clock(|| stellar_agent_network::clock::now_ms().unwrap() / 1000)
             };
             let fixture = Spec::new("mainnet-trustline-submit")
                 .primary(endpoint().with_script(move |method, index, _| {
@@ -3954,6 +4405,46 @@ pub(crate) mod tests {
             assert_refused_before_confirmation(&fixture, &run, "account.floor_refused").await;
         }
 
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn the_floor_unread_denial_renders_the_trustline_policy_envelope_on_mainnet() {
+            let fixture = Spec::new("mainnet-trustline-floor-unread-wire")
+                .primary(ledger(true, 0).entries_at_readiness_ledger())
+                .oracle(ledger(true, 0))
+                .rules(vec![trustline_rule("require_approval", &balance_floor(1))])
+                .build()
+                .await;
+            let signs_before =
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
+            let mut out = Vec::new();
+            let code = run_with_dependencies(
+                &mainnet_args(&fixture),
+                fixture.loader(),
+                fixture.initializer(),
+                &mut out,
+            )
+            .await;
+            let raw = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{raw}");
+            assert_eq!(
+                crate::test_rpc::normalize_request_id(&raw),
+                "{\"ok\":false,\"error\":{\"code\":\"account.unread\",\"message\":\"trustline operation denied by operator policy\"},\"request_id\":\"REQUEST_ID\"}\n"
+            );
+            assert_eq!(
+                stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+                signs_before
+            );
+            assert!(fixture.sent_envelopes().await.is_empty());
+            assert!(
+                crate::common::mainnet_write_fixture::open_authorizations_of(
+                    fixture.name,
+                    stellar_agent_core::timefmt::now_unix_ms().unwrap()
+                )
+                .is_empty()
+            );
+            fixture.assert_no_consent_ceremony();
+        }
+
         /// Fee in the policy arguments, testnet.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -3982,6 +4473,45 @@ pub(crate) mod tests {
             assert!(fixture.sent_envelopes().await.is_empty());
         }
 
+        /// Mainnet `trustline` through the shared submission workflow: a
+        /// primary `FAILED` the oracle confirms for the requested hash exits
+        /// with the oracle's failure after one send and one oracle lookup.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn mainnet_trustline_failure_the_oracle_confirms_exits_with_its_code() {
+            let fixture = Spec::new("mainnet-trustline-oracle-failed")
+                .primary(ledger(true, 0).with_script(|method, _, _| {
+                    (method == "getTransaction").then(|| {
+                        serde_json::json!({"status": "FAILED", "latestLedger": 1006,
+                            "oldestLedger": 1, "resultXdr": "AAAAAAAAAGT////7AAAAAA=="})
+                    })
+                }))
+                .oracle(ledger(true, 0).with_script(|method, _, body| {
+                    (method == "getTransaction").then(|| {
+                        serde_json::json!({"status": "FAILED", "txHash": body["params"]["hash"],
+                            "latestLedger": 1006, "oldestLedger": 1,
+                            "resultXdr": "AAAAAAAAAGT////3AAAAAA=="})
+                    })
+                }))
+                .build()
+                .await;
+
+            let run = run(&fixture, &mainnet_args(&fixture)).await;
+
+            assert_eq!(run.code, 1, "{}", run.envelope);
+            assert_eq!(run.code(), "ledger.op_failed", "{}", run.envelope);
+            assert_eq!(fixture.sent_envelopes().await.len(), 1);
+            assert_eq!(
+                fixture
+                    .oracle_methods()
+                    .await
+                    .iter()
+                    .filter(|method| *method == "getTransaction")
+                    .count(),
+                1
+            );
+        }
+
         /// Mainnet `trustline` echoes the run's `business_id` on success.
         #[tokio::test(flavor = "current_thread")]
         #[serial_test::serial]
@@ -3998,6 +4528,49 @@ pub(crate) mod tests {
                 "{}",
                 run.envelope
             );
+        }
+
+        /// Mainnet `trustline` refuses an unsupported endpoint protocol before readiness reads.
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial]
+        async fn mainnet_trustline_rejects_unsupported_endpoint_protocol() {
+            use std::sync::{
+                Arc,
+                atomic::{AtomicU32, Ordering},
+            };
+            let version = Arc::new(AtomicU32::new(30));
+            let reported = Arc::clone(&version);
+            let fixture = spec("mainnet-trustline-proto-31")
+                .primary(ledger(true, 0).with_script(move |method, _, _| {
+                    (method == "getNetwork").then(|| {
+                        serde_json::json!({
+                            "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                            "protocolVersion": reported.load(Ordering::Relaxed),
+                        })
+                    })
+                }))
+                .build()
+                .await;
+            let args = mainnet_args(&fixture);
+
+            version.store(31, Ordering::Relaxed);
+            let before = fixture.primary.received_requests().await.unwrap().len();
+            let refused = run(&fixture, &args).await;
+            assert_eq!(refused.code, 1, "{}", refused.envelope);
+            assert_eq!(
+                refused.code(),
+                "network.unsupported_protocol_version",
+                "{}",
+                refused.envelope
+            );
+            let methods = crate::test_rpc::methods(&fixture.primary).await;
+            assert_eq!(&methods[before..], &["getNetwork"]);
+            assert!(fixture.sent_envelopes().await.is_empty());
+            fixture.assert_no_consent_ceremony();
+
+            version.store(30, Ordering::Relaxed);
+            let allowed = run(&fixture, &args).await;
+            assert_eq!(allowed.code, 0, "{}", allowed.envelope);
         }
     }
     #[tokio::test(flavor = "current_thread")]
@@ -4056,5 +4629,264 @@ pub(crate) mod tests {
                 assert_eq!(state.bytes(), before);
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn trustline_policy_load_error_renders_code_and_verb() {
+        use stellar_agent_core::profile::schema::PolicyEngineKind;
+        use wiremock::{Mock, MockServer, matchers::method};
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let primary = MockServer::start().await;
+        let source = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .to_string();
+        let issuer = stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .to_string();
+        Mock::given(method("POST"))
+            .respond_with(crate::test_rpc::ClassicRpc::testnet(&[&source, &issuer]))
+            .mount(&primary)
+            .await;
+
+        let name = "trustline-load-err";
+        let mut v1_profile = Profile::builder_testnet_named(name, "signer", &source, "nonce", name)
+            .rpc_url(primary.uri())
+            .build();
+        v1_profile.policy.engine = PolicyEngineKind::V1;
+        let args = TrustlineArgs {
+            profile: Some(name.into()),
+            from: source.clone(),
+            asset: format!("USD:{issuer}"),
+            limit_stroops: None,
+            classic_base: Some("100".into()),
+            timeout_seconds: None,
+            business_id: None,
+        };
+        let mut out = Vec::new();
+        let code =
+            run_with_dependencies(&args, |_| Ok(v1_profile.clone()), || Ok(()), &mut out).await;
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["error"]["code"], "trustline.policy_engine_unavailable",
+            "{value}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("trustline") && message.contains("fail closed"),
+            "{message}"
+        );
+
+        let mut noop_profile =
+            Profile::builder_testnet_named(name, "signer", &source, "nonce", name)
+                .rpc_url(primary.uri())
+                .build();
+        noop_profile.policy.engine = PolicyEngineKind::Noop;
+        let entry = &noop_profile.policy_owner_key_id;
+        stellar_agent_test_support::keyring_mock::inject_error(
+            &entry.service,
+            &entry.account,
+            keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let code =
+            run_with_dependencies(&args, |_| Ok(noop_profile.clone()), || Ok(()), &mut out).await;
+        assert_eq!(code, 1);
+        let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            value["error"]["code"], "auth.keyring_platform_error",
+            "{value}"
+        );
+        let message = value["error"]["message"].as_str().unwrap();
+        assert!(
+            message.contains("trustline") && message.contains("fail closed"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_trustline_rejects_unsupported_endpoint_protocol() {
+        use wiremock::{Mock, MockServer, matchers::method};
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let source = stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        let issuer = stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned();
+        for (protected, version) in [(true, 29u32), (true, 30), (true, 31), (false, 31)] {
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getNetwork"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            Mock::given(method("POST"))
+                .and(wiremock::matchers::body_partial_json(
+                    serde_json::json!({"method": "getHealth"}),
+                ))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "status": "unhealthy",
+                        "latestLedger": 1,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 1,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let mut builder =
+                Profile::builder_testnet_named("tl-probe", "signer", &source, "nonce", "tl-probe")
+                    .rpc_url("https://rpc.example")
+                    .with_noop_engine();
+            if protected {
+                builder = builder
+                    .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent);
+            }
+            let profile = builder.build();
+            let context = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let args = TrustlineArgs {
+                profile: Some("tl-probe".into()),
+                from: source.clone(),
+                asset: format!("USD:{issuer}"),
+                limit_stroops: None,
+                classic_base: Some("100".into()),
+                timeout_seconds: None,
+                business_id: Some("tl-probe-bid".into()),
+            };
+            let mut out = Vec::new();
+            let exit = run_non_mainnet(
+                context,
+                &args,
+                "tl-probe".to_owned(),
+                profile,
+                || Ok(()),
+                &mut out,
+            )
+            .await;
+            assert_eq!(exit, 1);
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            let methods = crate::test_rpc::methods(&rpc).await;
+            if protected && version == 31 {
+                assert_eq!(
+                    value["error"]["code"], "network.unsupported_protocol_version",
+                    "{value}"
+                );
+                assert_eq!(methods, vec!["getNetwork"]);
+            } else {
+                assert!(
+                    methods.iter().any(|m| m == "getHealth"),
+                    "protected={protected} version={version}: {methods:?}"
+                );
+            }
+        }
+
+        if !stellar_agent_core::build_info::MAINNET_WRITE {
+            let profile = Profile::builder_mainnet_named(
+                "tl-mainnet-off",
+                "https://rpc.example",
+                "signer",
+                &source,
+                "nonce",
+                "tl-mainnet-off",
+            )
+            .build();
+            let args = TrustlineArgs {
+                profile: Some("tl-mainnet-off".into()),
+                from: source,
+                asset: format!("USD:{issuer}"),
+                limit_stroops: None,
+                classic_base: Some("100".into()),
+                timeout_seconds: None,
+                business_id: None,
+            };
+            let mut out = Vec::new();
+            let exit =
+                run_with_dependencies(&args, |_| Ok(profile.clone()), || Ok(()), &mut out).await;
+            assert_eq!(exit, 1);
+            let value: serde_json::Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(
+                value["error"]["code"], "network.mainnet_write_forbidden",
+                "{value}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn classic_floor_refusals_preserve_effect_boundary() {
+        use crate::test_rpc::classic_floor_fixture::{CliFloorFixture, FloorCase};
+        use crate::test_rpc::{ACCOUNT_SEQUENCE, account_key, account_xdr};
+
+        let seed = [0x9d; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        for case in FloorCase::ALL {
+            let name = format!("cli-floor-trustline-{}", case.label());
+            let f = CliFloorFixture::new(
+                name.clone(),
+                &source,
+                &[],
+                vec![(
+                    account_key(ONE_ENVELOPE_ISSUER),
+                    account_xdr(ONE_ENVELOPE_ISSUER, ACCOUNT_SEQUENCE, 0, ""),
+                )],
+                case,
+                Some(seed),
+            )
+            .await;
+            let args = TrustlineArgs {
+                profile: Some(name),
+                from: source.clone(),
+                asset: format!("USDC:{ONE_ENVELOPE_ISSUER}"),
+                limit_stroops: None,
+                classic_base: Some("100".to_owned()),
+                timeout_seconds: None,
+                business_id: None,
+            };
+
+            let before = f.snapshot().await;
+            let mut out = Vec::new();
+            let rc =
+                run_with_dependencies(&args, |_| Ok(f.profile.clone()), || Ok(()), &mut out).await;
+            let rendered = crate::common::render::single_json_document(&out);
+
+            f.assert_zero_effects(&before).await;
+            assert_eq!(rc, 1, "{case:?}: {rendered}");
+            assert_eq!(
+                rendered["error"]["code"],
+                case.expected_code(),
+                "{case:?}: {rendered}"
+            );
+        }
+    }
+
+    pub(crate) async fn run_capturing(args: &TrustlineArgs) -> (i32, serde_json::Value) {
+        let mut out = Vec::new();
+        let rc = run_with_dependencies(
+            args,
+            injected_profile_load,
+            init_platform_keyring_store,
+            &mut out,
+        )
+        .await;
+        (rc, crate::common::render::single_json_document(&out))
     }
 }

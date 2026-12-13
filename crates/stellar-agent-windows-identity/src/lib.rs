@@ -2,7 +2,8 @@
 //! lookup and DPAPI (`CryptProtectData`/`CryptUnprotectData`) CurrentUser-scope
 //! protect/unprotect.
 //!
-//! `stellar-agent-core` forbids unsafe code. This small Windows-only crate
+//! `stellar-agent-core` allows unsafe only in its seed-page allocation module.
+//! This small Windows-only crate
 //! contains the Win32 FFI these two callers need and exposes safe APIs.
 //!
 //! - [`current_user_sid_string`] reads the current process token's user
@@ -1232,9 +1233,15 @@ mod tests {
             "stellar-agent-owner-only-test-{}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&parent);
         std::fs::create_dir(&parent).expect("parent directory");
-        let dir = parent.join("private");
+        struct DirectoryGuard(std::path::PathBuf);
+        impl Drop for DirectoryGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let parent = DirectoryGuard(parent);
+        let dir = parent.0.join("private");
 
         create_owner_only_directory(&dir).expect("CreateDirectoryW must succeed");
         let single_user_ace = |path: &std::path::Path, flags: u32| {
@@ -1261,7 +1268,7 @@ mod tests {
         single_user_ace(&file, INHERITED_ACE);
         assert!(admits_only_current_user(&dir, true).expect("directory DACL"));
         assert!(admits_only_current_user(&file, false).expect("file DACL"));
-        assert!(!admits_only_current_user(&parent, true).expect("parent DACL"));
+        assert!(!admits_only_current_user(&parent.0, true).expect("parent DACL"));
 
         assert!(matches!(
             create_owner_only_directory(&dir),
@@ -1270,7 +1277,7 @@ mod tests {
                 ..
             })
         ));
-        std::fs::remove_dir_all(&parent).expect("cleanup");
+        std::fs::remove_dir_all(&parent.0).expect("cleanup");
     }
 
     #[test]

@@ -226,6 +226,34 @@ pub enum X402Error {
         /// Non-secret description of the refusal.
         detail: String,
     },
+
+    /// The primary RPC endpoint failed operational readiness or a host clock
+    /// read failed during payment preparation or headroom verification.
+    ///
+    /// Preserves the shared operational check's own `WalletError` unchanged:
+    /// `network.endpoint_not_ready` for unhealthy, lagging, future, invalid,
+    /// unreachable, or timed-out readiness/headroom reads, and
+    /// `wallet.clock_error` when the host clock is unavailable.
+    #[error(transparent)]
+    Readiness(WalletError),
+
+    /// A preparation budget, signed-phase transmission timeout, or fixed
+    /// wall-clock send-by bound elapsed before the next step could complete.
+    ///
+    /// Maps to the canonical `network.mainnet_authorization_refused` wire code
+    /// without leaking operator-only details.
+    #[error("payment deadline elapsed")]
+    Deadline,
+
+    /// The payment signature expiration ledger does not leave the required
+    /// ledger headroom margin (at least six ledgers on protected/mainnet
+    /// paths, or at least one ledger on standard testnet, with non-reversed
+    /// non-overflowing arithmetic).
+    ///
+    /// Maps to the canonical `network.mainnet_authorization_refused` wire code
+    /// without leaking operator-only details.
+    #[error("payment signature expiration does not leave the required send margin")]
+    Margin,
 }
 
 impl X402Error {
@@ -238,12 +266,15 @@ impl X402Error {
     /// deliberate exceptions. [`X402Error::MainnetSigningForbidden`] returns the
     /// canonical `network.mainnet_write_forbidden` code so the refusal correlates
     /// with the CLI, submit-layer, and SEP-43/SEP-53 signing guards across every
-    /// surface. [`X402Error::EndpointIdentity`] and [`X402Error::CrossCheck`]
-    /// return the code of the wallet error they carry, such as
-    /// `network.endpoint_network_mismatch` or `simulation.divergence`, the code
-    /// every other signing path answers for the same refusal. A total-budget
-    /// epoch refusal of the mainnet authorization keeps its
-    /// `policy.total_epoch_*` code.
+    /// surface. [`X402Error::EndpointIdentity`], [`X402Error::CrossCheck`],
+    /// and [`X402Error::Readiness`] return the code of the wallet error they
+    /// carry, such as `network.endpoint_network_mismatch`,
+    /// `simulation.divergence`, `network.endpoint_not_ready`, or
+    /// `wallet.clock_error`, the code every other signing path answers for the
+    /// same refusal. [`X402Error::Deadline`] and [`X402Error::Margin`] map to
+    /// `network.mainnet_authorization_refused`, matching the classic
+    /// deadline-within-margin wire code. A total-budget epoch refusal of the
+    /// mainnet authorization keeps its `policy.total_epoch_*` code.
     #[must_use]
     pub fn wire_code(&self) -> &'static str {
         match self {
@@ -283,7 +314,10 @@ impl X402Error {
             X402Error::UnexpectedAuthEntries { .. } => "x402.unexpected_auth_entries",
             X402Error::KeyringLoadFailed { .. } => "x402.keyring_load_failed",
             X402Error::TransmitGateRefused { .. } => "x402.transmit_gate_refused",
-            X402Error::EndpointIdentity(inner) | X402Error::CrossCheck(inner) => inner.code(),
+            X402Error::EndpointIdentity(inner)
+            | X402Error::CrossCheck(inner)
+            | X402Error::Readiness(inner) => inner.code(),
+            X402Error::Deadline | X402Error::Margin => "network.mainnet_authorization_refused",
         }
     }
 }
@@ -641,5 +675,31 @@ mod tests {
         assert!(matches!(error, X402Error::MainnetAuthorizationRefused));
         assert_eq!(error.wire_code(), "network.mainnet_authorization_refused");
         assert_eq!(error.to_string(), "mainnet payment authorization refused");
+    }
+
+    #[test]
+    fn readiness_deadline_and_margin_variants_keep_typed_codes() {
+        use stellar_agent_core::error::{NetworkError, WalletStateError};
+
+        let not_ready =
+            X402Error::Readiness(WalletError::Network(NetworkError::EndpointNotReady {
+                reason: "endpoint reports an unhealthy status".to_owned(),
+            }));
+        assert_eq!(not_ready.wire_code(), "network.endpoint_not_ready");
+
+        let clock = X402Error::Readiness(WalletError::WalletState(WalletStateError::ClockError {
+            detail: "clock unavailable".to_owned(),
+        }));
+        assert_eq!(clock.wire_code(), "wallet.clock_error");
+
+        let deadline = X402Error::Deadline;
+        assert_eq!(
+            deadline.wire_code(),
+            "network.mainnet_authorization_refused"
+        );
+        assert_ne!(deadline.to_string(), X402Error::Margin.to_string());
+
+        let margin = X402Error::Margin;
+        assert_eq!(margin.wire_code(), "network.mainnet_authorization_refused");
     }
 }

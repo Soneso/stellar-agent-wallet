@@ -1,23 +1,7 @@
-//! Additional coverage tests for `account.rs` and `client.rs`.
+//! Tests account input validation, projected flags, and negative balance parsing.
 //!
-//! Covers branches not reached by the existing `balances_integration.rs` and
-//! `fetch_data_entry_regression.rs` tests:
-//!
-//! account.rs
-//! - `fetch_account` with an invalid (non-strkey) `account_id`.
-//! - `fetch_data_entry` with an invalid `account_id`.
-//! - `fetch_data_entry` with a `data_key` that exceeds 64 bytes.
-//! - `AccountFlagsView::from_raw` for all individual flag bits and combined flags.
-//! - `format_stroops` for negative stroops.
-//! - `balance_stroops` returning an error for a negative balance string.
-//! - `BalanceView` with a trustline limit (Some).
-//!
-//! client.rs
-//! - `StellarRpcClient::new` with an invalid URL.
-//! - `StellarRpcClient::url()` accessor.
-//! - `StellarRpcClient::get_ledger_entries` error path (mock server down).
-//! - `StellarRpcClient::get_health` happy path and error path.
-//! - `StellarRpcClient::get_fee_stats` error path (mock server down).
+//! Literal URLs exercise invalid client construction and URL access; local RPC
+//! fixtures exercise health reads and transport error handling.
 
 #![allow(
     clippy::unwrap_used,
@@ -34,6 +18,7 @@ use stellar_agent_network::{
     AssetView, BalanceView, StellarRpcClient, fetch_account, fetch_data_entry,
 };
 use stellar_agent_test_support::EchoIdResponder;
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -43,23 +28,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const FUNDED_ADDRESS: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
 const FUNDED_ACCOUNT_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
-
-fn account_ledger_key_xdr(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountFlagsView::from_raw
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Flags = 0x0: all bits clear.
 #[test]
@@ -117,7 +85,6 @@ fn account_flags_from_raw_clawback_only() {
 /// High bits beyond 0xF must not affect any named field.
 #[test]
 fn account_flags_from_raw_high_bits_ignored() {
-    // Bits 4+ are unused by current protocol; from_raw must not panic.
     let f = AccountFlagsView::from_raw(0xFFFF_0000);
     assert!(!f.auth_required);
     assert!(!f.auth_revocable);
@@ -135,15 +102,7 @@ fn account_flags_from_raw_docstring_example_0x0a() {
     assert!(v.auth_clawback_enabled);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — BalanceView::balance_stroops negative-balance error path
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// A balance string that begins with '-' must cause `balance_stroops` to return
-/// `WalletError::Validation(ValidationError::AmountOutOfRange)`.
-///
-/// Defence-in-depth: on-chain balances are always >= 0; a leading '-' indicates
-/// a malformed RPC response.
+/// The constructed balance "-1.0000000" returns `AmountOutOfRange`.
 #[test]
 fn balance_stroops_negative_string_returns_validation_error() {
     // "-1.0000000 XLM" parsed as stroops produces -10_000_000 which is < 0.
@@ -181,10 +140,6 @@ fn balance_view_with_trustline_limit_some() {
     assert_eq!(b.balance_stroops().unwrap(), 500_000_000_i64);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account with invalid account_id
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// `fetch_account` must return `WalletError::Protocol(XdrCodecFailed)` when
 /// the `account_id` is not a valid ed25519 G-strkey.
 #[tokio::test]
@@ -202,13 +157,8 @@ async fn fetch_account_invalid_account_id_returns_xdr_error() {
         "expected XdrCodecFailed for invalid strkey, got: {}",
         err.code()
     );
-    // No network call should have been made.
     mock_server.verify().await;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_data_entry with invalid account_id
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// `fetch_data_entry` must return `WalletError::Protocol(XdrCodecFailed)` when
 /// the `account_id` is not a valid ed25519 G-strkey.
@@ -237,7 +187,7 @@ async fn fetch_data_entry_data_key_too_long_returns_xdr_error() {
     let mock_server = MockServer::start().await;
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
 
-    // 65 ASCII bytes — exceeds the String64 limit.
+    // 65 ASCII bytes exceed the String64 limit by one byte.
     let too_long_key = "a".repeat(65);
 
     let result = fetch_data_entry(&client, FUNDED_ADDRESS, &too_long_key).await;
@@ -252,14 +202,6 @@ async fn fetch_data_entry_data_key_too_long_returns_xdr_error() {
     );
     mock_server.verify().await;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — entry-decode XdrCodecFailed path
-//
-// `fetch_account` decodes the entry `xdr` field via `LedgerEntryData::from_xdr_base64`.
-// A syntactically invalid base64 `xdr` field in the RPC response makes that decode
-// fail, surfacing `WalletError::Protocol(XdrCodecFailed)`.
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// When the RPC response contains an invalid XDR payload for an entry, the
 /// `fetch_account` decoder returns `WalletError::Protocol(XdrCodecFailed)`.
@@ -301,13 +243,9 @@ async fn fetch_account_invalid_xdr_in_response_returns_xdr_codec_failed() {
 
 /// When the RPC response contains a valid `LedgerKey::Account` XDR but the
 /// matched `LedgerEntryData` decodes to a different variant (e.g. Trustline),
-/// `fetch_account` must return `AccountNotFound` because no `Account` variant
-/// was decoded.
-///
-/// This exercises the `if let LedgerEntryData::Account(ae) = led` non-matching
-/// arm followed by the `account_entry_opt.ok_or_else(AccountNotFound)` path.
+/// `fetch_account` must refuse the response with `RpcResponseMalformed`.
 #[tokio::test]
-async fn fetch_account_non_account_entry_data_returns_account_not_found() {
+async fn fetch_account_non_account_entry_data_returns_rpc_response_malformed() {
     use stellar_xdr::{
         AccountId, LedgerEntryData, Limits, PublicKey, TrustLineAsset, TrustLineEntry,
         TrustLineEntryExt, Uint256, WriteXdr,
@@ -317,7 +255,7 @@ async fn fetch_account_non_account_entry_data_returns_account_not_found() {
     let key_xdr = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     // Build a LedgerEntryData::Trustline XDR to serve as the account entry's xdr.
-    // The key decodes as Account, but xdr decodes as Trustline → no Account entry found.
+    // The key decodes as Account, but xdr decodes as Trustline -> malformed response.
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
         .expect("valid address")
         .0;
@@ -355,23 +293,19 @@ async fn fetch_account_non_account_entry_data_returns_account_not_found() {
     let err = result.unwrap_err();
     assert_eq!(
         err.code(),
-        "network.account_not_found",
-        "wrong entry type must produce AccountNotFound, got: {}",
+        "network.rpc_response_malformed",
+        "wrong entry type must produce RpcResponseMalformed, got: {}",
         err.code()
     );
     assert!(
         matches!(
             &err,
-            WalletError::Network(NetworkError::AccountNotFound { account_id })
-                if account_id == FUNDED_ADDRESS
+            WalletError::Network(NetworkError::RpcResponseMalformed { method, .. })
+                if method == "getLedgerEntries"
         ),
-        "AccountNotFound must carry the correct account_id"
+        "RpcResponseMalformed must name getLedgerEntries"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account ledger key XDR decode failure
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// When an RPC entry's `key` field is not valid base64 XDR, `fetch_account`
 /// must return `WalletError::Protocol(XdrCodecFailed)` from the LedgerKey
@@ -407,10 +341,6 @@ async fn fetch_account_invalid_ledger_key_xdr_returns_xdr_error() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — StellarRpcClient::new with invalid URL
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Constructing a `StellarRpcClient` with a completely invalid URL (not even an
 /// HTTP scheme) must fail with `WalletError::Network(RpcUnreachable)`.
 #[test]
@@ -435,10 +365,6 @@ fn stellar_rpc_client_new_empty_string_returns_error() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — StellarRpcClient::url accessor
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// `StellarRpcClient::url()` must return a string that contains the host
 /// from the original URL.
 #[test]
@@ -451,9 +377,7 @@ fn stellar_rpc_client_url_contains_host() {
     );
 }
 
-/// `StellarRpcClient::url()` must return the same URL that was passed to `new`.
-/// The underlying `stellar-rpc-client` may normalise the URL (e.g. add port),
-/// so we only check containment of the host.
+/// The stored URL contains the host supplied at construction.
 #[test]
 fn stellar_rpc_client_url_matches_construction_host() {
     let client = StellarRpcClient::new("https://rpc.testnet.example.com").expect("valid URL");
@@ -463,10 +387,6 @@ fn stellar_rpc_client_url_matches_construction_host() {
         client.url()
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — StellarRpcClient::get_ledger_entries error path
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// `get_ledger_entries` must return `NetworkError::RpcUnreachable` when the
 /// server is unavailable.
@@ -488,10 +408,6 @@ async fn client_get_ledger_entries_server_down_returns_rpc_unreachable() {
         "must be RpcUnreachable"
     );
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — StellarRpcClient::get_health happy path and error path
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// `get_health` with a valid mock response returns the `GetHealthResponse`.
 #[tokio::test]
@@ -539,7 +455,7 @@ async fn client_get_health_server_down_returns_rpc_unreachable() {
     );
 }
 
-/// `get_health` with a non-200 HTTP response must return `NetworkError::RpcUnreachable`.
+/// An HTTP 500 response maps to `NetworkError::RpcUnreachable`.
 #[tokio::test]
 async fn client_get_health_http_500_returns_rpc_unreachable() {
     let mock_server = MockServer::start().await;
@@ -560,10 +476,6 @@ async fn client_get_health_http_500_returns_rpc_unreachable() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — StellarRpcClient::get_fee_stats error path
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// `get_fee_stats` with the server down must return `NetworkError::RpcUnreachable`.
 #[tokio::test]
 async fn client_get_fee_stats_server_down_returns_rpc_unreachable() {
@@ -583,36 +495,30 @@ async fn client_get_fee_stats_server_down_returns_rpc_unreachable() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// client.rs — redacted_url is authority-only in error messages
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// When a `get_ledger_entries` call fails, the `url` field in the resulting
-/// `NetworkError::RpcUnreachable` must be authority-only (scheme + host) and
-/// must not include credentials or path components.
+/// A failed `get_ledger_entries` call reports only scheme, host, and optional
+/// port in the error's `url` field. Credentials and paths are excluded.
 #[tokio::test]
 async fn client_error_url_is_authority_only_no_credentials_or_path() {
-    // Use a URL with embedded credentials and a path component.
-    // The underlying rpc-client will normalise the URL before construction,
-    // so we verify via the error content.
     let port = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.local_addr().expect("local_addr").port()
     };
-    // Provide a URL with embedded credentials to exercise URL redaction.
-    // Note: stellar-rpc-client may or may not accept credentials in the URL;
-    // if it fails at construction, the redaction still fires.
+    // Credentials and a path exercise redaction at either failure boundary.
     let url_with_creds = format!("http://user:secret@127.0.0.1:{port}/rpc/path");
     let client_result = StellarRpcClient::new(&url_with_creds);
 
     match client_result {
         Ok(client) => {
-            // Construction succeeded; trigger an error and inspect the url field.
             let err = client.get_ledger_entries(&[]).await.unwrap_err();
             let url_in_err = match &err {
                 NetworkError::RpcUnreachable { url, .. } => url.clone(),
                 _ => panic!("expected RpcUnreachable, got: {err:?}"),
             };
+            assert_eq!(
+                url_in_err,
+                format!("http://127.0.0.1:{port}"),
+                "error url must be authority-only with no credentials or path"
+            );
             assert!(
                 !url_in_err.contains("secret"),
                 "credentials must be redacted from error url: {url_in_err}"
@@ -623,19 +529,18 @@ async fn client_error_url_is_authority_only_no_credentials_or_path() {
             );
         }
         Err(construction_err) => {
-            // Construction itself failed with redacted URL.
             let rendered = construction_err.to_string();
             assert!(
                 !rendered.contains("secret"),
                 "credentials must be redacted from construction error: {rendered}"
             );
+            assert!(
+                !rendered.contains("/rpc/path"),
+                "path must be stripped from construction error: {rendered}"
+            );
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// account.rs — fetch_account RPC unreachable → WalletError::Network category
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// `fetch_account` with the RPC endpoint unreachable must return a
 /// `WalletError` in the `Network` error category.  The exact variant may be

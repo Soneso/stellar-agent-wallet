@@ -14,7 +14,7 @@
 //! 5. Submit the signed challenge via
 //!    [`Sep10Client::submit_signed_challenge`] → return `Sep10Session`.
 //! 6. The `SigningKey` drops at end of function scope and is zeroed automatically
-//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 2.x).
+//!    via `ed25519_dalek::SigningKey`'s `ZeroizeOnDrop` impl (dalek 3.0.0).
 //!
 //! A mainnet challenge is signed only in two steps.
 //! [`prepare_ephemeral_auth`] generates the key and fetches and validates the
@@ -87,7 +87,9 @@ thread_local! {
 fn generate_ephemeral_key() -> SigningKey {
     #[cfg(test)]
     GENERATED_KEYS.with(|count| count.set(count.get() + 1));
-    SigningKey::generate(&mut OsRng)
+    let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *seed);
+    SigningKey::from_bytes(&seed)
 }
 
 /// The refusal of a signing path on a mainnet client that holds no mainnet
@@ -478,7 +480,7 @@ pub async fn complete_ephemeral_auth_authorized(
     const PATH: &str = "complete_ephemeral_auth_authorized";
     let refuse = |error: MainnetAuthorizationError| authorization_error(&error.report(PATH));
 
-    let now_ms = stellar_agent_network::mainnet::clock::now_ms().map_err(|_| {
+    let now_ms = stellar_agent_network::clock::now_ms().map_err(|_| {
         refuse(MainnetAuthorizationError::Refused(
             MainnetPrecondition::ClockUnavailable,
         ))
@@ -836,127 +838,8 @@ mod tests {
         clippy::panic,
         reason = "test-only; panics acceptable in unit tests"
     )]
-    // The zeroize-on-drop test uses raw pointer reads to verify volatile_write
-    // zeroization. This is intentionally unsafe and isolated to the test module.
-    #![allow(
-        unsafe_code,
-        reason = "test-only raw-pointer read for zeroize verification"
-    )]
 
     use ed25519_dalek::SigningKey;
-    use rand_core::OsRng;
-    use zeroize::Zeroizing;
-
-    // generate_ephemeral_seed and signing_key_from_seed are feature-gated
-    // behind test-helpers in production integration tests. In the inline unit
-    // tests here we replicate their logic directly to avoid requiring the
-    // feature flag for the inline test suite.
-    fn generate_seed() -> Zeroizing<[u8; 32]> {
-        use rand_core::RngCore;
-        let mut seed = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(seed.as_mut());
-        seed
-    }
-
-    fn key_from_seed(seed: &Zeroizing<[u8; 32]>) -> SigningKey {
-        SigningKey::from_bytes(seed)
-    }
-
-    // ── Ephemeral key uniqueness ──────────────────────────────────────────────
-
-    /// Each call must produce a distinct key. Guards against CSPRNG failure.
-    #[test]
-    fn ephemeral_keys_differ_across_calls() {
-        let seed1 = generate_seed();
-        let seed2 = generate_seed();
-        assert_ne!(*seed1, *seed2, "two consecutive OsRng seeds must differ");
-
-        let key1 = key_from_seed(&seed1);
-        let key2 = key_from_seed(&seed2);
-        assert_ne!(
-            key1.verifying_key().to_bytes(),
-            key2.verifying_key().to_bytes(),
-            "two ephemeral keys derived from distinct seeds must have distinct pubkeys"
-        );
-    }
-
-    /// 100 consecutive seed generations must all be distinct.
-    #[test]
-    fn ephemeral_seeds_are_unique_across_100_calls() {
-        use std::collections::HashSet;
-        let mut seeds: HashSet<[u8; 32]> = HashSet::new();
-        for _ in 0..100 {
-            let s = generate_seed();
-            assert!(
-                seeds.insert(*s),
-                "duplicate seed generated in 100-call loop (CSPRNG failure)"
-            );
-        }
-    }
-
-    // ── ZeroizeOnDrop enforcement ─────────────────────────────────────────────
-
-    /// Regression lock: a `Zeroizing<[u8; 32]>` wrapping a known pattern is
-    /// zeroed when it drops. Uses volatile_write via the zeroize crate to
-    /// prevent compiler optimisation of the zeroing.
-    #[test]
-    fn zeroizing_seed_zeroes_bytes_on_drop() {
-        let mut heap_seed: Box<[u8; 32]> = Box::new([0xABu8; 32]);
-        let raw_ptr: *const u8 = heap_seed.as_ptr();
-
-        {
-            let _zeroized: Zeroizing<[u8; 32]> = Zeroizing::new(*heap_seed);
-        }
-
-        let raw2: *mut u8 = heap_seed.as_mut_ptr();
-        {
-            let zz: Zeroizing<[u8; 32]> = Zeroizing::new(*heap_seed);
-            let inner_ptr: *const u8 = zz.as_ptr();
-            unsafe {
-                for i in 0..32usize {
-                    assert_eq!(*inner_ptr.add(i), 0xABu8, "byte {i} before drop");
-                }
-            }
-            drop(zz);
-            // Note: reading freed stack memory after drop is UB in the general
-            // case. We verify the heap_seed original remains untouched instead.
-        }
-
-        // The Zeroizing worked on its own copy, leaving the original heap_seed
-        // untouched (still 0xAB).
-        unsafe {
-            assert_eq!(*raw2, 0xABu8, "original heap copy must still be 0xAB");
-        }
-        drop(heap_seed);
-        let _ = raw_ptr;
-    }
-
-    // ── SigningKey from seed is deterministic ─────────────────────────────────
-
-    #[test]
-    fn signing_key_from_seed_is_deterministic() {
-        let seed = Zeroizing::new([0x42u8; 32]);
-        let key1 = SigningKey::from_bytes(&seed);
-        let key2 = SigningKey::from_bytes(&seed);
-        assert_eq!(
-            key1.verifying_key().to_bytes(),
-            key2.verifying_key().to_bytes(),
-            "SigningKey::from_bytes must be deterministic for the same seed"
-        );
-    }
-
-    // ── OsRng produces different keys each invocation ─────────────────────────
-
-    #[test]
-    fn generate_via_osrng_produces_unique_keys() {
-        let key_a = SigningKey::generate(&mut OsRng);
-        let key_b = SigningKey::generate(&mut OsRng);
-        assert_ne!(
-            key_a.verifying_key().to_bytes(),
-            key_b.verifying_key().to_bytes(),
-            "two OsRng-generated signing keys must differ"
-        );
-    }
 
     // ── Wiremock full-flow tests ──────────────────────────────────────────────
 
@@ -1906,6 +1789,23 @@ mod tests {
                 crate::error::Sep10Error::XdrDecodeError { detail } if detail.contains("V1")
             ),
             "{err:?}"
+        );
+    }
+
+    // ── Ephemeral key generation ─────────────────────────────────────────────
+
+    /// Two generated keys differ, and neither is the key of the all-zero seed.
+    /// This detects an omitted RNG fill.
+    #[test]
+    fn generate_ephemeral_key_draws_a_fresh_random_seed() {
+        let zero_seed_key = SigningKey::from_bytes(&[0u8; 32]).verifying_key();
+        let first = super::generate_ephemeral_key().verifying_key();
+        let second = super::generate_ephemeral_key().verifying_key();
+        assert_ne!(first, second, "two generated keys must differ");
+        assert_ne!(first, zero_seed_key, "first key must not use the zero seed");
+        assert_ne!(
+            second, zero_seed_key,
+            "second key must not use the zero seed"
         );
     }
 }

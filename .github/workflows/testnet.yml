@@ -1,8 +1,12 @@
 name: Testnet acceptance
 
-# The live on-chain leg: every testnet-acceptance / testnet-integration suite,
-# serialized, against the public Stellar testnet (RPC + Friendbot, ephemeral
-# Friendbot-funded keypairs — no secrets). This deliberately does NOT run per
+# The live acceptance leg: serialized transaction suites use public Stellar
+# Testnet RPC and Friendbot-funded ephemeral keypairs. Provider preflight uses
+# three configured endpoints. Provider authentication runs in a separate
+# credentialed job using a prebuilt executable. Protected provisioning and
+# protected browser-origin acceptance each have a separate prebuilt platform
+# session that proves current installation readiness and browser-origin consent
+# delivery with a virtual authenticator. This does NOT run per
 # push: a full leg takes hours of live round-trips and hammering Friendbot on
 # every commit would rate-limit itself into flakiness. It runs on manual
 # dispatch (pre-release validation, or after changing any *_testnet_acceptance
@@ -19,7 +23,7 @@ on:
         required: false
         default: ''
       keyring:
-        description: Storage route for native-capable suites
+        description: Storage for legacy native-capable suites; protected provisioning and browser origin use platform
         type: choice
         required: false
         default: headless
@@ -29,6 +33,11 @@ on:
       mainnet_write:
         description: >-
           Run every suite against the build with mainnet-write on
+        type: boolean
+        required: false
+        default: true
+      full_run:
+        description: Continue share 2 after a failed share 1
         type: boolean
         required: false
         default: false
@@ -50,17 +59,79 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  config:
+    runs-on: ubuntu-24.04
+    if: github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')
+    outputs:
+      feature_state: ${{ steps.mode.outputs.feature_state }}
+      environment: ${{ steps.mode.outputs.environment }}
+      primary_secret_ref: ${{ steps.mode.outputs.primary_secret_ref }}
+      secondary_secret_ref: ${{ steps.mode.outputs.secondary_secret_ref }}
+      oracle_secret_ref: ${{ steps.mode.outputs.oracle_secret_ref }}
+    steps:
+      - name: Select feature state
+        id: mode
+        env:
+          ACCEPTANCE_ENVIRONMENT: ${{ vars.TESTNET_ACCEPTANCE_ENVIRONMENT }}
+          TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          TESTNET_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          EVENT_NAME: ${{ github.event_name }}
+          MAINNET_WRITE: ${{ inputs.mainnet_write }}
+        run: |
+          [[ "$ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || { echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: invalid name' >&2; exit 1; }
+          shopt -s nocasematch
+          if [[ "$ACCEPTANCE_ENVIRONMENT" == release-signing ]]; then
+            echo 'TESTNET_ACCEPTANCE_ENVIRONMENT: names the signing environment' >&2; exit 1
+          fi
+          shopt -u nocasematch
+          for role in PRIMARY SECONDARY ORACLE; do
+            reference="TESTNET_ACCEPTANCE_${role}_SECRET_REF"
+            value="${!reference}"
+            shopt -s nocasematch
+            if [[ "$value" == APPLE_* ]]; then
+              echo "$reference: names a signing secret" >&2; exit 1
+            fi
+            shopt -u nocasematch
+            if [[ -n "$value" && ! "$value" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+              echo "$reference: invalid secret name" >&2; exit 1
+            fi
+          done
+          {
+            echo "primary_secret_ref=$TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF"
+            echo "secondary_secret_ref=$TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF"
+            echo "oracle_secret_ref=$TESTNET_ACCEPTANCE_ORACLE_SECRET_REF"
+            echo "environment=$ACCEPTANCE_ENVIRONMENT"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = schedule ]; then
+            week=$(( ($(date -u +%s) - 345600) / 604800 ))
+            if [ "$((week % 2))" -eq 0 ]; then state=on; else state=off; fi
+          elif [ "$MAINNET_WRITE" = true ]; then
+            state=on
+          else
+            state=off
+          fi
+          echo "feature_state=$state" >> "$GITHUB_OUTPUT"
+
   acceptance-1:
+    needs: config
     name: testnet acceptance (share 1/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # Setting the repository variable TESTNET_SCHEDULE to "off" disables the
-    # weekly run without a commit; manual dispatch always runs.
-    if: github.event_name != 'schedule' || vars.TESTNET_SCHEDULE != 'off'
+    # weekly run without a commit; manual dispatch bypasses this switch.
+    if: github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
       # The smart-account dependency closure plus every compiled test binary is
       # large; reclaim space the build does not need.
       - name: Free disk space
@@ -72,11 +143,17 @@ jobs:
           sudo docker image prune --all --force >/dev/null 2>&1 || true
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
       # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
       # enumeration. The runner ships pkg-config but not the libudev headers.
+      # The HTTPS browser suites trust a test authority that the driver
+      # installs into private NSS databases with certutil; this installs the
+      # tool, not a trust anchor.
+      # Platform selection requires a functioning Secret Service. The private
+      # D-Bus session keeps the store and all acceptance children on one bus.
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config libnss3-tools gnome-keyring dbus
       # The WebAuthn suite launches a headless Chromium for the CDP
       # virtual-authenticator ceremony (with --no-sandbox, so no userns
       # provisioning is needed on the runner). Explicit major-version tag (not
@@ -87,69 +164,72 @@ jobs:
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: 150
-      # The HTTPS browser suites trust a test authority that the driver
-      # installs into private NSS databases with certutil; this installs the
-      # tool, not a trust anchor.
-      - name: Install certutil (browser test authority)
-        run: sudo apt-get -o Acquire::Retries=3 install -y libnss3-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The testnet feature set builds a different dependency graph from
           # the offline jobs; keep it in its own cache.
           prefix-key: testnet
-      # Platform selection requires a functioning Secret Service. The private
-      # D-Bus session keeps the store and all acceptance children on one bus.
-      - name: Install gnome-keyring (Linux Secret Service for the CLI v1-policy suite)
-        run: sudo apt-get -o Acquire::Retries=3 install -y gnome-keyring dbus
+          shared-key: testnet-${{ needs.config.outputs.feature_state }}
       # The MPP and SEP-43 released-SDK interop suites assert the frozen Node
       # version they were validated against; the runner image's default Node
       # drifts, so the workflow pins it explicitly.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.5.0"
       # Serialization, inter-suite pacing, one-retry-with-cooldown, the
       # zero-tests-executed guard, and the per-suite durations all live in the
       # driver script so the same entrypoint runs locally and in CI. A
-      # scheduled run has no inputs and builds with mainnet-write off.
+      # scheduled run uses the Monday-based state from config.
       - name: Run testnet acceptance suites
         env:
           SHARE: 1/2
           STELLAR_AGENT_PAYMENT_EVIDENCE_DIR: ${{ github.workspace }}/target/tmp/payment-evidence
           FILTER: ${{ inputs.filter }}
-          MAINNET_WRITE: ${{ inputs.mainnet_write && 'on' || 'off' }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
-          STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: ${{ vars.TESTNET_SECONDARY_RPC_URL }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
         run: |
           dbus-run-session -- bash -c '
             gnome-keyring-daemon --components=secrets --daemonize --unlock <<< "ci-headless-keyring-password"
-            exec .github/scripts/run-testnet-acceptance.sh
+            exec .github/scripts/run-testnet-acceptance.sh --delegate-provider-preflight
           '
 
       - name: Validate payment evidence
         if: always()
         env:
           PAYMENT_FILTER: ${{ inputs.filter }}
-        run: python3 .github/scripts/check-payment-evidence.py target/tmp/payment-evidence --execution live-testnet --share 1/2 --filter "$PAYMENT_FILTER"
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_FEATURE_STATE: ${{ needs.config.outputs.feature_state }}
+        run: python3 .github/scripts/check-payment-evidence.py target/tmp/payment-evidence --execution live-testnet --share 1/2 --filter "$PAYMENT_FILTER" --expected-revision "$EXPECTED_REVISION" --expected-feature-state "$EXPECTED_FEATURE_STATE"
       - name: Retain payment evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: payment-evidence-share-1-mainnet-${{ inputs.mainnet_write && 'on' || 'off' }}
-          path: target/tmp/payment-evidence/*.jsonl
+          name: payment-evidence-share-1-mainnet-${{ needs.config.outputs.feature_state }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/tmp/payment-evidence/*.jsonl
+            target/tmp/testnet-attempts/
           if-no-files-found: warn
 
   acceptance-2:
-    needs: acceptance-1
+    needs: [config, acceptance-1]
     name: testnet acceptance (share 2/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     # Setting the repository variable TESTNET_SCHEDULE to "off" disables the
-    # weekly run without a commit; manual dispatch always runs.
-    if: ${{ !cancelled() && (github.event_name != 'schedule' || vars.TESTNET_SCHEDULE != 'off') }}
+    # weekly run without a commit; manual dispatch bypasses this switch.
+    if: ${{ !cancelled() && needs.config.result == 'success' && (github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main')) && (needs.acceptance-1.result == 'success' || (inputs.full_run && needs.acceptance-1.result == 'failure')) }}
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify checked-out revision
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+        run: test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
       # The smart-account dependency closure plus every compiled test binary is
       # large; reclaim space the build does not need.
       - name: Free disk space
@@ -161,11 +241,17 @@ jobs:
           sudo docker image prune --all --force >/dev/null 2>&1 || true
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
       # stellar-ledger pulls hidapi, which links libudev on Linux for HID device
       # enumeration. The runner ships pkg-config but not the libudev headers.
+      # The HTTPS browser suites trust a test authority that the driver
+      # installs into private NSS databases with certutil; this installs the
+      # tool, not a trust anchor.
+      # Platform selection requires a functioning Secret Service. The private
+      # D-Bus session keeps the store and all acceptance children on one bus.
       - name: Install libudev (Linux hidapi)
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config libnss3-tools gnome-keyring dbus
       # The WebAuthn suite launches a headless Chromium for the CDP
       # virtual-authenticator ceremony (with --no-sandbox, so no userns
       # provisioning is needed on the runner). Explicit major-version tag (not
@@ -176,53 +262,399 @@ jobs:
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4 # v2.2.0
         with:
           chrome-version: 150
-      # The HTTPS browser suites trust a test authority that the driver
-      # installs into private NSS databases with certutil; this installs the
-      # tool, not a trust anchor.
-      - name: Install certutil (browser test authority)
-        run: sudo apt-get -o Acquire::Retries=3 install -y libnss3-tools
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           # The testnet feature set builds a different dependency graph from
           # the offline jobs; keep it in its own cache.
           prefix-key: testnet
-      # Platform selection requires a functioning Secret Service. The private
-      # D-Bus session keeps the store and all acceptance children on one bus.
-      - name: Install gnome-keyring (Linux Secret Service for the CLI v1-policy suite)
-        run: sudo apt-get -o Acquire::Retries=3 install -y gnome-keyring dbus
+          shared-key: testnet-${{ needs.config.outputs.feature_state }}
       # The MPP and SEP-43 released-SDK interop suites assert the frozen Node
       # version they were validated against; the runner image's default Node
       # drifts, so the workflow pins it explicitly.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.5.0"
       # Serialization, inter-suite pacing, one-retry-with-cooldown, the
       # zero-tests-executed guard, and the per-suite durations all live in the
       # driver script so the same entrypoint runs locally and in CI. A
-      # scheduled run has no inputs and builds with mainnet-write off.
+      # scheduled run uses the Monday-based state from config.
       - name: Run testnet acceptance suites
         env:
           SHARE: 2/2
           STELLAR_AGENT_PAYMENT_EVIDENCE_DIR: ${{ github.workspace }}/target/tmp/payment-evidence
           FILTER: ${{ inputs.filter }}
-          MAINNET_WRITE: ${{ inputs.mainnet_write && 'on' || 'off' }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
           STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
-          STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: ${{ vars.TESTNET_SECONDARY_RPC_URL }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
         run: |
           dbus-run-session -- bash -c '
             gnome-keyring-daemon --components=secrets --daemonize --unlock <<< "ci-headless-keyring-password"
-            exec .github/scripts/run-testnet-acceptance.sh
+            exec .github/scripts/run-testnet-acceptance.sh --delegate-provider-preflight
           '
 
       - name: Validate payment evidence
         if: always()
         env:
           PAYMENT_FILTER: ${{ inputs.filter }}
-        run: python3 .github/scripts/check-payment-evidence.py target/tmp/payment-evidence --execution live-testnet --share 2/2 --filter "$PAYMENT_FILTER"
+          EXPECTED_REVISION: ${{ github.sha }}
+          EXPECTED_FEATURE_STATE: ${{ needs.config.outputs.feature_state }}
+        run: python3 .github/scripts/check-payment-evidence.py target/tmp/payment-evidence --execution live-testnet --share 2/2 --filter "$PAYMENT_FILTER" --expected-revision "$EXPECTED_REVISION" --expected-feature-state "$EXPECTED_FEATURE_STATE"
       - name: Retain payment evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: payment-evidence-share-2-mainnet-${{ inputs.mainnet_write && 'on' || 'off' }}
-          path: target/tmp/payment-evidence/*.jsonl
+          name: payment-evidence-share-2-mainnet-${{ needs.config.outputs.feature_state }}-attempt-${{ github.run_attempt }}
+          path: |
+            target/tmp/payment-evidence/*.jsonl
+            target/tmp/testnet-attempts/
           if-no-files-found: warn
+
+  provider-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build provider preflight
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 2/2
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          PROVIDER_ARTIFACT: ${{ runner.temp }}/provider-preflight
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^2/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-provider-preflight
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provider-share-2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/provider-preflight/
+          if-no-files-found: error
+
+  oracle-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build oracle outcome acceptance
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          ORACLE_ARTIFACT: ${{ runner.temp }}/oracle-outcome
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-oracle-outcome
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-outcome/
+          if-no-files-found: error
+
+  provider-execution:
+    needs: [config, acceptance-2, provider-build, oracle-build]
+    if: ${{ !cancelled() && needs.provider-build.result == 'success' && needs.oracle-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.config.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: provider-share-2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/provider-preflight
+      - name: Execute provider preflight
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 2/2
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          VALIDATED_SECONDARY_SECRET_REF: ${{ needs.config.outputs.secondary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          PROVIDER_ARTIFACT: ${{ runner.temp }}/provider-preflight
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/provider-attempts
+        run: |
+          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^2/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          chmod u+x "$PROVIDER_ARTIFACT/provider-preflight" 2>/dev/null || true
+          bash .github/scripts/run-provider-preflight.sh
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oracle-outcome-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-outcome
+      - name: Execute oracle outcome acceptance
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: ${{ inputs.keyring || 'headless' }}
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          VALIDATED_SECONDARY_SECRET_REF: ${{ needs.config.outputs.secondary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          ORACLE_ARTIFACT: ${{ runner.temp }}/oracle-outcome
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/oracle-attempts
+        run: |
+          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^(headless|platform)$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          chmod u+x "$ORACLE_ARTIFACT/oracle-outcome" 2>/dev/null || true
+          bash .github/scripts/run-oracle-outcome.sh
+      - name: Retain oracle outcome attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oracle-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oracle-attempts/
+          if-no-files-found: warn
+      - name: Retain provider attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provider-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/provider-attempts/
+          if-no-files-found: warn
+
+  platform-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build protected provisioning bundle
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 1/2
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/platform-provisioning
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^1/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-platform-provisioning
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-share-1-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-provisioning/
+          if-no-files-found: error
+
+  platform-execution:
+    needs: [config, acceptance-2, provider-execution, platform-build]
+    if: ${{ !cancelled() && needs.platform-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) && (needs.provider-execution.result == 'success' || (inputs.full_run && needs.provider-execution.result == 'failure')) }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.config.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Install platform session services
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh gnome-keyring dbus
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: platform-share-1-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/platform-provisioning
+      - name: Execute protected provisioning
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 1/2
+          FILTER: ${{ inputs.filter }}
+          # Protected provisioning always uses its own ephemeral platform session.
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          VALIDATED_SECONDARY_SECRET_REF: ${{ needs.config.outputs.secondary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/platform-provisioning
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/platform-attempts
+        run: |
+          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^1/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-attempt.sh --platform-prebuilt
+      - name: Retain platform attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: platform-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/platform-attempts/
+            !${{ runner.temp }}/platform-attempts/**/sa-att-*/**
+          if-no-files-found: warn
+
+  browser-build:
+    needs: config
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
+        with:
+          toolchain: "1.100.0"
+      - name: Install libudev (Linux hidapi)
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
+      - name: Build protected browser origin bundle
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 2/2
+          FILTER: ${{ inputs.filter }}
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/browser-origin
+        run: |
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^2/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-acceptance.sh --build-browser-origin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-share-2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/browser-origin/
+          if-no-files-found: error
+
+  browser-execution:
+    needs: [config, acceptance-2, provider-execution, platform-execution, browser-build]
+    if: ${{ !cancelled() && needs.browser-build.result == 'success' && (needs.acceptance-2.result == 'success' || (inputs.full_run && needs.acceptance-2.result == 'failure')) && (needs.provider-execution.result == 'success' || (inputs.full_run && needs.provider-execution.result == 'failure')) && (needs.platform-execution.result == 'success' || (inputs.full_run && needs.platform-execution.result == 'failure')) }}
+    runs-on: ubuntu-24.04
+    environment: ${{ needs.config.outputs.environment }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Install browser session services
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libnss3-tools gnome-keyring dbus
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: browser-share-2-${{ github.sha }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/browser-origin
+      - name: Execute protected browser origin
+        env:
+          EXPECTED_REVISION: ${{ github.sha }}
+          MAINNET_WRITE: ${{ needs.config.outputs.feature_state }}
+          SHARE: 2/2
+          FILTER: ${{ inputs.filter }}
+          # Protected browser-origin acceptance always uses its own ephemeral platform session.
+          STELLAR_AGENT_TEST_KEYRING: platform
+          STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT: ${{ needs.config.outputs.environment }}
+          STELLAR_AGENT_ACCEPTANCE_PROVIDERS: ${{ vars.TESTNET_ACCEPTANCE_PROVIDERS_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PLATFORM: ${{ vars.TESTNET_ACCEPTANCE_PLATFORM_V2 }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF }}
+          VALIDATED_PRIMARY_SECRET_REF: ${{ needs.config.outputs.primary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_PRIMARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_PRIMARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF }}
+          VALIDATED_SECONDARY_SECRET_REF: ${{ needs.config.outputs.secondary_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_SECONDARY_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_SECONDARY_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF: ${{ vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF }}
+          VALIDATED_ORACLE_SECRET_REF: ${{ needs.config.outputs.oracle_secret_ref }}
+          STELLAR_AGENT_ACCEPTANCE_ORACLE_CREDENTIAL: ${{ secrets[vars.TESTNET_ACCEPTANCE_ORACLE_SECRET_REF] }}
+          STELLAR_AGENT_ACCEPTANCE_BUNDLE: ${{ runner.temp }}/browser-origin
+          TESTNET_ATTEMPT_DIR: ${{ runner.temp }}/browser-attempts
+        run: |
+          [[ "$STELLAR_AGENT_ACCEPTANCE_PRIMARY_SECRET_REF" == "$VALIDATED_PRIMARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_SECONDARY_SECRET_REF" == "$VALIDATED_SECONDARY_SECRET_REF" ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ORACLE_SECRET_REF" == "$VALIDATED_ORACLE_SECRET_REF" ]] || exit 1
+          [[ "$EXPECTED_REVISION" =~ ^[0-9a-f]{40}$ && "$MAINNET_WRITE" =~ ^(off|on)$ && "$SHARE" =~ ^2/2$ ]] || exit 1
+          [[ "$FILTER" =~ ^[a-zA-Z0-9_./-]{0,128}$ && "$STELLAR_AGENT_TEST_KEYRING" =~ ^platform$ ]] || exit 1
+          [[ "$STELLAR_AGENT_ACCEPTANCE_ENVIRONMENT" =~ ^[a-zA-Z0-9_.-]{1,128}$ ]] || exit 1
+          test "$(git rev-parse HEAD)" = "$EXPECTED_REVISION"
+          bash .github/scripts/run-testnet-attempt.sh --browser-prebuilt
+      - name: Retain browser attempts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-attempts-${{ github.sha }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/browser-attempts/
+            !${{ runner.temp }}/browser-attempts/**/sa-att-*/**
+          if-no-files-found: warn
+
+  acceptance-complete:
+    needs: [config, acceptance-1, acceptance-2, provider-build, oracle-build, provider-execution, platform-build, platform-execution, browser-build, browser-execution]
+    if: always() && (github.event_name != 'schedule' || (vars.TESTNET_SCHEDULE != 'off' && github.ref == 'refs/heads/main'))
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Require every execution result
+        env:
+          RESULTS: ${{ join(needs.*.result, ',') }}
+        run: |
+          [[ "$RESULTS" =~ ^success,success,success,success,success,success,success,success,success,success$ ]]

@@ -160,13 +160,16 @@ for name in $ALL_TIERED; do
   fi
 done
 
+publish_tmp=$(mktemp -d "${TMPDIR:-/tmp}/publish-crates.XXXXXX") || exit 2
+trap 'rm -rf -- "$publish_tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+
 # Prints the checksum crates.io records for <name> <version>. Returns 0 when
 # found, 1 when crates.io has no such version (HTTP 404), and 2 on any other
 # outcome (network error, other status, or a body without a checksum).
 published_checksum() {
-  local name=$1 version=$2 body code checksum tmp_root
-  tmp_root=${TMPDIR:-/tmp}
-  body=$(mktemp "${tmp_root%/}/publish-crates.XXXXXX")
+  local name=$1 version=$2 body code checksum
+  body=$(mktemp "$publish_tmp/body.XXXXXX") || return 2
   if ! code=$(curl --silent --show-error --location --max-time 30 \
     --user-agent "$USER_AGENT" --output "$body" --write-out '%{http_code}' \
     "$CRATES_IO_API/$name/$version"); then
@@ -224,11 +227,10 @@ verify_published() {
 }
 
 publish_one() {
-  local name=$1 version expected log attempt=0 rc tmp_root
+  local name=$1 version expected log attempt=0 rc
   version=$(version_of "$name")
   expected=$(expected_checksum "$name-$version.crate")
-  tmp_root=${TMPDIR:-/tmp}
-  log=$(mktemp "${tmp_root%/}/publish-crates.XXXXXX")
+  log=$(mktemp "$publish_tmp/log.XXXXXX") || return 2
   while : ; do
     attempt=$((attempt + 1))
     cargo publish -p "$name" --locked --no-verify 2>&1 | tee "$log"

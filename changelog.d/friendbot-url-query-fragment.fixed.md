@@ -1,0 +1,1 @@
+- Send Friendbot the funded account as one `addr` query parameter when the endpoint URL carries a query string or a fragment. The request keeps the path and the other query parameters, drops the fragment, and replaces any `addr` pair. A `--friendbot-url-unchecked` URL that does not parse is refused with `network.rpc_unreachable`.

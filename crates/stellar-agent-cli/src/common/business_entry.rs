@@ -43,8 +43,9 @@ const UNKNOWN_OUTCOME_EXIT: i32 = 1;
 
 /// The business id a value verb enters with.
 ///
-/// A mainnet profile requires one; every other chain validates a supplied id
-/// and keeps no record of it.
+/// Every protected profile (mainnet or protected testnet) requires one;
+/// standard testnet validates an optional id. Current CLI execution routing
+/// still creates operation records only on mainnet.
 ///
 /// # Errors
 ///
@@ -75,6 +76,22 @@ pub(crate) struct ClassicOperation {
 }
 
 impl ClassicOperation {
+    /// The envelope witnessed before binding: an envelope slot keeps its stored
+    /// transaction; canonical and fresh operations use the current build.
+    pub(crate) fn witness_envelope<'a>(&'a self, built: &'a str) -> &'a str {
+        self.resume
+            .as_ref()
+            .filter(|handle| handle.intent().kind() == SlotKind::Envelope)
+            .and_then(OperationHandle::envelope_xdr)
+            .unwrap_or(built)
+    }
+
+    /// The total fee shared by claim policy, cap and witness selection.
+    pub(crate) fn selected_fee(&self, built: &str) -> Result<u32, WalletError> {
+        operation_entry::envelope_facts(self.witness_envelope(built))
+            .map(|facts| facts.total_fee_stroops)
+    }
+
     /// The envelope the policy evaluates: a waiting record's stored
     /// envelope, otherwise `built`, the envelope the run just built.
     pub(crate) fn candidate(&self, built: &str) -> String {
@@ -186,6 +203,8 @@ pub(crate) fn bind_signing(
     operation: ClassicOperation,
     staging: Staging<'_>,
 ) -> Result<Bound, WalletError> {
+    #[cfg(test)]
+    BIND_CALLS.with(|calls| calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
     let handle = match bind_envelope(
         context,
         staging.policy,
@@ -205,6 +224,12 @@ pub(crate) fn bind_signing(
         built: staging.built.to_owned(),
         fee_per_op_stroops,
     }))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static BIND_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize> =
+        std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
 }
 
 /// The request facts of a classic run's intent besides its payload.
@@ -430,7 +455,7 @@ pub(crate) fn replay_exit_code(view: &OperationView) -> i32 {
 pub(crate) fn replay_line(view: &OperationView) -> String {
     let mut line = format!(
         "Operation replayed: business_id {}  state {}",
-        view.business_id.as_str(),
+        view.business_id.as_ref().map_or("none", |id| id.as_str()),
         view.state.wire_name()
     );
     if let Some(result) = view.result.as_ref() {
@@ -748,7 +773,14 @@ mod tests {
     fn view(destinations: PaymentDestinations, compacted: bool) -> OperationView {
         OperationView {
             operation_id: OperationId::from_bytes([0x5a; 16]),
-            business_id: BusinessId::parse("order-7").unwrap(),
+            business_id: Some(BusinessId::parse("order-7").unwrap()),
+            provenance: stellar_agent_network::policy_state::OperationProvenance::for_requirements(
+                stellar_agent_core::profile::ProtectionRequirements::derive(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                    None,
+                )
+                .unwrap(),
+            ),
             state: OperationState::SentOutcomeUnknown,
             tool: None,
             kind: Some(OperationKind::Pay),
@@ -854,6 +886,26 @@ mod tests {
                  destination {}  next wait\n",
                 crate::common::render::sanitize_for_table("M\u{1b}[31mé\u{7}")
             )
+        );
+    }
+
+    /// CLI replay output renders retained business ids verbatim and absent
+    /// ids distinctly as `none` in table output and `null` in JSON.
+    #[test]
+    fn retained_and_absent_ids_render_distinctly() {
+        let retained = view(PaymentDestinations::None, false);
+        assert_eq!(json_data(&retained)["business_id"], "order-7");
+        assert_eq!(
+            written(OutputFormat::Table, &retained),
+            "Operation replayed: business_id order-7  state sent_outcome_unknown  next wait\n"
+        );
+
+        let mut absent = view(PaymentDestinations::None, false);
+        absent.business_id = None;
+        assert_eq!(json_data(&absent)["business_id"], serde_json::Value::Null);
+        assert_eq!(
+            written(OutputFormat::Table, &absent),
+            "Operation replayed: business_id none  state sent_outcome_unknown  next wait\n"
         );
     }
 }

@@ -654,7 +654,7 @@ fn parse_policy_body(
     }
     super::schema::signed_engine(doc)?;
     super::signature::parse_owner_rotation(doc)?;
-    if let Some(table) = doc.get("mainnet").and_then(Item::as_table_like) {
+    if let Some(table) = super::schema::protections_item(doc)?.and_then(Item::as_table_like) {
         super::approval_origin::parse_fields(table)?;
     }
     let scope = extract_scope(doc)?;
@@ -2179,7 +2179,7 @@ mod tests {
                     v2_mainnet("[mainnet]"),
                     format!(
                         "mainnet: unknown key; the mainnet table accepts {}",
-                        crate::policy::v1::schema::MAINNET_KEYS.join(", ")
+                        crate::policy::v1::schema::PROTECTIONS_KEYS.join(", ")
                     ),
                 ),
                 (
@@ -2223,7 +2223,11 @@ mod tests {
     // ── helpers ───────────────────────────────────────────────────────────────
 
     fn make_keypair() -> (ed25519_dalek::SigningKey, [u8; 32]) {
-        let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+        let sk = ed25519_dalek::SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         (sk, pk)
     }
@@ -4478,5 +4482,20 @@ decision = "deny"
             "{err:?}"
         );
         assert_eq!(err.to_string(), "owner signature invalid for profile alice");
+    }
+
+    #[test]
+    fn unsigned_validation_checks_approval_origin_under_protections_table() {
+        let body = "version = 2\nscope = \"profile:alice\"\nsequence = 1\n\n\
+                    [protections]\napproval_origin = 7\n";
+        let err = validate_unsigned_policy(body, "alice", TESTNET_PASSPHRASE).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PolicyError::PolicyFileParseFailed { ref detail }
+                    if detail == "mainnet.approval_origin must be a canonical HTTPS DNS origin"
+            ),
+            "{err:?}"
+        );
     }
 }

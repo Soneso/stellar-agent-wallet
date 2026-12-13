@@ -28,10 +28,10 @@
 //! testnet RPC and Friendbot. Each deploys the vendored router
 //! ([`MULTICALL_WASM`]) from a funded ephemeral deployer with a fresh salt,
 //! unless `STELLAR_AGENT_TESTNET_MULTICALL_ROUTER_ADDRESS` names a deployed
-//! router C-strkey. `STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL` names the second
-//! Soroban RPC endpoint of the ledger witness and the cross-RPC trust-anchor
-//! check, on a host other than the primary's; the suite fails without it. An
-//! empty variable counts as unset. An override
+//! router C-strkey. `secondary.url` in `STELLAR_AGENT_ACCEPTANCE_PROVIDERS`
+//! names the second Soroban RPC endpoint for the ledger witness and cross-RPC
+//! trust-anchor check, on a host other than the primary's. An unset or invalid
+//! manifest fails the suite. A router override
 //! that does not parse, and a router deployment that fails, fail the test.
 //! `h2_per_period_cap_deny_at_inner_3` and `h3_bundle_aggregate_cap_deny` are
 //! host-side and require no network access.
@@ -146,7 +146,11 @@ const HOST_SIDE_SECONDARY_RPC_URL: &str = "https://host-side-secondary-never-dia
 /// Returns `(g_strkey, signer_box)`: the Stellar public-key strkey (`G...`)
 /// and the in-process signer implementation.
 fn fresh_signer() -> (String, Box<dyn stellar_agent_network::Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
@@ -226,7 +230,11 @@ async fn multicall_router() -> String {
         );
         return address;
     }
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let deployer_g = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())

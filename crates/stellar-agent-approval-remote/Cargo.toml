@@ -123,10 +123,8 @@ workspace = true
 
 [package.metadata.cargo-machete]
 # `rustls` and `rustls-pki-types` build the signed listeners' TLS
-# configuration, and the test helpers use `tokio-rustls`. All three also pin
-# the `ring` crypto-provider feature onto the shared `rustls` dependency edge
-# that `axum-server` (with `tls-rustls-no-provider`) pulls in. Removing them
-# would let the shared dependency default back to `aws-lc-rs`, the second
-# crypto backend `deny.toml` forbids. See the comment above the `rustls`
-# dependency declaration.
+# configuration, and the test helpers use `tokio-rustls`. The explicit `ring`
+# features on `rustls` and `tokio-rustls` select the provider for the shared
+# `rustls` edge from `axum-server` with `tls-rustls-no-provider`.
+# `rustls-pki-types` supplies certificate and key types.
 ignored = ["rustls", "tokio-rustls", "rustls-pki-types"]

@@ -39,14 +39,14 @@ pub(crate) struct RepairRefused {
 
 impl RepairRefused {
     /// Whether the exact decision, or the read that selects it, refused repair.
-    pub(crate) fn includes(&self, decision: CommitId) -> bool {
+    pub(in crate::submission_flow) fn includes(&self, decision: CommitId) -> bool {
         self.refused
             .iter()
             .any(|(commit, _)| commit.is_none_or(|commit| commit == decision))
     }
 
     /// The first refusal's stable code.
-    pub(crate) fn code(&self) -> &'static str {
+    pub(in crate::submission_flow) fn code(&self) -> &'static str {
         self.refused
             .first()
             .map_or("submission.record_unavailable", |(_, error)| error.code())
@@ -111,10 +111,12 @@ impl std::fmt::Display for RepairRefused {
 /// Projects the receipt of every retained committed recovery decision, then
 /// acknowledges each projection on its decision.
 ///
-/// One verified window read enumerates the decisions, acknowledged ones
-/// included; `tx_hash` selects one attempt's decision. A refused read
-/// projects nothing. Each decision is attempted in turn, and the next
-/// decision still runs after a refusal.
+/// Two verified window reads enumerate the decisions, acknowledged ones
+/// included: [`OperationStatus::committed_decisions`] for operation decisions
+/// and [`OperationStatus::detached_projections`] for detached projections;
+/// `tx_hash` selects one attempt's decisions. A refused read projects nothing.
+/// Detached projections are repaired before operation decisions, and each
+/// decision still runs after an earlier refusal.
 ///
 /// A refused projection or a refusal before the receipt rename leaves that
 /// decision's durable receipt and marker unchanged. A refusal after the
@@ -153,7 +155,34 @@ pub(crate) fn repair_committed_receipts(
         })?;
     let mut repaired = Vec::new();
     let mut refused = Vec::new();
+    let detached = OperationStatus::new(window, profile)
+        .detached_projections(tx_hash)
+        .map_err(|error| RepairRefused {
+            repaired: Vec::new(),
+            refused: vec![(None, window_refusal(&error))],
+            displayed: Vec::new(),
+        })?;
+    let mut displayed = Vec::new();
+    for decision in detached {
+        if displayed.len() < REPAIR_DECISION_DETAIL_LIMIT {
+            displayed.push(decision.commit);
+        }
+        match replace_and_acknowledge(
+            window,
+            profile,
+            receipts,
+            writer,
+            &decision.projection,
+            |recorder| recorder.acknowledge_detached_projection(decision.subject, decision.commit),
+        ) {
+            Ok(()) => repaired.push(decision.commit),
+            Err(error) => refused.push((Some(decision.commit), error)),
+        }
+    }
     for decision in &decisions {
+        if displayed.len() < REPAIR_DECISION_DETAIL_LIMIT {
+            displayed.push(decision.commit_id);
+        }
         match repair_proof(
             window,
             profile,
@@ -172,13 +201,36 @@ pub(crate) fn repair_committed_receipts(
         Err(RepairRefused {
             repaired,
             refused,
-            displayed: decisions
-                .iter()
-                .take(REPAIR_DECISION_DETAIL_LIMIT)
-                .map(|decision| decision.commit_id)
-                .collect(),
+            displayed,
         })
     }
+}
+
+/// Replaces one decision's receipt with `projection`, then acknowledges it
+/// through a fresh [`OperationRecorder`] under `writer`.
+fn replace_and_acknowledge(
+    window: &PersistedWindowStore,
+    profile: &Profile,
+    receipts: &ReceiptStore,
+    writer: &Arc<Mutex<AuditWriter>>,
+    projection: &CheckedReceiptProjection,
+    acknowledge: impl FnOnce(&mut OperationRecorder<'_>) -> Result<(), WindowStoreError>,
+) -> Result<(), WalletError> {
+    receipts
+        .replace_checked(projection)
+        .map_err(|error| receipt_refusal(&error))?;
+    #[cfg(test)]
+    tests::after_replacement()?;
+    let mut guard = writer.lock().map_err(|_| {
+        record_unavailable("the audit writer mutex is poisoned; acknowledgement is unavailable")
+    })?;
+    let mut recorder = OperationRecorder::new(
+        window,
+        profile,
+        &mut *guard,
+        uuid::Uuid::new_v4().to_string(),
+    );
+    acknowledge(&mut recorder).map_err(|error| window_refusal(&error))
 }
 
 /// Repairs one decision: replaces its receipt with `projection`, then
@@ -196,26 +248,14 @@ fn repair_proof(
 ) -> Result<(), WalletError> {
     #[cfg(test)]
     tests::trace("proof");
-    receipts
-        .replace_checked(&projection?)
-        .map_err(|error| receipt_refusal(&error))?;
-    #[cfg(test)]
-    tests::after_replacement()?;
-    let mut guard = writer.lock().map_err(|_| {
-        record_unavailable("the audit writer mutex is poisoned; acknowledgement is unavailable")
-    })?;
-    OperationRecorder::new(
-        window,
-        profile,
-        &mut *guard,
-        uuid::Uuid::new_v4().to_string(),
-    )
-    .acknowledge_projection(
-        decision.operation_id,
-        decision.attempt_index,
-        decision.commit_id,
-    )
-    .map_err(|error| window_refusal(&error))
+    let projection = projection?;
+    replace_and_acknowledge(window, profile, receipts, writer, &projection, |recorder| {
+        recorder.acknowledge_projection(
+            decision.operation_id,
+            decision.attempt_index,
+            decision.commit_id,
+        )
+    })
 }
 
 fn record_unavailable(detail: impl Into<String>) -> WalletError {
@@ -572,7 +612,15 @@ pub(crate) mod tests {
         /// Writes a sent pending receipt for attempt `n` at `sequence`.
         fn legacy_receipt(&self, n: u8, sequence: i64) {
             self.receipts
-                .begin_submission(&envelope_id(n), &tx_hex(n), SOURCE, sequence, 0, 1)
+                .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    &envelope_id(n),
+                    &tx_hex(n),
+                    SOURCE,
+                    sequence,
+                    0,
+                    1,
+                )
                 .unwrap();
             self.receipts.mark_submitted(&envelope_id(n)).unwrap();
         }
@@ -806,28 +854,32 @@ pub(crate) mod tests {
             panic!("the repair report supplies error context");
         };
         let mut expected = format!("checked receipt repair: 0 repaired [], {count} refused");
-        for decision in &decisions[..16] {
+        for decision in &decisions[..REPAIR_DECISION_DETAIL_LIMIT] {
             expected.push_str(&format!(
                 "; decision {} refused with submission.record_unavailable: missing_projection_fact:source",
                 decision.commit_id.to_hex()
             ));
         }
-        expected.push_str(&format!("; and {} more decisions", count - 16));
+        expected.push_str(&format!(
+            "; and {} more decisions",
+            usize::from(count) - REPAIR_DECISION_DETAIL_LIMIT
+        ));
         assert_eq!(
             detail, &expected,
-            "the repair detail has the exact bounded text"
+            "count={count}: the repair detail has the exact bounded text"
         );
-        for decision in &decisions[16..] {
+        for decision in &decisions[REPAIR_DECISION_DETAIL_LIMIT..] {
             assert!(
                 !error.to_string().contains(&decision.commit_id.to_hex()),
-                "no decision beyond the stored prefix appears in the error"
+                "count={count}: no decision beyond the stored prefix appears in the error"
             );
         }
     }
 
     #[test]
     #[serial]
-    fn recovery_repair_detail_bounds_17_refusals() {
+    fn recovery_repair_detail_bounds_refusals() {
+        assert_eq!(REPAIR_DECISION_DETAIL_LIMIT, 16);
         let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         assert!(
             guard_home
@@ -837,22 +889,9 @@ pub(crate) mod tests {
             "owned wallet root is marked before the home guard"
         );
         let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        assert_bounded_repair_detail(17);
-    }
-
-    #[test]
-    #[serial]
-    fn recovery_repair_detail_bounds_40_refusals() {
-        let guard_home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        assert!(
-            guard_home
-                .path()
-                .join(stellar_agent_test_support::sandbox::MARKER)
-                .is_file(),
-            "owned wallet root is marked before the home guard"
-        );
-        let _guard_home = stellar_agent_test_support::StellarAgentHomeGuard::new(guard_home.path());
-        assert_bounded_repair_detail(40);
+        for count in [17, 40] {
+            assert_bounded_repair_detail(count);
+        }
     }
 
     #[test]
@@ -1384,7 +1423,12 @@ pub(crate) mod tests {
         let mut rig = Rig::new();
         decided_attempt(&mut rig.fx, 1);
         let oversized = failed_result_xdr(32);
-        assert!(oversized.len() > 2_048, "{}", oversized.len());
+        assert_eq!(crate::policy_state::operations::RESULT_XDR_MAX, 2_048);
+        assert!(
+            oversized.len() > crate::policy_state::operations::RESULT_XDR_MAX,
+            "{}",
+            oversized.len()
+        );
         commit_on(
             &mut rig.fx,
             tx_hash(1),
@@ -1569,6 +1613,7 @@ pub(crate) mod tests {
         assert!(matches!(
             rig.receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"0c".repeat(32),
                     &"0d".repeat(32),
                     SOURCE,
@@ -1623,6 +1668,7 @@ pub(crate) mod tests {
                     operation,
                     |lineage| {
                         rig.receipts.begin_submission_to(
+                            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                             &envelope_id(n),
                             &tx_hex(n),
                             SOURCE,
@@ -1958,6 +2004,7 @@ pub(crate) mod tests {
     fn receipt_to(rig: &Rig, n: u8, destination: Option<&str>) {
         rig.receipts
             .begin_submission_to(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 &envelope_id(n),
                 &tx_hex(n),
                 SOURCE,
@@ -2086,11 +2133,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A projection that carries a destination other than the stored one,
-    /// or one for a receipt stored without a destination, refuses with
-    /// `submission.record_unavailable` and the conflicting-identity detail,
-    /// and leaves the receipt bytes and the marker. A projection that
-    /// carries the stored destination repairs.
+    /// A projection that carries a destination other than the stored one
+    /// refuses with `submission.record_unavailable` and the
+    /// conflicting-identity detail, leaving the receipt bytes and the marker
+    /// unchanged. A projection for a receipt stored without a destination
+    /// backfills the destination idempotently, and a projection that carries
+    /// the stored destination repairs.
     #[test]
     #[serial]
     fn recovery_projection_refuses_another_destination() {
@@ -2345,6 +2393,7 @@ pub(crate) mod tests {
             assert_eq!(
                 decision.projection_identity,
                 Some(ReceiptProjectionIdentity {
+                    unsigned_envelope_sha256: Some([1; 32]),
                     destinations: Default::default(),
                     source: SOURCE.to_owned(),
                     sequence: 101,
@@ -2879,6 +2928,7 @@ pub(crate) mod tests {
         assert!(matches!(
             rig.receipts
                 .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                     &"0c".repeat(32),
                     &"0d".repeat(32),
                     SOURCE,
@@ -2926,7 +2976,8 @@ pub(crate) mod tests {
         use crate::policy_state::operations::tests::{
             decide, not_included_proof, policy_authority,
         };
-        use crate::policy_state::{DecidedTransition, EvidenceInput, SequenceReleaseInput};
+        use crate::policy_state::operations::{EvidenceInput, SequenceReleaseInput};
+        use crate::policy_state::recovery::DecidedTransition;
         use crate::{MainnetSubmitGrant, SubmissionOutcome, SubmissionRecorder};
         let fx = LedgerFixture::new("zero-entry", T0);
         let unsigned = fixtures::unsigned_envelope();
@@ -2941,7 +2992,7 @@ pub(crate) mod tests {
             .recorder(vec![], Some(Arc::clone(&fx.writer)))
             .with_operation(Some(attempt));
         recorder
-            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization).into())
             .await
             .unwrap();
         let hash = stellar_agent_core::hex::decode_hex32(&intent.tx_hash).unwrap();
@@ -3028,6 +3079,9 @@ pub(crate) mod tests {
             "the exposure adds only the source and the submission ledger"
         );
         let exact = ReceiptProjectionIdentity {
+            unsigned_envelope_sha256: Some(crate::mainnet::digest::approval_subject_classic(
+                unsigned.envelope_xdr(),
+            )),
             destinations: Default::default(),
             source: fixtures::account(SIGNER_SEED),
             sequence: SEQUENCE,
@@ -3048,6 +3102,18 @@ pub(crate) mod tests {
         );
     }
 
+    /// A rig under a marked wallet home. The tuple drops the rig first,
+    /// then the home guard, then the sandbox.
+    fn homed() -> (
+        Rig,
+        StellarAgentHomeGuard,
+        stellar_agent_test_support::sandbox::StateSandbox,
+    ) {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let guard = StellarAgentHomeGuard::new(home.path());
+        (Rig::new(), guard, home)
+    }
+
     /// Native obligations scheduled by dispatch and targeted status.
     mod obligations {
         use super::*;
@@ -3061,18 +3127,6 @@ pub(crate) mod tests {
 
         /// The fixture clock's latest close time, in seconds.
         const CLOSE: u64 = T0 / 1_000;
-
-        /// A rig under a marked wallet home. The tuple drops the rig first,
-        /// then the home guard, then the sandbox.
-        fn homed() -> (
-            Rig,
-            StellarAgentHomeGuard,
-            stellar_agent_test_support::sandbox::StateSandbox,
-        ) {
-            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let guard = StellarAgentHomeGuard::new(home.path());
-            (Rig::new(), guard, home)
-        }
 
         /// A mainnet endpoint at `ledger` whose latest ledger closed at
         /// `close` seconds; it answers every hash with `NOT_FOUND`.
@@ -3110,21 +3164,7 @@ pub(crate) mod tests {
             ]
         }
 
-        /// The method of every request `server` received, in order.
-        async fn methods(server: &MockServer) -> Vec<String> {
-            server
-                .received_requests()
-                .await
-                .unwrap()
-                .iter()
-                .map(|r| {
-                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned()
-                })
-                .collect()
-        }
+        use crate::poll_test_support::rpc_methods as methods;
 
         async fn count(server: &MockServer, name: &str) -> usize {
             methods(server).await.iter().filter(|m| *m == name).count()
@@ -3344,13 +3384,20 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial]
         async fn recovery_schedule_ages_pair_before_second_release() {
+            assert_eq!(
+                crate::policy_state::recovery::OBSERVATION_AGE,
+                std::time::Duration::from_secs(5)
+            );
             let (mut rig, _guard, _home) = homed();
             let first = x402_exposed(&mut rig.fx, 1, OperationState::SentOutcomeUnknown);
             let second = x402_exposed(&mut rig.fx, 2, OperationState::SentOutcomeUnknown);
             let due = pair((501, CLOSE), (501, CLOSE)).await;
             let armed = on_release(|index, deadline| {
                 if index == 1 {
-                    std::thread::sleep(std::time::Duration::from_millis(5_100));
+                    std::thread::sleep(
+                        crate::policy_state::recovery::OBSERVATION_AGE
+                            + std::time::Duration::from_millis(100),
+                    );
                     assert!(
                         tokio::time::Instant::now() < *deadline,
                         "pair ages before the call deadline"

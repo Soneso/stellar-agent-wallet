@@ -46,7 +46,11 @@ const AMOUNT: &str = "1000000";
 /// Builds an ephemeral signer; never used by these tests because validation
 /// returns before the signer is queried, but `create_payment` requires one.
 fn dummy_signer() -> SoftwareSigningKey {
-    let sk = SigningKey::generate(&mut OsRng);
+    let sk = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     SoftwareSigningKey::new_from_zeroizing(Zeroizing::new(sk.to_bytes()))
 }
 

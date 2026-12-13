@@ -3,9 +3,10 @@
 //!
 //! A test reads a source file with `include_str!` and asserts that one call
 //! follows another inside a named function. The scan is textual.
-//! [`assert_called_between`] covers the production half of the file, the text
-//! before its first `#[cfg(test)]`. The function-scoped helpers cover the
-//! named function's own text, from its signature to its closing brace.
+//! Every assertion helper scans only the named function's own text, from its
+//! signature to its closing brace. A call in a later function does not count.
+//! [`production_half`] returns the text before the first `#[cfg(test)]`, for
+//! callers that need it.
 
 #![allow(clippy::panic, reason = "assertion helpers panic to fail the test")]
 
@@ -19,13 +20,14 @@ pub fn production_half(source: &str) -> &str {
 /// Asserts that, inside the function starting at `function`, a call to
 /// `middle` follows the first `first` and precedes the first `last`.
 ///
-/// `file` names the source in failure messages. Only the production half of
-/// `source` is scanned.
+/// `file` names the source in failure messages. Only the function's own text
+/// is scanned (see [`function_body`]). A call in a later function does not
+/// count.
 ///
 /// # Panics
 ///
-/// When `function`, `first`, or `last` is missing, when no `middle` follows
-/// `first`, or when that `middle` does not precede `last`.
+/// When `function`, `first`, or `last` is missing from the function, when no
+/// `middle` follows `first`, or when that `middle` does not precede `last`.
 pub fn assert_called_between(
     file: &str,
     source: &str,
@@ -34,17 +36,13 @@ pub fn assert_called_between(
     middle: &str,
     last: &str,
 ) {
-    let source = production_half(source);
-    let start = source
-        .find(function)
-        .unwrap_or_else(|| panic!("{file}: `{function}` not found"));
-    let body = &source[start..];
+    let body = function_body(file, source, function);
     let first_at = body
         .find(first)
-        .unwrap_or_else(|| panic!("{file}: `{first}` not found after `{function}`"));
+        .unwrap_or_else(|| panic!("{file}: `{first}` not found in `{function}`"));
     let last_at = body
         .find(last)
-        .unwrap_or_else(|| panic!("{file}: `{last}` not found after `{function}`"));
+        .unwrap_or_else(|| panic!("{file}: `{last}` not found in `{function}`"));
     let middle_at = body[first_at..]
         .find(middle)
         .map(|offset| first_at + offset)
@@ -55,9 +53,14 @@ pub fn assert_called_between(
     );
 }
 
-/// The text of the first function whose signature starts with `function`:
-/// from the signature to its closing brace, which is the first later line
-/// holding only `}` at the signature's indentation.
+/// The text of the first function whose signature contains `function`, from
+/// that match through its closing brace.
+///
+/// The body ends at the first later line that holds exactly the signature
+/// line's leading whitespace followed by `}` and a line feed. Leading
+/// whitespace is the run of whitespace characters other than a line feed at
+/// the start of the signature line, so `function` may start after a
+/// visibility or other prefix.
 ///
 /// `file` names the source in failure messages. The whole of `source` is
 /// searched, so a production function that follows a test-only item is found;
@@ -73,7 +76,13 @@ pub fn function_body<'a>(file: &str, source: &'a str, function: &str) -> &'a str
         .find(function)
         .unwrap_or_else(|| panic!("{file}: `{function}` not found"));
     let line_start = source[..start].rfind('\n').map_or(0, |at| at + 1);
-    let indent = &source[line_start..start];
+    let line = &source[line_start..];
+    let indent_len = line
+        .chars()
+        .take_while(|&ch| ch.is_whitespace() && ch != '\n')
+        .map(char::len_utf8)
+        .sum();
+    let indent = &line[..indent_len];
     let closing = format!("\n{indent}}}\n");
     let end = source[start..]
         .find(&closing)
@@ -147,6 +156,30 @@ mod tests {
     }
 
     #[test]
+    fn between_calls_cannot_come_from_later_functions() {
+        let source = "impl S {\n    fn run() {\n        read();\n        drain();\n        sign();\n    }\n\n    \
+                      fn later() {\n        read();\n        drain();\n        sign();\n    }\n}\n";
+        let passes = std::panic::catch_unwind(|| {
+            assert_called_between("s.rs", source, "fn run(", "read(", "drain(", "sign(");
+        });
+        assert!(passes.is_ok(), "every call is in the named function");
+        for (first, middle, last) in [
+            ("read(", "drain(", "later_only("),
+            ("read(", "later_only(", "sign("),
+            ("later_only(", "drain(", "sign("),
+        ] {
+            let source = source.replace("fn later() {\n", "fn later() {\n        later_only();\n");
+            let result = std::panic::catch_unwind(|| {
+                assert_called_between("s.rs", &source, "fn run(", first, middle, last);
+            });
+            assert!(
+                result.is_err(),
+                "`{first}`, `{middle}`, `{last}` come from a later function"
+            );
+        }
+    }
+
+    #[test]
     #[should_panic(expected = "must sit between")]
     fn a_call_after_the_last_one_fails() {
         assert_called_between("s.rs", SOURCE, "fn run(", "read(", "sign(", "drain(");
@@ -195,5 +228,70 @@ mod tests {
     #[should_panic(expected = "must not call")]
     fn a_forbidden_call_fails() {
         assert_not_called("s.rs", METHODS, "fn run(", &["sign("]);
+    }
+
+    #[test]
+    fn a_prefixed_signature_returns_from_the_match_through_its_closing_brace() {
+        let source = concat!(
+            "impl S {\n",
+            "    pub(super) async fn queue() {\n",
+            "        read();\n",
+            "        sign();\n",
+            "    }\n",
+            "\n",
+            "    fn later() {\n",
+            "        drain();\n",
+            "    }\n",
+            "}\n",
+        );
+        let body = function_body("s.rs", source, "async fn queue(");
+        assert_eq!(
+            body,
+            concat!(
+                "async fn queue() {\n",
+                "        read();\n",
+                "        sign();\n",
+                "    }\n",
+            )
+        );
+        assert_eq!(
+            function_body("s.rs", source, "pub(super) async fn queue(").strip_prefix("pub(super) "),
+            Some(body)
+        );
+    }
+
+    #[test]
+    fn a_deeper_closing_brace_inside_the_body_does_not_end_it() {
+        let source = concat!(
+            "impl S {\n",
+            "    pub(super) async fn queue() {\n",
+            "        if ready {\n",
+            "            read();\n",
+            "        }\n",
+            "        sign();\n",
+            "    }\n",
+            "\n",
+            "    fn later() {\n",
+            "        drain();\n",
+            "    }\n",
+            "}\n",
+        );
+        assert_eq!(
+            function_body("s.rs", source, "async fn queue("),
+            concat!(
+                "async fn queue() {\n",
+                "        if ready {\n",
+                "            read();\n",
+                "        }\n",
+                "        sign();\n",
+                "    }\n",
+            )
+        );
+    }
+
+    #[test]
+    fn form_feed_leading_whitespace_matches_the_closing_brace() {
+        let source = "\x0cfn f() {\n\x0c}\n";
+        assert_eq!(function_body("s.rs", source, "fn f("), "fn f() {\n\x0c}\n");
     }
 }

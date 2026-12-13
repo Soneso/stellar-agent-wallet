@@ -41,6 +41,12 @@ pub(crate) fn homed() -> (
     stellar_agent_test_support::sandbox::StateSandbox,
 ) {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    assert!(
+        home.path()
+            .join(stellar_agent_test_support::sandbox::MARKER)
+            .is_file(),
+        "owned wallet root is marked before the home guard"
+    );
     (
         stellar_agent_test_support::StellarAgentHomeGuard::new(home.path()),
         home,
@@ -90,6 +96,35 @@ pub(crate) fn fill_native_capacity(fx: &mut Fx) -> i128 {
         .unwrap();
     assert_eq!(total, i128::try_from(MAX_OPEN_AUTHORIZATIONS).unwrap() * 30);
     total
+}
+
+/// Progress found by a transaction hash names the envelope its authenticated
+/// exposure records, by receipt key or envelope digest, and no other.
+#[test]
+#[serial]
+fn submission_progress_names_only_its_exposure_envelope() {
+    let (_guard, _home) = homed();
+    let mut fx = Fx::new();
+    let sending = fx.open_new(&request("order-1", canonical(1)));
+    let mint = fx.operation_mint_request(&sending, tx(1), fx.policy(), vec![]);
+    let started = fx.begin_mint(&sending, &mint).unwrap();
+    fx.claim(&mint, started.minted.as_ref().unwrap());
+    let receipt = "c4".repeat(32);
+    let exposure = ExposureIdentity::Classic {
+        envelope_sha256: [0x5b; 32],
+        tx_hash: [1 ^ 0x80; 32],
+        sequence: 101,
+        max_time: 0,
+        receipt: receipt.clone(),
+    };
+    fx.recorder()
+        .expose(sending.id(), 1, &exposure, None)
+        .unwrap();
+    let found = progress(&fx, 1);
+    assert!(found.names_envelope(&receipt));
+    assert!(found.names_envelope(&"5b".repeat(32)));
+    assert!(!found.names_envelope(&"5c".repeat(32)));
+    assert!(!found.names_envelope(&stellar_agent_core::hex::encode(&[1 ^ 0x80; 32])));
 }
 
 #[test]
@@ -315,7 +350,7 @@ fn submission_progress_matches_runnability_and_clock() {
     assert!(!progress(&fx, 6).retry_eligible);
     let record = fx.record(released.id());
     let attempt = &record.attempts[0];
-    let exposure = crate::policy_state::recovery_exposure_digest(
+    let exposure = crate::policy_state::recovery_run::recovery_exposure_digest(
         released.id(),
         1,
         &attempt.exposure.as_ref().unwrap().identity,
@@ -516,15 +551,8 @@ fn submission_progress_rejects_invalid_state() {
                 record.insert("future_field".into(), serde_json::json!(true));
             }
             let bytes = serde_json::to_vec(&raw).unwrap();
-            let (key, _) = fx.store.load_or_mint_key(&fx.profile).unwrap();
-            // The normal test sealer accepts typed records only; authenticate raw malformed JSON.
-            use hmac::{Hmac, KeyInit, Mac};
-            let mut mac = Hmac::<Sha256>::new_from_slice(key.as_ref()).unwrap();
-            mac.update(b"stellar-agent-policy-window/v1/body\x00");
-            mac.update(&bytes);
-            let mut sealed = mac.finalize().into_bytes().to_vec();
-            sealed.extend(bytes);
-            fs::write(fx.store.path(), sealed).unwrap();
+            fx.store
+                .seal_body_unchecked_for_test(&fx.profile, &bytes, &wire);
         }
         let status = OperationStatus::new(&fx.store, &fx.profile);
         let expected = status.outcome_snapshot(None).unwrap_err();

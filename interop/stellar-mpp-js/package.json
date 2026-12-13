@@ -17,6 +17,9 @@
     "viem": "2.57.2"
   },
   "pnpm": {
+    "overrides": {
+      "ws": "8.23.1"
+    },
     "peerDependencyRules": {
       "allowedVersions": {
         "@stellar/mpp@0.7.1>@stellar/stellar-sdk": "16.4.1",

@@ -1,12 +1,7 @@
-//! The refusals of mainnet authorization: the closed set of preconditions a
-//! check or a ledger transition can find broken, and the one error that
-//! carries them.
+//! Errors from checked authorization checks and ledger transitions.
 //!
-//! Every refusal reaches an agent as `network.mainnet_authorization_refused`
-//! with a generic text; the precondition is for the operator's log and for
-//! tests. A build without mainnet writes reports
-//! `network.mainnet_write_forbidden` instead. A total-budget epoch refusal
-//! keeps its own `policy.total_epoch_*` code, because its remedy differs.
+//! The [WalletError conversion](enum.MainnetAuthorizationError.html#impl-From%3CMainnetAuthorizationError%3E-for-WalletError)
+//! defines their public error codes.
 
 use stellar_agent_core::error::{NetworkError, WalletError};
 
@@ -23,11 +18,12 @@ pub enum MainnetPrecondition {
     EndpointFlagRefused,
     /// The stored owner coordinate derives another profile name.
     DerivedNameMismatch,
-    /// The merged chain, primary endpoint, or oracle URL differs from disk.
+    /// The merged chain, protection, endpoints or credential bindings differ
+    /// from disk, or the merged passphrase is not canonical for its chain.
     DiskViewMismatch,
     /// The authorization clock is unavailable.
     ClockUnavailable,
-    /// The signed policy has no mainnet body.
+    /// The signed policy lacks a protected body or loader-checked protected scope.
     PolicyNotMainnet,
     /// The enablement names another policy sequence.
     EnablementSequenceMismatch,
@@ -35,9 +31,10 @@ pub enum MainnetPrecondition {
     EndpointUnavailable,
     /// The endpoint protocol is unsupported.
     EndpointProtocolUnsupported,
-    /// The endpoint does not report mainnet.
+    /// The endpoint does not report the checked context's protected network.
+    /// The legacy label also covers a Mainnet report on protected Testnet.
     EndpointNotMainnet,
-    /// The enabled endpoint host differs.
+    /// The context, stored primary URL, enablement or signed primary host differs.
     EnablementHostMismatch,
     /// Fee bump resolution is forbidden.
     FeeBumpRefused,
@@ -61,8 +58,8 @@ pub enum MainnetPrecondition {
     AccountUnavailable,
     /// Policy evaluation or sizing failed.
     PolicyEvaluationFailed,
-    /// No threshold applies to the asset: off mainnet neither table names
-    /// one, and on mainnet the signed table names none for a token.
+    /// No threshold applies to the asset under the profile's actual chain
+    /// and protection requirements, including its signed threshold table.
     WitnessThresholdMissing,
     /// The profile has no oracle.
     WitnessOracleMissing,
@@ -70,7 +67,7 @@ pub enum MainnetPrecondition {
     WitnessRequired,
     /// The witness shares the primary endpoint host.
     WitnessSameHost,
-    /// The witness does not name the owner-signed oracle host.
+    /// The oracle lacks the required profile or owner-signed host binding.
     WitnessOracleUnbound,
     /// The approval names another profile.
     ApprovalProfileMismatch,
@@ -97,7 +94,7 @@ pub enum MainnetPrecondition {
     ApprovalPolicyMismatch,
     /// The audit lease names another profile.
     AuditProfileMismatch,
-    /// The audit readiness proof is stale.
+    /// Audit readiness is older than 120 seconds or dated after resolution.
     AuditStale,
     /// The signer coordinate differs from the stored profile.
     SignerCoordinateMismatch,
@@ -138,7 +135,7 @@ pub enum MainnetPrecondition {
     PolicySequence,
     /// The policy digest differs.
     PolicyDigest,
-    /// The enablement nonce digest differs.
+    /// The enablement nonce, oracle, fee cap, lifetime or thresholds differ.
     EnablementMismatch,
     /// The approval nonce differs.
     ApprovalNonce,
@@ -178,8 +175,9 @@ pub enum MainnetPrecondition {
     /// The authorization entry's signature expiration ledger differs from
     /// the bound one.
     EntryExpiration,
-    /// A type 10 Soroban preimage is bound to another address than the
-    /// account of the authorization's signer.
+    /// A type 10 Soroban preimage, or the credentials of the final
+    /// authorization entry a submission derives from, are bound to another
+    /// address than the account of the authorization's signer.
     PreimageAddress,
     /// The parent intent record differs or does not qualify.
     IntentRecordMismatch,
@@ -271,6 +269,8 @@ pub enum MainnetPrecondition {
     ToolsetRestrictionMismatch,
     /// The restricting toolset grant's original end has passed.
     ToolsetGrantExpired,
+    /// The supplied store path differs from the authorization's bound claim store.
+    StoreMismatch,
 }
 
 impl MainnetPrecondition {
@@ -397,6 +397,7 @@ impl MainnetPrecondition {
             Self::ToolsetRestrictionConsumer => "toolset_restriction_consumer",
             Self::ToolsetRestrictionMismatch => "toolset_restriction_mismatch",
             Self::ToolsetGrantExpired => "toolset_grant_expired",
+            Self::StoreMismatch => "store_mismatch",
         }
     }
 }
@@ -411,6 +412,12 @@ impl std::fmt::Display for MainnetPrecondition {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MainnetAuthorizationError {
+    /// An unresolved transaction owns the requested source and sequence.
+    #[error("an unresolved transaction owns this source and sequence")]
+    DuplicateSequence {
+        /// The blocking owner's transaction hash.
+        tx_hash: [u8; 32],
+    },
     /// The policy denies evaluation or admission.
     #[error("mainnet policy denied")]
     PolicyDenied(Box<stellar_agent_core::policy::DenyReason>),
@@ -451,7 +458,6 @@ pub enum AccountingRefusal {
 impl AccountingRefusal {
     /// The refusal a window-store error names, when it is an accounting
     /// refusal.
-    #[cfg(feature = "mainnet-write")]
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -496,7 +502,6 @@ pub enum TotalEpochRefusal {
 
 impl TotalEpochRefusal {
     /// The refusal a window-store error names, when it is an epoch refusal.
-    #[cfg(feature = "mainnet-write")]
     #[must_use]
     pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
         use crate::policy_state::WindowStoreError;
@@ -512,7 +517,7 @@ impl TotalEpochRefusal {
 
     /// The validation error the agent receives.
     #[must_use]
-    pub fn validation_error(&self) -> stellar_agent_core::error::ValidationError {
+    pub(crate) fn validation_error(&self) -> stellar_agent_core::error::ValidationError {
         use stellar_agent_core::error::ValidationError;
         match self {
             Self::Unavailable { detail } => ValidationError::TotalEpochUnavailable {
@@ -526,15 +531,51 @@ impl TotalEpochRefusal {
     /// The stable wire code, one of `policy.total_epoch_*`.
     #[must_use]
     pub fn code(&self) -> &'static str {
-        match self {
-            Self::Unavailable { .. } => "policy.total_epoch_unavailable",
-            Self::Stale => "policy.total_epoch_stale",
-            Self::Retired => "policy.total_epoch_retired",
+        self.validation_error().code()
+    }
+}
+
+/// Maps authorization store failures through the shared classifier, preserving policy
+/// denial and refusing every remaining storage failure as unavailable.
+pub(crate) fn store_error(
+    error: crate::policy_state::WindowStoreError,
+) -> MainnetAuthorizationError {
+    if let Some(refusal) = MainnetAuthorizationError::from_store(&error) {
+        return refusal;
+    }
+    match error {
+        crate::policy_state::WindowStoreError::PolicyDenied { reason } => {
+            MainnetAuthorizationError::PolicyDenied(reason)
         }
+        _ => MainnetAuthorizationError::Refused(MainnetPrecondition::StoreUnavailable),
     }
 }
 
 impl MainnetAuthorizationError {
+    /// The refusal a window-store error names on every path, when it names
+    /// one: a total-budget epoch refusal, an accounting refusal, or a broken
+    /// ledger precondition. Each caller maps every other store error in its
+    /// own context. Authorization paths use [`store_error`] for the complete mapping.
+    #[must_use]
+    pub(crate) fn from_store(error: &crate::policy_state::WindowStoreError) -> Option<Self> {
+        use crate::policy_state::WindowStoreError;
+        if let Some(refusal) = TotalEpochRefusal::from_store(error) {
+            return Some(Self::TotalEpoch(refusal));
+        }
+        if let Some(refusal) = AccountingRefusal::from_store(error) {
+            return Some(Self::Accounting(refusal));
+        }
+        match error {
+            WindowStoreError::DuplicateSequence { tx_hash } => {
+                Some(Self::DuplicateSequence { tx_hash: *tx_hash })
+            }
+            WindowStoreError::AuthorizationRefused { precondition } => {
+                Some(Self::Refused(*precondition))
+            }
+            _ => None,
+        }
+    }
+
     /// The agent-facing error, as the [`WalletError`] conversion gives it,
     /// after a refused precondition is logged under `path` with its label.
     ///
@@ -547,20 +588,31 @@ impl MainnetAuthorizationError {
 }
 
 impl From<MainnetAuthorizationError> for WalletError {
-    /// The agent-facing error: the policy's `policy.deny.*` code for a
-    /// denial, `network.mainnet_write_forbidden` for a build without mainnet
-    /// writes, `policy.total_epoch_*` for a total-budget epoch refusal,
-    /// `policy.approval_required`, `policy.accounting_overflow` or
-    /// `policy.accounting_invalid` for an unlisted or native accounting
-    /// refusal, the closed `validation.contract_*` or
-    /// `validation.asset_contract_not_deployed` code for a contract transfer,
-    /// `simulation.divergence` for
-    /// [`MainnetPrecondition::IntentDivergence`], and
-    /// `network.mainnet_authorization_refused` for every other refused
-    /// precondition. The precondition does not cross into the error: the
-    /// caller logs it.
+    /// Converts checked authorization failures to public errors:
+    ///
+    /// - `DuplicateSequence` becomes
+    ///   [`SubmissionError::TxAlreadySubmitted`](stellar_agent_core::error::SubmissionError::TxAlreadySubmitted),
+    ///   with code `submission.tx_already_submitted`.
+    /// - Policy denials retain the reason's wire code: `policy.deny.*`,
+    ///   `account.floor_refused`, `account.unread`, or `account.stale`.
+    /// - Disabled mainnet writes return `network.mainnet_write_forbidden`.
+    /// - Total-budget epoch refusals retain `policy.total_epoch_*`.
+    /// - Accounting refusals retain `policy.approval_required`,
+    ///   `policy.accounting_overflow`, or `policy.accounting_invalid`.
+    /// - Contract-payment refusals retain `validation.contract_*` or
+    ///   `validation.asset_contract_not_deployed`.
+    /// - [`MainnetPrecondition::IntentDivergence`] returns `simulation.divergence`.
+    /// - Every other refused precondition returns `network.mainnet_authorization_refused`.
+    ///
+    /// Refused preconditions do not enter the public error; callers can log them separately.
     fn from(error: MainnetAuthorizationError) -> Self {
         match error {
+            MainnetAuthorizationError::DuplicateSequence { tx_hash } => {
+                stellar_agent_core::error::SubmissionError::TxAlreadySubmitted {
+                    hash: stellar_agent_core::hex::encode(&tx_hash),
+                }
+                .into()
+            }
             MainnetAuthorizationError::PolicyDenied(reason) => WalletError::PolicyDenied { reason },
             MainnetAuthorizationError::FeatureDisabled => {
                 WalletError::Network(NetworkError::MainnetWriteForbidden)
@@ -611,20 +663,8 @@ impl AuthorizedPathError {
 impl From<MainnetAuthorizationError> for AuthorizedPathError {
     fn from(error: MainnetAuthorizationError) -> Self {
         match error {
-            MainnetAuthorizationError::PolicyDenied(reason) => {
-                Self::Wallet(WalletError::PolicyDenied { reason })
-            }
             MainnetAuthorizationError::Refused(precondition) => Self::Refused(precondition),
-            MainnetAuthorizationError::FeatureDisabled => {
-                Self::Wallet(WalletError::Network(NetworkError::MainnetWriteForbidden))
-            }
-            MainnetAuthorizationError::TotalEpoch(refusal) => {
-                Self::Wallet(refusal.validation_error().into())
-            }
-            MainnetAuthorizationError::Accounting(refusal) => {
-                Self::Wallet(refusal.validation_error().into())
-            }
-            MainnetAuthorizationError::ContractPayment(reason) => Self::Wallet(reason.into()),
+            other => Self::Wallet(other.into()),
         }
     }
 }
@@ -651,12 +691,388 @@ pub(crate) fn require(
 mod tests {
     use super::*;
 
+    /// `WindowStoreError::DuplicateSequence` preserves the blocking transaction hash
+    /// across `from_store`, `store_error`, and `operation_refusal`, and suppresses
+    /// refused-envelope metadata in `submission_details`. Genuine store errors remain distinct.
+    #[test]
+    fn duplicate_sequence_preserves_only_the_blocking_identity() {
+        use crate::policy_state::WindowStoreError;
+        let blocking = [0xa1; 32];
+        let blocking_hex = stellar_agent_core::hex::encode(&blocking);
+        let store_err = WindowStoreError::DuplicateSequence { tx_hash: blocking };
+
+        let expected_from_store =
+            MainnetAuthorizationError::DuplicateSequence { tx_hash: blocking };
+        assert_eq!(
+            MainnetAuthorizationError::from_store(&store_err),
+            Some(expected_from_store.clone())
+        );
+        let from_store_error =
+            store_error(WindowStoreError::DuplicateSequence { tx_hash: blocking });
+        assert_eq!(from_store_error, expected_from_store);
+
+        let b_signed =
+            stellar_agent_test_support::signed_envelope::SignedTestEnvelope::builder([7; 32])
+                .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
+                .time_bounds(0, 1_900_000_000)
+                .build();
+        for error in [
+            WalletError::from(expected_from_store),
+            WalletError::from(from_store_error),
+            crate::operation_entry::operation_refusal(WindowStoreError::DuplicateSequence {
+                tx_hash: blocking,
+            }),
+        ] {
+            assert_eq!(error.code(), "submission.tx_already_submitted");
+            let maybe_details = crate::submission_flow::submission_details(
+                &error,
+                b_signed.envelope_xdr(),
+                "stellar_transaction_status",
+            );
+            assert!(maybe_details.is_some(), "recovery details");
+            if let Some(details) = maybe_details {
+                assert_eq!(details["tx_hash"], blocking_hex);
+                assert!(
+                    details.get("envelope_hash").is_none(),
+                    "must not derive envelope_hash from B: {details}"
+                );
+                assert!(
+                    details["recovery"].get("earliest_retry_ms").is_none(),
+                    "must not derive retry bound from B: {details}"
+                );
+                assert_eq!(
+                    details["recovery"]["retry_time_unavailable"], "MissingBound",
+                    "{details}"
+                );
+                assert_eq!(details["reconcile_with"], "stellar_transaction_status");
+                let rendered = details.to_string();
+                assert!(!rendered.contains(b_signed.tx_hash_hex()));
+                assert!(!rendered.contains(&crate::envelope_hash_hex(b_signed.envelope_xdr())));
+            }
+        }
+
+        // Exact signed resend preserves the original envelope hash and retry bound,
+        // while an unsigned envelope of the same transaction still suppresses both.
+        let resend_err = WalletError::Submission(
+            stellar_agent_core::error::SubmissionError::TxAlreadySubmitted {
+                hash: b_signed.tx_hash_hex().to_owned(),
+            },
+        );
+        let maybe_resend = crate::submission_flow::submission_details(
+            &resend_err,
+            b_signed.envelope_xdr(),
+            "stellar_transaction_status",
+        );
+        assert!(maybe_resend.is_some(), "resend recovery details");
+        if let Some(resend_details) = maybe_resend {
+            assert_eq!(resend_details["tx_hash"], b_signed.tx_hash_hex());
+            assert_eq!(
+                resend_details["envelope_hash"],
+                crate::envelope_hash_hex(b_signed.envelope_xdr())
+            );
+            assert!(resend_details["recovery"]["earliest_retry_ms"].is_u64());
+        }
+
+        let decoded = <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+            b_signed.envelope_xdr(),
+            stellar_xdr::Limits::none(),
+        );
+        assert!(decoded.is_ok(), "decode signed envelope");
+        if let Ok(mut unsigned_env) = decoded {
+            if let stellar_xdr::TransactionEnvelope::Tx(env) = &mut unsigned_env {
+                env.signatures = stellar_xdr::VecM::default();
+            }
+            let encoded =
+                <stellar_xdr::TransactionEnvelope as stellar_xdr::WriteXdr>::to_xdr_base64(
+                    &unsigned_env,
+                    stellar_xdr::Limits::none(),
+                );
+            assert!(encoded.is_ok(), "encode unsigned envelope");
+            if let Ok(unsigned_xdr) = encoded {
+                let maybe_unsigned = crate::submission_flow::submission_details(
+                    &resend_err,
+                    &unsigned_xdr,
+                    "stellar_transaction_status",
+                );
+                assert!(maybe_unsigned.is_some(), "unsigned recovery details");
+                if let Some(unsigned_details) = maybe_unsigned {
+                    assert_eq!(unsigned_details["tx_hash"], b_signed.tx_hash_hex());
+                    assert!(unsigned_details.get("envelope_hash").is_none());
+                    assert!(
+                        unsigned_details["recovery"]
+                            .get("earliest_retry_ms")
+                            .is_none()
+                    );
+                }
+            }
+        }
+
+        let invalid = WindowStoreError::Invalid {
+            detail: "corrupt receipt file".to_owned(),
+        };
+        assert!(MainnetAuthorizationError::from_store(&invalid).is_none());
+        assert_eq!(
+            WalletError::from(store_error(WindowStoreError::Invalid {
+                detail: "corrupt receipt file".to_owned(),
+            }))
+            .code(),
+            "network.mainnet_authorization_refused"
+        );
+        assert_eq!(
+            crate::operation_entry::operation_refusal(invalid).code(),
+            "submission.record_unavailable"
+        );
+    }
+
+    #[test]
+    fn authorization_store_error_preserves_each_mapping_arm() {
+        use crate::policy_state::WindowStoreError as E;
+        use MainnetAuthorizationError as A;
+        let reason = Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted);
+        for (error, expected) in [
+            (E::TotalEpochStale, A::TotalEpoch(TotalEpochRefusal::Stale)),
+            (
+                E::AccountingOverflow,
+                A::Accounting(AccountingRefusal::Overflow),
+            ),
+            (
+                E::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                A::Refused(MainnetPrecondition::NotOpen),
+            ),
+            (
+                E::PolicyDenied {
+                    reason: reason.clone(),
+                },
+                A::PolicyDenied(reason),
+            ),
+            (
+                E::Keyring {
+                    detail: "private evidence failure".into(),
+                },
+                A::Refused(MainnetPrecondition::StoreUnavailable),
+            ),
+        ] {
+            assert_eq!(store_error(error), expected);
+        }
+    }
+
+    fn shared_store_refusals() -> [(
+        crate::policy_state::WindowStoreError,
+        MainnetAuthorizationError,
+        &'static str,
+    ); 6] {
+        use crate::policy_state::WindowStoreError as E;
+        use MainnetAuthorizationError as A;
+        [
+            (
+                E::TotalEpochUnavailable {
+                    detail: "pin unreadable".to_owned(),
+                },
+                A::TotalEpoch(TotalEpochRefusal::Unavailable {
+                    detail: "pin unreadable".to_owned(),
+                }),
+                "policy.total_epoch_unavailable",
+            ),
+            (
+                E::TotalEpochStale,
+                A::TotalEpoch(TotalEpochRefusal::Stale),
+                "policy.total_epoch_stale",
+            ),
+            (
+                E::TotalEpochRetired,
+                A::TotalEpoch(TotalEpochRefusal::Retired),
+                "policy.total_epoch_retired",
+            ),
+            (
+                E::UnlistedApprovalRequired,
+                A::Accounting(AccountingRefusal::ApprovalRequired),
+                "policy.approval_required",
+            ),
+            (
+                E::AccountingOverflow,
+                A::Accounting(AccountingRefusal::Overflow),
+                "policy.accounting_overflow",
+            ),
+            (
+                E::AccountingInvalid,
+                A::Accounting(AccountingRefusal::Invalid),
+                "policy.accounting_invalid",
+            ),
+        ]
+    }
+
+    #[test]
+    fn the_store_classification_names_each_shared_refusal() {
+        use crate::policy_state::WindowStoreError;
+        for (error, expected) in shared_store_refusals()
+            .map(|(error, expected, _)| (error, expected))
+            .into_iter()
+            .chain([(
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::TxHash,
+                },
+                MainnetAuthorizationError::Refused(MainnetPrecondition::TxHash),
+            )])
+        {
+            assert_eq!(
+                MainnetAuthorizationError::from_store(&error),
+                Some(expected.clone())
+            );
+            let epoch = match &expected {
+                MainnetAuthorizationError::TotalEpoch(refusal) => Some(refusal.clone()),
+                _ => None,
+            };
+            let accounting = match expected {
+                MainnetAuthorizationError::Accounting(refusal) => Some(refusal),
+                _ => None,
+            };
+            assert_eq!(TotalEpochRefusal::from_store(&error), epoch);
+            assert_eq!(AccountingRefusal::from_store(&error), accounting);
+        }
+    }
+
+    #[test]
+    fn the_store_classification_leaves_contextual_errors_to_the_caller() {
+        use crate::policy_state::WindowStoreError as E;
+        for error in [
+            E::PolicyDenied {
+                reason: Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted),
+            },
+            E::DuplicateReservation,
+            E::DuplicateConsumption,
+            E::BusinessIdConflict,
+            E::ChainMismatch,
+            E::WriterLocked,
+        ] {
+            assert_eq!(MainnetAuthorizationError::from_store(&error), None);
+            assert_eq!(TotalEpochRefusal::from_store(&error), None);
+            assert_eq!(AccountingRefusal::from_store(&error), None);
+        }
+    }
+
+    #[test]
+    fn every_store_method_reports_the_shared_refusals_alike() {
+        for (error, expected, code) in shared_store_refusals() {
+            let wallet = WalletError::from(expected);
+            assert_eq!(error.operation_error().map(|e| e.code()), Some(code));
+            assert_eq!(error.submission_code(), code);
+            assert_eq!(
+                error.operation_error().map(|e| e.to_string()),
+                Some(wallet.to_string())
+            );
+            let carrier = MainnetAuthorizationError::from_store(&error);
+            assert_eq!(
+                carrier.clone().map(|e| WalletError::from(e).code()),
+                Some(code)
+            );
+            assert_eq!(carrier.clone().map(|e| e.report("test").code()), Some(code));
+            assert_eq!(
+                carrier.map(|e| e.report("test").to_string()),
+                Some(wallet.to_string())
+            );
+            let epoch = TotalEpochRefusal::from_store(&error);
+            assert_eq!(
+                error.total_epoch_error().map(|e| e.code()),
+                epoch.as_ref().map(|e| e.code())
+            );
+            assert_eq!(
+                error.total_epoch_error().map(|e| e.to_string()),
+                epoch.as_ref().map(|e| e.validation_error().to_string())
+            );
+            if let Some(epoch) = epoch {
+                assert_eq!(epoch.code(), code);
+            } else {
+                assert!(error.total_epoch_error().is_none());
+            }
+            if code == "policy.total_epoch_unavailable" {
+                assert!(wallet.to_string().contains("pin unreadable"));
+                assert!(
+                    error
+                        .total_epoch_error()
+                        .is_some_and(|e| e.to_string().contains("pin unreadable"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ledger_precondition_is_no_operation_error() {
+        let error = crate::policy_state::WindowStoreError::AuthorizationRefused {
+            precondition: MainnetPrecondition::NotOpen,
+        };
+        assert!(error.operation_error().is_none());
+        assert!(error.total_epoch_error().is_none());
+        assert_eq!(error.submission_code(), "submission.record_unavailable");
+    }
+
+    #[test]
+    fn the_authorized_path_keeps_the_wallet_conversion_of_every_carrier() {
+        use MainnetAuthorizationError as A;
+        for error in [
+            A::PolicyDenied(Box::new(
+                stellar_agent_core::policy::DenyReason::AssetNotAllowlisted,
+            )),
+            A::FeatureDisabled,
+            A::TotalEpoch(TotalEpochRefusal::Stale),
+            A::TotalEpoch(TotalEpochRefusal::Retired),
+            A::TotalEpoch(TotalEpochRefusal::Unavailable {
+                detail: "pin unreadable".to_owned(),
+            }),
+            A::Accounting(AccountingRefusal::ApprovalRequired),
+            A::Accounting(AccountingRefusal::Overflow),
+            A::Accounting(AccountingRefusal::Invalid),
+            A::ContractPayment(stellar_agent_core::sac_payment::SacPaymentError::Unavailable),
+        ] {
+            assert!(matches!(
+                AuthorizedPathError::from(error.clone()),
+                AuthorizedPathError::Wallet(_)
+            ));
+            let reported = error.clone().report("test");
+            let wallet = WalletError::from(error);
+            assert_eq!(reported.code(), wallet.code());
+            assert_eq!(reported.to_string(), wallet.to_string());
+        }
+        assert!(matches!(
+            AuthorizedPathError::from(A::Refused(MainnetPrecondition::TxHash)),
+            AuthorizedPathError::Refused(MainnetPrecondition::TxHash)
+        ));
+    }
+
     /// The three epoch refusals of a mint keep their own codes through the
-    /// mint adapter, the wallet conversion, and the authorized path.
+    /// authorization store-error mapper, the wallet conversion, and the authorized path.
     #[cfg(feature = "mainnet-write")]
     #[test]
     fn a_mint_epoch_refusal_keeps_its_code() {
         use crate::policy_state::WindowStoreError;
+        let reason = Box::new(stellar_agent_core::policy::DenyReason::AssetNotAllowlisted);
+        let denied = store_error(WindowStoreError::PolicyDenied {
+            reason: reason.clone(),
+        });
+        assert_eq!(
+            denied,
+            MainnetAuthorizationError::PolicyDenied(reason.clone())
+        );
+        assert_eq!(WalletError::from(denied).code(), reason.wire_code());
+        for (error, expected) in [
+            (
+                WindowStoreError::DuplicateReservation,
+                MainnetAuthorizationError::Refused(MainnetPrecondition::StoreUnavailable),
+            ),
+            (
+                WindowStoreError::AuthorizationRefused {
+                    precondition: MainnetPrecondition::NotOpen,
+                },
+                MainnetAuthorizationError::Refused(MainnetPrecondition::NotOpen),
+            ),
+            (
+                WindowStoreError::TotalEpochStale,
+                MainnetAuthorizationError::TotalEpoch(TotalEpochRefusal::Stale),
+            ),
+        ] {
+            assert_eq!(store_error(error), expected);
+        }
         for (error, code) in [
             (
                 WindowStoreError::TotalEpochUnavailable {
@@ -673,14 +1089,14 @@ mod tests {
                 "policy.total_epoch_retired",
             ),
         ] {
-            let refused = super::super::mint::store_error(error);
+            let refused = store_error(error);
             assert_eq!(WalletError::from(refused.clone()).code(), code);
             assert_eq!(refused.report("mint").code(), code);
         }
     }
 
     /// The unlisted-recipient accounting refusals keep their codes from the
-    /// store through the operation, submission and mint adapters, the
+    /// store through the operation and submission adapters and authorization mapper, the
     /// wallet conversion, and the authorized path.
     #[cfg(feature = "mainnet-write")]
     #[test]
@@ -705,7 +1121,7 @@ mod tests {
         ] {
             assert_eq!(error.operation_error().map(|e| e.code()), Some(code));
             assert_eq!(error.submission_code(), code);
-            let refused = super::super::mint::store_error(error);
+            let refused = store_error(error);
             assert_eq!(refused, MainnetAuthorizationError::Accounting(refusal));
             assert_eq!(WalletError::from(refused.clone()).code(), code);
             assert_eq!(refused.report("mint").code(), code);
@@ -835,6 +1251,7 @@ mod tests {
             P::ToolsetRestrictionConsumer,
             P::ToolsetRestrictionMismatch,
             P::ToolsetGrantExpired,
+            P::StoreMismatch,
         ];
         for precondition in all {
             match precondition {
@@ -955,7 +1372,8 @@ mod tests {
                 | P::AuthorityMismatch
                 | P::ToolsetRestrictionConsumer
                 | P::ToolsetRestrictionMismatch
-                | P::ToolsetGrantExpired => {}
+                | P::ToolsetGrantExpired
+                | P::StoreMismatch => {}
             }
         }
         all.to_vec()
@@ -1087,6 +1505,7 @@ mod tests {
             "toolset_restriction_consumer",
             "toolset_restriction_mismatch",
             "toolset_grant_expired",
+            "store_mismatch",
         ];
         assert_eq!(all.iter().map(|p| p.label()).collect::<Vec<_>>(), expected);
         let mut labels: Vec<_> = all.iter().map(|p| p.label()).collect();

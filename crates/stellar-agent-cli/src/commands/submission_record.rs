@@ -2,8 +2,10 @@
 //! reporting what the submit layer refused.
 //!
 //! Every value verb that broadcasts records its submission before the
-//! transaction is sent, and records a reported success on it. The
-//! construction is identical across the verbs, so it lives here once. So do
+//! transaction is sent; on standard testnet it records a reported success on
+//! the receipt, while on mainnet the receipt stays `Pending` until checked
+//! recovery projects the outcome. The construction is identical across the
+//! verbs, so it lives here once. So do
 //! the reconciliation pass each verb runs before its policy gate and the
 //! mapping of the three unresolved-submission refusals. That mapping turns
 //! each refusal into a response an operator or an agent can act on.
@@ -89,9 +91,9 @@ pub(crate) struct SubmitRecord<'a> {
     pub effects: Option<&'a ValueEffects>,
     /// The reason a contract call has no measurable value effects.
     pub unvalued: Option<stellar_agent_core::policy::v1::OpaqueReason>,
-    /// The audit writer the origin-aware pre-flight acquired. `None` only on a
-    /// synthesized zero-configuration profile, which has no audit log to write
-    /// to.
+    /// The audit writer the origin-aware pre-flight acquired.
+    /// A synthesized profile attempts a keyed open and can return `None`
+    /// when the key or writer is unavailable; a changed audit binding refuses.
     pub audit: Option<Arc<Mutex<AuditWriter>>>,
     /// The caller's clock in unix milliseconds.
     pub now_ms: u64,
@@ -287,7 +289,7 @@ pub(crate) fn prepare_mainnet_recorder<'a>(
 ) -> Result<PreparedMainnetRecorder<'a>, WalletError> {
     let profile_name = context.profile_name().to_owned();
     let receipts = open_receipts(&profile_name)?;
-    let now_ms = stellar_agent_network::mainnet::clock::now_ms()
+    let now_ms = stellar_agent_network::clock::now_ms()
         .map_err(|e| record_unavailable(format!("the clock could not be read: {e}")))?;
     let legs = audit_legs(tool, effects)?;
     Ok(PreparedMainnetRecorder {
@@ -389,9 +391,11 @@ pub(crate) fn settlement_oracle(profile: &Profile) -> Option<StellarRpcClient> {
 
 /// Builds the settlement oracle through `context` for checked mainnet outcome recovery of authenticated classic attempts alongside the primary RPC.
 ///
-/// `None` for a profile on another chain, whose pass never reads an oracle,
-/// and for a mainnet profile that names none. An oracle client that cannot
-/// be built is logged and also yields `None`.
+/// `None` for a testnet profile, whose pass runs no paired recovery and reads
+/// no oracle, and for a mainnet profile that names none. A testnet target
+/// with protected opening provenance keeps its evidence unavailable, never
+/// ordinary. An oracle client that cannot be built is logged and also yields
+/// `None`.
 /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
 pub(crate) fn settlement_oracle_in(
     profile: &Profile,
@@ -415,16 +419,20 @@ pub(crate) fn settlement_oracle_in(
 ///
 /// On mainnet the recovery stage checks primary and oracle evidence for authenticated classic attempts; [`settlement_oracle`] builds the oracle.
 /// The legacy reconciliation pass sends no chain request on mainnet and keeps unexpired reservations pending.
+/// On testnet it keeps pending every hold whose exposure classification is
+/// protected or ambiguous, and asks the primary only about ordinary ones.
 ///
 /// Every owed accounting obligation is then drained under the audit binding
 /// check of `origin`, so a synthesized profile records no binding. The drain
 /// runs whatever the pass reported, also after a refused pass, so obligations
 /// of earlier passes are delivered too.
 ///
-/// A mainnet run passes the `business_id` it names, before its business-id
-/// lookup. A run whose id is already stored replays or conflicts before it
-/// builds anything, so its pass runs the legacy stage alone and no recovery
-/// stage. The stored-id read is local and sends no request.
+/// A run passes the `business_id` it names, before its business-id lookup.
+/// [`submission_flow::reconcile_dispatch`] selects the stages: a run whose id
+/// is already stored replays or conflicts before it builds anything, so its
+/// pass runs the legacy stage alone and no recovery stage, and so does a run
+/// whose stored-id read fails, which is logged once. The stored-id read is
+/// local and sends no request.
 #[allow(
     clippy::too_many_arguments,
     reason = "the reconciliation arguments plus the run's business id"
@@ -450,30 +458,17 @@ pub(crate) async fn reconcile_open_reservations(
         }
     };
     let window = PersistedWindowStore::for_profile(profile_name);
-    let writer = || accounting_audit_writer(profile, profile_name, origin);
-    let pass = if submission_flow::business_id_is_stored(profile, &window, business_id) {
-        submission_flow::reconcile_legacy_pass(
-            profile,
-            &window,
-            client,
-            oracle,
-            receipts.as_ref(),
-            now_ms,
-            writer,
-        )
-        .await
-    } else {
-        submission_flow::reconcile_pass(
-            profile,
-            &window,
-            client,
-            oracle,
-            receipts.as_ref(),
-            now_ms,
-            writer,
-        )
-        .await
-    };
+    let pass = submission_flow::reconcile_dispatch(
+        profile,
+        &window,
+        client,
+        oracle,
+        receipts.as_ref(),
+        now_ms,
+        business_id,
+        || accounting_audit_writer(profile, profile_name, origin),
+    )
+    .await;
     let _ = submission_flow::finish_reconciliation(
         profile,
         profile_name,
@@ -885,9 +880,11 @@ mod tests {
             fixture.primary_methods().await,
             fixture.oracle_methods().await,
         ));
-        // Identity and readiness once, the verb's reads, the rebuild's
-        // readiness check and source read, the resolver's probe and reads
-        // (a claim rereads its balance), the submit probe, the send.
+        // Identity and readiness, a second readiness check before the build
+        // (pay and claim), the verb's reads, the rebuild's readiness check and
+        // source read, the resolver's probe and reads (a claim rereads its
+        // balance), the submit probe, the send.
+        let fresh = ["getHealth", "getLedgers"];
         let rebuild = ["getHealth", "getLedgers", "getLedgerEntries"];
         let send = [
             "getNetwork",
@@ -896,9 +893,10 @@ mod tests {
             "getTransaction",
         ];
         let start = ["getNetwork", "getHealth", "getLedgers"];
-        let primary_of = |reads: &[&str], resolver: &[&str]| -> Vec<String> {
+        let primary_of = |checks: &[&str], reads: &[&str], resolver: &[&str]| -> Vec<String> {
             start
                 .iter()
+                .chain(checks)
                 .chain(reads)
                 .chain(&rebuild)
                 .chain(&["getNetwork"])
@@ -925,6 +923,7 @@ mod tests {
             (
                 "pay",
                 primary_of(
+                    &fresh,
                     &["getLedgerEntries", "getLedgerEntries", "getLedgerEntries"],
                     &account,
                 ),
@@ -933,6 +932,7 @@ mod tests {
             (
                 "claim",
                 primary_of(
+                    &fresh,
                     &["getLedgerEntries", "getLedgerEntries"],
                     &["getLedgerEntries", "getLedgerEntries"],
                 ),
@@ -940,12 +940,12 @@ mod tests {
             ),
             (
                 "trustline",
-                primary_of(&["getLedgerEntries", "getLedgerEntries"], &account),
+                primary_of(&[], &["getLedgerEntries", "getLedgerEntries"], &account),
                 oracle_of(&cross_check),
             ),
             (
                 "create",
-                primary_of(&["getLedgerEntries"], &account),
+                primary_of(&[], &["getLedgerEntries"], &account),
                 oracle_of(&[]),
             ),
         ];
@@ -956,9 +956,10 @@ mod tests {
         }
     }
 
-    /// Runs a mainnet payment whose primary report is older than the
-    /// submission and whose oracle stands at `oracle_ledger`. The exposure
-    /// stores `min(primary, oracle)`, or `None` when the oracle read fails.
+    /// Runs a mainnet payment whose canonical rebuild report (ledger 2000) is
+    /// newer than the pre-build report (ledger 700) and whose oracle stands at
+    /// `oracle_ledger`. The exposure stores `min(primary_rebuild, oracle)`, or
+    /// `None` when the oracle read fails.
     #[cfg(feature = "mainnet-write")]
     async fn cli_bind_stores_the_bound(name: &'static str, oracle_ledger: Option<u32>) {
         use crate::commands::pay::tests::mainnet_full::{mainnet_args, run};
@@ -968,11 +969,13 @@ mod tests {
             .rules(vec![pay_rule("allow", "")])
             .build()
             .await;
+        // The check before reconciliation sees 650, the check before the
+        // build 700, and the rebuild's check 2000.
         for method in ["getHealth", "getLedgers"] {
             let calls = std::sync::atomic::AtomicUsize::new(0);
             Mock::given(body_partial_json(serde_json::json!({"method":method})))
                 .respond_with(move |request: &wiremock::Request| {
-                    let latest = if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { 700 } else { 2000 };
+                    let latest = match calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) { 0 => 650, 1 => 700, _ => 2000 };
                     let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                     let result = if method == "getHealth" {
                         serde_json::json!({"status":"healthy", "latestLedger":latest, "oldestLedger":1, "ledgerRetentionWindow":2000})
@@ -1025,10 +1028,11 @@ mod tests {
         let exposure = &state["operations"]["records"][0]["attempts"][0];
         assert_eq!(
             exposure["pre_exposure_ledger"],
-            serde_json::json!(oracle_ledger.map(|value| value.min(700)))
+            serde_json::json!(oracle_ledger.map(|value| value.min(2000)))
         );
-        // The submission reuses the readiness report and reads the primary once.
-        assert_eq!(state["last_observation"]["ledger"], 700);
+        // The submission uses the post-consent canonical rebuild report rather
+        // than reusing the stale pre-build report.
+        assert_eq!(state["last_observation"]["ledger"], 2000);
     }
 
     #[test]
@@ -1528,8 +1532,8 @@ mod tests {
     #[test]
     fn a_total_overflow_keeps_its_code_and_text() {
         let err = record_unavailable(
-            "the spending-window reservation could not be written: Invalid { detail: \"a \
-             total-budget sum overflows\" } profil \u{e9}t\u{e9} \u{20ac}",
+            "the spending-window reservation could not be written: policy window-state store file \
+             is invalid: a total-budget sum overflows profil \u{e9}t\u{e9} \u{20ac}",
         );
         let envelope = error_envelope(&err, SIGNED_XDR, "pay");
         let rendered = envelope.error.as_ref().unwrap();
@@ -2418,14 +2422,14 @@ pub(crate) mod intent_gate_fixture {
         name: String,
         store: PersistedWindowStore,
         endpoint: MockServer,
-        clock: stellar_agent_network::mainnet::clock::TestClockGuard,
+        clock: stellar_agent_network::clock::TestClockGuard,
         query_clock: stellar_agent_core::policy::v1::criteria::state_store::QueryTimeGuard,
         key: StateKey,
     }
 
     impl IntentGateState {
         pub(crate) async fn seed(name: &str, profile: &mut Profile) -> Self {
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let query_clock =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                     1000,

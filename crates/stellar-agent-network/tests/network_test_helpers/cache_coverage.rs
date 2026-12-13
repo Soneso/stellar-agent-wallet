@@ -1,19 +1,12 @@
-//! Additional coverage tests for `counterparty/cache.rs`.
+//! Integration and unit tests for `counterparty/cache.rs`.
 //!
-//! Targets branches not reached by `counterparty_cache_integration.rs`:
-//!
-//! - `fetched_at_unix_s_to_i64` saturation path (u64 > i64::MAX).
-//! - `fetched_at_i64_to_unix_s` with zero and negative input.
-//! - `base64_decode_key` with wrong-length decoded bytes (not 32 bytes).
-//! - `read_cache_entry` (test-helpers) with an expired TTL → returns None.
-//! - `read_cache_entry` with a valid fresh entry → returns Some.
-//! - `cache_file_path` collision: two domains that map to the same sanitised
-//!   filename (`my-bank.com` and `my.bank.com` → both `my_bank_com.toml.cache`).
-//! - `StellarTomlResolver::with_stale_if_error(false)` fails closed when
-//!   fetch fails and no cache exists.
-//! - Write + read round-trip confirms the domain is recovered from the body
-//!   header, not from the filename (hyphen vs dot collision scenario).
-//! - `StellarTomlResolver::new` succeeds (basic construction path).
+//! Covers:
+//! - `cache_file_path` sanitization and dot/hyphen filename collisions.
+//! - `read_cache_entry` expired TTL, fresh entry recovery, and HMAC mismatch.
+//! - `StellarTomlResolver` constructors and fail-closed `stale_if_error = false`
+//!   behavior.
+//! - `StellarTomlBinding::new` accessors and `CounterpartyError` `Display`
+//!   formatting.
 
 #![allow(
     clippy::unwrap_used,
@@ -32,8 +25,10 @@ use stellar_agent_network::counterparty::cache::{
 };
 use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
-use wiremock::matchers::{method, path};
+use wiremock::matchers::method;
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::counterparty_cache_fixture::{build_test_resolver, mount_stellar_toml_mock};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Internal helpers (re-exported as pub under test-helpers)
@@ -67,49 +62,12 @@ fn unique_profile(label: &str) -> String {
     format!("cache-cov-{label}-{ts}")
 }
 
-fn build_test_resolver(
-    profile: &str,
-    cache_dir: &std::path::Path,
-    ttl: Duration,
-    mock_server_uri: &str,
-) -> StellarTomlResolver {
-    use reqwest::redirect;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test client build");
-    StellarTomlResolver::with_test_base_url(
-        profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
-        cache_dir,
-        ttl,
-        client,
-        mock_server_uri,
-    )
-}
-
-async fn mount_stellar_toml_mock(mock_server: &MockServer) {
-    Mock::given(method("GET"))
-        .and(path("/.well-known/stellar.toml"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_string(VALID_STELLAR_TOML)
-                .insert_header("content-type", "text/toml; charset=utf-8"),
-        )
-        .mount(mock_server)
-        .await;
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // cache_file_path: collision between `my-bank.com` and `my.bank.com`
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Both `my-bank.com` and `my.bank.com` sanitise to `my_bank_com.toml.cache`.
-/// The collision is intentional and documented — the canonical domain is
+/// The collision is intentional and documented: the canonical domain is
 /// recovered from the HMAC-protected body, not from the filename.
 #[test]
 fn cache_file_path_dot_and_hyphen_domains_collide() {
@@ -126,7 +84,7 @@ fn cache_file_path_dot_and_hyphen_domains_collide() {
         "my_bank_com.toml.cache",
         "dot domain must sanitise to underscore"
     );
-    // The two paths are identical — this is the documented collision.
+    // The two paths are identical: this is the documented collision.
     assert_eq!(
         p1, p2,
         "dot and hyphen domains must collide to the same path"
@@ -150,7 +108,7 @@ async fn read_cache_entry_expired_ttl_returns_none() {
     let profile = unique_profile("expired-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     // Refresh with a large TTL so the file is written.
     let resolver = build_test_resolver(
@@ -202,7 +160,7 @@ async fn read_cache_entry_fresh_ttl_returns_some_with_correct_domain() {
     let profile = unique_profile("fresh-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -277,7 +235,7 @@ async fn read_cache_entry_wrong_key_returns_hmac_mismatch() {
     let profile = unique_profile("wrong-key-read");
 
     let mock_server = MockServer::start().await;
-    mount_stellar_toml_mock(&mock_server).await;
+    mount_stellar_toml_mock(&mock_server, VALID_STELLAR_TOML).await;
 
     let resolver = build_test_resolver(
         &profile,
@@ -303,7 +261,7 @@ async fn read_cache_entry_wrong_key_returns_hmac_mismatch() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::new — basic construction succeeds
+// StellarTomlResolver::new: basic construction succeeds
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `StellarTomlResolver::new` must succeed with a valid directory path and TTL.
@@ -324,7 +282,7 @@ fn stellar_toml_resolver_new_succeeds() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::with_stale_if_error(false) — fail-closed behaviour
+// StellarTomlResolver::with_stale_if_error(false): fail-closed behavior
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When `stale_if_error` is `false` (the default) and no cache exists, a
@@ -342,7 +300,7 @@ async fn stale_if_error_false_fail_closed_no_stale_return() {
     // Point the resolver at an unreachable port.
     let failing_resolver =
         build_test_resolver(&profile, dir.path(), Duration::from_secs(3600), "http://127.0.0.1:9")
-            // Default (stale_if_error = false) — do NOT call with_stale_if_error(true).
+            // Default (stale_if_error = false): do not call with_stale_if_error(true).
             ;
 
     let result = failing_resolver.refresh(TEST_DOMAIN).await;
@@ -396,8 +354,14 @@ async fn stale_if_error_false_ignores_stale_cache_on_failure() {
         "fail-closed resolver must propagate fetch error even when stale cache exists"
     );
     assert!(
-        matches!(result.unwrap_err(), CounterpartyError::FetchFailed { .. }),
-        "expected FetchFailed, not a stale binding"
+        matches!(
+            result.unwrap_err(),
+            CounterpartyError::FetchFailed {
+                transient: true,
+                ..
+            }
+        ),
+        "expected transient FetchFailed, not a stale binding"
     );
 }
 
@@ -428,7 +392,7 @@ fn cache_file_path_single_label_no_dots_unchanged() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlBinding::new — constructor and field accessors
+// StellarTomlBinding::new: constructor and field accessors
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `StellarTomlBinding::new` must populate all fields correctly.
@@ -459,7 +423,7 @@ fn stellar_toml_binding_new_stale_flag() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// CounterpartyError Display — wire-code and display must not leak internals
+// CounterpartyError Display: display must include detail without leaking internals
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// The `CounterpartyError::HmacMismatch` display must not reveal key material.
@@ -545,41 +509,43 @@ fn counterparty_error_io_display_includes_kind() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// StellarTomlResolver::with_client — constructor field check
+// StellarTomlResolver::with_client and Debug formatting
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `StellarTomlResolver::with_client` must construct without panicking.
+/// `StellarTomlResolver`'s `Debug` output includes its profile name and
+/// `stale_if_error` flag while omitting the keyring entry reference.
 #[test]
-fn stellar_toml_resolver_with_client_succeeds() {
+fn stellar_toml_resolver_with_client_debug_omits_key_ref() {
     let dir = TempDir::new().expect("tmpdir");
     let client = reqwest::Client::new();
-    // with_client is infallible.
-    let _resolver = StellarTomlResolver::with_client(
-        "default",
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default"),
-        dir.path(),
-        Duration::from_secs(3600),
-        client,
+    let key_ref =
+        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default");
+    let key_ref_debug = format!("{key_ref:?}");
+    let key_service = key_ref.service.clone();
+    assert!(
+        key_ref_debug.contains(&key_service),
+        "KeyringEntryRef Debug output must include its service name: {key_ref_debug}"
     );
-    // No assertion needed beyond "does not panic" — the Debug impl is the
-    // only observable state for this path.
-}
-
-/// `StellarTomlResolver::with_stale_if_error` returns a new resolver and does
-/// not panic.
-#[test]
-fn stellar_toml_resolver_with_stale_if_error_builder() {
-    let dir = TempDir::new().expect("tmpdir");
-    let client = reqwest::Client::new();
+    // with_client is infallible.
     let resolver = StellarTomlResolver::with_client(
         "default",
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key("default"),
+        key_ref,
         dir.path(),
         Duration::from_secs(3600),
         client,
     )
     .with_stale_if_error(true);
-    // Verify the Debug impl does not panic.
-    let debug = format!("{resolver:?}");
-    assert!(debug.contains("StellarTomlResolver"));
+    let rendered = format!("{resolver:?}");
+    assert!(
+        rendered.contains(r#"profile_name: "default""#),
+        "Debug output must include profile_name: {rendered}"
+    );
+    assert!(
+        rendered.contains("stale_if_error: true"),
+        "Debug output must include stale_if_error: true: {rendered}"
+    );
+    assert!(
+        !rendered.contains(&key_service) && !rendered.contains(&key_ref_debug),
+        "Debug output must omit key_ref: {rendered}"
+    );
 }

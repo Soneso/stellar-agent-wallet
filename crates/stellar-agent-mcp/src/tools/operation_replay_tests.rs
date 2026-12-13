@@ -216,6 +216,7 @@ fn requirements_for(f: &Fixture, amount: &str) -> String {
 /// their result.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
     for tool in Tool::ALL {
@@ -333,6 +334,7 @@ async fn retried_business_id_returns_the_stored_operation_for_every_kind() {
 /// that bounds a rebuilt envelope's time bounds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn retried_prepare_returns_the_stored_envelope() {
     for tool in Tool::ALL {
@@ -366,6 +368,7 @@ async fn retried_prepare_returns_the_stored_envelope() {
 /// byte-identical.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -433,6 +436,7 @@ async fn another_intent_under_the_same_business_id_refuses_for_every_kind() {
 /// is read past the probe and nothing signs, mints or sends.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_claim_by_another_claimant_under_the_same_business_id_conflicts() {
     let id = fresh_business_id();
@@ -535,6 +539,7 @@ fn entries_with_second_balance(f: &Fixture) -> Vec<Value> {
 /// under an unknown id keeps the ledger's refusal.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
     use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _};
@@ -579,7 +584,8 @@ async fn a_claim_retry_after_its_balance_left_replays_the_stored_claim() {
 /// runs once the stored attempt is due, so the recovery driver reserves one
 /// automatic run for it and stores a stop with an automatic retry time.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_retained_claim_replays_after_its_predicate_expires() {
     let id = fresh_business_id();
@@ -623,7 +629,7 @@ async fn a_retained_claim_replays_after_its_predicate_expires() {
         .unwrap();
     let due_ms = (max_time + 6) * 1_000;
     let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
     for control in [&run.control, &run.oracle_control] {
         control
             .health_lead_secs
@@ -691,6 +697,7 @@ async fn a_retained_claim_replays_after_its_predicate_expires() {
 /// completes.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_retry_while_sending_replays_without_signing() {
     for tool in Tool::ALL {
@@ -732,6 +739,7 @@ async fn a_retry_while_sending_replays_without_signing() {
 /// attempt in `Sending` with no exposure.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn begin_attempt_commits_sending_before_the_signature() {
     for tool in Tool::ALL {
@@ -1007,6 +1015,7 @@ async fn x402_payload_and_error_outcomes() {
 /// commit under the preparation's id then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn commit_with_another_business_id_refuses_with_mismatch() {
     for tool in Tool::ALL {
@@ -1022,6 +1031,8 @@ async fn commit_with_another_business_id_refuses_with_mismatch() {
             Tool::Trustline => other_args["limit_stroops"] = json!("11"),
             Tool::Claim => {
                 *run.control.entries.lock().unwrap() = Some(entries_with_second_balance(&run.f));
+                *run.oracle_control.entries.lock().unwrap() =
+                    Some(entries_with_second_balance(&run.f));
                 other_args["balance_id"] = json!(OTHER_BALANCE.repeat(32));
             }
         }
@@ -1106,6 +1117,7 @@ async fn assert_foreign_envelope_conflicts(run: &ClassicRun, context: &str) {
 /// the refusal comes before the approval is verified or its nonce consumed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1126,6 +1138,7 @@ async fn a_commit_of_an_envelope_a_retained_record_does_not_bind_conflicts() {
 /// record's own commit then proceeds.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_of_an_envelope_a_waiting_record_does_not_bind_conflicts() {
     for tool in Tool::ALL {
@@ -1151,7 +1164,7 @@ async fn compacted_run(
     fee: Option<&'static str>,
 ) -> (
     ClassicRun,
-    stellar_agent_network::mainnet::clock::TestClockGuard,
+    std::sync::Arc<stellar_agent_network::clock::TestClockGuard>,
 ) {
     use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
     let id = business_id.to_owned();
@@ -1177,21 +1190,44 @@ async fn compacted_run(
     });
     let business_id = run.args["business_id"].as_str().unwrap().to_owned();
     let business_id = business_id.as_str();
-    let key = &run.f.server.security_profile().mcp_signer_default;
-    let seed = keyring_core::Entry::new(&key.service, &key.account).unwrap();
-    let stored = seed.get_password().unwrap();
-    seed.delete_credential().unwrap();
+    // Advance the authorization clock during the pre-sign oracle observation
+    // (after `begin_attempt`, before `authorization.claim()`) so the attempt
+    // ends `NotSent` while still unclaimed (`claimed_ms == None`) and can
+    // legitimately compact into a tombstone once retention passes.
+    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+    let clock = std::sync::Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+        now + 10_000,
+    ));
+    let advance = std::sync::Arc::downgrade(&clock);
+    let hook_store = run.f.server.window_store.clone();
+    let hook_profile = run.f.server.security_profile().clone();
+    let hook_id = BusinessId::parse(business_id).unwrap();
+    run.oracle_control.on_request(move |method| {
+        if method == "getLatestLedger"
+            && OperationStatus::new(&hook_store, &hook_profile)
+                .view(&hook_id)
+                .ok()
+                .flatten()
+                .is_some_and(|view| {
+                    view.state == stellar_agent_network::policy_state::OperationState::Sending
+                })
+            && let Some(clock) = advance.upgrade()
+        {
+            clock.set(now + 3_600_000);
+        }
+    });
     let first = run.commit().await;
-    seed.set_password(&stored).unwrap();
+    run.oracle_control.clear();
     assert_eq!(
-        first["error"]["code"], "auth.keyring_not_found",
+        first["error"]["code"], "network.mainnet_authorization_refused",
         "{tool:?}: {first}"
     );
     assert_eq!(record(&run.f, business_id)["state"], "not_sent", "{tool:?}");
 
-    let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-        now + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS + 60_000,
+    clock.set(
+        now + 3_600_000
+            + stellar_agent_network::policy_state::operations::TERMINAL_RETENTION_MS
+            + 60_000,
     );
     let view = OperationStatus::new(&run.f.server.window_store, run.f.server.security_profile())
         .view(&BusinessId::parse(business_id).unwrap())
@@ -1207,7 +1243,8 @@ async fn compacted_run(
 /// envelope's identity is not that digest. Nothing is read past the probe and
 /// nothing mints.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
     for tool in Tool::ALL {
@@ -1232,7 +1269,8 @@ async fn a_commit_of_other_facts_under_a_tombstone_conflicts() {
 /// tombstone answers a classic commit. Nothing is read past the probe and
 /// nothing mints.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
     use stellar_agent_network::policy_state::{
@@ -1276,7 +1314,8 @@ async fn a_commit_under_a_tombstone_of_another_slot_kind_conflicts() {
 /// does so before the approval is verified, and nothing is read past the
 /// probe, minted or sent.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_its_tombstone_replays() {
     for tool in Tool::ALL {
@@ -1302,7 +1341,8 @@ async fn a_commit_retried_under_its_tombstone_replays() {
 /// differs from the cap bound, so only the identity under the envelope's own
 /// fee per operation matches the tombstone. A claim names no fee.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
     use stellar_agent_network::fees::ClassicFeeChoice;
@@ -1345,6 +1385,7 @@ async fn a_commit_retried_under_a_tombstone_of_an_explicit_fee_replays() {
 /// binds under that kind, and no identity under any other kind.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn commit_identities_follow_the_tool_kind() {
     use stellar_agent_network::policy_state::{BusinessId, OperationKind, OperationStatus};
@@ -1406,6 +1447,7 @@ fn with_raw_id(mut args: Value, raw: Option<&str>) -> Value {
 /// reads past the endpoint probe, mints or opens a record.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_call_without_business_id_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -1690,7 +1732,8 @@ async fn testnet_echoes_the_business_id_and_creates_no_record() {
 /// refuses another chain, and `retry_recovery` starts one bounded evidence
 /// run that sends no transaction.
 #[tokio::test]
-#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn transaction_status_forwards_retry_on_a_managed_attempt() {
     let id = fresh_business_id();
@@ -1717,7 +1760,7 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
         .unwrap();
     let due_ms = (max_time + 6) * 1_000;
     let system_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(due_ms + 1_000);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(due_ms + 1_000);
     for control in [&run.control, &run.oracle_control] {
         control
             .health_lead_secs
@@ -1751,6 +1794,12 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
 
     let replay = status("stellar:mainnet", false).await.unwrap();
     assert_eq!(replay["ok"], true, "{replay}");
+    let operation = &replay["data"]["operation"];
+    assert_eq!(operation["state"], "sent_outcome_unknown", "{replay}");
+    assert!(
+        operation.get("provenance").is_none(),
+        "status JSON carries no provenance member: {operation}"
+    );
     assert!(
         run.control.methods().is_empty(),
         "{:?}",
@@ -1797,4 +1846,137 @@ async fn transaction_status_forwards_retry_on_a_managed_attempt() {
         run.oracle_control.sent().is_empty(),
         "no transaction is sent"
     );
+}
+
+/// Rules 1, 6, 8 MCP replay matrix: once a classic or x402 mainnet operation
+/// is recorded, replaying it under an unhealthy or stale primary answers from
+/// the stored record without invoking operational readiness, preserving
+/// `BEFORE_LOOKUP` (identity probe only for classic; zero RPCs for x402) and
+/// leaving persisted state unchanged.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn mcp_unready_recorded_operation_replays_without_readiness() {
+    for mode in ["unhealthy", "stale"] {
+        // 1. All four classic commit tools.
+        for tool in Tool::ALL {
+            let id = fresh_business_id();
+            let run = classic_run(tool, &id).await;
+            let first = run.commit().await;
+            assert_eq!(first["ok"], true, "{tool:?} {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            run.oracle_control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run.commit_with(fresh_commit_args(&run)).await;
+            assert_eq!(replayed["ok"], true, "{tool:?} {mode} replay: {replayed}");
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "{tool:?} {mode} replay: {replayed}"
+            );
+            assert_eq!(
+                run.control.methods(),
+                BEFORE_LOOKUP,
+                "{tool:?} {mode}: replay must not run readiness"
+            );
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "{tool:?} {mode}: replay must not touch oracle"
+            );
+            assert_eq!(
+                Effects::of(&run.f),
+                before,
+                "{tool:?} {mode}: replay must leave persisted state unchanged"
+            );
+        }
+
+        // 2. x402 create_payment tool.
+        {
+            let run = X402Run::new().await;
+            let id = fresh_business_id();
+            let (nonce, attestation) = x402_prepare_under(&run, &id).await;
+            let first = run
+                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .await;
+            assert_eq!(first["ok"], true, "x402 create {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run
+                .pay_with(x402_args_under(&run.f, Some((&nonce, &attestation)), &id))
+                .await;
+            assert_eq!(
+                replayed["ok"], true,
+                "x402 create {mode} replay: {replayed}"
+            );
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "x402 create {mode} replay: {replayed}"
+            );
+            assert!(
+                run.control.methods().is_empty(),
+                "x402 create {mode}: replay must run zero RPCs: {:?}",
+                run.control.methods()
+            );
+            assert_eq!(Effects::of(&run.f), before);
+        }
+
+        // 3. x402 authenticated_payment tool.
+        {
+            let run = AuthenticatedRun::new().await;
+            let id = fresh_business_id();
+            let (nonce, attestation) = authenticated_prepare_under(&run, &id).await;
+            let first = run
+                .call(authenticated_args_under(
+                    &run,
+                    Some((&nonce, &attestation)),
+                    &id,
+                ))
+                .await;
+            assert_eq!(first["ok"], true, "x402 auth {mode}: {first}");
+            let before = Effects::of(&run.f);
+            run.control.clear();
+            match mode {
+                "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                "stale" => run
+                    .control
+                    .stale_close_age_secs
+                    .store(120, Ordering::SeqCst),
+                _ => unreachable!(),
+            }
+            let replayed = run
+                .call(authenticated_args_under(
+                    &run,
+                    Some((&nonce, &attestation)),
+                    &id,
+                ))
+                .await;
+            assert_eq!(replayed["ok"], true, "x402 auth {mode} replay: {replayed}");
+            assert_eq!(
+                replayed["data"]["status"], "replayed",
+                "x402 auth {mode} replay: {replayed}"
+            );
+            assert!(
+                run.control.methods().is_empty(),
+                "x402 auth {mode}: replay must run zero RPCs: {:?}",
+                run.control.methods()
+            );
+            assert_eq!(Effects::of(&run.f), before);
+        }
+    }
 }

@@ -21,6 +21,22 @@ pub mod run;
 pub mod uninstall;
 
 use clap::{Args, Subcommand};
+use stellar_agent_core::error::WalletError;
+use stellar_agent_toolsets_runtime::PinKey;
+
+/// Reads the installation's toolset pin key for `toolsets list` and
+/// `toolsets run`.
+///
+/// Initializes the platform keyring store, then reads the key without
+/// minting one. `Ok(None)` means the keyring holds no pin key entry.
+///
+/// # Errors
+///
+/// The keyring initialization or read error, which the caller reports.
+fn read_pin_key() -> Result<Option<PinKey>, WalletError> {
+    stellar_agent_network::keyring::init_platform_keyring_store()?;
+    Ok(stellar_agent_network::keyring::read_toolset_pin_key()?.map(PinKey::from_bytes))
+}
 
 /// `stellar-agent toolsets ...` command group.
 #[derive(Debug, Args)]
@@ -99,5 +115,43 @@ impl ToolsetsArgs {
             | ToolsetsSubcommand::Run(_)
             | ToolsetsSubcommand::Uninstall(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, reason = "test-only fixture assertions")]
+
+    use serial_test::serial;
+    use stellar_agent_core::profile::schema::KeyringEntryRef;
+
+    /// The helper reports an absent key as `None`, a stored key as `Some`,
+    /// and an unreadable stored value as the read error, minting nothing.
+    #[test]
+    #[serial(keyring)]
+    #[serial]
+    fn read_pin_key_reads_the_fixed_coordinate_without_minting() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let coordinate = KeyringEntryRef::toolset_pin_key();
+        let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
+
+        assert!(super::read_pin_key().unwrap().is_none());
+        assert!(matches!(
+            entry.get_password(),
+            Err(keyring_core::Error::NoEntry)
+        ));
+
+        let stored = base64::Engine::encode(
+            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+            [0x5a; 32],
+        );
+        entry.set_password(&stored).unwrap();
+        assert!(super::read_pin_key().unwrap().is_some());
+
+        entry.set_password("not a 32-byte secret").unwrap();
+        assert!(super::read_pin_key().is_err());
+        assert_eq!(entry.get_password().unwrap(), "not a 32-byte secret");
     }
 }

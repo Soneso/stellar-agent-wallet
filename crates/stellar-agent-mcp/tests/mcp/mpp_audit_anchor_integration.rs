@@ -128,6 +128,19 @@ impl Respond for SponsoredSimulateResponder {
                     "ledgerRetentionWindow": 17_280,
                 }));
             }
+            Some("getLedgers") => {
+                let close = stellar_agent_core::timefmt::now_unix_ms()
+                    .map(|ms| ms / 1_000)
+                    .unwrap_or(1_700_000_000);
+                return answer(serde_json::json!({
+                    "latestLedger": 1000,
+                    "oldestLedger": 1,
+                    "latestLedgerCloseTime": close.to_string(),
+                    "oldestLedgerCloseTime": 1,
+                    "cursor": "1000",
+                    "ledgers": [],
+                }));
+            }
             Some("simulateTransaction") => {}
             other => panic!("the sponsored flows send no {other:?} request"),
         }
@@ -766,9 +779,22 @@ async fn x402_accounting_cap_refusal_withholds_the_payment_signature() {
         .unwrap();
     let (code, _, _) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "policy.deny.per_period_cap_exceeded");
-    assert!(
-        mock.received_requests().await.unwrap().is_empty(),
-        "accounting refuses before signing and RPC re-simulation"
+    let methods: Vec<String> = mock
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|req| {
+            serde_json::from_slice::<serde_json::Value>(&req.body).unwrap()["method"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(
+        methods,
+        ["getNetwork", "getHealth", "getLedgers"],
+        "entry readiness precedes window admission; accounting refuses before simulation, signing and RPC re-simulation"
     );
     assert!(result_json(&result)["data"]["paymentSignature"].is_null());
     let window = PolicyStateStore::new();

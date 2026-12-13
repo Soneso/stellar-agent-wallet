@@ -383,6 +383,15 @@ async fn approval_detail_get(
     let attestation_blob = if view.attested {
         store
             .get(&nonce)
+            .filter(|entry| {
+                crate::decision::check_consent_origin(
+                    &state.ctx.context,
+                    &store,
+                    entry,
+                    state.ctx.consent_recording(),
+                )
+                .is_ok()
+            })
             .and_then(|e| e.attestation_blob_b64.clone())
     } else {
         None
@@ -444,6 +453,9 @@ async fn revoke_post(
 ) -> Response {
     if let Err(response) = authorize_mutation(&state.auth, &headers, &nonce) {
         return response;
+    }
+    if let Some(presence) = &state.presence {
+        presence.discard(&nonce);
     }
     outcome_to_response(apply_decision(
         &state.ctx,

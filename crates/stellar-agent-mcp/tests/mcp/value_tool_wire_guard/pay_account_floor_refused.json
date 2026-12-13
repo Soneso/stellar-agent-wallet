@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "account.floor_refused",
+    "message": "policy denied this operation: {\"AccountFloorRefused\":{\"min_stroops\":\"500000000000\",\"balance_after_stroops\":\"499989999900\"}}"
+  },
+  "request_id": "REQUEST_ID"
+}

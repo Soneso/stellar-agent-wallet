@@ -377,10 +377,9 @@ pub(super) mod tests {
         subject::{SubjectKind, approval_subject_classic},
         witness::{ApprovalExpectation, ApprovedKind, verify_approval},
     };
+    use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
     use stellar_agent_network::mainnet::{
-        MainnetConsumer, MainnetPrecondition,
-        clock::{TestClockGuard, set_now_ms_for_test},
-        digest::BindingFacts,
+        MainnetConsumer, MainnetPrecondition, digest::BindingFacts,
     };
     use stellar_agent_network::policy_state::{
         approvals::{ConsentPayload, PendingApprovalFacts},
@@ -459,7 +458,10 @@ pub(super) mod tests {
         fn from_core(core: MainnetConsentFixture) -> Self {
             Self::from_core_of(core, ApprovedKind::Payment)
         }
-        fn from_core_of(core: MainnetConsentFixture, kind: ApprovedKind) -> Self {
+        pub(in crate::commands::approve) fn from_core_of(
+            core: MainnetConsentFixture,
+            kind: ApprovedKind,
+        ) -> Self {
             let unpublished =
                 stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::new(
                     core.name(),
@@ -562,7 +564,7 @@ pub(super) mod tests {
         let mut rows = Rows::default();
         let opened = OperationRecorder::new(store, profile, &mut rows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse(business).unwrap(),
+                business_id: Some(BusinessId::parse(business).unwrap()),
                 tool,
                 kind: operation_kind,
                 intent,
@@ -764,6 +766,7 @@ pub(super) mod tests {
         pub(in crate::commands::approve) fn mint(&self) -> MintRequest {
             let policy = self.core.current_policy();
             MintRequest {
+                pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 intent_digest: None,
                 predecessor: None,
                 approval_operation: None,
@@ -774,7 +777,8 @@ pub(super) mod tests {
                     tx_hash: [2; 32],
                     source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
                     sequence: 1,
-                },
+                        max_time: None,
+},
                 policy_sequence: policy.sequence(),
                 policy_digest: policy.digest(),
                 authority: MintAuthority::Approval {
@@ -984,7 +988,9 @@ pub(super) mod tests {
     /// `approve revoke --id` releases an enforced grant's evidence after its
     /// commit; a revocation under a caller-held guard leaves it for the next
     /// sweep, which the next admission, recovery pass or CLI revocation runs.
+    /// Stacked serial attributes acquire bottom first: default, then clock.
     #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn cli_revocation_releases_enforced_evidence() {
         use stellar_agent_network::policy_state::approvals::{
@@ -1040,6 +1046,7 @@ pub(super) mod tests {
                 if next_cli {
                     drop(revocations);
                     let second = f.core.payment(300_000);
+                    f.clock.set(second.created_at_unix_ms);
                     PendingApprovalStore::open(f.core.store_path())
                         .unwrap()
                         .insert(second.clone(), second.created_at_unix_ms)
@@ -1053,7 +1060,6 @@ pub(super) mod tests {
                     ApprovalRecorder::new(&f.store, &profile, &mut Rows::default(), "reserve")
                         .reserve_consent_evidence(other.operation_id, &other.facts(), &outbox)
                         .unwrap();
-                    f.clock.set(second.created_at_unix_ms);
                     assert_eq!(dispatch(&f, &second.approval_nonce).await, 0);
                     assert!(
                         !holds(),
@@ -1070,6 +1076,94 @@ pub(super) mod tests {
             assert_eq!(f.view().record.state, ApprovalState::Revoked);
             assert!(!holds(), "the committed revocation releases its evidence");
         }
+    }
+
+    /// Pins the original five guard pairs and runs the revocation peers in
+    /// one bounded child. The capture helper reaps the process, whose exit
+    /// terminates any blocked worker threads.
+    #[test]
+    fn revocation_serial_guards_complete_together() {
+        const DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
+        if crate::common::test_support::capture_within(
+            concat!(
+                module_path!(),
+                "::revocation_serial_guards_complete_together"
+            )
+            .split_once("::")
+            .unwrap()
+            .1,
+            DEADLINE,
+        )
+        .is_some()
+        {
+            return;
+        }
+
+        // Check the declarations even when their crate or feature is absent
+        // from this test binary. Scheduling cannot hide a reversed pair.
+        for (source, name) in [
+            (
+                include_str!("revoke.rs"),
+                "cli_revocation_releases_enforced_evidence",
+            ),
+            (
+                include_str!("revoke.rs"),
+                "revocation_status_is_revoked_and_read_only",
+            ),
+            (
+                include_str!("../../common/canonical_consent_tests.rs"),
+                "cli_outbox_refuses_expired_before_reacquisition",
+            ),
+            (
+                include_str!(
+                    "../../../../stellar-agent-network/src/policy_state/approvals/lifecycle_tests.rs"
+                ),
+                "release_retries_after_terminal_commit",
+            ),
+            (
+                include_str!(
+                    "../../../../stellar-agent-network/src/policy_state/approvals/readiness_tests.rs"
+                ),
+                "migration_readiness_preserves_all_live_grants",
+            ),
+            (
+                include_str!(
+                    "../../../../stellar-agent-network/src/policy_state/approvals/readiness_tests.rs"
+                ),
+                "exact_pin_adoption_at_capacity",
+            ),
+        ] {
+            let declaration = source.split_once(&format!("fn {name}(")).unwrap().0;
+            let attributes = declaration.rsplit_once("\n\n").unwrap().1;
+            let guards: Vec<_> = attributes
+                .lines()
+                .filter_map(|line| {
+                    line.trim()
+                        .strip_prefix("#[serial_test::serial")
+                        .or_else(|| line.trim().strip_prefix("#[serial"))
+                })
+                .collect();
+            assert_eq!(
+                guards,
+                ["(mainnet_clock)]", "]"],
+                "{name}: default must acquire before mainnet_clock"
+            );
+        }
+
+        let start = std::sync::Barrier::new(2);
+        // Both workers run the real decorated functions in this process.
+        std::thread::scope(|workers| {
+            let status = workers.spawn(|| {
+                start.wait();
+                revocation_status_is_revoked_and_read_only();
+            });
+            let release = workers.spawn(|| {
+                start.wait();
+                cli_revocation_releases_enforced_evidence();
+            });
+            status.join().unwrap();
+            release.join().unwrap();
+        });
     }
 
     struct ScriptedClockAndCalls<'a> {
@@ -1874,7 +1968,7 @@ pub(super) mod tests {
             assert_eq!(view.state, "revoked");
             assert_eq!(
                 view.revoked_at_ms,
-                Some(stellar_agent_network::mainnet::clock::now_ms().unwrap())
+                Some(stellar_agent_network::clock::now_ms().unwrap())
             );
             assert_eq!(calls.calls, ["lookup", "revoke", "append", "release"]);
             let stored = f.view();
@@ -2104,6 +2198,13 @@ pub(super) mod tests {
             f: &Fixture,
             signed: bool,
         ) -> (Listener, Self) {
+            Self::start_with_context(f, signed, f.context()).await
+        }
+        pub(in crate::commands::approve) async fn start_with_context(
+            f: &Fixture,
+            signed: bool,
+            context: stellar_agent_approval_ui::DecisionContext,
+        ) -> (Listener, Self) {
             let mut browser = Self::new();
             if signed {
                 let profile = f.core.authority().load_current().unwrap().profile().clone();
@@ -2115,7 +2216,7 @@ pub(super) mod tests {
                         f.core.name(),
                     )
                     .unwrap(),
-                    f.context(),
+                    context,
                 )
                 .await
                 .unwrap();
@@ -2129,7 +2230,7 @@ pub(super) mod tests {
                 let handle = stellar_agent_approval_ui::start_serve(
                     stellar_agent_approval_ui::ServeConfig::new(
                         "127.0.0.1:0".parse().unwrap(),
-                        f.context(),
+                        context,
                         sender,
                         false,
                     ),

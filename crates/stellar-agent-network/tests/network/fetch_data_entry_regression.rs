@@ -1,13 +1,10 @@
 //! Tests for the `fetch_data_entry` XDR decoder.
 //!
-//! `fetch_data_entry` decodes RPC responses via `LedgerEntryData::from_xdr_base64`
-//! (the entry-data-only union variant).  The Stellar RPC `getLedgerEntries`
-//! returns `LedgerEntryData` XDR, not the full `LedgerEntry` wrapper that
-//! includes last-modified-ledger and ledger-entry-hash metadata.
-//!
-//! These tests use wiremock to verify the decoder works correctly against
-//! canned RPC responses. The upstream decoding pattern is consistent with
-//! `rs-stellar-rpc-client`.
+//! Mock RPC responses supply base64 `LedgerEntryData` XDR in the `xdr` field.
+//! A full `LedgerEntry` holds `lastModifiedLedgerSeq`, `data` (the
+//! `LedgerEntryData` union), and `ext`.
+//! These tests exercise data-value decoding, rejection of an Account variant,
+//! and an absent entry.
 
 #![allow(
     clippy::unwrap_used,
@@ -32,71 +29,13 @@ const TEST_ACCOUNT: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDN
 // Helpers: build LedgerKey and LedgerEntryData XDR
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Builds the XDR-base64 `LedgerKey::Data` for an account + data name.
-fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyData, Limits, PublicKey, String64, StringM, Uint256,
-        WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-        .expect("valid address")
-        .0;
-    let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-    let key_bytes = data_key.as_bytes().to_vec();
-    let string_m: StringM<64> = key_bytes.try_into().expect("key fits in 64 bytes");
-    let data_name = String64::from(string_m);
-    let key = LedgerKey::Data(LedgerKeyData {
-        account_id: xdr_account_id,
-        data_name,
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
+use stellar_agent_test_support::xdr_fixtures::{data_entry_xdr, data_ledger_key_xdr};
 
-/// Builds a `LedgerEntryData::Data` XDR-base64 with the given value bytes.
-///
-/// This is what the Stellar RPC `getLedgerEntries` actually returns for a
-/// `LedgerKey::Data` entry.
-fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> String {
-    use stellar_xdr::{
-        AccountId, DataEntry, DataEntryExt, DataValue, LedgerEntryData, Limits, PublicKey,
-        String64, StringM, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
-        .expect("valid address")
-        .0;
-    let xdr_account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
-    let key_bytes = data_key.as_bytes().to_vec();
-    let string_m: StringM<64> = key_bytes.try_into().expect("key fits in 64 bytes");
-    let data_name = String64::from(string_m);
-    let data_value_bytes: Vec<u8> = value.to_vec();
-    let data_value = DataValue(
-        stellar_xdr::BytesM::<64>::try_from(data_value_bytes).expect("value fits in 64 bytes"),
-    );
-    let entry = DataEntry {
-        account_id: xdr_account_id,
-        data_name,
-        data_value,
-        ext: DataEntryExt::V0,
-    };
-    LedgerEntryData::Data(entry)
-        .to_xdr_base64(Limits::none())
-        .expect("valid XDR")
-}
-
-/// Builds a `LedgerEntryData::Account` XDR-base64 for type-mismatch testing.
-///
-/// Returns a valid `LedgerEntryData` but of the wrong variant (Account instead of Data).
+/// Fixed Account entry data for the test that expects a Data entry.
 const FUNDED_ACCOUNT_ENTRY_XDR: &str = "AAAAAAAAAABzdv3ojkzWHMD7KUoXhrPx0GH18vHKV0ZfqpMiEblG1gAAAFwVZH3YAAABdgAAAQgAAAAFAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAAAAAAAAAAAAAAAAAADAAAAAAAOZYQAAAAAaJsIJQ==";
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Regression test: happy path — LedgerEntryData::Data returned correctly
-// ─────────────────────────────────────────────────────────────────────────────
 
 /// Verifies that `fetch_data_entry` returns the correct value from a
 /// `LedgerEntryData::Data` RPC response.
-///
-/// The decoder uses `LedgerEntryData::from_xdr_base64` to match the actual
-/// Stellar RPC wire format returned by `getLedgerEntries`.
 #[tokio::test]
 async fn fetch_data_entry_decodes_ledger_entry_data_correctly() {
     let mock_server = MockServer::start().await;
@@ -131,20 +70,13 @@ async fn fetch_data_entry_decodes_ledger_entry_data_correctly() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Regression test: type-mismatch path — wrong entry type returns error
-// ─────────────────────────────────────────────────────────────────────────────
-
 /// Verifies that `fetch_data_entry` returns `XdrCodecFailed` when the RPC
 /// response contains the wrong `LedgerEntryData` variant (Account instead of Data).
-///
-/// This covers the `other =>` arm of the match in `fetch_data_entry`.
 #[tokio::test]
 async fn fetch_data_entry_wrong_entry_type_returns_xdr_error() {
     let mock_server = MockServer::start().await;
 
     let key_xdr = data_ledger_key_xdr(TEST_ACCOUNT, "config.memo_required");
-    // Return an Account entry XDR (wrong type) for the data key.
     Mock::given(method("POST"))
         .and(path("/"))
         .respond_with(EchoIdResponder::new(json!({
@@ -177,11 +109,7 @@ async fn fetch_data_entry_wrong_entry_type_returns_xdr_error() {
     );
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Not-found path: empty entries returns None
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// When the RPC returns `entries: null` or empty, `fetch_data_entry` returns `None`.
+/// An RPC response with `entries: null` produces `None`.
 #[tokio::test]
 async fn fetch_data_entry_returns_none_when_entry_absent() {
     let mock_server = MockServer::start().await;

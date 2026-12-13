@@ -4,6 +4,8 @@
 mod account_client_coverage;
 #[path = "network/accounts_create_integration.rs"]
 mod accounts_create_integration;
+#[path = "network/audit_acquisition_discipline.rs"]
+mod audit_acquisition_discipline;
 #[path = "network/balances_integration.rs"]
 mod balances_integration;
 #[path = "network/balances_live.rs"]
@@ -12,14 +14,6 @@ mod balances_live;
 mod connection_counter_control;
 #[path = "network/endpoint_identity.rs"]
 mod endpoint_identity;
-#[path = "network/fee_bump_coverage.rs"]
-mod fee_bump_coverage;
-#[path = "network/fee_bump_idempotent_integration.rs"]
-mod fee_bump_idempotent_integration;
-#[path = "network/fee_bump_retry_coverage.rs"]
-mod fee_bump_retry_coverage;
-#[path = "network/fee_bump_retry_unit.rs"]
-mod fee_bump_retry_unit;
 #[path = "network/fee_stats_integration.rs"]
 mod fee_stats_integration;
 #[path = "network/fees_unit_integration.rs"]
@@ -86,3 +80,31 @@ mod transaction_status_reads;
 mod window_admission;
 #[path = "network/window_reconcile.rs"]
 mod window_reconcile;
+
+/// Mounts the two reads every submit performs before it sends: the endpoint
+/// identity probe and the signer-set fetch for the envelope's source accounts.
+pub(crate) async fn mount_probe_and_signers(
+    server: &wiremock::MockServer,
+    envelope: &stellar_agent_test_support::signed_envelope::SignedTestEnvelope,
+) {
+    use serde_json::json;
+    use stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE;
+    use stellar_agent_test_support::EchoIdResponder;
+    use stellar_agent_test_support::signed_envelope::get_network_result;
+    use wiremock::Mock;
+    use wiremock::matchers::{body_partial_json, method, path};
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getNetwork"})))
+        .respond_with(EchoIdResponder::new(get_network_result(TESTNET_PASSPHRASE)))
+        .mount(server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+        .respond_with(EchoIdResponder::new(envelope.ledger_entries_result()))
+        .mount(server)
+        .await;
+}

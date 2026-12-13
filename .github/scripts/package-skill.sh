@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Deterministically build or verify the distributable agent-skill archive.
+# Validate skill source, or deterministically build or verify its archive.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -7,39 +7,52 @@ SOURCE="$ROOT/skills/stellar-agent-wallet"
 ARCHIVE="$ROOT/skills/stellar-agent-wallet.zip"
 MODE="build"
 if [ "$#" -gt 1 ]; then
-  echo "usage: $0 [--check]" >&2
+  echo "usage: $0 [--check|--check-source]" >&2
   exit 2
 fi
 if [ "$#" -eq 1 ]; then
-  if [ "$1" != "--check" ]; then
-    echo "usage: $0 [--check]" >&2
-    exit 2
-  fi
-  MODE="check"
+  case "$1" in
+    --check) MODE="check" ;;
+    --check-source) MODE="source" ;;
+    *) echo "usage: $0 [--check|--check-source]" >&2; exit 2 ;;
+  esac
 fi
 
-for command in zip unzip zipinfo shasum python3; do
-  command -v "$command" >/dev/null || {
-    echo "required command not found: $command" >&2
-    exit 2
-  }
-done
+if [ ! -d "$SOURCE" ]; then
+  echo "skill source is not a directory: $SOURCE" >&2
+  exit 1
+fi
 
-tmp_root=${TMPDIR:-/tmp}
-TMP=$(mktemp -d "${tmp_root%/}/package-skill.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+command -v python3 >/dev/null || {
+  echo "required command not found: python3" >&2
+  exit 2
+}
 
-if find "$SOURCE" -type l -o -name '.DS_Store' -o -name 'Thumbs.db' -o -name '__MACOSX' | grep -q .; then
+invalid_source=$(find "$SOURCE" \( -type l -o -name '.DS_Store' -o -name 'Thumbs.db' -o -name '__MACOSX' \) -print -quit)
+if [ -n "$invalid_source" ]; then
   echo "skill source contains a symlink or platform-junk entry" >&2
   exit 1
 fi
 
 python3 - "$SOURCE" <<'PY'
+import os
 import pathlib
 import re
 import sys
 
 root = pathlib.Path(sys.argv[1]).resolve()
+cr_files = sorted(
+    [path.relative_to(root).as_posix() for path in root.rglob("*")
+     if path.is_file() and b"\r" in path.read_bytes()],
+    key=os.fsencode,
+)
+if cr_files:
+    for path in cr_files:
+        print(f"skill source contains a CR byte: {path}", file=sys.stderr)
+    print("The repository stores LF; check out the skill folder with LF line endings before rebuilding.",
+          file=sys.stderr)
+    raise SystemExit(1)
+
 missing = []
 for document in root.rglob("*.md"):
     text = document.read_text(encoding="utf-8")
@@ -54,6 +67,24 @@ if missing:
     print("broken relative skill links:\n" + "\n".join(missing), file=sys.stderr)
     raise SystemExit(1)
 PY
+
+if [ "$MODE" = "source" ]; then
+  echo "skill source checks pass"
+  exit 0
+fi
+
+for command in zip unzip zipinfo shasum; do
+  command -v "$command" >/dev/null || {
+    echo "required command not found: $command" >&2
+    exit 2
+  }
+done
+
+tmp_root=${TMPDIR:-/tmp}
+TMP=$(mktemp -d "${tmp_root%/}/package-skill.XXXXXX")
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 build_archive() {
   local output=$1 stage=$2
@@ -85,7 +116,8 @@ diff -r "$SOURCE" "$TMP/extracted/stellar-agent-wallet" >/dev/null || {
   echo "skill archive does not have exact source byte parity" >&2
   exit 1
 }
-if zipinfo -1 "$TMP/first.zip" | grep -E '(^|/)(\.DS_Store|Thumbs\.db|__MACOSX)(/|$)' >/dev/null; then
+archive_entries=$(zipinfo -1 "$TMP/first.zip")
+if grep -E '(^|/)(\.DS_Store|Thumbs\.db|__MACOSX)(/|$)' <<<"$archive_entries" >/dev/null; then
   echo "skill archive contains platform junk" >&2
   exit 1
 fi
@@ -100,3 +132,4 @@ else
   mv "$TMP/first.zip" "$ARCHIVE"
   echo "built skills/stellar-agent-wallet.zip ($(shasum -a 256 "$ARCHIVE" | awk '{print $1}'))"
 fi
+DONE=1

@@ -8,16 +8,23 @@
 //! # Role
 //!
 //! This crate produces the signed x402 payment payload via
-//! [`exact::create_payment`]. A host integration (for example an MCP `x402`
-//! tool) delivers the payload over HTTP; the payee/facilitator settles it
-//! on-chain. Every request of one payment goes to the client the host passes,
-//! and the first is an endpoint identity check. When the payment's value
-//! requires the cross-check witness, the host also passes a prepared oracle
-//! client, which simulates the same unsigned transfer before anything is
-//! signed; the crate builds no client of its own. The signed authorization first
-//! leaves the wallet in the RPC re-simulation, and `create_payment` runs the
-//! caller's transmit gate immediately before that request, so a host can
-//! record the authorization durably or withhold it.
+//! [`exact::create_payment`], [`exact::create_payment_with_pre_sign`], and
+//! [`exact::create_payment_with_pre_sign_and_timeout`]. A host integration (for
+//! example an MCP `x402` tool) delivers the payload over HTTP; the
+//! payee/facilitator settles it on-chain. Every request of one payment goes to
+//! the client the host passes, and the first is an endpoint identity check,
+//! followed by shared operational readiness before any simulation. Preparation
+//! work shares one cumulative 30-second pre-send budget intersected with the
+//! caller's `identity_deadline`, separate from the signed-phase post-sign
+//! timeout (explicit on [`exact::create_payment_with_pre_sign_and_timeout`],
+//! defaulting to 60 seconds on [`exact::create_payment`] and
+//! [`exact::create_payment_with_pre_sign`]). When the payment's value requires
+//! the cross-check witness, the host also passes a prepared oracle client,
+//! which simulates the same unsigned transfer before anything is signed; the
+//! crate builds no client of its own. The signed authorization first leaves the
+//! wallet in the bounded RPC re-simulation, and the transmit gate runs
+//! immediately before that request so a host can record the authorization
+//! durably or withhold it.
 //!
 //! [`exact::validate_requirements`] runs the local checks of a payment without
 //! a request, so a host can refuse invalid requirements before it admits the
@@ -40,11 +47,12 @@
 //!
 //! # Feature `mainnet-write`
 //!
-//! The authorized mainnet payment, `exact::create_payment_authorized` with its
-//! proofs `exact::X402MainnetProofs` and its result `exact::AuthorizedPayment`,
-//! exists only in builds with the `mainnet-write` feature, which also enables
-//! it in `stellar-agent-core`, `stellar-agent-network` and
-//! `stellar-agent-sep43`.
+//! The authorized mainnet payment entries, `exact::create_payment_authorized`
+//! and `exact::X402MainnetProofs::create_payment_with_timeout`, with their
+//! proofs `exact::X402MainnetProofs` and result `exact::AuthorizedPayment`
+//! (with its `send_by_ms` release-bound field), exist only in builds with the
+//! `mainnet-write` feature, which also enables it in `stellar-agent-core`,
+//! `stellar-agent-network` and `stellar-agent-sep43`.
 #![cfg_attr(
     not(feature = "mainnet-write"),
     doc = "```compile_fail\nuse stellar_agent_x402::exact::X402MainnetProofs;\n```"

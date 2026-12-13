@@ -1,10 +1,4 @@
-#[derive(Default)]
-struct ApprovalRows;
-impl crate::policy_state::OperationAudit for ApprovalRows {
-    fn append(&mut self, _: stellar_agent_core::audit_log::AuditEntry) -> Result<(), String> {
-        Ok(())
-    }
-}
+use super::super::fixtures::FixtureRows as ApprovalRows;
 
 fn current_record_fixture(soroban: bool) -> ResolverFixture {
     let mut f = if soroban {
@@ -36,7 +30,7 @@ fn durable_record(f: &ResolverFixture, witness: &ApprovalWitness, consent: bool)
     let mut rows = ApprovalRows;
     let OpenOutcome::New(handle) = OperationRecorder::new(&f.window, &f.profile, &mut rows, "open")
         .open(&OpenRequest {
-            business_id: BusinessId::parse(witness.nonce()).unwrap(),
+            business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
             tool: OperationTool::CliPay,
             kind: OperationKind::Pay,
             intent: IntentSlot::Envelope {
@@ -111,7 +105,7 @@ fn other_operation(f: &ResolverFixture) -> OperationLink {
     let OpenOutcome::New(handle) =
         OperationRecorder::new(&f.window, &f.profile, &mut ApprovalRows, "open")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("another-operation").unwrap(),
+                business_id: Some(BusinessId::parse("another-operation").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: IntentSlot::Envelope {
@@ -192,19 +186,14 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
             }
         }
         let facts = record_facts(&f, &witness);
-        let now = super::super::clock::now_ms().unwrap();
+        let now = crate::clock::now_ms().unwrap();
         assert_eq!(
-            enabled::check_approval_facts(Some(&facts), &witness, None, now),
+            checks::check_approval_facts(Some(&facts), &witness, None, now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalNonceReused)),
             "consumed nonce reuse precedes expiry: {case}"
         );
         assert_eq!(
-            enabled::check_approval_facts(
-                Some(&facts),
-                &witness,
-                Some(link.operation_id),
-                now
-            ),
+            checks::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now),
             Err(MainnetAuthorizationError::Refused(P::ApprovalExpired)),
             "the same operation keeps its expiry refusal: {case}"
         );
@@ -232,7 +221,7 @@ async fn consumed_resolver_refusals_precede_expiry_for_another_operation() {
 fn durable_envelope_authority_keeps_signed_expiry() {
     let f = current_record_fixture(false);
     let witness = f.approval(&f.envelope, f.now - 60_000, 300_000);
-    durable_record(&f, &witness, true);
+    let operation = durable_record(&f, &witness, true);
     let facts = record_facts(&f, &witness);
     let payload = facts
         .record()
@@ -244,6 +233,7 @@ fn durable_envelope_authority_keeps_signed_expiry() {
         .unwrap();
     let durable = stellar_agent_core::approval::witness::verify_durable_approval(
         Some(&facts),
+        Some(operation.operation_id.as_bytes()),
         &payload.attestation,
         &f.profile,
         f.context.profile_name(),
@@ -319,11 +309,11 @@ async fn resolver_state_matrix() {
             };
             let facts = record_facts(&f, &witness);
             assert_eq!(
-                enabled::check_approval_facts(
+                checks::check_approval_facts(
                     Some(&facts),
                     &witness,
                     operation.map(|link| link.operation_id),
-                    super::super::clock::now_ms().unwrap()
+                    crate::clock::now_ms().unwrap()
                 ),
                 expected.map_or(Ok(()), |p| Err(MainnetAuthorizationError::Refused(p))),
                 "facts state {case}"
@@ -368,7 +358,7 @@ async fn resolver_state_matrix() {
             if case == "consumed" {
                 let facts = record_facts(&f, &witness);
                 assert!(
-                    enabled::check_approval_facts(
+                    checks::check_approval_facts(
                         Some(&facts),
                         &witness,
                         Some(link.operation_id),
@@ -405,7 +395,7 @@ fn facts_comparisons_refuse_alone() {
     let other_link = durable_record(&f, &other, true);
     f.clock.set(other.consent_at_ms());
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&record_facts(&f, &other)),
             &witness,
             Some(other_link.operation_id),
@@ -441,7 +431,7 @@ fn facts_comparisons_refuse_alone() {
         }
         let changed = ApprovalFacts::new(facts.profile().to_owned(), facts.chain(), record);
         assert_eq!(
-            enabled::check_approval_facts(
+            checks::check_approval_facts(
                 Some(&changed),
                 &witness,
                 Some(link.operation_id),
@@ -528,7 +518,7 @@ async fn gates_never_fall_back_to_the_inbox() {
         )
         .unwrap();
     assert_eq!(
-        enabled::final_checks(
+        checks::final_checks(
             &context,
             &f.policy,
             &authority,
@@ -583,7 +573,7 @@ async fn released_payload_refuses_as_expired() {
     let facts = record_facts(&f, &witness);
     assert!(facts.record().consent.as_ref().unwrap().payload.is_none());
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&facts),
             &witness,
             Some(link.operation_id),
@@ -609,7 +599,7 @@ async fn released_payload_refuses_as_expired() {
     );
     revoke_record(&f, &witness);
     assert_eq!(
-        enabled::check_approval_facts(
+        checks::check_approval_facts(
             Some(&record_facts(&f, &witness)),
             &witness,
             Some(link.operation_id),
@@ -663,7 +653,7 @@ async fn policy_path_reads_no_record() {
 #[test]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
-fn header_preserves_bindings_and_bounds() {
+fn authorization_typed_header_mainnet_compatibility_contract() {
     use super::super::digest::BindingFacts;
     use crate::policy_state::{DomainBinding, MintAuthority, MintRequest};
     let f = current_record_fixture(false);
@@ -690,6 +680,7 @@ fn header_preserves_bindings_and_bounds() {
         restriction: None,
     };
     let request = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         intent_digest: None,
         predecessor: None,
         approval_operation: None,
@@ -699,7 +690,8 @@ fn header_preserves_bindings_and_bounds() {
             tx_hash: [2; 32],
             source: f.source.source().to_owned(),
             sequence: 2,
-        },
+                max_time: None,
+},
         consumer: MainnetConsumer::CliPay,
         policy_sequence: f.policy.sequence(),
         policy_digest: f.policy.digest(),
@@ -729,7 +721,8 @@ fn header_preserves_bindings_and_bounds() {
         &f.enablement,
         None,
         audit,
-    );
+    )
+    .unwrap();
     let mut digest = Sha256::new();
     digest.update(b"stellar-agent-authz-bindings:v1");
     digest.update([1]);
@@ -754,6 +747,23 @@ fn header_preserves_bindings_and_bounds() {
     assert_eq!(header.id, id);
     assert_eq!(header.policy.digest, f.policy.digest());
     assert_eq!(header.signer.public_key, f.signer.public_key());
+    assert_eq!(header.signer.role, super::super::SignerRole::AgentSigner);
+    assert_eq!(
+        header
+            .endpoint
+            .as_ref()
+            .map(|bound| (bound.authority.as_str(), bound.client_id)),
+        Some((endpoint.authority(), endpoint.client_id()))
+    );
+    let _: &crate::Mainnet = &header.chain_marker;
+    assert_eq!(header.chain, f.context.chain());
+    assert_eq!(header.profile, f.context.profile_name());
+    assert_eq!(header.claim.store.path(), f.window.path());
+    assert_eq!(
+        serde_json::to_value(&header.claim.profile).unwrap(),
+        serde_json::to_value(f.context.profile()).unwrap()
+    );
+    assert_eq!(header.enablement_nonce_digest, *f.enablement.nonce_digest());
     let bytes = std::fs::read(f.window.path()).unwrap();
     let value: serde_json::Value = serde_json::from_slice(&bytes[32..]).unwrap();
     let record = &value["authorizations"][0];
@@ -810,7 +820,7 @@ fn intent_restart_seam() {
             now,
         )
         .unwrap();
-    let check = enabled::approval_checks(
+    let check = checks::approval_checks(
         &context,
         &fx.policy,
         &witness,
@@ -840,15 +850,10 @@ fn intent_restart_seam() {
         attempt_index: 1,
     };
     assert!(
-        enabled::check_approval_facts(
-            Some(&facts),
-            &witness,
-            Some(link.operation_id),
-            now
-        )
-        .is_ok()
+        checks::check_approval_facts(Some(&facts), &witness, Some(link.operation_id), now).is_ok()
     );
     let mint = MintRequest {
+        pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
         intent_digest: Some(facts.record().intent_digest),
         predecessor: None,
         approval_operation: None,
@@ -858,7 +863,8 @@ fn intent_restart_seam() {
             tx_hash: [2; 32],
             source: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
             sequence: 1,
-        },
+                max_time: None,
+},
         consumer: MainnetConsumer::CliPay,
         policy_sequence: fx.policy.sequence(),
         policy_digest: fx.policy.digest(),
@@ -899,9 +905,11 @@ fn intent_restart_seam() {
         assert!(
             matches!(
                 store.mint_authorization(fx.fixture.profile(), raw),
-                Err(crate::policy_state::WindowStoreError::AuthorizationRefused {
-                    precondition: P::IntentMismatch,
-                })
+                Err(
+                    crate::policy_state::WindowStoreError::AuthorizationRefused {
+                        precondition: P::IntentMismatch,
+                    }
+                )
             ),
             "a public canonical mint refuses IntentMismatch (digest {:?})",
             raw.intent_digest.is_some()
@@ -1023,12 +1031,7 @@ async fn missing_record_refuses_with_its_own_precondition() {
         for _ in 0..2 {
             let mut req = request(&f, &context, &client, &authority);
             req.operation = operation;
-            assert_refused(
-                resolve_tx_sign(req).await,
-                P::ApprovalNotFound,
-                &f,
-                &before,
-            );
+            assert_refused(resolve_tx_sign(req).await, P::ApprovalNotFound, &f, &before);
             assert_eq!(
                 std::fs::read(f.window_path()).ok(),
                 bytes,
@@ -1038,7 +1041,10 @@ async fn missing_record_refuses_with_its_own_precondition() {
     }
     // The entry an older build left keeps its inbox lifecycle.
     let mut store = PendingApprovalStore::open(inbox).unwrap();
-    assert!(store.get(witness.nonce()).is_some(), "the entry stays listed");
+    assert!(
+        store.get(witness.nonce()).is_some(),
+        "the entry stays listed"
+    );
     assert!(
         store
             .reject(
@@ -1065,7 +1071,7 @@ async fn missing_record_refuses_with_its_own_precondition() {
             .unwrap();
         assert!(facts.is_none(), "the nonce lookup is exact");
         assert_eq!(
-            enabled::check_approval_facts(
+            checks::check_approval_facts(
                 facts.as_ref(),
                 &recorded,
                 f.link(recorded.nonce()).map(|link| link.operation_id),
@@ -1236,7 +1242,10 @@ async fn message_branch_state_matrix() {
             }
             Some(expected) => assert_refused(result, expected, &f, &before),
         }
-        let expected_reads = usize::from(!matches!(case, "waiting-ended" | "revoked-expired" | "expired"));
+        let expected_reads = usize::from(!matches!(
+            case,
+            "waiting-ended" | "revoked-expired" | "expired"
+        ));
         assert_eq!(
             facade_calls::count(f.window.path()) - reads,
             expected_reads,
@@ -1376,7 +1385,7 @@ async fn used_parent_payment_refuses_after_revocation() {
                 f.clock.set(cap);
                 let facts = record_facts(&f, &witness);
                 assert_eq!(
-                    enabled::check_approval_facts(
+                    checks::check_approval_facts(
                         Some(&facts),
                         &witness,
                         Some(link.operation_id),
@@ -1392,7 +1401,7 @@ async fn used_parent_payment_refuses_after_revocation() {
             // record for its operation, before the mint's check.
             let facts = record_facts(&f, &witness);
             assert_eq!(
-                enabled::check_approval_facts(
+                checks::check_approval_facts(
                     Some(&facts),
                     &witness,
                     Some(link.operation_id),
@@ -1431,7 +1440,9 @@ async fn message_mint_leaves_the_operation_waiting() {
         .unwrap()
         .clone();
     assert!(
-        message.get("operation").is_none_or(serde_json::Value::is_null),
+        message
+            .get("operation")
+            .is_none_or(serde_json::Value::is_null),
         "the message authorization stores no operation link"
     );
     let waiting = |f: &ResolverFixture| {
@@ -1451,12 +1462,12 @@ async fn message_mint_leaves_the_operation_waiting() {
         record["state"],
         serde_json::to_value(OperationState::AwaitingApproval).unwrap()
     );
-    assert!(record.get("authority").is_none_or(serde_json::Value::is_null));
     assert!(
-        record["attempts"]
-            .as_array()
-            .is_none_or(Vec::is_empty)
+        record
+            .get("authority")
+            .is_none_or(serde_json::Value::is_null)
     );
+    assert!(record["attempts"].as_array().is_none_or(Vec::is_empty));
     let cap = facts
         .record()
         .consent
@@ -1509,4 +1520,198 @@ fn second_message_mint_refuses_reuse() {
         .filter(|record| record["approval_nonce"] == witness.nonce())
         .count();
     assert_eq!(holders, 1, "one authorization holds the nonce");
+}
+
+/// An approval revoked after its classic authorization was minted stops
+/// that authorization at the signing claim: the claim refuses with
+/// `ApprovalRevoked`, the signer is never asked, and the record stays open.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn a_revoked_approval_at_the_classic_claim_never_reaches_the_signer() {
+    let f = ResolverFixture::new();
+    let server = f.server().await;
+    let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+    let client = context.primary_client().unwrap();
+    let witness = f.approval(&f.envelope, f.now, 600_000);
+    let authority = f.approval_authority(&witness);
+    let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+        .await
+        .unwrap();
+    revoke_record(&f, &witness);
+    let signer =
+        crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+    let result = crate::signing::envelope_signing::authorized_signature(
+        &f.envelope,
+        &signer,
+        context.network_passphrase(),
+        MainnetConsumer::CliPay,
+        &auth,
+    )
+    .await;
+    assert_eq!(signer.sign_calls(), 0, "no signature after the revocation");
+    assert!(
+        matches!(
+            result,
+            Err(crate::mainnet::refusal::AuthorizedPathError::Refused(
+                P::ApprovalRevoked
+            ))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(f.wire()["authorizations"][0]["state"], "open");
+}
+
+/// A policy re-sign at the next sequence, with the credentials unchanged,
+/// refuses every authorization minted under the earlier sequence. A classic
+/// authorization under policy or approval authority refuses at the signing
+/// claim, never reaches the signer, and stays open. A message authorization
+/// refuses at its consumption and is not used.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn an_authorization_minted_before_a_resign_is_refused_at_the_claim() {
+    for approval in [false, true] {
+        let f = ResolverFixture::new();
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let witness = approval.then(|| f.approval(&f.envelope, f.now, 600_000));
+        let authority = match &witness {
+            Some(witness) => f.approval_authority(witness),
+            None => MainnetAuthority::from_decision(&f.captured_decision(), None).unwrap(),
+        };
+        let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+            .await
+            .unwrap();
+        assert_eq!(f.resign(), f.policy.sequence() + 1);
+        let signer =
+            crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+        let result = crate::signing::envelope_signing::authorized_signature(
+            &f.envelope,
+            &signer,
+            context.network_passphrase(),
+            MainnetConsumer::CliPay,
+            &auth,
+        )
+        .await;
+        assert_eq!(signer.sign_calls(), 0, "approval {approval}");
+        assert!(
+            matches!(
+                result,
+                Err(crate::mainnet::refusal::AuthorizedPathError::Refused(
+                    P::PolicyPinMismatch
+                ))
+            ),
+            "approval {approval}: {result:?}"
+        );
+        assert_eq!(
+            f.wire()["authorizations"][0]["state"],
+            "open",
+            "approval {approval}"
+        );
+    }
+    // A classic authorization claimed and signed before the re-sign refuses
+    // at its transaction consumption, writes nothing, and stays claimed.
+    {
+        use super::super::{
+            AuthorizationDomain, RecomputedFacts,
+            digest::{content_digest, entries_digest},
+        };
+        use crate::policy_state::{
+            ConsumptionBinding, DomainBinding, SubmissionBinding, WindowStoreError,
+        };
+        let f = ResolverFixture::new();
+        let server = f.server().await;
+        let context = f.context_with_routes(&[("rpc.example.invalid", &server.uri())]);
+        let client = context.primary_client().unwrap();
+        let witness = f.approval(&f.envelope, f.now, 600_000);
+        let authority = f.approval_authority(&witness);
+        let auth = resolve_tx_sign(request(&f, &context, &client, &authority))
+            .await
+            .unwrap();
+        let signer =
+            crate::signing::test_doubles::CountingSigner::new(super::super::fixtures::SIGNER_SEED);
+        crate::signing::envelope_signing::authorized_signature(
+            &f.envelope,
+            &signer,
+            context.network_passphrase(),
+            MainnetConsumer::CliPay,
+            &auth,
+        )
+        .await
+        .unwrap();
+        assert_eq!(signer.sign_calls(), 1, "signed under the earlier sequence");
+        let claimed = f.wire()["authorizations"][0]["state"].clone();
+        assert_ne!(claimed, "open");
+        assert_eq!(f.resign(), f.policy.sequence() + 1);
+        let DomainBinding::Transaction {
+            tx_hash,
+            source,
+            sequence,
+            max_time,
+            ..
+        } = &auth.payload.binding
+        else {
+            unreachable!()
+        };
+        let facts = RecomputedFacts {
+            content_digest: content_digest(AuthorizationDomain::Transaction, tx_hash),
+            entries_digest: entries_digest(auth.entries()),
+            audit: auth.header.audit.fresh_facts().unwrap(),
+        };
+        let before = f.wire();
+        let consumed = f.window.consume_authorization(
+            &f.profile,
+            auth.id(),
+            &auth.consume_expect(&facts),
+            &ConsumptionBinding::Transaction(SubmissionBinding {
+                destinations: Default::default(),
+                chain_scope: Some(crate::policy_state::ChainScope::for_chain(
+                    stellar_agent_core::profile::caip2::Caip2::Mainnet,
+                )),
+                fee_bump: None,
+                envelope_hash: stellar_agent_core::approval::subject::approval_subject_classic(
+                    &f.envelope,
+                ),
+                tx_hash: *tx_hash,
+                source: source.clone(),
+                sequence: *sequence,
+                max_time: max_time.unwrap(),
+                pending_since_ms: f.now,
+                submission_ledger: 100,
+                submission_anchor: None,
+            }),
+        );
+        assert!(
+            matches!(
+                consumed,
+                Err(WindowStoreError::AuthorizationRefused {
+                    precondition: P::PolicyPinMismatch
+                })
+            ),
+            "{consumed:?}"
+        );
+        assert_eq!(f.wire(), before, "a refused consumption writes nothing");
+        assert_eq!(f.wire()["authorizations"][0]["state"], claimed);
+    }
+    let f = x402_fixture();
+    let parts = x402_parts(&f, 1);
+    let witness = f.x402_approval(&parts.root, Some(MESSAGE_HOME_DOMAIN), f.now);
+    let identity = f.link(witness.nonce()).map(|link| link.operation_id);
+    let auth = message_under(&f, &parts, &witness, identity).unwrap();
+    let id = serde_json::to_value(auth.id()).unwrap();
+    assert_eq!(f.resign(), f.policy.sequence() + 1);
+    assert!(matches!(
+        consume_message_sign(&f.context, auth, &f.window),
+        Err(MainnetAuthorizationError::Refused(P::PolicyPinMismatch))
+    ));
+    let record = f.wire()["authorizations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["id"] == id)
+        .cloned()
+        .unwrap();
+    assert_eq!(record["state"], "invalidated");
 }

@@ -13,6 +13,199 @@ use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authentica
 
 const NAME: &str = "inspection-test";
 
+fn stale_profile_refuses(change: impl FnOnce(&MainnetConsentFixture, &mut Profile)) {
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    assert!(load_policy(NAME, fixture.profile()).is_some());
+    let mut persisted = fixture.profile().clone();
+    change(&fixture, &mut persisted);
+    persisted.version = persisted.protection_requirements().schema_version();
+    crate::profile::loader::save_to_dir(NAME, &persisted, &fixture.home().join("profiles"))
+        .unwrap();
+    assert!(
+        load_policy(NAME, fixture.profile()).is_none(),
+        "stale caller grants no policy"
+    );
+}
+
+#[test]
+#[serial]
+fn inspection_refuses_persisted_noop_with_stale_caller() {
+    stale_profile_refuses(|fixture, profile| {
+        profile.policy.engine = crate::profile::schema::PolicyEngineKind::Noop;
+        fixture.write_signed(
+            &fixture
+                .policy_body(2, &[&fixture_authenticator()])
+                .replace("version = 2", "version = 2\nengine = \"noop\""),
+        );
+    });
+}
+
+#[test]
+#[serial]
+fn inspection_refuses_persisted_foreign_owner_with_stale_caller() {
+    stale_profile_refuses(|fixture, profile| {
+        profile.policy_owner_key_id.service =
+            profile.policy_owner_key_id.service.replace(NAME, "foreign");
+        let owner = stellar_strkey::ed25519::PublicKey(fixture.current_policy().owner());
+        keyring_core::Entry::new(
+            &profile.policy_owner_key_id.service,
+            &profile.policy_owner_key_id.account,
+        )
+        .unwrap()
+        .set_password(&owner.to_string())
+        .unwrap();
+    });
+}
+
+#[test]
+#[serial]
+fn inspection_refuses_persisted_standard_with_stale_caller() {
+    stale_profile_refuses(|_, profile| {
+        profile.protections = Some(crate::profile::protections::ProtectionSetting::Standard)
+    });
+}
+
+#[test]
+#[serial]
+fn inspection_refuses_caller_chain_mismatch() {
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let mut caller = fixture.profile().clone();
+    caller.chain_id = Caip2::Mainnet;
+    assert!(load_policy(NAME, &caller).is_none());
+}
+
+#[test]
+#[serial]
+fn inspection_refuses_caller_protection_mismatch() {
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let mut caller = fixture.profile().clone();
+    caller.protections = Some(crate::profile::protections::ProtectionSetting::Standard);
+    assert!(load_policy(NAME, &caller).is_none());
+}
+
+#[test]
+#[serial]
+fn inspection_uses_persisted_policy_bindings() {
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let mut caller = fixture.profile().clone();
+    caller.policy.engine = crate::profile::schema::PolicyEngineKind::Noop;
+    caller.policy_owner_key_id.service.push_str("-stale");
+    caller.rpc_url = "https://stale.example.invalid".to_owned();
+    let policy =
+        load_policy(NAME, &caller).expect("persisted authority supplies all policy bindings");
+    assert_eq!(policy.digest(), fixture.current_policy().digest());
+}
+
+#[test]
+#[serial]
+fn protected_testnet_inspection_reverifies_retained_receipts() {
+    use crate::profile::protections::ProtectionSetting;
+    use crate::profile::schema::PolicyEngineKind;
+    let fixture = MainnetConsentFixture::on_chain(NAME, Caip2::Testnet);
+    let entry = consent(&fixture, &fixture.payment(60_000));
+    let now = entry
+        .mainnet_presence
+        .as_ref()
+        .unwrap()
+        .verified_at_unix_ms();
+    let before = std::fs::read(fixture.store_path()).unwrap();
+    assert_eq!(result(&entry, now, &fixture).reason, InspectionReason::Ok);
+    let mut invalid = entry.clone();
+    invalid.attestation_blob_b64 = Some(URL_SAFE_NO_PAD.encode([0; 32]));
+    assert_eq!(
+        result(&invalid, now, &fixture).reason,
+        InspectionReason::AttestationInvalid
+    );
+    let policy = fixture.current_policy();
+    let mut foreign = fixture.profile().clone();
+    foreign.policy_owner_key_id.service =
+        foreign.policy_owner_key_id.service.replace(NAME, "foreign");
+    keyring_core::Entry::new(
+        &foreign.policy_owner_key_id.service,
+        &foreign.policy_owner_key_id.account,
+    )
+    .unwrap()
+    .set_password(&stellar_strkey::ed25519::PublicKey(policy.owner()).to_string())
+    .unwrap();
+    assert_eq!(
+        inspect_stored_approval(InspectionEntry::Pending(&entry), now, NAME, &foreign, None)
+            .unwrap()
+            .reason,
+        InspectionReason::Ok,
+        "policy authority comes from the persisted owner"
+    );
+    let dir = fixture.home().join("profiles");
+    crate::profile::loader::save_to_dir(NAME, &foreign, &dir).unwrap();
+    assert_eq!(
+        result(&entry, now, &fixture).reason,
+        InspectionReason::VerificationUnavailable,
+        "a stale caller cannot hide a persisted foreign owner"
+    );
+    assert_eq!(
+        fixture
+            .authority()
+            .load_current_compare_only()
+            .unwrap_err()
+            .code(),
+        "approval.presence_policy_unavailable"
+    );
+    crate::profile::loader::save_to_dir(NAME, fixture.profile(), &dir).unwrap();
+    let mut standard = fixture.profile().clone();
+    standard.protections = Some(ProtectionSetting::Standard);
+    standard.version = standard.protection_requirements().schema_version();
+    crate::profile::loader::save_to_dir(NAME, &standard, &dir).unwrap();
+    let profile_bytes = std::fs::read(dir.join(format!("{NAME}.toml"))).unwrap();
+    assert_eq!(
+        result(&entry, now, &fixture).reason,
+        InspectionReason::VerificationUnavailable
+    );
+    assert_eq!(
+        inspect_stored_approval(InspectionEntry::Pending(&entry), now, NAME, &standard, None)
+            .unwrap()
+            .reason,
+        InspectionReason::VerificationUnavailable
+    );
+    assert_eq!(
+        inspect_stored_approval(
+            InspectionEntry::Pending(&invalid),
+            now,
+            NAME,
+            &standard,
+            None
+        )
+        .unwrap()
+        .reason,
+        InspectionReason::AttestationInvalid
+    );
+    assert_eq!(std::fs::read(fixture.store_path()).unwrap(), before);
+    assert_eq!(
+        std::fs::read(dir.join(format!("{NAME}.toml"))).unwrap(),
+        profile_bytes
+    );
+    let mut noop = fixture.profile().clone();
+    noop.policy.engine = PolicyEngineKind::Noop;
+    crate::profile::loader::save_to_dir(NAME, &noop, &dir).unwrap();
+    fixture.write_signed(
+        &fixture
+            .policy_body(2, &[&fixture_authenticator()])
+            .replace("version = 2", "version = 2\nengine = \"noop\""),
+    );
+    assert_eq!(
+        inspect_stored_approval(InspectionEntry::Pending(&entry), now, NAME, &noop, None)
+            .unwrap()
+            .reason,
+        InspectionReason::VerificationUnavailable
+    );
+    assert_eq!(
+        fixture
+            .authority()
+            .load_current_compare_only()
+            .unwrap_err()
+            .code(),
+        "approval.presence_policy_unavailable"
+    );
+}
+
 fn result(entry: &PendingApproval, now: u64, fixture: &MainnetConsentFixture) -> Inspection {
     inspect_stored_approval(
         InspectionEntry::Pending(entry),
@@ -317,8 +510,18 @@ fn supported_entries(fixture: &MainnetConsentFixture, chain: Caip2) -> [PendingA
 #[test]
 #[serial]
 fn inspection_crypto_and_reason_precedence() {
-    let mut fixture = MainnetConsentFixture::new(NAME);
-    for pending in supported_entries(&fixture, Caip2::Mainnet) {
+    inspection_crypto_on_chain(Caip2::Mainnet);
+}
+
+#[test]
+#[serial]
+fn protected_testnet_inspection_crypto_and_reason_precedence() {
+    inspection_crypto_on_chain(Caip2::Testnet);
+}
+
+fn inspection_crypto_on_chain(chain: Caip2) {
+    let mut fixture = MainnetConsentFixture::on_chain(NAME, chain);
+    for pending in supported_entries(&fixture, chain) {
         let mut entry = consent(&fixture, &pending);
         let now = entry
             .mainnet_presence
@@ -467,6 +670,53 @@ fn durable_kind(
         }),
     };
     (ApprovalFacts::new(NAME.into(), Caip2::Mainnet, record), now)
+}
+
+#[test]
+#[serial]
+fn inspection_v6_rechecks_receipt_after_valid_hmac() {
+    let fixture = MainnetConsentFixture::new(NAME);
+    let (facts, now) = durable(&fixture, true);
+    let mut record = facts.record().clone();
+    let consent = record.consent.as_mut().unwrap();
+    let payload = consent.payload.as_mut().unwrap();
+    let mut receipt = serde_json::to_value(&payload.receipt).unwrap();
+    let bytes = receipt["assertion"]["client_data_json"]
+        .as_array_mut()
+        .unwrap();
+    bytes.pop().unwrap();
+    bytes.extend(b",\"extra\":1}".iter().map(|b| serde_json::json!(b)));
+    payload.receipt = serde_json::from_value(receipt).unwrap();
+    consent.receipt_sha256 = payload.receipt.digest().unwrap();
+    payload.attestation = crate::approval::attestation::compute_attestation_v6(
+        &ATTESTATION_KEY,
+        &fixture.binding(),
+        &record.nonce,
+        &record.subject,
+        &payload.process_uid,
+        &AttestedLifetime::new(
+            record.kind.kind_name(),
+            record.created_at_ms,
+            record.expires_at_ms,
+        ),
+        &AttestedApprover::MainnetPasskey {
+            credential_id_b64url: payload.receipt.credential_id_b64url(),
+        },
+        &payload.receipt,
+    );
+    let invalid = ApprovalFacts::new(NAME.into(), Caip2::Mainnet, record);
+    assert_eq!(
+        inspect_stored_approval(
+            InspectionEntry::Durable(&invalid),
+            now,
+            NAME,
+            fixture.profile(),
+            None
+        )
+        .unwrap()
+        .reason,
+        InspectionReason::AttestationInvalid
+    );
 }
 
 #[test]

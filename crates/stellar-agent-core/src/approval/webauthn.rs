@@ -5,7 +5,7 @@
 //! relying-party ID hash, the user-presence (UP) and user-verification (UV)
 //! flags, the backup-eligibility and backup-state (BE/BS) pair, and the
 //! ES256 signature over `authenticator_data || SHA-256(client_data_json)`.
-//! The mainnet consent verifier in [`super::presence`] and the smart-account
+//! The protected consent verifier in [`super::presence`] and the smart-account
 //! signing path both call it, so one implementation enforces these steps.
 //!
 //! The steps are origin-neutral: the smart-account signing path binds its

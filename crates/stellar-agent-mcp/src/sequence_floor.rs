@@ -11,7 +11,7 @@
 //! immediately handing a stale sequence to the transaction builder.
 //!
 //! This is a read-side latency optimisation, not a correctness mechanism:
-//! [`fetch_account_with_sequence_catchup`] never fabricates a sequence number
+//! [`fetch_account_with_sequence_catchup_within`] never fabricates a sequence number
 //! and never blocks indefinitely. If the node has not caught up within the
 //! bounded window, the caller proceeds with the fetched value exactly as it
 //! would without this module, and the eventual submit fails typed
@@ -40,6 +40,7 @@
 //! one shared floor.
 
 use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
 use std::time::Duration;
 
 use stellar_agent_core::error::WalletError;
@@ -58,9 +59,11 @@ const MAX_TRACKED_ACCOUNTS: usize = 4_096;
 
 /// Bound on catch-up polls once a build-time fetch observes a sequence below
 /// the tracked floor.
+#[cfg(test)]
 const CATCHUP_MAX_POLLS: u32 = 5;
 
 /// Delay between catch-up polls (5 polls × 2s ≈ 10s total re-poll window).
+#[cfg(test)]
 const CATCHUP_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Tracks, per source account (G-strkey), the highest sequence number known
@@ -132,6 +135,7 @@ impl SequenceFloorTracker {
 /// # Errors
 ///
 /// Propagates any [`WalletError`] `fetch_account` returns.
+#[cfg(test)]
 pub(crate) async fn fetch_account_with_sequence_catchup(
     tracker: &TokioMutex<SequenceFloorTracker>,
     client: &StellarRpcClient,
@@ -149,9 +153,8 @@ pub(crate) async fn fetch_account_with_sequence_catchup(
     .await
 }
 
-/// [`fetch_account_with_sequence_catchup`] for a prepare's account read,
-/// which follows the endpoint's operational check under the `deadline` that
-/// check ran under.
+/// Fetches `account_id`'s current account state with sequence catch-up under
+/// the `deadline` shared with the endpoint's operational check.
 ///
 /// Every account read runs under `deadline`, and the catch-up window ends at
 /// `deadline` as it ends after the last poll.
@@ -178,15 +181,14 @@ pub(crate) async fn fetch_account_with_sequence_catchup_within(
     .await
 }
 
-/// [`fetch_account_with_sequence_catchup`] with caller-supplied poll count and
-/// interval. Production goes through the two wrappers above with the
-/// module constants; tests inject millisecond-scale timing so the exhausted-window
-/// path runs without real multi-second sleeps.
+/// Sequence catch-up with caller-supplied poll count and interval for unit
+/// tests that inject millisecond-scale timing without real multi-second sleeps.
 ///
 /// Delegates to `stellar_agent_network::sequence_floor`'s shared catch-up
 /// loop via [`TrackerHook`] — the SAME implementation the DeFi adapter submit
 /// paths use through `DefiAdapterCtx::sequence_floor`, so both surfaces share
 /// one poll algorithm.
+#[cfg(test)]
 async fn fetch_account_with_sequence_catchup_using(
     tracker: &TokioMutex<SequenceFloorTracker>,
     client: &StellarRpcClient,

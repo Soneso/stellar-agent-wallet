@@ -1,0 +1,1 @@
+- Correct the README branch description: `main` holds the released state, and contributions and unreleased changes go to `next`.

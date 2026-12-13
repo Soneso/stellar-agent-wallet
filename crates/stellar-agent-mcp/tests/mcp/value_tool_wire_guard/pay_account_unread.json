@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "account.unread",
+    "message": "policy denied this operation: \"AccountUnread\""
+  },
+  "request_id": "REQUEST_ID"
+}

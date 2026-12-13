@@ -1,5 +1,14 @@
 # Security and safe operation
 
+Both builds enforce minimum policies for protected profiles with a version 2
+body and either protections table. Every rule must name the actual chain.
+Runtime verification refuses test owner-key files before pin changes.
+Selected installation verification grants evidence, not signing capability.
+It checks stored, supplied and verified protection requirements, actual chain,
+and consumed primary/oracle configuration. It does not probe endpoint health.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched.
+
 See [Mainnet configurations and scope](https://github.com/Soneso/stellar-agent-wallet/blob/main/docs/getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
@@ -21,25 +30,29 @@ model an operator should understand and the safe-operation rules an agent must
 follow. For the tool list and argument shapes see `./mcp-tools.md`.
 
 After name reconciliation, the CLI and the MCP server compare keyring entries with sibling
-profile files in the same profiles directory. Mainnet conflicts refuse with
-`profile.key_scope_conflict`; testnet conflicts warn and keep the verb's behavior.
+profile files in the same profiles directory. Protected-profile conflicts (mainnet and
+protected testnet) refuse with `profile.key_scope_conflict`; standard testnet conflicts
+warn and keep the verb's behavior.
 The check includes wallet keys, provider credentials and derived entries.
 Provider credentials may share with other provider credentials, but cannot share
 with wallet or derived entries. Two fields in one profile cannot name one entry,
 and the owner account must be `default`. Explicit wallet references must be set
 in the file; an out-of-scope overlay is a conflict.
-A mainnet profile's `policy_window_state_key_id` must name its default entry,
+A protected profile's `policy_window_state_key_id` must name its default entry,
 `stellar-agent-policy-window-<name>` with account `default`, even when the file
-sets it explicitly. The policy pin and the mainnet enablement nonce sit beside
+sets it explicitly. The policy pin and enablement nonce sit beside
 that entry, so another entry would start from an empty pin and nonce.
 
 A copied profile file, including a backup in that directory, counts as a sibling.
 If this profile names a sibling's entry, give this profile its own entry.
 If the sibling claims this profile's canonical entry, correct the sibling file.
 Moving an enrolled reference orphans its stored key; enroll or rotate at the new
-entry before use. An unreadable sibling warns and is skipped on both chains, except for message signing, which refuses it with `profile.key_scope_conflict` on every chain.
-An unreadable selected document or profiles directory refuses on mainnet and
-warns on testnet. `profile show` still displays the document for diagnosis.
+entry before use. An unreadable sibling warns and is skipped on every chain,
+except for message signing, which refuses it with `profile.key_scope_conflict` on
+every chain.
+An unreadable selected document or profiles directory refuses on protected
+profiles and warns on standard testnet. `profile show` still displays the
+document for diagnosis.
 
 `profile reset-window-state` writes its `policy_window_state_reset` audit row,
 with the wiped accrual, before it mints a key, advances the generation or
@@ -144,10 +157,11 @@ See the [dedicated-user deployment page](https://github.com/Soneso/stellar-agent
 ## Self-custody and the platform keyring
 
 Keys are never stored in configuration. A profile is a per-environment TOML
-file (schema version 2) that binds a CAIP-2 chain id, an RPC endpoint, keyring
-entry references, thresholds, and the active policy engine. It holds no key
+file (schema version 2, or version 3 for a protected testnet profile) that binds
+a CAIP-2 chain id, a protection level, an RPC endpoint, keyring entry
+references, thresholds, and the active policy engine. It holds no key
 material. An endpoint URL can embed a credential in its path or query on any
-network. Mainnet refuses only a username or password in the URL.
+network. Protected profiles refuse a username or password in the URL.
 
 - Each `*_key_id` field in a profile is a keyring entry reference: a
   `service` + `account` pair that names a platform-keyring secret. It is never the
@@ -191,9 +205,9 @@ window works as follows:
   the TTL.
 - An exported seed stays in the environment of the process and of every process
   the shell starts, for their whole life; copying and dropping it inside the
-  wallet does not erase it. Mainnet transaction signing refuses `--secret-env` and signs with
-  the enrolled seed in the keyring or with a Ledger that holds the enrolled key.
-  On Linux the CLI marks
+  wallet does not erase it. Runtime signing on protected profiles refuses
+  environment seeds; mainnet signs with the enrolled seed in the keyring or with
+  a Ledger that holds the enrolled key. On Linux the CLI marks
   itself non-dumpable before it starts any thread, so other processes of the same
   user cannot read its memory or environment or attach to it; the shell that
   exported the variable is not protected. On macOS and Windows the CLI sets no
@@ -254,7 +268,7 @@ A signer can run before verification rejects its signature.
 | Mainnet destructive action | Refuse with `policy.engine_required`. |
 
 Smart-account multicall independently requires V1 even on testnet.
-Mainnet selection requires an explicit profile. Writes require a dedicated
+Mainnet and protected testnet selection require an explicit profile. Mainnet writes require a dedicated
 nondefault profile and matching stored chain, endpoint, oracle host, and
 installation binding. The owner-signed policy names both the endpoint host and
 the oracle host, and a mainnet signature accepts a cross-check witness only
@@ -265,14 +279,18 @@ Friendbot remains scoped to testnet and futurenet. MPP, smart-account writes,
 DeFi, pool submission, generic signing, and toolset rule creation are excluded on mainnet.
 On mainnet, `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions; every other toolset action refuses.
 
-Prepare and commit probe the endpoint before action reads on their client.
+In builds without `mainnet-write`, the four classic prepares refuse a mainnet
+profile at entry with `network.mainnet_write_forbidden`, before any endpoint request.
+On testnet and in builds with `mainnet-write`, prepares probe the endpoint before
+action reads on their client. Commits probe after entry admission.
 Submission checks the sending client again. The endpoint network binds every
 signature. `network.envelope_signed_for_mainnet` means verification fails under
 the endpoint network and succeeds under mainnet. The identity answer also
 carries the endpoint's protocol version. This release supports protocols 29
-and 30. Outside them, testnet and other networks log a warning. Ordinary
-submission refuses a mainnet endpoint before this rule. Authorized submission
-refuses it with `network.unsupported_protocol_version`.
+and 30. Protected profile probes refuse other versions with
+`network.unsupported_protocol_version`. Standard testnet and matching custom
+passphrase probes warn instead. Ordinary submission refuses mainnet before
+this rule. Protected-testnet runtime writes remain latched.
 
 After authorization refusal, report the failed action to the operator.
 Do not switch networks, nor point at a different RPC endpoint to get past a
@@ -356,15 +374,15 @@ stellar-agent approve --id <nonce> --profile <name>
 
 `approve` renders a wallet-controlled summary (the destination G- or M-strkey and asset
 are validated on deserialize so a hostile entry cannot inject terminal content).
-On testnet the operator confirms at the terminal, and the command records an
-HMAC-SHA256 attestation. On mainnet a consent also needs a fresh WebAuthn
+On standard testnet the operator confirms at the terminal, and the command records an
+HMAC-SHA256 attestation. On protected profiles consent also needs a fresh WebAuthn
 assertion, with user presence and user verification, from an approval
 credential in the owner-signed policy; terminal input and the HMAC key alone
-record no mainnet consent. The local browser or the signed approval origin obtains the signed assertion. The attestation:
+record no protected consent. The local browser obtains the signed assertion. Mainnet and protected testnet profiles also support a signed approval origin. The attestation:
 
 - Is keyed by the profile's attestation key, which lives only in the keyring.
 - Binds the profile, chain, nonce, subject digest, process uid, approval kind, creation time, expiry, and approver.
-  Mainnet attestations also bind the passkey presence receipt.
+  Protected attestations also bind the passkey presence receipt.
 - Is recorded one-shot: a nonce that is expired, of the wrong kind, or already
   attested is rejected.
 - Is verified in constant time on the commit path.
@@ -462,8 +480,8 @@ receipt recording, and independent transaction reconciliation. MPP is
 testnet-only and absent from toolset routing; its configured RPC sees signed
 authorization during mandatory re-simulation.
 
-Every value-moving signing verb loaded from a persisted profile acquires the
-audit writer before it touches the signing key or submits a transaction. It
+MCP value-signing and commit/submit tools require the audit writer for persisted and synthesized profiles before signing-key access or submission.
+CLI value-moving signing verbs require it for persisted profiles. A verb that requires the writer
 refuses with `audit.chain_key_unavailable` if the profile's audit chain-root
 key was never minted. `profile init` mints the keyring coordinate only; run
 `profile rotate-audit-key <name>` to mint the key. `pay`, `claim`, and
@@ -521,7 +539,7 @@ changes only with a statement signed by the previous owner. A verified policy
 load requires that statement for a new owner; no public function of a build
 without the `test-helpers` feature writes a pin the caller composes. The policy
 pin and the enablement nonce that carry this continuity sit at the profile's
-default window-state entry, and a mainnet profile that names another entry is
+default window-state entry, and a protected profile that names another entry is
 refused.
 Raw deletion or replacement of the pin, enablement, and owner entry outside
 the wallet rests on the platform keyring.
@@ -542,4 +560,30 @@ Reset refuses while an intent remains open or retained. A closed and pruned inte
 
 Timelock envelopes carry an exact maximum ledger before signing. The maximum ledger is exclusive.
 
-Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Committed snapshots are written at version 18. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+Snapshots containing signed intents or intent links require version 9 or later. Total-budget intent legs require version 16 or later. Writes use at least version 18 and preserve every committed higher floor. Contract payment provenance requires version 19; explicit operation provenance requires version 20; explicit approval origin requires version 21; pair ownership and checked sequence release provenance require version 22. Records missing required intent fields refuse as unreadable. Readers that cannot account for the format refuse current and prepared snapshots.
+
+## Signer identity before key access
+
+Protected signer checks apply on actual mainnet and protected Stellar Testnet in
+both builds. Protected profiles refuse runtime environment-seed flags with
+`validation.mainnet_secret_env_refused` before identity preflight, backend
+initialization, or environment reads. A valid loaded pin and any required source
+flags precede keyring initialization or device access. Runtime Ledger and keyring
+CLI resolver stages read independent owner evidence and the identity record for
+the persisted profile directory before opening a Ledger or reading the seed. Public
+evidence reads are permitted; historical owner-entry buffers can contain legacy
+secrets and are zeroized without rendering them. Record-key/pin and
+expected-source/pin checks precede eager keyring seed access, and the derived key
+is still checked afterward. The source passed to final signer construction must
+match enrolled Agent or FeePayer evidence. These checks grant no write authority.
+Protected-testnet binding is an operator ceremony in both builds, while runtime
+writes remain latched.
+
+Enrollment is an explicit operator ceremony. Signer enrollment derives and
+persists one zeroizing environment snapshot. Repair validates the raw pin and
+expected address before keyring initialization, classifies one stored identity
+snapshot before seed access, and writes only a missing record after the seed
+matches. Owner enrollment zeroizes historical existence-probe bytes, including
+the owned string's spare capacity, on normal
+and force paths. Enrollment does not establish an owner binding or remove the
+protected-testnet write latch.

@@ -474,9 +474,8 @@ async fn defindex_deposit_submit_and_confirm() {
     // time bound, until an operator clears it. The pending row stays open.
     // Legs are built from the SAME amounts/asset/vault the deposit uses
     // (single-derivation invariant); the writer uses a fixed test key.
-    let audit_dir = std::env::temp_dir().join(format!("defindex-deposit-audit-{}", now_secs()));
-    std::fs::create_dir_all(&audit_dir).expect("create audit dir");
-    let audit_log_path = audit_dir.join("audit.jsonl");
+    let audit_dir = tempfile::tempdir().expect("create audit dir");
+    let audit_log_path = audit_dir.path().join("audit.jsonl");
     let audit_writer = std::sync::Arc::new(std::sync::Mutex::new(
         stellar_agent_core::audit_log::AuditWriter::open_keyed_unanchored_for_test(
             audit_log_path.clone(),
@@ -803,10 +802,8 @@ async fn defindex_deposit_then_withdraw_submit_and_confirm() {
 
     // One profile's wallet state and audit log record both submissions of
     // this test: the deposit here and the withdraw in step 5.
-    let withdraw_audit_dir =
-        std::env::temp_dir().join(format!("defindex-withdraw-audit-{}", now_secs()));
-    std::fs::create_dir_all(&withdraw_audit_dir).expect("create audit dir");
-    let withdraw_audit_log_path = withdraw_audit_dir.join("audit.jsonl");
+    let withdraw_audit_dir = tempfile::tempdir().expect("create audit dir");
+    let withdraw_audit_log_path = withdraw_audit_dir.path().join("audit.jsonl");
     let withdraw_audit_writer = std::sync::Arc::new(std::sync::Mutex::new(
         stellar_agent_core::audit_log::AuditWriter::open_keyed_unanchored_for_test(
             withdraw_audit_log_path.clone(),

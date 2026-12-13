@@ -440,9 +440,9 @@ async fn simulate_refuses_an_endpoint_serving_another_network_before_any_read() 
     }
 }
 
-/// A simulate on a mainnet profile whose endpoint reports mainnet is refused
-/// with `network.mainnet_write_forbidden` before any read, as an `is_error`
-/// envelope: the simulate step reads the values its commit signs.
+/// A mainnet simulate refuses with `network.mainnet_write_forbidden` in an
+/// `is_error` envelope. Without `mainnet-write`, entry admission sends no
+/// request. With the feature, this fixture probes the endpoint before refusing.
 #[tokio::test]
 #[serial]
 async fn simulate_refuses_an_endpoint_reporting_mainnet() {
@@ -461,6 +461,9 @@ async fn simulate_refuses_an_endpoint_reporting_mainnet() {
         .expect("the refusal is a tool result, not a protocol error");
     let (code, _message, text) = crate::common::assert_business_envelope(&result);
     assert_eq!(code, "network.mainnet_write_forbidden", "{text}");
+    #[cfg(not(feature = "mainnet-write"))]
+    assert!(crate::common::received_methods(&endpoint).await.is_empty());
+    #[cfg(feature = "mainnet-write")]
     assert_eq!(
         crate::common::received_methods(&endpoint).await,
         ["getNetwork"],
@@ -1128,11 +1131,18 @@ async fn commit_handles_rpc_error_during_rebuild() {
         .respond_with(|request: &Request| {
             let body: serde_json::Value =
                 serde_json::from_slice(&request.body).unwrap_or(serde_json::json!({}));
-            let reply = if body["method"] == "getNetwork" {
+            let method_name = body["method"].as_str().unwrap_or("");
+            let reply = if method_name == "getNetwork" {
                 serde_json::json!({
                     "jsonrpc": "2.0",
                     "id": body["id"],
                     "result": crate::common::EndpointNetwork::testnet().result(),
+                })
+            } else if let Some(operational) = crate::common::operational_result(method_name) {
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": operational,
                 })
             } else {
                 serde_json::json!({
@@ -1176,8 +1186,8 @@ async fn commit_handles_rpc_error_during_rebuild() {
     );
     assert_eq!(
         crate::common::received_methods(&mock_server).await,
-        ["getNetwork", "getLedgerEntries"],
-        "the account fetch follows the endpoint check and ends the commit"
+        ["getNetwork", "getHealth", "getLedgers", "getLedgerEntries"],
+        "the account fetch follows the endpoint identity and readiness checks and ends the commit"
     );
 }
 

@@ -81,8 +81,8 @@ pub struct Sep43SignMessageArgs {
 /// Returns a tool-level error when:
 /// - `chain_id` does not match the profile.
 /// - `message` is empty.
-/// - The signer is overlaid, conflicts with local scope, or belongs to a mainnet sibling.
-/// - The profiles directory or a sibling cannot be read.
+/// - The signer is overlaid, conflicts with local scope, or belongs to a sibling with mainnet protections.
+/// - The profiles directory or a sibling cannot be read, or a sibling carries an invalid `protections` value.
 /// - The audit writer or signer keyring entry cannot be loaded.
 ///
 /// # Examples
@@ -473,6 +473,53 @@ mod tests {
         let (_, message, text) = crate::tools::common::assert_business_envelope(&result);
         assert!(message.contains("mainnet"));
         assert!(!text.contains("keyring"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn message_scope_refuses_protected_testnet_sibling() {
+        use std::sync::atomic::Ordering;
+
+        for shared_coordinate in [false, true] {
+            let fixture = crate::tools::message_signing_tests::Fixture::new();
+            fixture.protected_testnet_sibling(shared_coordinate);
+            let reads = fixture.trap_all_keyring_reads();
+            let result = fixture
+                .server()
+                .call_stellar_sep43_sign_message(message_args())
+                .await
+                .unwrap();
+            crate::tools::message_signing_tests::assert_refusal(
+                &result,
+                "profile.key_scope_conflict",
+            );
+            let (_, message, text) = crate::tools::common::assert_business_envelope(&result);
+            if !shared_coordinate {
+                assert!(
+                    message.contains("a profile with mainnet protections"),
+                    "{message}"
+                );
+                assert!(message.contains("protected-test"), "{message}");
+            }
+            assert!(!text.contains("keyring"));
+            assert_eq!(reads.load(Ordering::SeqCst), 0);
+            assert!(!fixture.profile.audit_log_path.exists());
+        }
+
+        let fixture = crate::tools::message_signing_tests::Fixture::new();
+        fixture.invalid_protections_sibling();
+        let reads = fixture.trap_all_keyring_reads();
+        let result = fixture
+            .server()
+            .call_stellar_sep43_sign_message(message_args())
+            .await
+            .unwrap();
+        crate::tools::message_signing_tests::assert_refusal(&result, "profile.key_scope_conflict");
+        let (_, message, _) = crate::tools::common::assert_business_envelope(&result);
+        assert!(message.contains("bad-prot"), "{message}");
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(!fixture.profile.audit_log_path.exists());
     }
 
     #[tokio::test]

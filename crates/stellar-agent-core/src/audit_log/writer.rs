@@ -445,6 +445,10 @@ pub struct AuditWriter {
     /// before the next one fails, or `None` for no fault.
     #[cfg(test)]
     appends_before_fault: Option<usize>,
+    /// Test-only fault seam: fails the path-identity `stat` in
+    /// [`Self::refuse_if_replaced`] with this I/O error kind.
+    #[cfg(any(test, feature = "test-helpers"))]
+    fail_path_identity_check: Option<io::ErrorKind>,
     /// Test-only fault seam for a crash between a drain's appends and the
     /// outbox truncation: the drain appends and returns without truncating.
     #[cfg(test)]
@@ -1594,6 +1598,8 @@ impl AuditWriter {
             skip_tip_anchor_write: false,
             #[cfg(test)]
             appends_before_fault,
+            #[cfg(any(test, feature = "test-helpers"))]
+            fail_path_identity_check: None,
             #[cfg(test)]
             skip_outbox_truncate: false,
             #[cfg(test)]
@@ -1918,6 +1924,14 @@ impl AuditWriter {
         }
         let entry = build(self);
         self.commit_append(entry)
+    }
+
+    /// Fails the path-identity check on this writer with [`WriterError::Io`] of
+    /// `kind`, modelling an untraversable parent directory.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn fail_path_identity_check_for_test(&mut self, kind: io::ErrorKind) {
+        self.fail_path_identity_check = Some(kind);
     }
 
     /// Returns `true` when this writer drains the audit outbox.
@@ -4379,7 +4393,17 @@ impl AuditWriter {
             return Err(self.diverged_error(anchor, reason));
         }
         let held = same_file::Handle::from_file(self.file.try_clone()?)?;
-        let replaced = match same_file::Handle::from_path(&self.path) {
+        let path_handle = {
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.path_handle_for_identity_check(|| same_file::Handle::from_path(&self.path))
+            }
+            #[cfg(not(any(test, feature = "test-helpers")))]
+            {
+                same_file::Handle::from_path(&self.path)
+            }
+        };
+        let replaced = match path_handle {
             Ok(at_path) => at_path != held,
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(WriterError::Io(e)),
@@ -4388,6 +4412,20 @@ impl AuditWriter {
             return Ok(());
         }
         Err(self.latch(anchor, LOG_REPLACED_REASON))
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn path_handle_for_identity_check(
+        &self,
+        lookup: impl FnOnce() -> io::Result<same_file::Handle>,
+    ) -> io::Result<same_file::Handle> {
+        if let Some(kind) = self.fail_path_identity_check {
+            return Err(io::Error::new(
+                kind,
+                "test fault: audit path identity check failed",
+            ));
+        }
+        lookup()
     }
 
     /// Proves, on the append path, that the file at the path is still the file
@@ -5269,6 +5307,19 @@ pub(crate) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
     date.iter().all(u8::is_ascii_digit) && *separator == b'T' && time.iter().all(u8::is_ascii_digit)
 }
 
+/// Matches temporary entries for the active log, its archives, their root
+/// HMAC sidecars, and the active log's pruning marker by exact producer names.
+fn is_lineage_tmp(stem: &str, name: &str) -> bool {
+    let Some(target) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    if target == format!("{stem}.pruned") {
+        return true;
+    }
+    let log_name = target.strip_suffix(".root_hmac").unwrap_or(target);
+    log_name == stem || is_rotated_sibling(stem, log_name)
+}
+
 // ── Rotation create-failure test seam ────────────────────────────────────────
 //
 // The sidecar lock (see `lock.rs`) is acquired once in `AuditWriter::open` and
@@ -5699,32 +5750,6 @@ fn next_archive_suffix(now: &str, newest: Option<&str>) -> Option<String> {
     };
     let next = format!("{counter:0ARCHIVE_COUNTER_WIDTH$}");
     (next.len() == ARCHIVE_COUNTER_WIDTH).then(|| format!("{base}-{next}"))
-}
-
-// ── Recover chain hash from existing file ────────────────────────────────────
-
-/// Reads the last JSON line from `path` and re-derives the hash of that entry.
-///
-/// Used when re-opening an existing log file to recover the chain state.
-/// The lock MUST be held before calling this function.
-///
-/// Uses a reverse 4-KiB chunk scan so startup recovery reads only the trailing
-/// line in the normal case. If the trailing line is malformed, falls back to
-/// the legacy full-file scan so mid-line truncation can still recover the last
-/// complete JSON line.
-///
-/// # Errors
-///
-/// Returns [`WriterError::Io`] or [`WriterError::Serialise`] on failure.
-#[cfg(test)]
-fn read_last_entry_hash(path: &Path) -> Result<String, WriterError> {
-    match read_last_entry_hash_rev(path) {
-        Ok(hash) => Ok(hash),
-        Err(WriterError::Serialise(_)) | Err(WriterError::Hash(_)) => {
-            read_last_entry_hash_full_scan(path)
-        }
-        Err(err) => Err(err),
-    }
 }
 
 /// The result of replaying a byte range of the active log file.
@@ -6759,84 +6784,6 @@ fn read_line_ending_at(file: &File, end_offset: u64) -> io::Result<Option<Vec<u8
     Ok(Some(line))
 }
 
-#[cfg(test)]
-fn read_last_entry_hash_rev(path: &Path) -> Result<String, WriterError> {
-    const REV_CHUNK: usize = 4096;
-
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
-    if len == 0 {
-        return Ok(ZERO_BLOCK_HASH.to_owned());
-    }
-
-    let mut pos = len;
-    let mut tail = Vec::new();
-    while pos > 0 {
-        let chunk_size = usize::try_from(std::cmp::min(REV_CHUNK as u64, pos))
-            .map_err(|_| io::Error::other("audit log chunk size overflow"))?;
-        pos -= chunk_size as u64;
-        file.seek(SeekFrom::Start(pos))?;
-
-        let mut chunk = vec![0u8; chunk_size];
-        file.read_exact(&mut chunk)?;
-        chunk.append(&mut tail);
-        tail = chunk;
-
-        while tail.last() == Some(&b'\n') {
-            tail.pop();
-        }
-        if tail.is_empty() {
-            continue;
-        }
-        if let Some(idx) = tail.iter().rposition(|&byte| byte == b'\n') {
-            return parse_entry_hash_from_line(&tail[idx + 1..]);
-        }
-    }
-
-    parse_entry_hash_from_line(&tail)
-}
-
-#[cfg(test)]
-fn read_last_entry_hash_full_scan(path: &Path) -> Result<String, WriterError> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-
-    let mut last_hash = ZERO_BLOCK_HASH.to_owned();
-    let mut last_error = None;
-    for line_result in reader.lines() {
-        let line = line_result?;
-        if !line.trim().is_empty() {
-            match parse_entry_hash_from_line(line.as_bytes()) {
-                Ok(hash) => {
-                    last_hash = hash;
-                    last_error = None;
-                }
-                Err(err) => {
-                    last_error = Some(err);
-                }
-            }
-        }
-    }
-
-    if last_hash == ZERO_BLOCK_HASH
-        && let Some(err) = last_error
-    {
-        return Err(err);
-    }
-    Ok(last_hash)
-}
-
-#[cfg(test)]
-fn parse_entry_hash_from_line(line: &[u8]) -> Result<String, WriterError> {
-    if line.is_empty() {
-        return Ok(ZERO_BLOCK_HASH.to_owned());
-    }
-
-    let entry: AuditEntry = serde_json::from_slice(line).map_err(WriterError::Serialise)?;
-    let hash = compute_entry_hash_streamed(&entry, &entry.previous_entry_hash)?;
-    Ok(hash)
-}
-
 // ── Errors ────────────────────────────────────────────────────────────────────
 
 /// Errors that can occur during audit log writing.
@@ -7532,10 +7479,10 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 ///    by the process crashing after the HMAC sidecar rename (step 2) but
 ///    before the log file rename (step 3) in `rotate()`.
 ///
-/// 2. **[`PartialRotationState::MidRename`]** — a file with the `.tmp` suffix
-///    exists in the audit-log directory.  Any such file indicates that a
-///    write-to-tmp then rename-to-final pattern was interrupted and the `.tmp`
-///    file was not cleaned up.
+/// 2. **[`PartialRotationState::MidRename`]**: a temporary entry belongs to this
+///    log's lineage: the active log, a rotated archive, either root HMAC
+///    sidecar, or the pruning marker, with `.tmp` appended to its exact name.
+///    Such an entry indicates an interrupted operation for this log.
 ///
 /// 3. **[`PartialRotationState::PartialHandoffWrite`]** — the active log file
 ///    is non-empty and its last line fails JSON parsing.  Caused by the process
@@ -7616,8 +7563,8 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
         }
 
         // ── Rule 2: mid-rename tmp file ─────────────────────────────────────
-        // Pattern: any regular file with `.tmp` extension in the audit directory.
-        if entry_name.ends_with(".tmp") {
+        // Match exact temporary names in this log's lineage under its lock.
+        if is_lineage_tmp(stem, &entry_name) {
             // Use symlink_metadata so an attacker-planted symlink (e.g. pointing
             // at /dev/zero or a sparse 16-EiB file) does not provide an
             // attacker-controlled size_bytes.  Only emit size for regular files;
@@ -11701,75 +11648,6 @@ mod tests {
     }
 
     #[test]
-    fn read_last_entry_hash_empty_file_returns_zero_block_hash() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        File::create(&path).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), ZERO_BLOCK_HASH);
-    }
-
-    #[test]
-    fn read_last_entry_hash_single_line_without_trailing_newline() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let (mut line, expected_hash) = serialised_entry_line(ZERO_BLOCK_HASH);
-        line.pop();
-        fs::write(&path, line).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), expected_hash);
-    }
-
-    #[test]
-    fn read_last_entry_hash_multi_line_uses_final_entry() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let (first, first_hash) = serialised_entry_line(ZERO_BLOCK_HASH);
-        let (second, second_hash) = serialised_entry_line(&first_hash);
-        let mut contents = first;
-        contents.extend_from_slice(&second);
-        fs::write(&path, contents).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), second_hash);
-    }
-
-    #[test]
-    fn read_last_entry_hash_large_file_reads_trailing_entry() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let (line, expected_hash) = serialised_entry_line(ZERO_BLOCK_HASH);
-        let mut contents = vec![b'\n'; 10 * 1024 * 1024];
-        contents.extend_from_slice(&line);
-        fs::write(&path, contents).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), expected_hash);
-    }
-
-    #[test]
-    fn read_last_entry_hash_ignores_trailing_newline_padding() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let (line, expected_hash) = serialised_entry_line(ZERO_BLOCK_HASH);
-        let mut contents = line;
-        contents.extend_from_slice(b"\n\n\n");
-        fs::write(&path, contents).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), expected_hash);
-    }
-
-    #[test]
-    fn read_last_entry_hash_falls_back_after_truncated_trailing_line() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("test.jsonl");
-        let (line, expected_hash) = serialised_entry_line(ZERO_BLOCK_HASH);
-        let mut contents = line;
-        contents.extend_from_slice(br#"{"truncated":"#);
-        fs::write(&path, contents).unwrap();
-
-        assert_eq!(read_last_entry_hash(&path).unwrap(), expected_hash);
-    }
-
-    #[test]
     fn hmac_root_sidecar_created() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
@@ -12102,47 +11980,51 @@ mod tests {
 
     // ── is_rotated_sibling unit tests ────────────────────────────────────────
 
-    /// Accept: 8-digit date + T + 6-digit time (second precision).
+    /// `is_rotated_sibling` accepts second-precision, millisecond-precision, and
+    /// numeric millisecond-collision archive names, and rejects sidecars,
+    /// unrelated prefixes, and malformed timestamps.
     #[test]
-    fn is_rotated_sibling_accepts_second_precision() {
-        assert!(is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T123456"
-        ));
-    }
+    fn is_rotated_sibling_matches_expected_archive_names() {
+        const CASES: &[(&str, &str, bool)] = &[
+            ("second_precision", "audit.jsonl.20260428T123456", true),
+            ("ms_precision", "audit.jsonl.20260428T123456789", true),
+            (
+                "ms_collision_suffix",
+                "audit.jsonl.20260428T123456789-1",
+                true,
+            ),
+            (
+                "second_precision_collision_suffix",
+                "audit.jsonl.20260428T123456-1",
+                false,
+            ),
+            (
+                "nonnumeric_collision_suffix",
+                "audit.jsonl.20260428T123456789-a",
+                false,
+            ),
+            ("too_few_suffix_digits", "audit.jsonl.20260428T1", false),
+            (
+                "too_many_suffix_digits",
+                "audit.jsonl.20260428T12345678901234",
+                false,
+            ),
+            ("root_hmac_sidecar", "audit.jsonl.root_hmac", false),
+            ("unrelated_prefix", "other.jsonl.20260428T123456", false),
+            ("active_file", "audit.jsonl", false),
+            ("no_extension", "audit", false),
+            ("short_suffix", "audit.jsonl.2026042", false),
+            ("no_t_separator", "audit.jsonl.20260428", false),
+            ("seven_digit_time", "audit.jsonl.20260428T1234567", false),
+        ];
 
-    /// Accept: 8-digit date + T + 9-digit time (millisecond precision,
-    /// as produced by compact_timestamp()).
-    #[test]
-    fn is_rotated_sibling_accepts_ms_precision() {
-        assert!(is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T123456789"
-        ));
-    }
-
-    #[test]
-    fn is_rotated_sibling_accepts_ms_collision_suffix() {
-        assert!(is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T123456789-1"
-        ));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_second_precision_collision_suffix() {
-        assert!(!is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T123456-1"
-        ));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_nonnumeric_collision_suffix() {
-        assert!(!is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T123456789-a"
-        ));
+        for &(case, candidate, expected) in CASES {
+            assert_eq!(
+                is_rotated_sibling("audit.jsonl", candidate),
+                expected,
+                "case {case}: candidate {candidate:?}"
+            );
+        }
     }
 
     /// The next archive suffix sorts strictly after the newest archive's and
@@ -12213,68 +12095,9 @@ mod tests {
         assert_eq!(taken[11], "20260101T120000500-000011");
     }
 
-    /// Reject: only 1 digit after T — too short.
-    #[test]
-    fn is_rotated_sibling_rejects_too_few_suffix_digits() {
-        assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl.20260428T1"));
-    }
-
-    /// Reject: 14 digits after T — too long (would collide with future ns precision).
-    #[test]
-    fn is_rotated_sibling_rejects_too_many_suffix_digits() {
-        assert!(!is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T12345678901234"
-        ));
-    }
-
     #[test]
     fn is_rotated_sibling_rejects_lock_sidecar() {
         assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl.lock"));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_root_hmac_sidecar() {
-        assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl.root_hmac"));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_unrelated_prefix() {
-        assert!(!is_rotated_sibling(
-            "audit.jsonl",
-            "other.jsonl.20260428T123456"
-        ));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_active_file() {
-        assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl"));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_no_extension() {
-        assert!(!is_rotated_sibling("audit.jsonl", "audit"));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_short_suffix() {
-        // Only 7 digits after stem — need 8 + 'T' + 6 or 9 digits.
-        assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl.2026042"));
-    }
-
-    #[test]
-    fn is_rotated_sibling_rejects_no_t_separator() {
-        // 8 digits but no 'T'.
-        assert!(!is_rotated_sibling("audit.jsonl", "audit.jsonl.20260428"));
-    }
-
-    /// Reject: 7 digits after T (not 6 or 9).
-    #[test]
-    fn is_rotated_sibling_rejects_7_digit_time() {
-        assert!(!is_rotated_sibling(
-            "audit.jsonl",
-            "audit.jsonl.20260428T1234567"
-        ));
     }
 
     /// A 15-byte and an 18-byte suffix whose byte 8 falls inside a two-byte
@@ -12927,7 +12750,143 @@ mod tests {
         }
     }
 
-    /// Mid-rename: a `.tmp` file in the audit directory is detected.
+    fn assert_lineage_tmp_refused(stem: &str, tmp_name: &str) {
+        use crate::audit_log::verify::{PartialRotationState, VerifyError};
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(stem);
+        let tmp_path = dir.path().join(tmp_name);
+        fs::write(&tmp_path, b"partial data").unwrap();
+        let result = AuditWriter::open(path, None);
+        match result {
+            Err(WriterError::IntegrityViolation(VerifyError::PartialRotation {
+                state:
+                    PartialRotationState::MidRename {
+                        tmp_path: found,
+                        size_bytes,
+                    },
+                recovery_hint,
+            })) => {
+                assert_eq!(found, tmp_path);
+                assert_eq!(size_bytes, 12);
+                assert_eq!(
+                    recovery_hint,
+                    format!(
+                        "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
+                         Tmp file: {tmp_name} (12 bytes)."
+                    )
+                );
+            }
+            other => panic!("{tmp_name} must refuse {stem} with MidRename, got {other:?}"),
+        }
+    }
+
+    fn assert_unrelated_tmp_allows_append(stem: &str, tmp_name: &str) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(stem);
+        let tmp_path = dir.path().join(tmp_name);
+        fs::write(&tmp_path, b"other writer's temporary bytes").unwrap();
+        {
+            let opened = AuditWriter::open(path.clone(), None);
+            assert!(opened.is_ok(), "{tmp_name} must allow {stem}: {opened:?}");
+            let mut writer = opened.unwrap();
+            writer
+                .write_entry(make_entry(writer.last_entry_hash()))
+                .unwrap();
+        }
+        assert_eq!(
+            super::super::verify::verify_log(&path, None)
+                .unwrap()
+                .entries_verified,
+            1
+        );
+        assert_eq!(
+            fs::read(tmp_path).unwrap(),
+            b"other writer's temporary bytes"
+        );
+    }
+
+    #[test]
+    fn lineage_tmp_other_log_sidecar_allows_append() {
+        assert_unrelated_tmp_allows_append("audit.jsonl", "other.jsonl.root_hmac.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_own_sidecar_refused() {
+        assert_lineage_tmp_refused("audit.jsonl", "audit.jsonl.root_hmac.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_pruning_marker_refused() {
+        assert_lineage_tmp_refused("audit.jsonl", "audit.jsonl.pruned.tmp");
+    }
+
+    #[test]
+    fn lineage_tmp_archives_refused() {
+        for suffix in [
+            "20260101T000000",
+            "20260101T000000123",
+            "20260101T000000123-000001",
+        ] {
+            assert_lineage_tmp_refused("audit.jsonl", &format!("audit.jsonl.{suffix}.tmp"));
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_archive_sidecars_refused() {
+        for suffix in [
+            "20260101T000000",
+            "20260101T000000123",
+            "20260101T000000123-000001",
+        ] {
+            assert_lineage_tmp_refused(
+                "audit.jsonl",
+                &format!("audit.jsonl.{suffix}.root_hmac.tmp"),
+            );
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_extended_profile_names_are_independent() {
+        // Letters, digits, hyphens, and underscores survive profile filename normalization.
+        for extended in [
+            "audit-extra.jsonl",
+            "audit_extra.jsonl",
+            "audit2.jsonl",
+            "audit.jsonl-extra",
+            "audit.jsonl2",
+        ] {
+            let tmp_name = format!("{extended}.root_hmac.tmp");
+            assert_unrelated_tmp_allows_append("audit.jsonl", &tmp_name);
+            assert_lineage_tmp_refused(extended, &tmp_name);
+            assert_unrelated_tmp_allows_append(extended, "audit.jsonl.root_hmac.tmp");
+        }
+    }
+
+    #[test]
+    fn lineage_tmp_unrecognized_names_allow_append() {
+        for name in [
+            "unrelated.tmp",
+            "other.jsonl.tmp",
+            "other.jsonl.pruned.tmp",
+            "other.jsonl.20260101T000000123.tmp",
+            "other.jsonl.20260101T000000123.root_hmac.tmp",
+            "audit.jsonl.extra.tmp",
+            "audit.jsonl.lock.tmp",
+            "audit.jsonl.pruned.extra.tmp",
+            "audit.jsonl.pruned.root_hmac.tmp",
+            "audit.jsonl.root_hmac.root_hmac.tmp",
+            "audit.jsonl.root_hmac.tmp.tmp",
+            "audit.jsonl.20260101T0000001234.tmp",
+            "audit.jsonl.20260101T000000123-.root_hmac.tmp",
+            "audit.jsonl.20260101T000000123-abc.tmp",
+            "audit.jsonl.20260101T000000123.pruned.tmp",
+        ] {
+            assert_unrelated_tmp_allows_append("audit.jsonl", name);
+        }
+    }
+
+    /// Mid-rename: the active log's own `.tmp` file is detected.
     ///
     /// Simulates a write-to-tmp pattern that was interrupted before the final
     /// rename.
@@ -12955,7 +12914,7 @@ mod tests {
                         tmp_path: detected_tmp,
                         size_bytes,
                     },
-                ..
+                recovery_hint,
             })) => {
                 assert_eq!(
                     detected_tmp, tmp_path,
@@ -12965,6 +12924,11 @@ mod tests {
                     size_bytes,
                     tmp_content.len() as u64,
                     "size_bytes must reflect the file size"
+                );
+                assert_eq!(
+                    recovery_hint,
+                    "tmp file found — see docs/maintainers/audit-log-recovery.md §2.2. \
+                     Tmp file: audit.jsonl.tmp (12 bytes)."
                 );
             }
             other => panic!(

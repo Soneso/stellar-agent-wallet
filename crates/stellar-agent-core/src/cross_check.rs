@@ -4,6 +4,7 @@ use crate::{
     asset_id::CanonicalAsset,
     error::{NetworkError, WitnessUnavailableReason},
     profile::{
+        ProtectionRequirements,
         caip2::Caip2,
         schema::{MINIMUM_FLOOR, Profile},
     },
@@ -106,7 +107,7 @@ pub enum CrossCheckValue<'a> {
     Unvalued,
 }
 
-/// Why a testnet action continues without an oracle comparison.
+/// Why a standard-testnet action continues without an oracle comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CrossCheckSkip {
@@ -121,7 +122,7 @@ pub enum CrossCheckSkip {
 pub enum CrossCheckRequirement {
     /// Obtain the witness before signing.
     Required,
-    /// Continue on testnet with the specified warning.
+    /// Continue on standard testnet with the specified warning.
     Skipped(CrossCheckSkip),
     /// The amount is below its threshold and no memo observation requires comparison.
     NotRequired,
@@ -165,12 +166,25 @@ impl<'a> ThresholdSet<'a> {
 
     /// Looks up each source using asset equivalence and chooses the smaller threshold.
     ///
-    /// Off mainnet one available value suffices. On mainnet the result never
-    /// exceeds the value that applies without a profile value: the signed
-    /// threshold, else [`MINIMUM_FLOOR`] for XLM and its SAC, else none, which
-    /// the requirement rule refuses. An unsigned profile value can only lower it.
+    /// This chain-only compatibility entry applies default protections for `chain`.
+    /// Profile-aware callers use [`Self::threshold_for_requirements`].
     #[must_use]
     pub fn threshold_for(&self, chain: Caip2, asset: &CanonicalAsset) -> Option<i128> {
+        self.threshold_for_requirements(ProtectionRequirements::effective(chain, None), asset)
+    }
+
+    /// Looks up each source using asset equivalence under `requirements`.
+    ///
+    /// Standard profiles accept a profile or signed threshold. Protected profiles
+    /// never exceed the unprofiled bound: the signed threshold, else
+    /// [`MINIMUM_FLOOR`] for XLM and its actual-chain SAC, else none. An unsigned
+    /// profile threshold can only tighten that bound.
+    #[must_use]
+    pub fn threshold_for_requirements(
+        &self,
+        requirements: ProtectionRequirements,
+        asset: &CanonicalAsset,
+    ) -> Option<i128> {
         let profile = self.profile_threshold_for(asset);
         let signed = self.signed.and_then(|table| {
             table
@@ -197,15 +211,14 @@ impl<'a> ThresholdSet<'a> {
             }
             (profile, signed) => profile.or(signed),
         };
-        match chain {
-            Caip2::Testnet => composed,
-            Caip2::Mainnet => {
-                let unprofiled =
-                    signed.or_else(|| self.is_native(asset).then_some(i128::from(MINIMUM_FLOOR)));
-                composed
-                    .zip(unprofiled)
-                    .map(|(value, bound)| value.min(bound))
-            }
+        if requirements.is_protected() {
+            let unprofiled =
+                signed.or_else(|| self.is_native(asset).then_some(i128::from(MINIMUM_FLOOR)));
+            composed
+                .zip(unprofiled)
+                .map(|(value, bound)| value.min(bound))
+        } else {
+            composed
         }
     }
 
@@ -253,8 +266,9 @@ impl<'a> ThresholdSet<'a> {
 }
 
 /// Determines the witness requirement without constructing a client.
-/// Mainnet missing thresholds take precedence over memo observations.
-/// Testnet memo observations require a configured oracle even without a threshold.
+///
+/// This chain-only compatibility entry applies default protections for `chain`.
+/// Profile-aware callers use [`cross_check_requirement_for_requirements`].
 ///
 /// # Errors
 /// Refuses missing thresholds or required missing oracles on mainnet.
@@ -265,31 +279,52 @@ pub fn cross_check_requirement(
     oracle_configured: bool,
     memo_check: bool,
 ) -> Result<CrossCheckRequirement, NetworkError> {
+    cross_check_requirement_for_requirements(
+        ProtectionRequirements::effective(chain, None),
+        value,
+        thresholds,
+        oracle_configured,
+        memo_check,
+    )
+}
+
+/// Determines the witness requirement under `requirements` without constructing a client.
+///
+/// Protected missing thresholds refuse before memo handling. Standard testnet
+/// memo checks require a configured oracle even without a threshold, and skip
+/// with [`CrossCheckSkip::OracleNotConfigured`] when none is set.
+///
+/// # Errors
+/// Refuses missing asset thresholds or required missing oracles on protected profiles.
+pub fn cross_check_requirement_for_requirements(
+    requirements: ProtectionRequirements,
+    value: CrossCheckValue<'_>,
+    thresholds: &ThresholdSet<'_>,
+    oracle_configured: bool,
+    memo_check: bool,
+) -> Result<CrossCheckRequirement, NetworkError> {
     let threshold = match value {
-        CrossCheckValue::Amount { asset, .. } => thresholds.threshold_for(chain, asset),
+        CrossCheckValue::Amount { asset, .. } => {
+            thresholds.threshold_for_requirements(requirements, asset)
+        }
         CrossCheckValue::Unvalued => None,
     };
     let missing_asset = match value {
         CrossCheckValue::Amount { asset, .. } if threshold.is_none() => Some(asset),
         _ => None,
     };
-    match chain {
-        Caip2::Mainnet => {
-            if let Some(asset) = missing_asset {
-                return Err(NetworkError::WitnessUnavailable {
-                    reason: WitnessUnavailableReason::NoThresholdForAsset {
-                        asset: asset.clone(),
-                    },
-                });
-            }
+    if requirements.is_protected() {
+        if let Some(asset) = missing_asset {
+            return Err(NetworkError::WitnessUnavailable {
+                reason: WitnessUnavailableReason::NoThresholdForAsset {
+                    asset: asset.clone(),
+                },
+            });
         }
-        Caip2::Testnet => {
-            if missing_asset.is_some() && !memo_check {
-                return Ok(CrossCheckRequirement::Skipped(
-                    CrossCheckSkip::NoThresholdForAsset,
-                ));
-            }
-        }
+    } else if missing_asset.is_some() && !memo_check {
+        return Ok(CrossCheckRequirement::Skipped(
+            CrossCheckSkip::NoThresholdForAsset,
+        ));
     }
     let required = memo_check
         || match value {
@@ -304,13 +339,14 @@ pub fn cross_check_requirement(
     if oracle_configured {
         return Ok(CrossCheckRequirement::Required);
     }
-    match chain {
-        Caip2::Mainnet => Err(NetworkError::WitnessUnavailable {
+    if requirements.is_protected() {
+        Err(NetworkError::WitnessUnavailable {
             reason: WitnessUnavailableReason::OracleNotConfigured,
-        }),
-        Caip2::Testnet => Ok(CrossCheckRequirement::Skipped(
+        })
+    } else {
+        Ok(CrossCheckRequirement::Skipped(
             CrossCheckSkip::OracleNotConfigured,
-        )),
+        ))
     }
 }
 
@@ -810,5 +846,330 @@ mod tests {
             crate::error::WalletError::from(error).code(),
             "simulation.divergence"
         );
+    }
+
+    #[test]
+    fn protected_cross_check_requirement_matrix() {
+        use crate::profile::{ProtectionSetting, caip2::MAINNET_PASSPHRASE};
+
+        let standard_testnet =
+            ProtectionRequirements::derive(Caip2::Testnet, Some(ProtectionSetting::Standard))
+                .unwrap();
+        let protected_testnet = ProtectionRequirements::derive(
+            Caip2::Testnet,
+            Some(ProtectionSetting::MainnetEquivalent),
+        )
+        .unwrap();
+        let mainnet = ProtectionRequirements::derive(Caip2::Mainnet, None).unwrap();
+
+        let credit = classic();
+        let testnet_credit_sac =
+            CanonicalAsset::contract(&credit.sac_contract_id(TESTNET_PASSPHRASE).unwrap()).unwrap();
+        let testnet_native_sac = CanonicalAsset::contract(
+            &CanonicalAsset::Native
+                .sac_contract_id(TESTNET_PASSPHRASE)
+                .unwrap(),
+        )
+        .unwrap();
+        let mainnet_native_sac = CanonicalAsset::contract(
+            &CanonicalAsset::Native
+                .sac_contract_id(MAINNET_PASSPHRASE)
+                .unwrap(),
+        )
+        .unwrap();
+
+        let floor = i128::from(MINIMUM_FLOOR);
+        let unsigned_table =
+            CrossCheckThresholds::new(BTreeMap::from([(credit.clone(), 500)])).unwrap();
+        let raised_unsigned = ThresholdSet {
+            signed: None,
+            native_stroops: MINIMUM_FLOOR + 5_000,
+            table: &unsigned_table,
+            network_passphrase: TESTNET_PASSPHRASE,
+        };
+
+        // Protected profiles cap native/native-SAC at MINIMUM_FLOOR and refuse missing signed credit threshold.
+        for req in [protected_testnet, mainnet] {
+            let passphrase = req.chain().network_passphrase();
+            let native_sac = CanonicalAsset::contract(
+                &CanonicalAsset::Native.sac_contract_id(passphrase).unwrap(),
+            )
+            .unwrap();
+            let credit_sac =
+                CanonicalAsset::contract(&credit.sac_contract_id(passphrase).unwrap()).unwrap();
+            let set = ThresholdSet {
+                network_passphrase: passphrase,
+                ..raised_unsigned
+            };
+            for asset in [&CanonicalAsset::Native, &native_sac] {
+                assert_eq!(set.threshold_for_requirements(req, asset), Some(floor));
+                assert_eq!(
+                    cross_check_requirement_for_requirements(
+                        req,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: floor - 1,
+                        },
+                        &set,
+                        false,
+                        false,
+                    )
+                    .unwrap(),
+                    CrossCheckRequirement::NotRequired
+                );
+                assert_eq!(
+                    cross_check_requirement_for_requirements(
+                        req,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: floor,
+                        },
+                        &set,
+                        true,
+                        false,
+                    )
+                    .unwrap(),
+                    CrossCheckRequirement::Required
+                );
+                assert!(matches!(
+                    cross_check_requirement_for_requirements(
+                        req,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: floor,
+                        },
+                        &set,
+                        false,
+                        false,
+                    ),
+                    Err(NetworkError::WitnessUnavailable {
+                        reason: WitnessUnavailableReason::OracleNotConfigured
+                    })
+                ));
+                assert!(matches!(
+                    cross_check_requirement_for_requirements(
+                        req,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: 1,
+                        },
+                        &set,
+                        false,
+                        true,
+                    ),
+                    Err(NetworkError::WitnessUnavailable {
+                        reason: WitnessUnavailableReason::OracleNotConfigured
+                    })
+                ));
+                assert_eq!(
+                    cross_check_requirement_for_requirements(
+                        req,
+                        CrossCheckValue::Amount {
+                            asset,
+                            base_units: 1,
+                        },
+                        &set,
+                        true,
+                        true,
+                    )
+                    .unwrap(),
+                    CrossCheckRequirement::Required
+                );
+            }
+            // Missing signed threshold for credit and its SAC refuses BEFORE memo handling.
+            for asset in [&credit, &credit_sac] {
+                assert_eq!(set.threshold_for_requirements(req, asset), None);
+                for memo in [false, true] {
+                    for oracle in [false, true] {
+                        assert!(matches!(
+                            cross_check_requirement_for_requirements(
+                                req,
+                                CrossCheckValue::Amount {
+                                    asset,
+                                    base_units: 1,
+                                },
+                                &set,
+                                oracle,
+                                memo,
+                            ),
+                            Err(NetworkError::WitnessUnavailable {
+                                reason: WitnessUnavailableReason::NoThresholdForAsset { .. }
+                            })
+                        ));
+                    }
+                }
+            }
+            // Unvalued requires oracle, refuses when absent.
+            assert_eq!(
+                cross_check_requirement_for_requirements(
+                    req,
+                    CrossCheckValue::Unvalued,
+                    &set,
+                    true,
+                    false
+                )
+                .unwrap(),
+                CrossCheckRequirement::Required
+            );
+            assert!(matches!(
+                cross_check_requirement_for_requirements(
+                    req,
+                    CrossCheckValue::Unvalued,
+                    &set,
+                    false,
+                    false
+                ),
+                Err(NetworkError::WitnessUnavailable {
+                    reason: WitnessUnavailableReason::OracleNotConfigured
+                })
+            ));
+        }
+
+        // Protected testnet SAC equivalence uses the real testnet passphrase, never mainnet's.
+        assert_eq!(
+            raised_unsigned.threshold_for_requirements(protected_testnet, &testnet_native_sac),
+            Some(floor)
+        );
+        assert_eq!(
+            raised_unsigned.threshold_for_requirements(protected_testnet, &mainnet_native_sac),
+            None
+        );
+
+        // Signed native threshold below MINIMUM_FLOOR governs even when unsigned profile is above it.
+        let signed = BTreeMap::from([("native".to_owned(), 250), (credit.to_string(), 400)]);
+        let signed_below_floor = ThresholdSet {
+            signed: Some(&signed),
+            native_stroops: MINIMUM_FLOOR + 9_000,
+            table: &unsigned_table,
+            network_passphrase: TESTNET_PASSPHRASE,
+        };
+        for req in [protected_testnet, mainnet] {
+            assert_eq!(
+                signed_below_floor.threshold_for_requirements(req, &CanonicalAsset::Native),
+                Some(250)
+            );
+            assert_eq!(
+                cross_check_requirement_for_requirements(
+                    req,
+                    CrossCheckValue::Amount {
+                        asset: &CanonicalAsset::Native,
+                        base_units: 249,
+                    },
+                    &signed_below_floor,
+                    true,
+                    false,
+                )
+                .unwrap(),
+                CrossCheckRequirement::NotRequired
+            );
+            assert_eq!(
+                cross_check_requirement_for_requirements(
+                    req,
+                    CrossCheckValue::Amount {
+                        asset: &CanonicalAsset::Native,
+                        base_units: 250,
+                    },
+                    &signed_below_floor,
+                    true,
+                    false,
+                )
+                .unwrap(),
+                CrossCheckRequirement::Required
+            );
+            // Unsigned profile threshold of 500 cannot loosen signed credit threshold of 400.
+            assert_eq!(
+                signed_below_floor.threshold_for_requirements(req, &credit),
+                Some(400)
+            );
+            assert_eq!(
+                signed_below_floor.threshold_for_requirements(req, &testnet_credit_sac),
+                Some(400)
+            );
+        }
+
+        // Lowered unsigned profile threshold tightens the signed threshold on protected profiles.
+        let lowered_table =
+            CrossCheckThresholds::new(BTreeMap::from([(credit.clone(), 150)])).unwrap();
+        let tightened = ThresholdSet {
+            signed: Some(&signed),
+            native_stroops: 100,
+            table: &lowered_table,
+            network_passphrase: TESTNET_PASSPHRASE,
+        };
+        assert_eq!(
+            tightened.threshold_for_requirements(protected_testnet, &CanonicalAsset::Native),
+            Some(100)
+        );
+        assert_eq!(
+            tightened.threshold_for_requirements(protected_testnet, &credit),
+            Some(150)
+        );
+        assert_eq!(
+            tightened.threshold_for_requirements(protected_testnet, &testnet_credit_sac),
+            Some(150)
+        );
+
+        // Standard testnet retains unsigned thresholds, skip reasons, and below-threshold behavior.
+        assert_eq!(
+            raised_unsigned.threshold_for_requirements(standard_testnet, &CanonicalAsset::Native),
+            Some(i128::from(MINIMUM_FLOOR + 5_000))
+        );
+        assert_eq!(
+            raised_unsigned.threshold_for_requirements(standard_testnet, &credit),
+            Some(500)
+        );
+        assert_eq!(
+            cross_check_requirement_for_requirements(
+                standard_testnet,
+                CrossCheckValue::Amount {
+                    asset: &credit,
+                    base_units: 499,
+                },
+                &raised_unsigned,
+                false,
+                false,
+            )
+            .unwrap(),
+            CrossCheckRequirement::NotRequired
+        );
+        assert_eq!(
+            cross_check_requirement_for_requirements(
+                standard_testnet,
+                CrossCheckValue::Amount {
+                    asset: &credit,
+                    base_units: 500,
+                },
+                &raised_unsigned,
+                false,
+                false,
+            )
+            .unwrap(),
+            CrossCheckRequirement::Skipped(CrossCheckSkip::OracleNotConfigured)
+        );
+        let empty = CrossCheckThresholds::default();
+        let no_credit = ThresholdSet {
+            table: &empty,
+            ..raised_unsigned
+        };
+        assert_eq!(
+            cross_check_requirement_for_requirements(
+                standard_testnet,
+                CrossCheckValue::Amount {
+                    asset: &credit,
+                    base_units: 500,
+                },
+                &no_credit,
+                true,
+                false,
+            )
+            .unwrap(),
+            CrossCheckRequirement::Skipped(CrossCheckSkip::NoThresholdForAsset)
+        );
+        // Chain-only compatibility delegate keeps default requirements for each chain.
+        assert_eq!(
+            raised_unsigned.threshold_for(Caip2::Testnet, &credit),
+            Some(500)
+        );
+        assert_eq!(raised_unsigned.threshold_for(Caip2::Mainnet, &credit), None);
     }
 }

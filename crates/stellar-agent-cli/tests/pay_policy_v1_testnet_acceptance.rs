@@ -149,7 +149,11 @@ fn unique_profile_name() -> String {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
         .to_string()
         .to_string();
@@ -482,7 +486,11 @@ async fn pay_v1_per_tx_cap_denies_over_cap_and_submits_under_cap() {
     let profile_name = unique_profile_name();
 
     // Owner keypair, signed policy, profile and selected-store enrollment.
-    let owner_signing_key = SigningKey::generate(&mut OsRng);
+    let owner_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let owner_pubkey =
         write_signed_policy_toml(home.path(), &profile_name, &owner_signing_key, "native");
     write_profile_toml(home.path(), &profile_name);

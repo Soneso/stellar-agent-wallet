@@ -781,9 +781,9 @@ fn build_invoke_contract_args(
 /// rebuilding and re-submitting. A policy refusal keeps the criterion's own
 /// code, so the caller reads a refused cap rather than an endpoint failure.
 /// A mainnet refusal keeps the canonical `network.mainnet_write_forbidden`
-/// code. A ledger witness refusal keeps its own code and carries no
-/// transaction, because nothing was signed. Every other failure is reported as
-/// a network failure, which moved nothing.
+/// code. Total-budget epoch, intent, and ledger witness refusals keep their
+/// own wire codes and carry no transaction, because nothing was signed. Every
+/// other failure is reported as a network failure, which moved nothing.
 fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> DefiAdapterError {
     match error {
         stellar_agent_smart_account::SaError::MainnetWriteForbidden => {
@@ -807,7 +807,10 @@ fn map_submit_invoke_error(error: &stellar_agent_smart_account::SaError) -> Defi
             envelope_hash: envelope_hash.clone(),
             timeout_seconds: *timeout_seconds,
         },
-        refusal @ (stellar_agent_smart_account::SaError::IntentRecordUnavailable { .. }
+        refusal @ (stellar_agent_smart_account::SaError::TotalEpochUnavailable { .. }
+        | stellar_agent_smart_account::SaError::TotalEpochStale
+        | stellar_agent_smart_account::SaError::TotalEpochRetired
+        | stellar_agent_smart_account::SaError::IntentRecordUnavailable { .. }
         | stellar_agent_smart_account::SaError::IntentBindingMismatch { .. }
         | stellar_agent_smart_account::SaError::LedgerWitnessUnavailable { .. }
         | stellar_agent_smart_account::SaError::LedgerWitnessMismatch { .. }) => {
@@ -927,6 +930,20 @@ mod tests {
             (
                 stellar_agent_smart_account::SaError::LedgerWitnessMismatch { reason: "fixed" },
                 "simulation.divergence.ledger_skew",
+            ),
+            (
+                stellar_agent_smart_account::SaError::TotalEpochUnavailable {
+                    detail: "missing state".to_owned(),
+                },
+                "policy.total_epoch_unavailable",
+            ),
+            (
+                stellar_agent_smart_account::SaError::TotalEpochStale,
+                "policy.total_epoch_stale",
+            ),
+            (
+                stellar_agent_smart_account::SaError::TotalEpochRetired,
+                "policy.total_epoch_retired",
             ),
         ] {
             match map_submit_invoke_error(&error) {

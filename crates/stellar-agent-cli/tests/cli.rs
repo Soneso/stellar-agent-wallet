@@ -2,6 +2,9 @@
 
 #[path = "../src/common/approval_fixture.rs"]
 mod approval_fixture;
+#[cfg(all(unix, feature = "test-helpers"))]
+#[path = "../src/common/remote_consent_fixture.rs"]
+mod remote_consent_fixture;
 
 #[path = "cli/unified_dispatch.rs"]
 mod unified_dispatch;
@@ -20,6 +23,8 @@ mod audit_binding_cli;
 mod audit_path_discipline;
 #[path = "cli/audit_verify_codes.rs"]
 mod audit_verify_codes;
+#[path = "cli/balances_validation.rs"]
+mod balances_validation;
 #[path = "cli/classic_ledger.rs"]
 mod classic_ledger;
 #[path = "cli/consent_drain_source_order.rs"]
@@ -37,6 +42,10 @@ mod fee_reserve_boundary;
 mod fees_stats_endpoint_rules;
 #[path = "cli/fresh_v1_ceremony.rs"]
 mod fresh_v1_ceremony;
+#[path = "cli/friendbot_entry_discipline.rs"]
+mod friendbot_entry_discipline;
+#[path = "cli/friendbot_existing_account.rs"]
+mod friendbot_existing_account;
 #[path = "cli/halt_check_discipline.rs"]
 mod halt_check_discipline;
 #[path = "cli/keyring_classification_discipline.rs"]
@@ -74,6 +83,8 @@ mod profile_migrate_refusal_codes;
 mod profile_name_path_traversal_refused;
 #[path = "cli/profile_name_reconciliation.rs"]
 mod profile_name_reconciliation;
+#[path = "cli/profile_protections.rs"]
+mod profile_protections;
 #[path = "cli/profile_provenance_refusal.rs"]
 mod profile_provenance_refusal;
 #[path = "cli/profile_reconciliation_discipline.rs"]
@@ -96,6 +107,8 @@ mod rpc_error_text_redaction;
 mod smart_account_signer_free;
 #[path = "cli/staged_submit_probe_ordering.rs"]
 mod staged_submit_probe_ordering;
+#[path = "cli/toolset_resolution_discipline.rs"]
+mod toolset_resolution_discipline;
 #[path = "cli/trustline_held_reserve.rs"]
 mod trustline_held_reserve;
 #[path = "cli/tx_receipt_clear_integration.rs"]

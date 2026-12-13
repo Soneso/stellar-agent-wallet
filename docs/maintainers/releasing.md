@@ -1,5 +1,8 @@
 # Releasing
 
+Workflow details below describe the `next` tree being prepared for release.
+Release preparation and tags use `main`; its released workflow definitions can differ.
+
 See [Mainnet configurations and scope](../getting-started.md#mainnet-configurations-and-scope)
 for build configuration, admitted operations, and exclusions.
 
@@ -7,7 +10,18 @@ This page covers cutting a release tag, the checks the release and publish
 workflows run, the GitHub settings they rely on, and the crates.io publish
 dispatch.
 
+## Contributor documentation
+
+After contributor-facing files change, copy the same files to `main` in a separate pull request.
+Inspect the difference with `git diff --stat origin/main origin/next -- <files>`, replacing `<files>` with their paths.
+Keep `.github/labels.yml`, `preflight.sh`, check scripts, and their tests specific to each branch.
+
 ## Cut a release tag
+
+The release rehearsal runs the optimized Wasm identity and deployment security
+probes after building the Linux x86_64 binaries. A failed probe fails that job.
+See [What the workflow proves](building.md#what-the-workflow-proves)
+for the local reproduction command.
 
 1. Prepare the release in a pull request to `main`.
    Bump the workspace version, every internal dependency pin, and documentation
@@ -24,6 +38,11 @@ dispatch.
    python3 .github/scripts/changelog.py release --version VERSION
    ```
 
+   Rebuild `skills/stellar-agent-wallet.zip` with `bash .github/scripts/package-skill.sh`.
+   Verify it with `bash .github/scripts/package-skill.sh --check`.
+   Run `bash .github/scripts/preflight.sh --full` on the release candidate.
+   Pull requests into `next` validate source with `--check-source` and leave the archive for release preparation.
+
    Review the compiled entries and fragment deletions, then merge the
    preparation pull request.
    Rerun release mode when pending fragments remain, including fragments that
@@ -34,7 +53,11 @@ dispatch.
    It never deletes a fragment that holds an unreleased entry under this rule.
    If a fragment violates this rule, preserve every unreleased item in a new
    file before accepting deletion.
-2. Wait for CI to pass on that `main` commit.
+2. The tag needs no manual wait for CI. The release preflight requires the
+   push CI of that `main` commit and waits up to 80 minutes for a required run
+   that has not finished, as
+   [What the release preflight refuses](#what-the-release-preflight-refuses)
+   describes.
 3. From a checkout of that commit, check the workspace members on crates.io:
 
    ```bash
@@ -60,13 +83,28 @@ The tag push starts `.github/workflows/release.yml`. Tag only a commit on
 same script with `--warn`, annotates the run with one warning per missing
 member, and the release proceeds.
 
-The changelog guard checks pull requests into `mainnet-write`.
+The changelog guard checks pull requests into `next`.
+Remove direct `CHANGELOG.md` edits from branch history; a later revert still fails the guard.
 An eligible sync merge there has exactly two parents and brings new ancestry
 from `main` through its second parent.
 Its `CHANGELOG.md` equals the clean three-way merge over the parents' merge
 base, preserving both sides' lines.
 The guard refuses conflicts; a maintainer resolves and merges them.
 The guard never accepts hand-resolved changelog bytes.
+It protects every `changelog.d/` path present at the PR merge base and paths
+imported from `main` by eligible sync merges, in descendants of those merges.
+A PR may revise a fragment it adds itself before such an import.
+In sync and update merges, the fragment README must equal the incoming
+version, and its first-parent version must equal the merge base.
+The guard refuses two-sided README changes and deletions on either side.
+An update merge may take its second parent from the ancestry of the PR base
+on `next`; its changelog paths must equal the clean three-way result,
+including fragments deleted on `next`.
+Every sync result matches the clean three-way result for every fragment path.
+A deletion requires unchanged bytes and mode on `next` since the merge base
+and absence on `main`; keeping that released fragment also fails.
+The workflow loads the guard from the PR base. These rules apply to every PR
+whose base contains them, including open PRs after their next run.
 
 ## What the release preflight refuses
 
@@ -77,6 +115,14 @@ these holds:
   `-<prerelease>` suffix of letters, digits, and dots.
 - The tagged commit is not an ancestor of `origin/main`
   (`.github/scripts/check-ref-on-main.sh`).
+- The tagged commit lacks a successful push run on `main` of any of these
+  workflows: `ci.yml`, `coverage.yml`, `install-surface.yml`,
+  `vendored-wasm.yml`, and `changelog.yml`
+  (`.github/scripts/check-run-evidence.py`). The latest attempt of each run
+  counts, and the `ci.yml` run needs a completed, successful
+  `ci-result (main)` job of that run and attempt. A required run that is
+  requested, waiting, pending, queued, or in progress is waited for up to 80
+  minutes.
 - A workspace member's version differs from the tag.
 - A workspace member's `repository` differs from this repository's URL.
 - `CHANGELOG.md` has no heading for the version.
@@ -96,6 +142,30 @@ changelog; reviewers enforce this policy on `main`.
 The release workflow reads the folded entries and leaves the tagged tree
 unchanged.
 
+Only `ci.yml` accepts a dispatched run in place of its push run. When the
+`ci.yml` push run of the tagged commit was cancelled or failed for a reason
+outside the commit, start a full run while `main` still points at the commit:
+
+```bash
+gh workflow run ci.yml --ref main
+```
+
+Once `main` has moved on, dispatch the run on the tag instead:
+
+```bash
+gh workflow run ci.yml --ref v<version>
+```
+
+The check accepts the dispatched run when it succeeds with
+`ci-result (main)` or `ci-result (v<version>)`. Then rerun the failed jobs of
+the Release workflow run. A failed push run of another required workflow
+fails the check; rerun that push run, then the failed Release jobs. A missing
+push run of another required workflow cannot be rerun, and the check accepts
+no dispatched run of that workflow, so the release needs a new commit on
+`main` and a new tag.
+The preflight job holds `actions: read` to list the runs; the workflow token
+reaches only the evidence step.
+
 A tag push runs the `release.yml` of the tagged commit. These checks therefore
 bind only tags whose commit carries them. The settings in
 [GitHub settings](#github-settings) bind the rest.
@@ -103,6 +173,25 @@ bind only tags whose commit carries them. The settings in
 ## Jobs and credentials
 
 No job that holds a credential compiles code or runs dependency code.
+
+The `signing-env` check confines `APPLE_` secrets to the two signing jobs.
+A non-signing job may read `secrets[vars.NAME]` with an eligible environment name.
+The environment must be a string or a mapping whose `name` is a string, non-empty after stripping whitespace.
+After stripping, only a literal without `${{`, or exactly `${{ vars.NAME }}` or `${{ needs.JOB.outputs.NAME }}` gives the allowance.
+Every other value gives no allowance, including other contexts, functions, quoted strings, bracket reads, and mixed templates; a `secrets[vars.NAME]` read in such a job counts as an unrestricted secret read.
+Expression identifiers are ASCII; job and output names may contain hyphens.
+Context keywords ignore case; whitespace is allowed inside delimiters and around dots.
+The whole index must be one ASCII dot-form variable property read; context names are case-insensitive.
+A repository variable names the secret, and only maintainers set it in repository settings.
+Pull requests and dispatch inputs cannot change that variable.
+Other dynamic indices, wildcards, and whole-context secret reads require a signing job.
+References to `release-signing` are forbidden outside signing jobs regardless of case,
+except for the single pinned guard comparison in the `config` job of `testnet.yml`.
+An expression the parser refuses counts as an unrestricted secret read.
+Job and step `if` values without `${{` are implicit expressions.
+A value containing `${{` anywhere is a template, and every `${{ }}` in it is evaluated, including after quoted prefixes.
+Other `if` keys hold plain values unless they contain `${{ }}`.
+The `workflow-mapping` rule rejects a workflow whose `env`, or a job or step whose `with` or `env`, is not a mapping and reports its location.
 
 | Workflow | Job | Credential | Compiles code |
 |---|---|---|---|
@@ -117,7 +206,7 @@ No job that holds a credential compiles code or runs dependency code.
 | `release.yml` | `provenance` | OIDC token, `contents: write` | no |
 | `release.yml` | `publish` | `contents: write` | no |
 | `publish.yml` | `verify` | none | yes |
-| `publish.yml` | `vendored-wasm` | none | yes |
+| `publish.yml` | `release-evidence` | `contents: read`, `actions: read` | no |
 | `publish.yml` | `publish` | OIDC token for crates.io, in `crates-io` | no |
 | `publish.yml` | `verify-install` | none | yes |
 | `notarize-smoke.yml` | `build` | none | yes |
@@ -157,40 +246,77 @@ secret, and no expression that reads the workflow token. Both build jobs must
 call the shared build, Perl, and libsodium scripts under `.github/scripts/release/`.
 The build immediately follows the environment setup, and its first action
 checks compiler overrides and cargo configuration files.
+The rehearsal then runs the optimized Wasm identity and deployment security
+probes on the x86_64 Linux leg. A failed probe fails that build job.
 
 Each release verification step must run its check as an unconditional
-command: the archive check, the provenance content and source discipline
-checks, the packaged marker check, and the install check. A comment, an
+command: the archive check, the provenance content, signature, and source
+discipline checks, the packaged marker check, and the install check. A comment, an
 operator that ignores the status, or a condition fails the check. The
 verification jobs hold no publishing or signing credential, their token has
 `contents: read`, and they download the run's artifacts and the registry
 dependencies. The archive checks run on a runner of each release target, and
 the rehearsal packages with the toolchain that `publish.yml` packages with.
-In `ci.yml`, `feature-discipline` runs unconditionally. The other feature jobs
-skip only a documentation-only pull request into `mainnet-write`, where
+In `ci.yml`, `feature-discipline` runs unless cancelled. The other feature jobs
+also skip documentation-only pull requests and unforced pushes into `next`, where
 `docs-tests` runs instead. Each job runs its defining commands unconditionally.
+CI distinguishes documentation-only, no Rust input, and full changes.
+Pull requests and unforced pushes into `next` with known paths outside Rust inputs also skip the Rust feature jobs.
+The no-Rust class keeps `feature-discipline` and `release-shape` and runs `docs-tests`.
+Other events and uncertain diffs run the full set.
 
 The `release-cache` rule refuses cache actions in the release and rehearsal.
 Both build cold from locked sources. The `release-toolchain` rule requires
 both builds to install `RELEASE_TOOLCHAIN` and pin `RUSTUP_TOOLCHAIN` before
 compilation, with the same value as `publish.yml`.
 
-The `release-wasm-gate` rule requires `hashes` and `publish` to depend on the
-local vendored Wasm workflow call, without conditions, inputs, or secrets, so
-signing, provenance, and publication wait for the rebuild. The called
+The `release-wasm-gate` rule requires `sign-macos`, `hashes`, and `publish` to
+depend on the unconditional local vendored Wasm workflow call without inputs or
+secrets. It also forbids job-level `if` and `continue-on-error` on `sign-macos`.
+Apple signing and notarization, hashing, cosign signing, provenance, and
+publication therefore wait for rebuild and macOS portability success. The called
 workflow declares `workflow_call`; every cache step starts its condition with
-`github.ref_type != 'tag' && !inputs.publication`, so tag and publication runs
+`github.ref_type != 'tag'`, so tag runs
 use no cache. Its rebuild runs exactly when the tree check asks
 for one, reads both stellar-cli artifacts of its own run, uses no cache, and
-rebuilds and compares unconditionally. No job or step of it continues on an
-error, and no step of the tree check, the rebuild, or the gate suppresses a
-failure. The gate job runs on `always()`, needs the four other jobs, and runs
-the gate command with each job result and the run's ref type. On a tag the
-gate passes only after a rebuild.
+rebuilds and compares unconditionally. When a rebuild is needed,
+`macos-portability` runs after `check`, in parallel with the stellar-cli jobs
+and `rebuild`. The rebuild waits for both CLI jobs.
+Portability runs on `macos-26` with a 60-minute timeout and uses no cache.
+It runs the rebuild script's self-test with `/bin/bash` for Bash 3.2 and BSD tools,
+using the default shell and no workflow, job, or step environment overrides.
+No job or step continues on an error. No step of the tree check, portability,
+rebuild, or gate suppresses a failure.
+The gate job runs on `always()`, needs the five other jobs, and passes
+each job result and the run's ref type to one gate command.
+Rebuild, portability, and both CLI jobs must succeed when a rebuild is needed
+and must be skipped otherwise. A tag requires a rebuild.
+
+The `publish-release-evidence` rule makes crate publication depend on
+`release-evidence`. This job holds only `contents: read` and `actions: read`.
+It has no environment, toolchain installation, Cargo command, or compile step.
+It checks the Release run, signatures, provenance with run binding, and tree.
+Its steps must match a pinned template in count, order, keys, and values.
+Run blocks split on newline characters, trim spaces and tabs, and drop empty
+lines; comments remain part of the comparison. Any other step, key, environment
+entry, comment, or run line fails. The report names the first differing step and
+field. Change the job and its template in the same commit.
+Job settings and credential expressions have separate checks. Only the API steps
+receive `GH_TOKEN: ${{ github.token }}`; every other expression reads no secret or
+token. The job times out after 15 minutes.
+The template does not judge scripts, actions, downloaded artifacts, or runtime
+GitHub evidence. See [the template limits](building.md#vendored-wasm-rebuild)
+for the settings and shell behavior it does not pin.
 
 The `release-publish-sums` rule requires an unconditional checksum check before
 publication. The archives under `all-artifacts` must equal `SHA256SUMS` by
-name, count, and digest.
+name, count, and digest: exactly five archives must be present. `all-signatures`
+must hold six regular, non-symlink bundles: `<archive>.sigstore.json` for each
+archive and `SHA256SUMS.sigstore.json`. Missing, duplicate, or extra bundles fail publication.
+The signing job requires all five manifest-listed archives and `SHA256SUMS`,
+then signs all six files with cosign v3.1.6. Its upload fails on missing files.
+The uncredentialed `verify-provenance` job waits for signing and verifies every
+bundle with the same cosign version, identity, issuer, and workflow SHA.
 
 The build copies `stellar-agent` to `stellar-agent-mcp` and compares the
 bytes, so the `sign-macos` job receives one executable under two names as a
@@ -223,7 +349,7 @@ them before the next release.
 
 - A tag ruleset on `refs/tags/v*` that restricts creations, updates, and
   deletions, with a bypass list of release maintainers only.
-- The rulesets for `main` and `mainnet-write` require the `changelog` check.
+- The rulesets for `main` and `next` require the `changelog` check.
 - The `release-signing` environment:
   - The five secrets `APPLE_DEVELOPER_ID_P12`,
     `APPLE_DEVELOPER_ID_P12_PASSWORD`, `APPLE_ASC_API_KEY_P8`,
@@ -249,7 +375,7 @@ Apply the `release-signing` settings in this order:
 3. Delete the repository copies of the secrets.
 4. Run the notarization smoke from `main`.
 
-## Bump the publish toolchain
+## Bump the wallet toolchain
 
 `publish.yml` sets `RELEASE_TOOLCHAIN` to an exact Rust release. The `verify`,
 `publish`, and `verify-install` jobs install that release and set
@@ -257,8 +383,12 @@ Apply the `release-signing` settings in this order:
 refuses any other `cargo` or `rustc` version, since the archive bytes can
 depend on the cargo version.
 
-To bump it, change `RELEASE_TOOLCHAIN` in `publish.yml`, `release.yml`, and
-`release-rehearsal.yml` in one pull request and merge it before the dispatch.
+To bump it, change `rust-toolchain.toml`, every workflow `toolchain:` input,
+and the three `RELEASE_TOOLCHAIN` lines in one pull request. Release inputs
+keep `${{ env.RELEASE_TOOLCHAIN }}` and read the updated value.
+`check-workflow-invariants.py` enforces these matching versions.
+The vendored Wasm recipe keeps its separate compiler pins.
+Merge the pull request before the dispatch.
 `rustup check` and `https://static.rust-lang.org/dist/channel-rust-stable.toml`
 show the current stable release.
 
@@ -275,11 +405,18 @@ gh workflow run publish.yml --ref main -f tag=v<version>
   which builds and packages every workspace member, the unpublished
   acceptance member included. It uploads the archive checksums as
   `SHA256SUMS` and holds no credential.
-- `vendored-wasm` rebuilds every vendored contract Wasm file of the tag's
-  verified commit from its pinned source with the pinned tools and compares
-  the bytes. It holds no credential and builds both stellar-cli binaries
-  from source.
-- `publish` starts only after that rebuild passes and the `crates-io` approval.
+- `release-evidence` requires exactly one Release push run for the tag and
+  verified commit. Its latest attempt, every reusable Wasm job, and
+  `verify-provenance` must succeed. It verifies the published release's six
+  cosign bundles and the SLSA signatures for all five archives.
+  The Wasm jobs must include the tree check, both stellar-cli builds, rebuild,
+  macOS portability, and gate.
+  Each checked job belongs to that run and an attempt no later than its latest.
+  The release must be published, with exactly the five manifest archives,
+  `SHA256SUMS`, six bundles, and the named provenance file. Any other asset fails.
+  The provenance must name that run, an attempt no later than its latest,
+  and the tag's commit. The job also checks the tagged Wasm tree offline.
+- `publish` starts only after verification, Release evidence, and the `crates-io` approval.
   It refuses a tag that moves after verification. It regenerates the archives
   without building and requires them to equal `SHA256SUMS`. It then mints a
   short-lived token through Trusted Publishing and uploads each crate with
@@ -290,13 +427,16 @@ gh workflow run publish.yml --ref main -f tag=v<version>
 - After a partial run, dispatch the same tag again. A crate already on
   crates.io passes when its checksum matches.
 
-`-f verify_only=true` runs only `verify`, for example to rehearse a tag before
-the approval.
+`-f verify_only=true` runs `verify` and `release-evidence`, for example to
+rehearse a tag before the approval.
 
 The `verify` and `publish` jobs package the tag's tree and run the scripts of
-the commit the dispatch runs on, which is `main` for a publish. The
-`vendored-wasm` job runs the rebuild script of the tagged commit, so a tag
-whose script does not accept the `publication` ref type stops at that gate.
+the commit the dispatch runs on, which is `main` for a publish.
+`release-evidence` checks out the verified tag commit, which defines the rebuild
+recipe. The Release head SHA, provenance source commit, checkout, and tag
+commit must agree. It uses published GitHub Release assets, which outlive
+the seven-day Actions artifacts. Draft releases and missing or extra archives
+or bundles fail the check.
 The tier lists in `publish-crates.sh` must match the tag's publishable
 workspace members, so a tag with another member set stops before any upload.
 Every tag up to `v0.1.0-alpha.9` has another member set, so none of them can be
@@ -376,6 +516,10 @@ with the release's setup steps and its build command. The version is the
 target as the release does and uploads each as the artifact
 `rehearsal-<target>`, kept for 7 days. The macOS archives are unsigned and not
 notarized, and the run hashes, attests, and publishes nothing.
+After building the x86_64 Linux binaries, the rehearsal runs the optimized
+Wasm identity and deployment security probes. A failed probe fails the job.
+The [local reproduction command](building.md#what-the-workflow-proves)
+runs these probes with `cargo test --release`.
 
 The workflow holds no credential: its token reads the repository contents and
 nothing else. The release and rehearsal restore and save no cache, so both
@@ -413,19 +557,24 @@ run uploads no signed archive.
 
 ### Feature-state checks
 
-Release, publish, and rehearsal expect `mainnet-write` to be on. The shared
-build script runs the environment guard immediately before the release recipe.
-Archive verification executes both packaged binaries and checks their embedded
-markers. Archive and host checks also refuse three test-override literals:
+Release, publish, and rehearsal expect `mainnet-write` to be on.
+Release acceptance is a dispatch on the frozen `next` commit with
+`full_run=true`, an empty filter, and `mainnet_write=true`.
+Run acceptance before integrating `next` into `main`.
+The shared build script runs the environment guard immediately before the
+release recipe. Archive verification executes both packaged binaries and checks
+their name and version lines and embedded markers. Archive and host checks also
+refuse three test-override literals:
 `STELLAR_AGENT_HOME`, `STELLAR_AGENT_TEST_`, and `.stellar-agent-test-sandbox`.
-Hashing depends on archive
-verification and on the vendored Wasm rebuild of the tagged commit, so
-signing and provenance wait for that rebuild. Publication depends on the
-provenance content check, the source discipline check, and the rebuild.
-Crate publication also requires a rebuild of every vendored Wasm file of the
-verified tag's commit from its pinned source with pinned tools and matching
-bytes. A failed, canceled, or skipped rebuild stops it before the registry
-credential is requested.
+Apple signing and notarization (`sign-macos`) depend on the vendored Wasm
+rebuild of the tagged commit. Hashing depends on archive verification and on
+that rebuild. Apple signing and notarization, hashing, cosign signing,
+provenance, and publication therefore wait for that rebuild. Publication depends
+on the provenance content check, signature verification, the source discipline
+check, and the rebuild.
+Crate publication proves that the Release run rebuilt and gated the vendored
+Wasm of the verified tag commit. Failed, canceled, or skipped Release jobs
+stop publication before the registry credential is requested.
 
 The generic SLSA generator records source identity and checksum subjects.
 It records the `vars` context, which holds the repository, organization, and
@@ -437,7 +586,9 @@ with exactly the 15 keys in `ENVIRONMENT_KEYS` in
 Its `github_sha1`, `github_ref` and `github_repository_owner` values must match
 the commit, ref and repository owner arguments. Its `github_ref_type` must be
 `tag`, and its `github_event_name` must be `push`.
-The other environment values vary per run and are not compared.
+For crate publication, `github_run_id` must equal the selected Release run ID.
+Its positive `github_run_attempt` must not exceed that run's latest attempt.
+Other environment values vary per run and are not compared.
 The checker also pins the generic build type, the builder, the source,
 and the exact subjects. The release workflow, the reusable workflows it calls,
 and its local actions never read the `vars` context, and the `release-vars`
@@ -460,14 +611,59 @@ They do not establish compiler execution against a compromised build job.
 the content checker validates the statement's fields.
 
 The publish verification job checks the binaries produced from unpacked crate
-sources, including their freshness. The install check runs only after a real
+sources, including their freshness, names, and validated tag version. The install check runs only after a real
 publish, retries index propagation a bounded number of times, and verifies both
-installed binaries. It holds no publishing credential.
+installed binaries against the validated tag version and their names.
+It holds no publishing credential.
 Package and install inventory rows use these marker checks as their evidence.
 They require no graph claim about registry sources.
 
-The checks that the ruleset of `main` requires include the five feature jobs
-of `ci.yml`: `feature-on-clippy`, `feature-on-test`, `feature-on-doc`,
-`feature-discipline`, and `release-shape`. The `coverage` required check
+For full changes, the `ci-result` aggregate requires `feature-on-clippy`, `feature-on-doc`,
+`feature-discipline`, and `release-shape`, along with both test matrices:
+the `test` and `feature-on-test` shards, `test-extra`, and `feature-on-test-extra`.
+For reduced classes, it requires the skips and successes specified in [Building](building.md#gate-suite).
+The `coverage` check
 needs both coverage measurement jobs and enforces the floors of both feature
-configurations.
+configurations when measurement is required.
+Each measurement job runs instrumented nextest over the whole workspace,
+unpartitioned under the CI profile, and uploads a summary report of per-file
+line counts.
+Opening, pushing to, or reopening a pull request evaluates coverage.
+The Coverage workflow emits the `coverage` result on every triggered event on both branches.
+Branch protection requires `coverage` on `main` only; on `next` it requires
+`ci-result (next)`, `changelog`, `install surface`, and `vendored-wasm`, and a
+red push coverage floor binds through the merge stop below.
+An unlabeled pull request into `next` defers measurement to the push after merge.
+Deferral requires successful classification and both measurement jobs skipped.
+The `coverage` label requires both measurements and floors, including for docs-only pull requests.
+Adding or removing a label takes effect on the next push or reopen.
+Editing or labeling a pull request starts no Coverage run.
+Pull requests into `main` always require both floors.
+Pushes to `main`, schedules, and `workflow_dispatch` measure as well.
+Pushes to `next` measure unless classification proves the change is docs-only.
+A known red coverage floor on a push to `next` stops further merges into `next`.
+The corrective fix may merge to restore the floors.
+Ordinary integration resumes when that fix's push coverage is green.
+Merges need not wait for every pending coverage push; the stop applies when a failure is known.
+
+An approved pull request whose current head passed every required check is not
+updated only because `next` moved.
+Before merging, a maintainer checks its merge with the latest locally available `next`.
+The maintainer runs local preflight on that candidate and the applicable changed-crate
+checks in both feature states, then records the result.
+A clean text merge alone does not prove compatibility.
+
+A full CI round on the updated head is required for merge conflicts, changes
+to the same dependency on both sides, or changes to the same source file under
+`crates/` on both sides.
+Full rounds retain every applicable named check and the coverage policy above.
+The `coverage` label remains the opt-in for measurement before merge.
+The second review for signing paths, key handling, or serialized state still applies.
+This policy requires no repository setting changes.
+
+Two review-ready pull requests may share one combined branch and one full CI round.
+Validate the final combined candidate and merge only that validated content.
+Any change to the candidate requires fresh validation.
+Record the combined round's run link in both pull requests, preserving review and attribution.
+If the combined round fails, split the changes and validate them one by one.
+This is a manual bundle policy.

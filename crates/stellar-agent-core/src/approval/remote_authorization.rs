@@ -1,6 +1,6 @@
 //! Current remote-approval authorization, read from disk at every check.
 //!
-//! An operator credential may consent over the remote-approval listener only
+//! On standard testnet an operator credential may consent over the listener only
 //! while two independent records both admit it: the profile's
 //! `[remote_approval] allowed_credentials` list names its ID, and the
 //! operator-credential store holds its enrolled record. Either record can be
@@ -18,6 +18,8 @@
 //! from the list or from the store refuses with
 //! `approval.operator_credential_revoked`. An empty list admits nobody. No
 //! failure ever falls back to an earlier successful read.
+//! Protected profiles refuse this ordinary authorization before allowlist or
+//! enrollment lookup; their consent requires the verified signed policy.
 //!
 //! # What a check establishes
 //!
@@ -38,6 +40,11 @@ use super::operator_credentials::{
     OperatorApprovalCredentialStore, default_operator_approval_credentials_path,
 };
 
+#[cfg(test)]
+thread_local! {
+    static CREDENTIAL_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Where a profile's remote-approval authorization lives on disk.
 ///
 /// Holds the validated profile name, the profile directory pinned when the
@@ -50,45 +57,66 @@ pub struct RemoteApprovalAuthority {
     credentials_path: PathBuf,
 }
 
-/// The remote-approval authorization a profile grants at one read.
+/// A stored profile and its remote settings at one read.
 ///
 /// Produced only by [`RemoteApprovalAuthority::load_current`] and
-/// [`RemoteApprovalAuthority::require_credential`]; it records what the two
-/// files said when they were read and is never refreshed.
+/// [`RemoteApprovalAuthority::require_credential`], which also checks enrollment.
+/// The snapshot is never refreshed and grants no protected consent.
 #[derive(Clone)]
 pub struct RemoteApprovalAuthorization {
+    profile: crate::profile::schema::Profile,
     chain: Caip2,
-    rp_id: String,
-    allowed_credentials: Vec<String>,
+    remote: crate::profile::schema::RemoteApprovalConfig,
 }
 
 impl std::fmt::Debug for RemoteApprovalAuthorization {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RemoteApprovalAuthorization")
             .field("chain", &self.chain.caip2_str())
-            .field("rp_id", &self.rp_id)
-            .field("allowed_credentials", &self.allowed_credentials.len())
+            .field("rp_id", &self.remote.rp_id)
+            .field(
+                "allowed_credentials",
+                &self.remote.allowed_credentials.len(),
+            )
             .finish()
     }
 }
 
 impl RemoteApprovalAuthorization {
-    /// The chain of the profile that granted this authorization.
+    /// The stored profile read without environment overlays in this snapshot.
+    #[must_use]
+    pub fn profile(&self) -> &crate::profile::schema::Profile {
+        &self.profile
+    }
+
+    /// Actual requirements derived from this snapshot's stored profile.
+    #[must_use]
+    pub fn requirements(&self) -> crate::profile::ProtectionRequirements {
+        self.profile.protection_requirements()
+    }
+
+    /// The chain of the stored profile in this snapshot.
     #[must_use]
     pub fn chain(&self) -> Caip2 {
         self.chain
     }
 
+    /// The enabled remote configuration read with this profile snapshot.
+    #[must_use]
+    pub fn remote_config(&self) -> &crate::profile::schema::RemoteApprovalConfig {
+        &self.remote
+    }
+
     /// The relying-party ID the profile's `[remote_approval]` block names.
     #[must_use]
     pub fn rp_id(&self) -> &str {
-        &self.rp_id
+        &self.remote.rp_id
     }
 
     /// The profile's `allowed_credentials` list as read.
     #[must_use]
     pub fn allowed_credentials(&self) -> &[String] {
-        &self.allowed_credentials
+        &self.remote.allowed_credentials
     }
 
     /// Whether the list as read names `credential_id_b64url`.
@@ -96,6 +124,7 @@ impl RemoteApprovalAuthorization {
     pub fn allows(&self, credential_id_b64url: &str) -> bool {
         !credential_id_b64url.is_empty()
             && self
+                .remote
                 .allowed_credentials
                 .iter()
                 .any(|allowed| allowed == credential_id_b64url)
@@ -160,6 +189,12 @@ impl RemoteApprovalAuthority {
         &self.profile_name
     }
 
+    /// The profile directory pinned when this authority was constructed.
+    #[must_use]
+    pub fn profile_dir(&self) -> &Path {
+        &self.profile_dir
+    }
+
     /// The operator-credential store this authority reads.
     #[must_use]
     pub fn credentials_path(&self) -> &Path {
@@ -170,6 +205,7 @@ impl RemoteApprovalAuthority {
     ///
     /// Reads the stored profile file without environment overlays, so no
     /// process environment can widen the list.
+    /// This describes either protection setting; it grants no protected consent.
     ///
     /// # Errors
     ///
@@ -183,7 +219,7 @@ impl RemoteApprovalAuthority {
             None,
         )
         .map_err(|e| unavailable(format!("the profile cannot be read: {e}")))?;
-        let Some(remote) = profile.remote_approval else {
+        let Some(remote) = profile.remote_approval.as_ref() else {
             return Err(unavailable("the profile has no [remote_approval] block"));
         };
         if !remote.enabled {
@@ -191,8 +227,8 @@ impl RemoteApprovalAuthority {
         }
         Ok(RemoteApprovalAuthorization {
             chain: profile.chain_id,
-            rp_id: remote.rp_id,
-            allowed_credentials: remote.allowed_credentials,
+            remote: remote.clone(),
+            profile,
         })
     }
 
@@ -204,8 +240,8 @@ impl RemoteApprovalAuthority {
     ///
     /// - `approval.remote_authorization_unavailable` for any
     ///   [`Self::load_current`] refusal, a profile chain other than
-    ///   `expected_chain`, a relying-party ID other than `expected_rp_id`, or
-    ///   an operator-credential store that cannot be read.
+    ///   `expected_chain`, a relying-party ID other than `expected_rp_id`,
+    ///   protected requirements, or an operator-credential store that cannot be read.
     /// - `approval.operator_credential_revoked` when the current list does
     ///   not name `credential_id_b64url` or the store holds no record for it.
     pub fn require_credential(
@@ -215,13 +251,16 @@ impl RemoteApprovalAuthority {
         expected_rp_id: Option<&str>,
     ) -> Result<RemoteApprovalAuthorization, WalletError> {
         let authorization = self.load_current()?;
+        if authorization.requirements().is_protected() {
+            return Err(unavailable("protected consent requires the signed policy"));
+        }
         if authorization.chain != expected_chain {
             return Err(unavailable(
                 "the profile's chain differs from the approval's chain",
             ));
         }
         if let Some(expected) = expected_rp_id
-            && authorization.rp_id != expected
+            && authorization.rp_id() != expected
         {
             return Err(unavailable(
                 "the profile's remote-approval rp_id differs from the listener's",
@@ -232,6 +271,8 @@ impl RemoteApprovalAuthority {
                 "the operator credential is not in the profile's allowed_credentials list",
             ));
         }
+        #[cfg(test)]
+        CREDENTIAL_READS.with(|reads| reads.set(reads.get() + 1));
         let enrolled = OperatorApprovalCredentialStore::new(self.credentials_path.clone())
             .find_by_credential_id(credential_id_b64url)
             .map_err(|e| {
@@ -348,6 +389,16 @@ mod tests {
             .require_credential(&credential_id(1), Caip2::Testnet, Some(RP_ID))
             .unwrap();
         assert_eq!(authorization.rp_id(), RP_ID);
+        assert_eq!(authorization.allowed_credentials(), &[credential_id(1)]);
+        assert_eq!(
+            authorization.remote_config(),
+            &remote_config(true, RP_ID, vec![credential_id(1)])
+        );
+        assert_eq!(
+            authorization.profile().remote_approval.as_ref(),
+            Some(authorization.remote_config())
+        );
+        assert!(format!("{authorization:?}").contains(RP_ID));
         assert!(authorization.allows(&credential_id(1)));
     }
 
@@ -500,5 +551,79 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), "approval.remote_authorization_unavailable");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn remote_authority_refuses_protected_allowlist_fallback() {
+        use crate::profile::ProtectionSetting;
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        for default_paths in [false, true] {
+            let f = fixture();
+            f.allow(&[credential_id(1)]);
+            f.enroll(1);
+            let authority = if default_paths {
+                RemoteApprovalAuthority::for_profile("remote").unwrap()
+            } else {
+                f.authority.clone()
+            };
+            let mut profile = f.authority.load_current().unwrap().profile().clone();
+            let save = |profile: &Profile| {
+                crate::profile::loader::save_to_dir("remote", profile, authority.profile_dir())
+                    .unwrap();
+            };
+            save(&profile);
+            if default_paths {
+                let record = OperatorApprovalCredentialStore::new(f.credentials_path())
+                    .find_by_credential_id(&credential_id(1))
+                    .unwrap()
+                    .unwrap();
+                OperatorApprovalCredentialStore::new(authority.credentials_path().to_path_buf())
+                    .enroll(record)
+                    .unwrap();
+            }
+            let standard = authority
+                .require_credential(&credential_id(1), Caip2::Testnet, Some(RP_ID))
+                .unwrap();
+            assert!(!standard.requirements().is_protected());
+            assert_eq!(standard.profile().chain_id, Caip2::Testnet);
+            assert_eq!(
+                code(authority.require_credential(&credential_id(2), Caip2::Testnet, Some(RP_ID))),
+                "approval.operator_credential_revoked"
+            );
+            profile.protections = Some(ProtectionSetting::MainnetEquivalent);
+            profile.version = profile.protection_requirements().schema_version();
+            for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                profile.chain_id = chain;
+                profile.network_passphrase = chain.network_passphrase().to_owned();
+                profile.version = profile.protection_requirements().schema_version();
+                for empty in [false, true] {
+                    profile
+                        .remote_approval
+                        .as_mut()
+                        .unwrap()
+                        .allowed_credentials = if empty {
+                        vec![]
+                    } else {
+                        vec![credential_id(1)]
+                    };
+                    save(&profile);
+                    let current = authority.load_current().unwrap();
+                    assert_eq!(current.requirements(), profile.protection_requirements());
+                    assert_eq!(
+                        current.profile().policy_owner_key_id,
+                        profile.policy_owner_key_id
+                    );
+                    CREDENTIAL_READS.with(|reads| reads.set(0));
+                    assert_eq!(
+                        code(authority.require_credential(&credential_id(1), chain, Some(RP_ID))),
+                        "approval.remote_authorization_unavailable"
+                    );
+                    assert_eq!(CREDENTIAL_READS.with(std::cell::Cell::get), 0);
+                }
+            }
+        }
     }
 }

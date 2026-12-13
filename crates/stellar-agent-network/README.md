@@ -1,26 +1,18 @@
 # stellar-agent-network
 
-See [Mainnet configurations and scope](../../docs/getting-started.md#mainnet-configurations-and-scope)
-for build configuration, admitted operations, and exclusions.
-
-Stellar RPC network client, account query, transaction assembly, and hardware-signing adapter for the stellar-agent-wallet.
-
-This crate provides a typed wrapper around `stellar-rpc-client`, the account-view projection (`AccountView`, `fetch_account`), transaction assembly (`ClassicOpBuilder`, `builder::Asset`), and SEP-29 memo-required enforcement. It also provides software and Ledger signers behind the `Signer` trait, Friendbot funding, the submission primitive (`submit_transaction_and_wait`), and an idempotent submit wrapper. External embedders pair this crate with `stellar-agent-core` to sign and submit transactions without spawning the CLI.
+Stellar RPC access, account queries, transaction assembly, memo checks, Friendbot funding, and transaction submission for embedded wallets. Software, Ledger, and keyring signers implement `Signer`; see the [API catalog](https://docs.rs/stellar-agent-network). External embedders pair this crate with `stellar-agent-core` to sign and submit transactions without spawning the CLI. See [Mainnet configurations and scope](../../docs/getting-started.md#mainnet-configurations-and-scope) for build configuration, admitted operations, and exclusions.
 
 Policy evaluation lives in `stellar-agent-core`. This crate resolves sealed
 authorization and independently checks it at signing and submission. All account
 and submission traffic goes through Stellar RPC.
 
-The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization. The signing primitives this crate exports enforce it too: every
-`Signer`, `KeyringSignHandle` included, takes a typed payload from
-`signing::payload`, and a mainnet transaction or Soroban authorization payload
-exists only under a mainnet authorization. Code running as the same OS user
-with access to a keyring entry can read its seed directly. The keyring entry
-is the custody boundary. Ordinary submission refuses the declared mainnet
-passphrase or known mainnet host before RPC. The authorized entry points
-accept only a sealed authorization, which a build without `mainnet-write`
-cannot produce.
+For mainnet signing restrictions, see [Authorized signing and submission](../../docs/maintainers/security-internals.md#authorized-signing-and-submission).
+See the [API reference](https://docs.rs/stellar-agent-network) for typed signing
+and checked-chain authorization interfaces.
+
+Checked protected-Testnet message mint, consume, and receipt
+validation are available at the shared library boundary in both builds; public
+protected-Testnet execution remains latched.
 
 It is part of the stellar-agent-wallet workspace and backs the `stellar-agent` executable, which holds the CLI and the MCP server.
 

@@ -1,48 +1,14 @@
-//! Coverage top-up for builder.rs, counterparty/cache.rs, and account.rs
-//! (second pass).
+//! Integration tests for transaction building, account projection, and
+//! counterparty cache reading.
 //!
-//! Targets branches still under the 90% line threshold after the first round:
-//!
-//! builder.rs
-//! - `Asset::from_code_and_issuer` with a 4-char code stores exactly 4 chars.
-//! - `Asset::parse` with exactly 1-char code (minimum).
-//! - `Asset::to_xdr_trust_line_asset` with a 5-char code (`AlphaNum12`
-//!   zero-padded); verify bytes 5–11 are null.
-//! - `ClassicOpBuilder::memo()` with `Memo::Text` at exactly 28 bytes (max).
-//! - `ClassicOpBuilder::payment` with a credit asset — destination encodes
-//!   correctly in the `PaymentOp` XDR destination field.
-//! - `ClassicOpBuilder::create_account` encodes the correct `Thresholds`
-//!   source-account public key in the XDR `Account` entry round-trip test.
-//! - `with_short_timebounds` on `u64::MAX - 1` must produce `max_time = u64::MAX - 1 + 30`.
-//!
-//! cache.rs
-//! - `stale_if_error = true` path with a valid stale cache entry returns the
-//!   stale binding (opt-in stale-if-error fallback succeeds when cache exists).
-//! - `list_cached` with a valid cache file and matching keyring key returns
-//!   one binding for the correct home_domain.
-//! - `list_cached` with a HMAC-mismatch cache file silently skips it and
-//!   returns an empty list.
-//! - `list_cached` with a too-short (invalid) cache file silently skips it.
-//! - `fetched_at_i64_to_unix_s` clamping path via negative on-disk value
-//!   already covered by `read_cache_clamps_negative_fetched_at_to_epoch` in
-//!   the inline tests; the write-side saturation at `u64::MAX` is covered
-//!   by `write_cache_saturates_fetched_at_above_i64_max`. These are tested
-//!   from the integration side here via `read_cache_entry`.
-//!
-//! account.rs
-//! - `project_trustline_entry` with `TrustLineEntryExt::V0` (zero liabilities).
-//! - `project_trustline_entry` with `TrustLineAsset::Native` — produces a
-//!   native `AssetView` (edge case).
-//! - `project_trustline_entry` with `TrustLineAsset::PoolShare` — returns
-//!   `WalletError::Protocol(XdrCodecFailed)`.
-//! - Signer projection for `SignerKey::HashX` (produces `"hash_x"` type string).
-//! - Signer projection for `SignerKey::PreAuthTx` (produces `"pre_auth_tx"`).
-//! - `fetch_account` with a populated `home_domain` on the account entry — the
-//!   `home_domain` field on `AccountView` must carry the correct string.
-//! - `AccountView::account_flags` is `Some(...)` with the correct bits decoded
-//!   from the on-chain account entry fixture.
-//! - `map_rpc_error_generic` `RpcError::Xdr` arm via `fetch_data_entry` with
-//!   a malformed base64 `xdr` field in the RPC response.
+//! Covers:
+//! - `Asset` parsing and `ClassicOpBuilder` memo, credit payment, and short
+//!   timebound encoding.
+//! - `fetch_account` V0 trustlines, unrequested `PoolShare` refusal,
+//!   `home_domain`, `account_flags`, and `HashX`/`PreAuthTx` signers, plus
+//!   `fetch_data_entry` malformed XDR handling and view helpers.
+//! - `StellarTomlResolver` fallback on fetch failure with a fresh cached
+//!   entry, `list_cached` filtering, and `read_cache_entry` binding recovery.
 
 #![allow(
     clippy::unwrap_used,
@@ -61,6 +27,7 @@ use stellar_agent_network::counterparty::cache::{
     StellarTomlResolver, cache_file_path, read_cache_entry,
 };
 use stellar_agent_network::{AssetView, BalanceView, StellarRpcClient, fetch_account};
+use stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr;
 use stellar_agent_test_support::{EchoIdResponder, keyring_mock};
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
@@ -122,19 +89,6 @@ fn build_account_entry_xdr(home_domain: &str, flags: u32, account_id_address: &s
         .expect("valid XDR")
 }
 
-fn account_ledger_key_b64(address: &str) -> String {
-    use stellar_xdr::{
-        AccountId, LedgerKey, LedgerKeyAccount, Limits, PublicKey, Uint256, WriteXdr,
-    };
-    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(address)
-        .expect("valid address")
-        .0;
-    let key = LedgerKey::Account(LedgerKeyAccount {
-        account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
-    });
-    key.to_xdr_base64(Limits::none()).expect("valid XDR")
-}
-
 fn unique_profile(label: &str) -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let ts = SystemTime::now()
@@ -150,7 +104,7 @@ ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
 
 // ─────────────────────────────────────────────────────────────────────────────
-// builder.rs — Asset additional paths
+// builder.rs: Asset and ClassicOpBuilder paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `Asset::from_code_and_issuer` with a 4-char code stores exactly that code
@@ -322,7 +276,7 @@ fn with_short_timebounds_below_max_u64_adds_exactly_30() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — project_trustline_entry additional paths (exercised via
+// account.rs: project_trustline_entry additional paths (exercised via
 // fetch_account mock)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -337,7 +291,7 @@ async fn fetch_account_trustline_v0_ext_has_zero_liabilities() {
     };
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
@@ -409,22 +363,18 @@ async fn fetch_account_trustline_v0_ext_has_zero_liabilities() {
     );
 }
 
-/// `project_trustline_entry` with `TrustLineAsset::PoolShare` returns
-/// `WalletError::Protocol(XdrCodecFailed)`.  This exercises the pool-share
-/// guard in `project_trustline_entry`.
-///
-/// The mock returns a `LedgerKey::Trustline` that successfully classifies as a
-/// trustline key (so it is added to `key_to_entry_idx`), and then the
-/// corresponding `LedgerEntryData::Trustline` contains a `PoolShare` asset.
+/// An unrequested `TrustLineAsset::PoolShare` trustline entry in the RPC
+/// response must be refused with `network.rpc_response_malformed` because
+/// `fetch_account` accepts only ledger entries the request asked for.
 #[tokio::test]
-async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
+async fn fetch_account_unrequested_pool_share_trustline_returns_rpc_response_malformed() {
     use stellar_xdr::{
         AccountId, Hash, LedgerEntryData, LedgerKey, LedgerKeyTrustLine, Limits, PoolId, PublicKey,
         TrustLineAsset, TrustLineEntry, TrustLineEntryExt, Uint256, WriteXdr,
     };
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(FUNDED_ADDRESS)
@@ -440,7 +390,7 @@ async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
     });
     let tl_key_b64 = tl_key.to_xdr_base64(Limits::none()).expect("valid XDR");
 
-    // The entry data contains a PoolShare trustline.
+    // The entry data contains a PoolShare trustline that was not requested.
     let tl_entry = TrustLineEntry {
         account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes))),
         asset: TrustLineAsset::PoolShare(pool_id),
@@ -467,61 +417,24 @@ async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
 
     let client = StellarRpcClient::new(&mock_server.uri()).expect("mock server URL must be valid");
 
-    // Request a pool-share asset — `to_xdr_trust_line_asset` on a validated
-    // `Asset::Credit` never produces a PoolShare, so we use a Credit asset
-    // whose key matches the pool-share key via the mapping path.  The lookup
-    // relies on base64-encoded key matching, which will not match the
-    // PoolShare key that the server returned.  Since the server returns the
-    // PoolShare entry at `tl_key_b64` position and the account returns native
-    // only, fetch_account produces a native-only view (no trustline match).
-    //
-    // To actually exercise the PoolShare guard in `project_trustline_entry`,
-    // we need the `LedgerKey::Trustline` variant to decode AND the data to
-    // be a PoolShare.  The guard fires inside the loop over `trustline_assets`
-    // only if the key lookup succeeds.  Since the PoolShare key is stored in
-    // `key_to_entry_idx` under the PoolShare key base64, a Credit asset's
-    // reconstructed key will NOT match it.
-    //
-    // The realistic way to exercise this guard is via a response where the
-    // key decodes as `LedgerKey::Trustline(PoolShare)` AND is in the
-    // key_to_entry_idx, which the loop over `trustline_assets` can find by
-    // constructing the same PoolShare key.  However, `Asset::to_xdr_trust_line_asset`
-    // (called in the loop) cannot produce a PoolShare from a validated `Asset`.
-    //
-    // This means the PoolShare guard in `project_trustline_entry` is only
-    // reachable if the RPC response contains a PoolShare trustline entry that
-    // is also matched by the key-lookup step.  Since `Asset` validated at the
-    // API boundary cannot produce a PoolShare key, the guard is defensive
-    // dead code against malformed RPC responses where the mapping happens to
-    // match.  Mark this as a suspected issue in the StructuredOutput notes.
-    //
-    // For coverage: we verify that a PoolShare response entry that does NOT
-    // match any requested asset causes the trustline to be silently omitted
-    // (the PoolShare guard is NOT the path taken — the key simply doesn't match).
     let usdc_asset =
         stellar_agent_network::builder::Asset::from_code_and_issuer("USDC", ISSUER_ADDRESS)
             .expect("valid asset");
 
-    let view = fetch_account(&client, FUNDED_ADDRESS, &[usdc_asset])
+    let err = fetch_account(&client, FUNDED_ADDRESS, &[usdc_asset])
         .await
-        .expect("fetch_account must succeed when PoolShare key doesn't match requested assets");
-
-    // The PoolShare trustline is not in the result because its key doesn't
-    // match the USDC trustline key we requested.
-    assert_eq!(
-        view.balances.len(),
-        1,
-        "PoolShare key mismatch must not add a balance entry; expected 1 (native only)"
-    );
-    assert_eq!(
-        view.balances[0].asset.asset_type,
-        stellar_agent_network::AssetType::Native,
-        "only native must be present"
-    );
+        .expect_err("unrequested PoolShare trustline entry must be refused as malformed");
+    assert_eq!(err.code(), "network.rpc_response_malformed");
+    assert!(matches!(
+        err,
+        stellar_agent_core::error::WalletError::Network(
+            stellar_agent_core::error::NetworkError::RpcResponseMalformed { ref method, .. }
+        ) if method == "getLedgerEntries"
+    ));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — `home_domain` and `account_flags` fields via mock RPC
+// account.rs: `home_domain` and `account_flags` fields via mock RPC
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When the on-chain account entry carries a valid `home_domain`, the resulting
@@ -529,7 +442,7 @@ async fn fetch_account_pool_share_trustline_returns_xdr_codec_failed() {
 #[tokio::test]
 async fn fetch_account_home_domain_populated_when_set_on_chain() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("circle.com", 0x0, FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
@@ -560,7 +473,7 @@ async fn fetch_account_home_domain_populated_when_set_on_chain() {
 #[tokio::test]
 async fn fetch_account_home_domain_none_when_not_set_on_chain() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     let account_xdr = build_account_entry_xdr("", 0x0, FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
@@ -590,7 +503,7 @@ async fn fetch_account_home_domain_none_when_not_set_on_chain() {
 #[tokio::test]
 async fn fetch_account_account_flags_decoded_correctly_from_xdr() {
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
     // flags = 0x0A = AUTH_REVOCABLE (0x2) | AUTH_CLAWBACK_ENABLED (0x8)
     let account_xdr = build_account_entry_xdr("", 0x0A, FUNDED_ADDRESS);
 
@@ -630,7 +543,7 @@ async fn fetch_account_account_flags_decoded_correctly_from_xdr() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — signer projection for HashX and PreAuthTx types
+// account.rs: signer projection for HashX and PreAuthTx types
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// When an account entry contains a `SignerKey::HashX` signer, `fetch_account`
@@ -671,7 +584,7 @@ async fn fetch_account_hash_x_signer_projects_correctly() {
         .expect("valid XDR");
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -735,7 +648,7 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
         .expect("valid XDR");
 
     let mock_server = MockServer::start().await;
-    let account_key_b64 = account_ledger_key_b64(FUNDED_ADDRESS);
+    let account_key_b64 = account_ledger_key_xdr(FUNDED_ADDRESS);
 
     Mock::given(method("POST"))
         .and(path("/"))
@@ -765,7 +678,7 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — map_rpc_error_generic Xdr arm via fetch_data_entry
+// account.rs: malformed XDR payload via fetch_data_entry
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `fetch_data_entry` with a malformed base64 `xdr` field in the RPC response
@@ -773,8 +686,8 @@ async fn fetch_account_pre_auth_tx_signer_projects_correctly() {
 /// `WalletError::Protocol(XdrCodecFailed)`.
 ///
 /// This exercises the `LedgerEntryData::from_xdr_base64` failure path inside
-/// `fetch_data_entry` (not via `map_rpc_error_generic` — that is the transport
-/// error arm).
+/// `fetch_data_entry` (not via `map_rpc_error_generic`, which handles transport
+/// errors).
 #[tokio::test]
 async fn fetch_data_entry_malformed_xdr_payload_returns_xdr_codec_failed() {
     let mock_server = MockServer::start().await;
@@ -809,7 +722,7 @@ async fn fetch_data_entry_malformed_xdr_payload_returns_xdr_codec_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — AccountFlagsView from_raw: zero flags and combined flags
+// account.rs: AccountFlagsView from_raw zero and combined flags
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `AccountFlagsView::from_raw(0xF)` sets all four protocol flags.
@@ -836,7 +749,7 @@ fn account_flags_from_raw_zero_bits_all_clear() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// account.rs — BalanceView::balance_stroops exact boundary values
+// account.rs: BalanceView::balance_stroops exact boundary values
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `balance_stroops` for a half-XLM balance (5_000_000 stroops) must return
@@ -882,15 +795,15 @@ fn balance_view_trustline_limit_field_accessible_and_balance_parseable() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — stale_if_error = true path with a valid stale cache entry
+// cache.rs: stale_if_error = true fallback with a fresh cached entry
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// When `stale_if_error = true` and a valid stale cache entry exists on disk,
-/// a fetch failure must return the stale binding (opt-in stale-if-error path).
+/// When `stale_if_error = true` and a fresh cached entry exists on disk, a
+/// transient fetch failure returns that cached binding with `stale = true`.
 ///
-/// The returned binding must have `stale = true`. The connect error to the
-/// closed port is transient, which is what permits the fallback; a resolver
-/// without the opt-in reports it as `FetchFailed { transient: true, .. }`.
+/// A resolver without the opt-in reports the same connect error as
+/// `FetchFailed { transient: true, .. }`. Expired-entry fallback is tested in
+/// `counterparty_cache_integration.rs`.
 #[tokio::test]
 #[serial_test::serial]
 async fn stale_if_error_true_returns_stale_binding_on_fetch_failure() {
@@ -979,7 +892,7 @@ async fn stale_if_error_true_returns_stale_binding_on_fetch_failure() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached with a valid single-entry cache
+// cache.rs: list_cached with a valid single-entry cache
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` with one valid cache file and a matching keyring key returns
@@ -1039,7 +952,7 @@ async fn list_cached_with_valid_cache_returns_one_binding() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached silently skips HMAC-mismatch and invalid files
+// cache.rs: list_cached silently skips HMAC-mismatch and invalid files
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` with a HMAC-mismatch cache file (written with one key but
@@ -1127,7 +1040,7 @@ async fn list_cached_too_short_cache_file_is_silently_skipped() {
     let key_b64 = base64::engine::general_purpose::STANDARD.encode([0xAB_u8; 32]);
     entry.set_password(&key_b64).expect("set mock key");
 
-    // Write a too-short cache file (10 bytes — below the 47-byte minimum header).
+    // Write a too-short cache file (10 bytes, below the 47-byte minimum header).
     let cache_path = cache_file_path(dir.path(), "short.example");
     std::fs::write(&cache_path, [0u8; 10]).expect("write short cache file");
 
@@ -1152,7 +1065,7 @@ async fn list_cached_too_short_cache_file_is_silently_skipped() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — list_cached with no keyring key returns empty list (not an error)
+// cache.rs: list_cached with no keyring key returns empty list (not an error)
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `list_cached` when the HMAC key has never been minted (no keyring entry)
@@ -1189,7 +1102,7 @@ async fn list_cached_no_keyring_key_returns_empty_list() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache.rs — read_cache_entry with a fresh file confirms binding fields
+// cache.rs: read_cache_entry with a fresh file confirms binding fields
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `read_cache_entry` (test-helpers) on a freshly-written cache file must
@@ -1206,38 +1119,14 @@ fn read_cache_entry_fresh_file_binding_stale_is_false() {
     let body = b"VERSION = \"2.0.0\"\nFEDERATION_SERVER = \"https://fed.anchor.example\"";
     let fetched_at_unix_s: u64 = 1_777_552_496; // 2026-04-30T12:34:56Z
 
-    // Compute HMAC.
-    let tag = {
-        use hmac::{KeyInit as _, Mac as _};
-        type HmacSha256 = hmac::Hmac<sha2::Sha256>;
-        let mut mac = HmacSha256::new_from_slice(&key).expect("valid key");
-        mac.update(b"stellar-agent-counterparty/v2/stellar-toml-body\x00");
-        let hd = home_domain.as_bytes();
-        mac.update(&(hd.len() as u16).to_be_bytes());
-        mac.update(hd);
-        mac.update(&(fetched_at_unix_s as i64).to_be_bytes());
-        mac.update(&(body.len() as u32).to_be_bytes());
-        mac.update(body);
-        let bytes = mac.finalize().into_bytes();
-        let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes);
-        arr
-    };
-
     let path = cache_file_path(dir.path(), home_domain);
-    {
-        use std::io::Write as _;
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&tag);
-        let hd = home_domain.as_bytes();
-        buf.extend_from_slice(&(hd.len() as u16).to_be_bytes());
-        buf.extend_from_slice(hd);
-        buf.extend_from_slice(&(fetched_at_unix_s as i64).to_be_bytes());
-        buf.extend_from_slice(&(body.len() as u32).to_be_bytes());
-        buf.extend_from_slice(body);
-        let mut f = std::fs::File::create(&path).expect("create cache file");
-        f.write_all(&buf).expect("write");
-    }
+    let buf = crate::counterparty_cache_fixture::v2_cache_file_bytes(
+        &key,
+        home_domain,
+        fetched_at_unix_s as i64,
+        body,
+    );
+    std::fs::write(&path, &buf).expect("write");
 
     // TTL of 1 hour from the fetched_at timestamp.  Since this timestamp is
     // in the past, `expires_at = fetched_at + 1h` is also in the past.

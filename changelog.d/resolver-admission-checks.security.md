@@ -1,0 +1,1 @@
+- Bind shared resolver policy, endpoint and witness admission to the checked network in both builds. Enforce endpoint probe deadlines before polling and before using the probe answer. Protected Testnet execution remains latched.

@@ -230,7 +230,11 @@ struct StateSeedEntry {
 
 /// Generates a fresh ed25519 keypair via `OsRng`.
 fn make_keypair() -> (Zeroizing<[u8; 32]>, [u8; 32]) {
-    let sk = ed25519_dalek::SigningKey::generate(&mut OsRng);
+    let sk = ed25519_dalek::SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let pk = sk.verifying_key().to_bytes();
     (Zeroizing::new(sk.to_bytes()), pk)
 }

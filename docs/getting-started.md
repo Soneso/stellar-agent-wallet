@@ -44,9 +44,10 @@ reads secret keys from a named environment variable, not from the command line.
   which the system's udev or systemd package provides, and the system glibc.
   The `x86_64-unknown-linux-gnu` archive is built on Ubuntu 24.04, so it needs
   glibc 2.39 or later.
-- `cargo install` and a build from source need a stable Rust toolchain with
-  edition 2024 support. The repository pins the channel in
-  `rust-toolchain.toml` (`channel = "stable"`).
+- A build from this repository uses Rust 1.100.0, which `rustup` installs on
+  first use from `rust-toolchain.toml`.
+- `cargo install` from crates.io uses your own toolchain, which needs Rust
+  edition 2024 support. The crates declare no `rust-version`.
 - A source build also compiles OpenSSL from vendored source, which needs a C
   compiler and Perl. On Windows this is a native Perl such as Strawberry Perl.
   The MSYS Perl that Git for Windows installs lacks required modules.
@@ -196,7 +197,8 @@ cargo install --locked stellar-agent-cli@0.2.0-alpha.1
 `stellar-agent-mcp` on crates.io is the server library this executable links;
 it installs nothing. Copy the executable to `stellar-agent-mcp` as in
 [the binstall section](#prebuilt-binaries-cargo-binstall) when an MCP client
-starts that name.
+starts that name. On macOS, read the keychain note at the end of
+[Build from source](#build-from-source) after each update.
 
 ### Build from source
 
@@ -211,6 +213,11 @@ cp target/release/stellar-agent target/release/stellar-agent-mcp
 
 The build writes the executable to `target/release/stellar-agent`, and the
 copy places the same bytes at `target/release/stellar-agent-mcp`.
+
+On macOS, after updating a binary built with `cargo install` or from source,
+the first command can raise one keychain dialog per stored item.
+Choose "Always Allow" to answer each item once for that binary.
+"Allow" asks again on every access.
 
 Default builds enable the `mainnet-write` feature, and builds with
 `--no-default-features` omit it. A prebuilt archive carries the state of its release, which
@@ -244,9 +251,11 @@ holds the seed, so do not write it to a log or a shared terminal.
 
 To fund an account you already hold, call Friendbot directly. The Friendbot
 server decides whether it pays an existing account, and it pays only below its
-starting balance. When Friendbot refuses an already funded account, the command
-exits `1` with `network.friendbot_account_already_funded`. Mainnet is structurally
-refused (`network.friendbot_mainnet_forbidden`) before any HTTP call.
+starting balance. HTTP 400 with `already funded` or `createAccountAlreadyExist`,
+ignoring ASCII case, exits `1` with `network.friendbot_account_already_funded`.
+An earlier attempt may have created the account. Check its balance before
+continuing. Mainnet is structurally refused
+(`network.friendbot_mainnet_forbidden`) before any HTTP call.
 
 ```bash
 stellar-agent friendbot --account GABC...WXYZ --network testnet
@@ -286,12 +295,13 @@ unset WALLET_SK
 Every program the shell starts while the variable is set inherits it, so unset
 it before you start anything else from that shell, such as an MCP client.
 
-Mainnet transaction signing never reads an exported seed: on a mainnet
-profile, `pay`, `claim`, and `accounts create` refuse `--secret-env` with
-`validation.mainnet_secret_env_refused` and sign with the enrolled seed in the
-keyring. On a mainnet host, export a seed only for `profile enroll-signer` and
-the owner ceremonies, such as `profile sign-policy` and `profile bind-signer`,
-and unset it when the ceremony is done.
+Runtime signing on protected profiles (mainnet and protected testnet) never reads
+an exported seed and refuses environment-seed flags with
+`validation.mainnet_secret_env_refused`. On a mainnet profile, `pay`, `claim`,
+and `accounts create` sign with the enrolled seed in the keyring when no signer
+flag is given. Export a seed only for `profile enroll-signer` and the owner
+ceremonies, such as `profile sign-policy` and `profile bind-signer`, and unset it
+when the ceremony is done.
 
 In PowerShell 7.1 and later:
 
@@ -328,12 +338,14 @@ in the shell history. To remove it:
 
 ## Set up a profile
 
-A profile is a per-environment TOML config (schema version 2) that binds a CAIP-2
-chain id, an RPC endpoint, keyring entry references, thresholds, and the active
-policy engine. A profile names keyring entries instead of holding keys. The
-signer seed, nonce key, and all HMAC keys live in the platform keyring (macOS
-Keychain, Linux Secret Service, Windows Credential Manager). An endpoint URL can
-embed a credential in its path or query on any network. Mainnet refuses only a
+A profile is a per-environment TOML config (schema version 2, or version 3 for a
+protected testnet profile) that binds a CAIP-2 chain id, a protection level, an
+RPC endpoint, keyring entry references, thresholds, and the active policy
+engine. A profile names keyring entries instead of holding keys. The
+signer seed, nonce key, and HMAC keys live in the selected keyring backend.
+See [key and signing custody](architecture.md#key-and-signing-custody) for storage
+and in-memory lifetimes. An endpoint URL can
+embed a credential in its path or query on any network. Protected profiles refuse a
 username or password in the URL. The profile TOML is safe to back up only when no
 endpoint URL embeds a credential.
 
@@ -355,22 +367,21 @@ An interactive desktop logon may help. Such a failure reports
 error code when available. The `headless-env` backend has no such dependency and requires
 `STELLAR_AGENT_HEADLESS_KEYRING_KEY`, a 32-byte URL-safe-base64 key without padding.
 The CLI refuses a padded or standard-alphabet key with
-`auth.keyring_config_invalid`, and the message names the cause. The MCP server
-logs the same cause as a warning and starts without a keyring store, so its
-signing tools refuse at call time and a V1 profile fails to start.
+`auth.keyring_config_invalid`, and the message names the cause.
+The MCP server logs the cause, then attempts to load the profile's policy.
+A V1 policy needs the keyring owner key and fails startup; a Noop profile can start without a store, but signing tools refuse at call time.
 Set these variables in the process environment before running any
 `stellar-agent` or `stellar-agent-mcp` command. The platform keyring remains
 the default when this variable is unset. See [security-internals.md's headless
 keyring section](maintainers/security-internals.md#headless-keyring-store)
 for the trust model and protection-mode details before enabling it.
 
-The headless backends serve testnet. Mainnet needs the platform keyring:
-mainnet readiness and `profile enable-mainnet` refuse a process with
-`STELLAR_AGENT_KEYRING_BACKEND` set, with
-`network.mainnet_keyring_backend_unsupported`. The headless store keeps every
-entry, the audit log's tip anchor among them, in one file with no freshness
-witness, so an older copy of that file restored beside a truncated audit log
-agrees with it.
+Headless backends serve standard testnet profiles.
+Enabling protections with `profile enable-protections` or `profile enable-mainnet`,
+and mainnet write readiness, require the platform keyring and refuse other active
+backends with `network.mainnet_keyring_backend_unsupported`.
+See the [readiness contract](maintainers/security-internals.md#mainnet) for
+backend detection and the audit rollback limit.
 
 ### Generate a headless keyring key
 
@@ -439,19 +450,23 @@ and placeholder signer/nonce keyring coordinates. The full setup flow is:
    `profile sign-policy`. See [Opt in to V1](profiles.md#opt-in-to-v1).
 
 Pass `--profile <NAME>` for a non-default profile, `--rpc-url <URL>` to
-override the testnet default. Pass `--network mainnet --rpc-url <URL>` for a
-mainnet profile. Mainnet has no default endpoint, so it requires an explicit
-`https://` `--rpc-url` with no username or password. Pass `--engine noop` to
-skip the V1 owner-key ceremony for now. See [`profile
+override the testnet default. Protected testnet initialization uses
+`--protections mainnet-equivalent` and authors schema version 3.
+Protected testnet V1 initialization authors an actual-chain unsigned draft.
+Enrollment and installation enablement work in both builds; runtime writes remain latched. Pass `--network mainnet
+--rpc-url <URL>` for a mainnet profile. Mainnet has no default endpoint, so it
+requires an explicit `https://` `--rpc-url` with no username or password. Pass
+`--engine noop` to skip the V1 owner-key ceremony for now. See [`profile
 init`](cli-reference/profile-and-governance.md#profile-init) for the full
 flag reference.
 
 Every profile-aware command takes the same `--profile <NAME>`, and so does the
 MCP server (`stellar-agent-mcp --profile <NAME>`). Without the flag,
-`STELLAR_AGENT_PROFILE` in the environment selects a testnet profile for both.
-A mainnet profile always needs `--profile <NAME>`. A profile file
-belongs to its name: back it up freely, but restoring it under a different file
-name does not create a second profile. Run `profile init` for that.
+`STELLAR_AGENT_PROFILE` in the environment selects a standard testnet profile
+for both. A mainnet profile or a protected testnet profile always needs
+`--profile <NAME>`. A profile file belongs to its name: back it up freely, but
+restoring it under a different file name does not create a second profile. Run
+`profile init` for that.
 
 On a `v1` profile, the MCP server starts once the owner key is enrolled and
 the owner-signed policy loads; until then it refuses and names what is
@@ -523,11 +538,11 @@ requirement is independent of the policy engine.
   (`profile rotate-attestation-key`), and a policy file signed with
   `profile sign-policy`. Enable it only after that setup.
 
-A version-2 profile must declare a `[policy]` block explicitly. There is no
-silent default: the loader refuses a v2 file without one. The example profile
-chooses `noop` for a permissive testnet start. When the wallet mints a profile
-for you it writes `engine = "v1"`, and a profile migrated from an older schema
-is set to `noop`.
+A version 2 or version 3 profile must declare a `[policy]` block explicitly.
+There is no silent default: the loader refuses a file without one. The example
+profile chooses `noop` for a permissive testnet start. When the wallet mints a
+profile for you it writes `engine = "v1"`, and a profile migrated from an older
+schema is set to `noop`.
 
 The CLI reads and manages existing profiles:
 
@@ -547,9 +562,14 @@ For the full profile schema, every field, and the key-rotation ceremony, see
 
 ### Create the V1 policy file
 
-This testnet example is a version 1 document. Unlisted budgets, total
-budgets, balance floors, and memo bindings need `version = 2`; see
-[V1 engine](concepts.md#v1-engine).
+This testnet example is a version 1 document for a standard testnet profile.
+Unlisted budgets, total budgets, balance floors, and memo bindings need
+`version = 2`; see [V1 engine](concepts.md#v1-engine). A protected testnet
+profile requires `version = 2` with a `[protections]` table carrying
+`chain = "stellar:testnet"`. Authoring this body does not provision an installation.
+Protected testnet V1 initialization authors that unsigned draft. Follow the
+[protected bootstrap sequence](profiles.md#provision-a-protected-testnet-profile)
+to enroll a credential, bind the installation and sign the policy.
 
 Before `profile sign-policy`, create `policies/<name>.toml` in the wallet's
 state directory. The default paths are:
@@ -640,9 +660,10 @@ Use a build whose version marker is `STELLAR_AGENT_BUILD_MAINNET_WRITE=on`.
 Create a dedicated mainnet profile with its HTTPS endpoint stored in the file.
 Initialize the audit, nonce, attestation, and policy-owner keys, then enroll the
 signer with `profile enroll-signer --secret-env` and unset the variable
-afterward. Mainnet `pay`, `claim`, and `accounts create` take no signer flag,
-which signs with the enrolled seed in the keyring, or `--sign-with-ledger`;
-they refuse `--secret-env`. Mainnet `pay`, `claim`, `trustline`, and sponsored
+afterward. Protected profiles refuse runtime environment seeds. Mainnet `pay`,
+`claim`, and `accounts create` take no signer flag, which signs with the enrolled
+seed in the keyring, or `--sign-with-ledger`. Mainnet `pay`, `claim`, `trustline`,
+and sponsored
 `accounts create` require `--business-id`. A retry with the same id prints the
 stored operation.
 
@@ -673,11 +694,9 @@ Review it before you sign it with `profile sign-policy`:
   signing starts another allocation. Signing identical version 1 bytes keeps
   the allocation.
 - Floor: `stellar_pay` and `stellar_pay_commit` carry a native balance floor.
-  Mainnet `stellar-agent pay` reads the operating account for it and refuses
-  `account.floor_refused` when the payment would breach the floor. A floor
-  the balance meets refuses `account.unread` until the window store carries
-  its native coverage marker. The next store write sets the marker, and floor
-  use resumes with a balance read that closes 300 seconds later.
+  Mainnet `stellar-agent pay` reads the operating account for it.
+  See [balance-floor coverage](concepts.md#balance-floor-coverage) for the
+  store marker, required observations and retained obligations that permit floor use.
 - Approval: shop and business presets request approval for a payment above
   their threshold.
 
@@ -692,15 +711,15 @@ policy owner's seed to bind the enrolled signer to this profile and owner.
 Then run `profile enable-mainnet --profile <NAME>` to bind this installation.
 Complete the [v2 policy body](profiles.md#mainnet-policy-body), including rules
 for each prepare and commit name. Run `profile sign-policy`, restart the MCP
-server, and then run `profile enable-mainnet --check`. Signing leaves the
-installation pin at the old sequence until a CLI value verb or the server
-start moves it. A check before that reports `total_budget_usage: null` with
-`policy.total_epoch_stale`.
+server, and then run `profile enable-mainnet --check`. Signing advances the
+installation pin to the signed sequence and digest before it writes the file,
+so the check reads total-budget use under the signed body right away. A
+restored earlier policy file then refuses with `policy.sequence_rollback`.
 [The command reference](cli-reference/profile-and-governance.md#profile-enable-mainnet)
 owns ceremony flags and recovery.
 
 Engine `v1` evaluates the signed policy body. Policy-body version 2 carries
-mainnet bindings and a sequence. Profile-schema version 2 describes the
+mainnet bindings and a sequence. Profile-schema versions 2 and 3 describe the
 configuration file. These versions are independent.
 
 ## Enroll the MCP signer
@@ -774,11 +793,12 @@ stellar-agent balances --account GABC...WXYZ
 
 Flags:
 
-- `--account <G_STRKEY>`: the account to query (required).
+- `--account <G_OR_M_STRKEY>`: the account to query (required). M addresses read their G base; JSON echoes the full canonical address.
 - `--rpc-url <URL>`: Stellar RPC endpoint; defaults to
   `https://soroban-testnet.stellar.org`.
 - `--asset <CODE:ISSUER>`: a trustline asset to query alongside XLM;
-  repeat to query several. The output omits assets the account does not trust.
+  repeat up to 100 raw entries, including duplicates and case-insensitive `native`/`XLM` aliases.
+  Native aliases use the account entry's balance. The output omits credit assets the account does not trust.
 - `--output <FORMAT>`: `json` (default) or `table`.
 
 ```bash
@@ -836,8 +856,8 @@ Other common flags:
 - `--fee <STROOPS|auto[:pNN]>`: classic fee per operation.
 - `--timeout-seconds <SECONDS>`: the send and confirmation timeout; defaults
   to the profile's `submit_timeout_seconds`, then 60 seconds.
-- `--rpc-url <URL>`: overrides a testnet profile's endpoint; refused on a
-  mainnet profile. The endpoint comes from the profile when absent.
+- `--rpc-url <URL>`: overrides a standard-testnet profile's endpoint; refused on
+  a protected profile. The endpoint comes from the profile when absent.
 - `--output <FORMAT>`: `json` (default) or `table`.
 
 ### The unlock window
@@ -856,9 +876,9 @@ Drop zeroizes before unlocking and freeing. The `--sign-with-ledger` path holds 
 
 The window covers the wallet's own copies only. The exported variable stays in
 the environment of the process and of every process the shell starts, for
-their whole life. Mainnet transaction signing therefore refuses `--secret-env` and signs
-with the enrolled seed in the keyring or with a Ledger that holds the enrolled
-key. On Linux the CLI marks
+their whole life. Runtime signing on protected profiles therefore refuses
+environment seeds; mainnet signs with the enrolled seed in the keyring or with a
+Ledger that holds the enrolled key. On Linux the CLI marks
 itself non-dumpable before it starts any thread, so other processes of the same
 user cannot read its memory or environment; the exporting shell is not
 protected. On macOS and Windows the CLI sets no such flag.
@@ -915,7 +935,7 @@ set pinned and verified by the release.
 | `mainnet-write` off | Refuses mainnet signing and transaction writes. Reports `STELLAR_AGENT_BUILD_MAINNET_WRITE=off`. | None. | Every mainnet signing and transaction-write surface. | Setup cannot change the compiled feature state. Wallet guards report `network.mainnet_write_forbidden`. Excluded protocols retain their documented codes. |
 | `mainnet-write` on, classic CLI | Authorizes each supported action before signing and submission. Reports `STELLAR_AGENT_BUILD_MAINNET_WRITE=on`. | Full-mode `pay`, `claim`, sponsored `accounts create`, and `trustline`. | Build-only, sign-only, submit-only, Friendbot creation, `accounts create --generate`, relayer paths, and the excluded surfaces below. | Requires an explicit nondefault mainnet profile, matching stored configuration, enrolled identities, enablement, an owner-signed v2 policy with approval credentials, valid pin and audit state, and required witness. Allow signs without a passkey ceremony; RequireApproval runs one. Sealed authorization remains required. |
 | `mainnet-write` on, classic MCP | Authorizes each supported commit before signing and submission. | `stellar_pay_commit`, `stellar_claim_commit`, `stellar_create_account_commit`, and `stellar_trustline_commit`. `stellar_toolset_invoke` admits only its exact `stellar_pay` and `stellar_pay_commit` actions. | Other generic signing tools, every other `stellar_toolset_invoke` action, and the excluded surfaces below. | Requires the same installation and policy checks. Allow signs without an approval; RequireApproval needs a verified approval bound to the action. Both prepare and commit policy names need matching rules. |
-| Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and context refusals use `network.mainnet_write_forbidden`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.mainnet_authorization_refused`. Policy evaluation denials retain `policy.deny.*`. CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.mainnet_authorization_refused` and log the refused precondition. |
+| Classic failure classification | Reports the boundary that refused the action. | No admission follows from an error code. | A policy decision alone does not authorize signing. | Structural and context refusals use `network.mainnet_write_forbidden`. CLI engine construction preserves enablement errors and wraps other failures as `policy.engine_unavailable` or `trustline.policy_engine_unavailable`. Resolver setup gaps use `network.mainnet_authorization_refused`. Policy evaluation denials retain `policy.deny.*` or the balance floor's `account.*` code. Resolver balance-floor denials retain `account.*` under approval and policy authority. Other CLI resolver denials under approval retain `policy.deny.*`; under policy authority, they use `network.mainnet_authorization_refused` and log the refused precondition. |
 | `mainnet-write` on, x402 | Releases an authorized payment payload through the supported flow. | `stellar_x402_create_payment`; `stellar_x402_authenticated_payment`, including its bound SEP-10 identity operation. | Generic SEP-10 signing, generic message signing, and unrelated Soroban operations. | Requires installation binding, signed policy, policy or approval authority, required witness, authorized signing, and authorized payload release. Authenticated payments also bind the identity operation. |
 | `mainnet-write` on, excluded operation | Refuses the operation on mainnet. | None. | Smart-account deployment and writes; rules, signers, policies, execute, multicall, migration-submit, and timelock writes; DeFi; pool submission; MPP; public SEP-43 signing; generic SEP-45/53 signing; fee bumps; idempotent mainnet submission. | Ceremony, policy, and approval do not admit these operations. MPP uses `mpp.network_forbidden`. Wallet and library interfaces retain their documented refusal codes. |
 | Either build, read or local operation | Applies the operation's profile, policy, audit, and protocol requirements. | No transaction-write admission follows from a read or local operation. | Read-only classification does not override a protocol refusal. | Mainnet selection and key-scope checks apply. Noop allows non-destructive mainnet tools and refuses destructive actions with `policy.engine_required`. |
@@ -927,8 +947,11 @@ payment tools pay in one call under Allow without proof. RequireApproval queues 
 A supplied proof verifies under either decision.
 Supply `approval_nonce` with `approval_attestation` when the policy requires approval, on either network.
 [x402](mcp.md#x402) describes the approval calls. The server
-loads the mainnet write context at startup when the selected profile has a
-verified enablement record. If enablement or policy fails startup checks, the
+loads the mainnet write context at startup only when the build enables
+`mainnet-write`, the selected profile targets mainnet, and verified enablement
+is present. Signer-binding verification runs only with that context. Verified
+policy and enablement remain available without it, so a permitted read works
+on feature-off mainnet and provisioned protected testnet. If enablement or policy fails startup checks, the
 server does not start.
 
 After `profile enable-mainnet` or `profile sign-policy`, restart the MCP server.
@@ -943,12 +966,12 @@ run `profile enable-mainnet`, complete the policy, then run `profile sign-policy
 Then restart the MCP server. CLI entry checks can refuse missing engine,
 verified policy, or enablement before the resolver runs.
 
-Mainnet transaction signing refuses `--secret-env` with
-`validation.mainnet_secret_env_refused`; without a signer flag it signs with the
-enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
+Runtime signing on protected profiles refuses environment seeds with
+`validation.mainnet_secret_env_refused`; on mainnet, omitting a signer flag signs
+with the enrolled seed in the keyring. A Ledger signer must satisfy the enrolled-identity
 requirement. `profile enroll-signer` accepts `--secret-env` only and cannot
-enroll a Ledger key. It reads the seed to derive its public address and again
-to store it in the keyring; unset the variable afterward. Whatever the signer,
+enroll a Ledger key. It derives the public address and stores the seed from one
+zeroizing environment snapshot; unset the variable afterward. Whatever the signer,
 every mainnet consent also needs a passkey listed in
 the owner-signed policy as an approval credential:
 
@@ -964,20 +987,12 @@ Headless consent, `--yes`, `--no-open` on the local inbox, and remote mainnet ap
 Without a display, mainnet consent needs `--open-by-operator`, which prints the localhost URL for the operator to open.
 With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
-Ledger signing requires the enrolled signer identity.
-It also requires this passkey ceremony when the CLI policy requires approval.
+Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
 
 See [Mainnet write behavior](cli-reference/index.md#mainnet-write-behavior),
 [Mainnet policy body](profiles.md#mainnet-policy-body), and
 [the enablement ceremony](cli-reference/profile-and-governance.md#profile-enable-mainnet).
-The wallet's own signing paths sign mainnet payloads only under mainnet
-authorization. The library signers enforce it too: every `Signer`, the public
-keyring handle included, signs a mainnet transaction or Soroban authorization
-payload only under a mainnet authorization. Code running as the same OS user
-with access to a keyring entry can read its seed directly. The keyring entry
-is the custody boundary.
-Authorized signing and submission independently verify sealed authority.
-Submission binds envelope signatures to the endpoint's network.
+See [Authorized signing and submission](maintainers/security-internals.md#authorized-signing-and-submission) for mainnet signing authority and the keyring custody boundary.
 
 ### Mainnet refusal order
 
@@ -996,28 +1011,38 @@ tool.
    - x402 reads: Each call of both x402 tools can leave this state before policy evaluation through two unsigned reads. A W payee triggers the endpoint identity request. A first matching rule with `balance_floor` or `minimum_reserve` triggers the payer account read.
    - x402 under RequireApproval: call 1 sends nothing else and ends here. Under Allow, call 1 is the signing call.
    - Plain x402 call 2 sends nothing else before the payment build. Its checks up to there: requirements, `chain_id`, the approval pair, enrollment and address, local policy evaluation, forced approval, the attestation, audit readiness, the signing handle.
-   - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain, the audit pre-flight, and identity audit readiness. It leaves this state at the identity exchange.
+   - Authenticated x402 call 2 runs the same checks through the attestation, plus the home domain, the audit pre-flight, and identity audit readiness. It leaves this state at primary entry readiness before the identity exchange.
    - Codes: `network.mainnet_write_forbidden`, profile and validation codes, `policy.engine_unavailable` and `trustline.policy_engine_unavailable` (CLI), keyring codes, `network.rpc_unreachable`, `network.rpc_credential_refused`, `simulation.divergence` (classic MCP), JSON-RPC invalid params, `x402.*` requirement codes, `identity.home_domain_invalid`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, `auth.enrolled_*`, `audit.*`, approval-store codes.
 2. Unsigned requests sent: the endpoint identity probe, the endpoint readiness reads, account and chain reads, the oracle simulation or latest-ledger read, the unsigned payment simulation (x402).
    - URL: endpoint identity, protocol version.
    - Entry: the remaining input decoding (CLI, classic MCP).
    - Policy: the engine rebuilt after the reconcile pass (CLI), the rebuilt envelope (classic MCP), the policy evaluation, and the fee cap and the operation conditions (CLI, classic MCP). Policy also checks the required witness, the oracle's ledger bound below the threshold on mainnet, and the health read (x402).
+   - Pair admission: classic mainnet mint atomically owns the final source and sequence before signing. An unresolved owner refuses with `submission.tx_already_submitted` and only its blocking `details.tx_hash`.
    - Authorization: the attestation or the browser confirmation, audit readiness, the nonce, signer enrollment, the resolver's sealed checks (CLI, classic MCP); the payment intent authorization (x402).
-   - Authenticated x402: the bound SEP-10 authentication runs in this state, and its signed challenge reaches the web-auth server before the payment checks. Payment audit readiness, the signing handle, the payment asset, and client construction follow it.
-   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP), `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `network.mainnet_authorization_refused`.
+   - Authenticated x402: primary endpoint readiness runs before the bound SEP-10 authentication on the lazily built primary client. The SEP-10 signed challenge then reaches the web-auth server before payment simulation. Payment audit readiness, the signing handle, and payment construction reuse that same primary client.
+   - Codes: `network.endpoint_network_mismatch`, `network.endpoint_identity_unavailable`, `network.unsupported_protocol_version`, `network.endpoint_not_ready` (CLI, classic MCP prepares/commits, x402), `wallet.clock_error`, `network.rpc_credential_refused`, `network.rpc_unreachable` (authenticated x402), read codes, keyring codes, `simulation.divergence`, `network.mainnet_write_forbidden` (CLI), `profile.mainnet_enablement_invalid`, `policy.engine_unavailable`, `trustline.policy_engine_unavailable`, `policy.deny.*`, `account.*`, `policy.engine_required`, `policy.unexpected_decision`, fee-cap codes, `trustline.*`, `network.witness_unavailable`, `approval.presence_*`, `policy.approval_required`, `policy.approval_rejected`, `policy.approval_consumed`, `audit.*`, `nonce.*`, `auth.enrolled_*`, `identity.*`, `x402.rpc_simulate_failed`, `x402.unexpected_auth_entries`, `x402.invalid_asset_address` (authenticated x402), `x402.payment_build_failed` (authenticated), `submission.tx_already_submitted`, `network.mainnet_authorization_refused`.
 3. Signed locally, no signed material sent.
    - Authorization: the signer and the signature check.
    - Submission (CLI, classic MCP): the shared checks before the send: authorization, envelope shape, endpoint identity recheck, signature network binding, transaction hash, pre-send record, consumption proof.
-   - x402: the entry signature, the audit row, and the intent consumption before the re-simulation.
-   - Codes: `network.mainnet_authorization_refused`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
+   - x402: the entry signature, the post-sign `getLatestLedger` headroom check, the audit row, and the intent consumption before the re-simulation.
+   - Codes: `network.mainnet_authorization_refused`, `network.endpoint_not_ready` (x402 post-sign headroom read), `wallet.clock_error`, keyring and signer codes, `audit.*`, `protocol.xdr_codec_failed`, endpoint and protocol codes, `submission.record_unavailable`, `submission.tx_already_submitted`, `policy.deny.*`, `x402.transaction_build_failed`, `x402.payment_build_failed` (authenticated).
 4. Signed material sent.
    - Submission (CLI, classic MCP): the send and the confirmation; reconcile an unknown outcome.
    - x402: the signed re-simulation sends the signed authorization to the configured RPC. After it, the re-simulation answer checks, the release authorization, the payload encoding, the release consumption, and the pending-approval consumption withhold the payload.
    - Codes: `submission.*`, `x402.rpc_simulate_failed`, `x402.transaction_build_failed`, `x402.unexpected_auth_entries`, `x402.payment_build_failed` (authenticated), encoding codes, approval-store codes, `network.mainnet_authorization_refused` (payload withheld).
 
-Classic preparations check endpoint health and a ledger close time within 60
-seconds of the host clock before the account read. A failed check refuses with
-`network.endpoint_not_ready` in the state of unsigned requests.
+In builds without `mainnet-write`, the four classic MCP preparations, their
+commits, and both x402 payment tools refuse a mainnet profile at entry with
+`network.mainnet_write_forbidden`, before any endpoint request.
+On standard testnet and in builds with `mainnet-write`, classic MCP
+preparations, classic MCP commits, CLI value verbs, and both x402 payment tools
+check endpoint health and a ledger close time within 60 seconds of the host
+clock before operating reads, SEP-10/admission, and signing. A failed pre-signing
+check refuses with `network.endpoint_not_ready` (or `wallet.clock_error` on clock
+failure) in the state of unsigned requests; on protected/mainnet x402, an
+in-budget endpoint failure on the post-sign headroom check can also return
+`network.endpoint_not_ready` in state 3 (signed locally, before transmission or
+exposure).
 
 A code can appear in more than one state. For the plain x402 tool, the message
 prefix names the stage: `payment withheld before signed transmission`,

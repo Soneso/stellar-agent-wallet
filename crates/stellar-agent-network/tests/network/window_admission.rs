@@ -1,9 +1,9 @@
 //! What the spending-window store admits when it takes a reservation.
 //!
 //! The policy gate evaluates a call against the window state it reads before
-//! the transaction is built and signed. Two callers on one profile — a CLI
-//! invocation and the MCP server, or two MCP dispatches — can each read the
-//! same state, each be admissible against it, and only then reserve. The
+//! the transaction is built and signed. Two callers on one profile can read
+//! the same state and pass evaluation before either reserves capacity.
+//! Examples include a CLI invocation and MCP server, or two MCP dispatches. The
 //! reservation write is where that is caught: it holds the store's exclusive
 //! lock, re-reads the file, and re-applies the governing criterion's own
 //! comparison before it inserts anything.
@@ -28,7 +28,7 @@ use stellar_agent_network::policy_state::{PersistedWindowStore, SubmissionHold, 
 use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 
-/// The amount cap both amount-bucket tests reserve against.
+/// The cap for the shared amount-bucket fixture.
 const MAX_STROOPS: i128 = 1_000;
 
 /// Each caller's own spend: admissible against an empty window on its own,
@@ -849,7 +849,7 @@ fn window_sums_beyond_the_range_refuse_without_writing() {
                 if mode == 1 { 0 } else { i128::MAX }
             );
             if mode == 2 {
-                // Older writers could store individually valid rows with an overflowing sum.
+                // Seed individually valid records whose combined amount overflows.
                 fx.first
                     .record_and_persist(&fx.profile, &[entry(now, 1)])
                     .unwrap();

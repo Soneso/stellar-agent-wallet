@@ -248,6 +248,7 @@ fn write_profile(home: &Path, rpc_url: &str, credential: bool) {
     let receipts = ReceiptStore::open_at(&home.join("receipts"), PROFILE).unwrap();
     receipts
         .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             ENVELOPE_HASH,
             TX_HASH,
             &account_id_for_seed(SOURCE_SEED),

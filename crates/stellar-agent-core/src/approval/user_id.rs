@@ -20,11 +20,9 @@
 //!
 //! # Why not `libc::getuid()` directly?
 //!
-//! `stellar-agent-core` uses `#![forbid(unsafe_code)]` which prevents both
-//! inline `unsafe` blocks and `#[allow(unsafe_code)]` overrides.  The Rust
-//! 2024 `unsafe extern "C" { safe fn ... }` idiom is appropriate for crates
-//! using `#![deny(unsafe_code)]` (where local `#[allow]` is permitted) but
-//! not for `forbid`.  The `/proc/self` (Linux) and `tempfile::tempfile()`
+//! `stellar-agent-core` uses `#![deny(unsafe_code)]`, with an exception only
+//! for the seed-page allocation module. The `/proc/self` (Linux) and
+//! `tempfile::tempfile()`
 //! (macOS / BSD) approaches avoid FFI entirely and return the same UID
 //! value `getuid(2)` would for non-setuid invocations.
 //!
@@ -69,7 +67,7 @@ mod platform {
     ///    fallback because it collides with root's UID and would allow
     ///    cross-root-replay.
     ///
-    /// Uses only safe Rust (no FFI), compatible with `#![forbid(unsafe_code)]`.
+    /// Uses only safe Rust (no FFI), as required outside the seed-page allocation module.
     /// The two strategies match `getuid(2)` semantics for non-setuid
     /// invocations, which is the wallet's invariant invocation profile.
     ///
@@ -111,8 +109,8 @@ mod platform {
     /// Returns the current process token user's SID string.
     ///
     /// The Win32 calls live in `stellar-agent-windows-identity`, a tiny safe
-    /// wrapper crate.  Keeping that FFI outside this crate lets
-    /// `stellar-agent-core` retain `#![forbid(unsafe_code)]`.
+    /// wrapper crate. Keeping that FFI outside core preserves its unsafe-code
+    /// restriction: only the seed-page allocation module has an exception.
     ///
     /// # Errors
     ///

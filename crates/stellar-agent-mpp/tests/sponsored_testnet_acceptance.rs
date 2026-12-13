@@ -82,7 +82,11 @@ fn now_unix() -> i64 {
 }
 
 fn fresh_keypair() -> (String, [u8; 32]) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let public_key = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
         .to_string()
         .as_str()
@@ -681,7 +685,11 @@ async fn owner_signed_v1_period_cap_refuses_charge_before_signing() {
 
     let directory = TempDir::new().expect("isolated state");
     let name = "mpp-live-v1-cap";
-    let owner = SigningKey::generate(&mut OsRng);
+    let owner = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let owner_id = stellar_strkey::ed25519::PublicKey(owner.verifying_key().to_bytes()).to_string();
     let cap = AMOUNT_STROOPS - 1;
     let body = format!(

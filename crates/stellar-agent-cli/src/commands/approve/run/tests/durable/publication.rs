@@ -108,6 +108,36 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn approve_uses_shared_completion_refusal() {
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        let fixture = fixture("approve-completion-refusal");
+        let entry = fixture.entry(ApprovedKind::Payment, 300_000);
+        park(&fixture, &entry);
+        let _enabled = ConsentEvidenceEnforcementGuard::new(fixture.name(), ApprovedKind::Payment);
+        initialize(&fixture);
+        let _presence = driver::install(driver::fixture_credential());
+        for _ in 0..2 {
+            let fault = refuse_once(fixture.name(), Stage::Completion);
+            let (code, result) = invoke(fixture.name(), &entry.approval_nonce, false).await;
+            assert_eq!(code, 1);
+            assert_eq!(
+                result["error"]["code"], "approval.presence_changed",
+                "{result}"
+            );
+            assert!(fault.was_used());
+            assert!(record(&fixture, &entry.approval_nonce).consent.is_none());
+            assert!(
+                stored(&fixture, &entry.approval_nonce)
+                    .consent_publication
+                    .is_some()
+            );
+            assert_eq!(consent_rows(fixture.profile()).len(), 1);
+            assert_eq!(driver::ceremonies().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn approve_publication_failure_recovers_the_original_grant() {
         for kind in listed_kinds() {
             approve_publication_failure_for(kind).await;

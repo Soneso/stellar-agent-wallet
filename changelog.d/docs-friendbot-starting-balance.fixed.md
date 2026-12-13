@@ -1,0 +1,1 @@
+- Name the Friendbot starting balance, 10,000 XLM on the SDF testnet, in the skill CLI reference. Friendbot also pays that amount to an existing account with a lower XLM balance.

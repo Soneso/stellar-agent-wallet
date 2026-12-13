@@ -880,9 +880,8 @@ async fn acceptance_submit_and_confirm() {
     // it. The pending row stays open. The leg is built from the SAME
     // amount/path/router the trade uses (single-derivation invariant); the
     // writer uses a fixed test key.
-    let audit_dir = std::env::temp_dir().join(format!("dex-audit-{}", now_secs()));
-    std::fs::create_dir_all(&audit_dir).expect("create audit dir");
-    let audit_log_path = audit_dir.join("audit.jsonl");
+    let audit_dir = tempfile::tempdir().expect("create audit dir");
+    let audit_log_path = audit_dir.path().join("audit.jsonl");
     let audit_writer = std::sync::Arc::new(std::sync::Mutex::new(
         stellar_agent_core::audit_log::AuditWriter::open_keyed_unanchored_for_test(
             audit_log_path.clone(),

@@ -15,6 +15,7 @@
 //! | [`t8_collective_scan_budget_fires_before_max_scan_id_exhaustion`] | wiremock (delayed response) | `active_count=5`, per-rule probes delayed past a short `timeout` → collective scan budget refuses before `max_scan_id` would exhaust (#33) |
 //! | [`t9_baseline_column_reports_each_rules_state_row`] | wiremock + audit log | each rule's signer-set baseline: `none`, `v2`, `v1` with a writer; `unknown` without one |
 //! | [`t10_a_malformed_state_row_reports_unreadable_and_the_listing_answers`] | wiremock + audit log | a chained state row whose snapshot breaks its rules: every rule `unreadable`, the listing answers |
+//! | [`t11_source_account_none_skips_lookup_and_some_refuses_missing_account`] | wiremock | `Some(G)` fetches and refuses a missing account; `None` simulates from sentinel with no lookup |
 //!
 //! The empty-account and dense-scan tests are regression-locks for the early-exit logic.
 //! The `Some(valid_until)` decoder path requires the canonical
@@ -153,7 +154,7 @@ async fn t1_empty_account_returns_empty_vec() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed for Count=0");
 
@@ -218,7 +219,7 @@ async fn t2_dense_scan_all_returned() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed for dense Count=3");
 
@@ -327,7 +328,7 @@ async fn t2b_valid_until_some_decoded_correctly() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed with valid_until=Some(999_999)");
 
@@ -416,7 +417,7 @@ async fn t3_sparse_scan_single_gap() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed across a single gap");
 
@@ -495,7 +496,7 @@ async fn t4_multi_gap_sparse_scan() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed across multiple gaps");
 
@@ -573,7 +574,7 @@ async fn t5_max_scan_id_exhaustion_returns_error() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, 3 /* max_scan_id */)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), 3 /* max_scan_id */)
         .await;
 
     let err = result.expect_err("must fail with DeploymentFailed when max_scan_id exhausted");
@@ -637,7 +638,7 @@ async fn t6_symbolic_not_found_treated_as_gap() {
 
     let manager = manager_for_server(&server);
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed; symbolic NotFound is a gap");
 
@@ -724,7 +725,7 @@ async fn t7_non_context_rule_not_found_error_is_skipped_defensively() {
     // max_scan_id=2 so the loop hits ID 0 (success) and ID 1 (error → skip),
     // then exhaustion check: returned(1) < active_count(2).
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, 2 /* max_scan_id */)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), 2 /* max_scan_id */)
         .await;
 
     // The unrecognised error is defensively skipped.
@@ -871,7 +872,7 @@ async fn t8_collective_scan_budget_fires_before_max_scan_id_exhaustion() {
     let manager = ContextRuleManager::new(config).expect("ContextRuleManager::new must succeed");
 
     let result = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await;
 
     let err = result.expect_err(
@@ -967,7 +968,7 @@ async fn t9_baseline_column_reports_each_rules_state_row() {
     )
     .expect("ContextRuleManager::new must succeed");
     let listed = with_writer
-        .list_active_context_rules(smart_account.clone(), SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account.clone(), Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
     let baselines: Vec<(u32, BaselineState)> = listed
@@ -993,7 +994,7 @@ async fn t9_baseline_column_reports_each_rules_state_row() {
     );
 
     let listed = manager_for_server(&server)
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("list_active_context_rules must succeed");
     assert_eq!(listed.rules.len(), 3);
@@ -1090,7 +1091,7 @@ async fn t10_a_malformed_state_row_reports_unreadable_and_the_listing_answers() 
     )
     .expect("ContextRuleManager::new must succeed");
     let listed = manager
-        .list_active_context_rules(smart_account, SOURCE_G, DEFAULT_MAX_SCAN_ID)
+        .list_active_context_rules(smart_account, Some(SOURCE_G), DEFAULT_MAX_SCAN_ID)
         .await
         .expect("the listing answers beside an unreadable state row");
     let baselines: Vec<(u32, BaselineState)> = listed
@@ -1106,4 +1107,269 @@ async fn t10_a_malformed_state_row_reports_unreadable_and_the_listing_answers() 
         ]
     );
     assert_eq!(listed.rules[1].baseline.as_str(), "unreadable");
+}
+
+/// Real-source reads retain transport bounds; the manager timeout bounds only
+/// the enumeration scan, not its initial count or standalone view reads.
+#[tokio::test]
+#[serial_test::serial]
+async fn real_source_reads_preserve_transport_timeout_and_sequence() {
+    use std::time::Duration;
+    use stellar_xdr::{MuxedAccount, ReadXdr, TransactionEnvelope};
+    use wiremock::Respond;
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+    const REAL_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    for read in ["rule", "count", "enumeration"] {
+        let server = MockServer::start().await;
+        let value = if read == "rule" {
+            build_context_rule_scval_xdr(0, &signer_set_n_of_n(1), &[])
+        } else {
+            u32_xdr(0)
+        };
+        let dispatcher = SorobanRpcDispatcher::new(
+            build_ledger_entries_account(REAL_G),
+            build_simulate_response(&value),
+        );
+        Mock::given(method("POST"))
+            .respond_with(move |request: &wiremock::Request| {
+                dispatcher
+                    .respond(request)
+                    .set_delay(Duration::from_millis(60))
+            })
+            .mount(&server)
+            .await;
+        let config = ContextRuleManagerConfig::new(
+            server.uri(),
+            NETWORK_PASSPHRASE.to_owned(),
+            Duration::from_millis(20),
+            CHAIN_ID.to_owned(),
+        );
+        let manager = ContextRuleManager::new(config).unwrap();
+        match read {
+            "rule" => assert!(
+                manager
+                    .get_rule(addr(13), 0, REAL_G)
+                    .await
+                    .unwrap()
+                    .is_some()
+            ),
+            "count" => assert_eq!(manager.get_rules_count(addr(13), REAL_G).await.unwrap(), 0),
+            _ => assert!(
+                manager
+                    .list_active_context_rules(addr(13), Some(REAL_G), 1)
+                    .await
+                    .unwrap()
+                    .rules
+                    .is_empty()
+            ),
+        }
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2, "{read}: account lookup and simulation");
+        let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+        let TransactionEnvelope::Tx(envelope) = TransactionEnvelope::from_xdr_base64(
+            body["params"]["transaction"].as_str().unwrap(),
+            Limits::none(),
+        )
+        .unwrap() else {
+            panic!("expected transaction");
+        };
+        assert_eq!(
+            envelope.tx.seq_num.0, 101,
+            "{read}: fetched sequence plus one"
+        );
+        assert_eq!(
+            envelope.tx.source_account,
+            MuxedAccount::Ed25519(stellar_xdr::Uint256(
+                stellar_strkey::ed25519::PublicKey::from_string(REAL_G)
+                    .unwrap()
+                    .0
+            )),
+            "{read}: real source retained"
+        );
+    }
+}
+
+/// `Some(G)` fetches account `G` and refuses with `source-account fetch failed`
+/// when the account does not exist; `None` simulates from
+/// `SIMULATE_SENTINEL_G` with sequence `1` (`0 + 1`) and performs no account
+/// lookup.
+#[tokio::test]
+#[serial_test::serial]
+async fn t11_source_account_none_skips_lookup_and_some_refuses_missing_account() {
+    use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
+    use stellar_agent_smart_account::SaError;
+    use stellar_xdr::{
+        AccountId, LedgerKey, MuxedAccount, PublicKey, ReadXdr, TransactionEnvelope, Uint256,
+    };
+
+    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let _storage_home =
+        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+    stellar_agent_test_support::keyring_mock::install().unwrap();
+
+    const MISSING_REAL_G: &str = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+    let smart_account = addr(0x0d);
+    let signers = signer_set_n_of_n(1);
+    let missing_ledger_resp = serde_json::json!({
+        "entries": [],
+        "latestLedger": 1000
+    });
+
+    // Some(G): fetches G and refuses when missing on chain.
+    let some_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(SorobanRpcDispatcher::new_multi_simulate(
+            missing_ledger_resp.clone(),
+            vec![
+                build_simulate_response(&u32_xdr(1)),
+                build_simulate_response(&build_context_rule_scval_xdr(0, &signers, &[])),
+            ],
+        ))
+        .mount(&some_server)
+        .await;
+
+    let some_err = manager_for_server(&some_server)
+        .list_active_context_rules(
+            smart_account.clone(),
+            Some(MISSING_REAL_G),
+            DEFAULT_MAX_SCAN_ID,
+        )
+        .await
+        .expect_err("Some(G) must refuse when G is absent from getLedgerEntries");
+    assert!(
+        matches!(
+            &some_err,
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                redacted_reason,
+            } if redacted_reason.contains("source-account fetch failed")
+        ),
+        "expected source-account fetch failed, got: {some_err:?}"
+    );
+    let some_requests = some_server.received_requests().await.unwrap();
+    let mut looked_up_accounts = Vec::new();
+    for req in &some_requests {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        if body["method"] == "getLedgerEntries" {
+            for key in body["params"]["keys"].as_array().unwrap() {
+                if let LedgerKey::Account(acct) =
+                    LedgerKey::from_xdr_base64(key.as_str().unwrap(), Limits::none()).unwrap()
+                {
+                    let AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(bytes))) =
+                        acct.account_id;
+                    looked_up_accounts.push(bytes);
+                }
+            }
+        }
+    }
+    let expected_real_bytes = stellar_strkey::ed25519::PublicKey::from_string(MISSING_REAL_G)
+        .unwrap()
+        .0;
+    assert_eq!(
+        looked_up_accounts,
+        vec![expected_real_bytes],
+        "Some(G) must issue one account lookup for G"
+    );
+
+    // None: simulates from SIMULATE_SENTINEL_G with no account lookup.
+    let none_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(SorobanRpcDispatcher::new_multi_simulate(
+            missing_ledger_resp,
+            vec![
+                build_simulate_response(&u32_xdr(1)),
+                build_simulate_response(&build_context_rule_scval_xdr(0, &signers, &[])),
+            ],
+        ))
+        .mount(&none_server)
+        .await;
+
+    let listed = manager_for_server(&none_server)
+        .list_active_context_rules(smart_account, None, DEFAULT_MAX_SCAN_ID)
+        .await
+        .expect("None must succeed without any sentinel account on chain");
+    assert_eq!(listed.rules.len(), 1);
+    assert_eq!(listed.rules[0].rule_id, 0);
+
+    let expected_sentinel_bytes =
+        stellar_strkey::ed25519::PublicKey::from_string(SIMULATE_SENTINEL_G)
+            .unwrap()
+            .0;
+    let mut sim_count = 0usize;
+    for req in none_server.received_requests().await.unwrap() {
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_ne!(
+            body["method"], "getLedgerEntries",
+            "None source must perform no account lookup"
+        );
+        if body["method"] == "simulateTransaction" {
+            sim_count += 1;
+            let env = TransactionEnvelope::from_xdr_base64(
+                body["params"]["transaction"].as_str().unwrap(),
+                Limits::none(),
+            )
+            .unwrap();
+            let TransactionEnvelope::Tx(tx_env) = env else {
+                panic!("expected V1 transaction envelope");
+            };
+            let MuxedAccount::Ed25519(Uint256(src)) = tx_env.tx.source_account else {
+                panic!("expected Ed25519 source account");
+            };
+            assert_eq!(src, expected_sentinel_bytes);
+            assert_eq!(tx_env.tx.seq_num.0, 1);
+        }
+    }
+    assert_eq!(sim_count, 2, "count + rule 0 simulations");
+}
+
+/// The initial count simulation for a sentinel source uses the manager's
+/// transport timeout, before the enumeration scan budget starts.
+#[tokio::test]
+async fn none_source_count_simulation_obeys_transport_timeout() {
+    use std::time::Duration;
+    use stellar_agent_smart_account::SaError;
+    use stellar_agent_test_support::EchoIdResponder;
+    use wiremock::Respond;
+    use wiremock::matchers::body_partial_json;
+
+    let server = MockServer::start().await;
+    let responder = EchoIdResponder::new(build_simulate_response(&u32_xdr(0)));
+    Mock::given(method("POST"))
+        .and(body_partial_json(
+            serde_json::json!({"method": "simulateTransaction"}),
+        ))
+        .respond_with(move |request: &wiremock::Request| {
+            responder
+                .respond(request)
+                .set_delay(Duration::from_millis(250))
+        })
+        .mount(&server)
+        .await;
+    let manager = ContextRuleManager::new(ContextRuleManagerConfig::new(
+        server.uri(),
+        NETWORK_PASSPHRASE.to_owned(),
+        Duration::from_millis(50),
+        CHAIN_ID.to_owned(),
+    ))
+    .unwrap();
+    let error = manager
+        .list_active_context_rules(addr(13), None, DEFAULT_MAX_SCAN_ID)
+        .await
+        .expect_err("the delayed count must hit the transport timeout");
+    assert!(
+        matches!(
+            error,
+            SaError::AuthEntryConstructionFailed {
+                stage: "auth_payload",
+                ref redacted_reason,
+            } if redacted_reason == "simulate_transaction_envelope timed out"
+        ),
+        "{error:?}"
+    );
 }

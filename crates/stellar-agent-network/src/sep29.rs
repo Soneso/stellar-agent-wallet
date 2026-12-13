@@ -75,30 +75,26 @@ pub async fn check_memo_required(
     // path surfaces the typed `AccountNotFound` error.
     let primary_value = fetch_data_entry(client, destination, "config.memo_required").await?;
 
-    match primary_value {
-        Some(ref bytes) if bytes == b"1" => {
-            Err(WalletError::Validation(ValidationError::MemoRequired {
-                destination: destination.to_owned(),
-            }))
-        }
-        Some(ref bytes) => {
-            // Warn when the entry exists with an unexpected value.
-            // Aids ops debugging of mis-configured counterparties without
-            // silently bypassing SEP-29 (the spec is strict: only b"1" triggers).
-            // The value is bytes the RPC endpoint chose, so the line carries
-            // only its length and the entry kind, never the bytes.
-            tracing::warn!(
-                destination = %stellar_agent_core::observability::redact_strkey_first5_last5(destination),
-                entry_kind = "data",
-                value_len = bytes.len(),
-                "sep29: config.memo_required entry exists with unexpected value (not b\"1\"); \
-                treating as memo-not-required per SEP-29 spec"
-            );
-            Ok(MemoObservation::Read(false))
-        }
-        // Entry absent — SEP-29 does not apply.
-        None => Ok(MemoObservation::Read(false)),
+    if normalise_memo_required(&primary_value) {
+        return Err(WalletError::Validation(ValidationError::MemoRequired {
+            destination: destination.to_owned(),
+        }));
     }
+    if let Some(ref bytes) = primary_value {
+        // Warn when the entry exists with an unexpected value.
+        // Aids ops debugging of mis-configured counterparties without
+        // silently bypassing SEP-29 (the spec is strict: only b"1" triggers).
+        // The value is bytes the RPC endpoint chose, so the line carries
+        // only its length and the entry kind, never the bytes.
+        tracing::warn!(
+            destination = %stellar_agent_core::observability::redact_strkey_first5_last5(destination),
+            entry_kind = "data",
+            value_len = bytes.len(),
+            "sep29: config.memo_required entry exists with unexpected value (not b\"1\"); \
+            treating as memo-not-required per SEP-29 spec"
+        );
+    }
+    Ok(MemoObservation::Read(false))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -114,20 +110,7 @@ mod tests {
     )]
 
     use super::normalise_memo_required;
-    use stellar_agent_core::error::{ErrorCategory, NetworkError, ValidationError, WalletError};
-
-    /// MemoRequired has the correct code.
-    // The memo-present fast-path is covered by the payment integration tests
-    // (sep29_memo_present_fast_path_no_rpc).
-    #[test]
-    fn memo_required_code() {
-        let e = WalletError::Validation(ValidationError::MemoRequired {
-            destination: "GABC".to_owned(),
-        });
-        assert_eq!(e.code(), "validation.memo_required");
-        assert_eq!(e.category(), ErrorCategory::Validation);
-        assert!(e.message().contains("GABC"));
-    }
+    use stellar_agent_core::error::{ErrorCategory, NetworkError, WalletError};
 
     /// `NetworkError::RpcDivergence` has the correct wire code.
     ///

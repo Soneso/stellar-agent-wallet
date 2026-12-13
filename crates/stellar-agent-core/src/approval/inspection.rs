@@ -106,7 +106,7 @@ impl std::fmt::Debug for InspectionContext<'_> {
 
 impl<'a> InspectionContext<'a> {
     /// Prechecks stored evidence before loading the gate's HMAC key and one
-    /// compare-only signed policy. Testnet never reads a policy or its pin.
+    /// compare-only signed policy when the profile requires protected consent.
     /// `Ok(None)` identifies an unsupported inbox kind.
     ///
     /// # Errors
@@ -130,7 +130,7 @@ impl<'a> InspectionContext<'a> {
                 .try_into()
                 .map_err(|_| Inspection::unavailable())?,
         );
-        let policy = if profile.chain_id.is_mainnet() {
+        let policy = if profile.protection_requirements().is_protected() {
             Some(load_policy(profile_name, profile).ok_or_else(Inspection::unavailable)?)
         } else {
             None
@@ -146,30 +146,22 @@ impl<'a> InspectionContext<'a> {
 }
 
 fn load_policy(name: &str, profile: &Profile) -> Option<VerifiedPolicy> {
-    let owner = super::presence_policy::read_owner_key(profile).ok()?;
-    let path = crate::profile::schema::default_policy_dir()
+    let inputs = super::presence_policy::MainnetApprovalAuthority::for_profile(name)
         .ok()?
-        .join(format!("{name}.toml"));
-    let window_path = crate::profile::schema::default_policy_window_state_path_for(name);
-    let policy = verified::inspect_verified_policy(
-        &verified::PolicyLoad {
-            path: &path,
-            profile,
-            profile_name: name,
-            owner_pubkey: &owner,
-            owner_source: verified::OwnerKeySource::Keyring,
-            window_path: &window_path,
-        },
-        PolicyStateStore::new(),
-    )
-    .verified
-    .ok()?;
-    let profile_dir = crate::profile::schema::default_profile_dir().ok()?;
+        .load_inputs()
+        .ok()?;
+    if profile.protection_requirements() != inputs.profile.protection_requirements() {
+        return None;
+    }
+    let policy =
+        verified::inspect_verified_policy(&inputs.policy_load(name), PolicyStateStore::new())
+            .verified
+            .ok()?;
     crate::mainnet::enablement::verify_enablement_bindings(
         &policy,
         name,
-        profile,
-        &profile_dir,
+        &inputs.profile,
+        &inputs.profile_dir,
         &crate::mainnet::enablement::read_enablement_nonce,
     )
     .ok()?;
@@ -357,22 +349,18 @@ fn inspect_proof(
     if expiry.is_some_and(|expiry| now >= expiry) || (!canonical && now >= proof.expires) {
         return R::Expired;
     }
-    if ctx.chain.is_mainnet() {
-        // `InspectionContext::for_entry` loads a policy for every mainnet context.
-        let Some(policy) = &ctx.policy else {
-            return R::VerificationUnavailable;
-        };
-        if let Some(receipt) = proof.receipt {
-            if !receipt.names_policy(policy) {
-                return R::PolicyResigned;
-            }
-            if policy.mainnet().is_none_or(|body| {
-                !body.approval_credentials.iter().any(|credential| {
-                    credential.credential_id_b64url() == receipt.credential_id_b64url()
-                })
-            }) {
-                return R::CredentialRemoved;
-            }
+    if let Some(policy) = &ctx.policy
+        && let Some(receipt) = proof.receipt
+    {
+        if !receipt.names_policy(policy) {
+            return R::PolicyResigned;
+        }
+        if policy.mainnet().is_none_or(|body| {
+            !body.approval_credentials.iter().any(|credential| {
+                credential.credential_id_b64url() == receipt.credential_id_b64url()
+            })
+        }) {
+            return R::CredentialRemoved;
         }
     }
     let scope = AttestationScope::pending_for_subject(
@@ -416,9 +404,8 @@ fn inspect_proof(
     {
         return R::WindowClosed;
     }
-    if ctx.chain.is_mainnet()
-        != matches!(scope, AttestationScope::V5(..) | AttestationScope::V6(..))
-    {
+    let passkey = matches!(scope, AttestationScope::V5(..) | AttestationScope::V6(..));
+    if ctx.policy.is_some() && !passkey {
         return R::AttestationInvalid;
     }
     let binding = AttestationBinding::new(ctx.profile, ctx.chain.caip2_str());
@@ -448,7 +435,10 @@ fn inspect_proof(
             return R::AttestationInvalid;
         }
     }
-    if let (Some(policy), Some(receipt)) = (&ctx.policy, proof.receipt) {
+    if let AttestationScope::V5(_, _, receipt) | AttestationScope::V6(_, _, receipt) = scope {
+        let Some(policy) = &ctx.policy else {
+            return R::VerificationUnavailable;
+        };
         let digest = canonical.then_some(&proof.subject);
         let verified = match entry {
             InspectionEntry::Pending(entry) => super::presence::verify_receipt_for_inspection(

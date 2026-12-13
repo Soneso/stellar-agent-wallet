@@ -50,6 +50,9 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use zeroize::Zeroizing;
 
+#[path = "common/consent_record.rs"]
+mod consent_record;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
@@ -164,7 +167,11 @@ impl PolicyEngine for RequireApprovalEngine {
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
         .to_string()
         .as_str()
@@ -314,7 +321,11 @@ async fn start_serve_for_profile(
         ),
         audit_writer,
         None,
-    );
+    )
+    .with_consent_recording(Arc::new(consent_record::TestConsents::new(
+        &profile_name,
+        profile,
+    )));
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<usize>();
     // notify_enabled = false: no OS toast side effects from an automated test.
     let config = ServeConfig::new(

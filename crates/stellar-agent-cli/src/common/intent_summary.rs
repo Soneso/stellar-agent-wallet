@@ -58,7 +58,7 @@ pub(crate) fn write(intent: &ClassicIntent, output: &mut impl Write) -> std::io:
             claimant,
         } => writeln!(
             output,
-            "Action: Claim\nBalance ID: {}\nAsset: {}\nAmount: {amount_stroops} stroops\nClaimant: {}",
+            "Action: Claim\nBalance ID (ledger entry): {}\nAsset (ledger entry): {}\nAmount (ledger entry): {amount_stroops} stroops\nClaimant (selected source in ledger entry): {}",
             esc(balance_id_strkey),
             esc(asset),
             esc(claimant),
@@ -78,5 +78,65 @@ pub(crate) fn write(intent: &ClassicIntent, output: &mut impl Write) -> std::io:
                 |bid| format!("{bid} stroops")
             ),
         ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test assertions")]
+mod tests {
+    #[test]
+    fn claim_labels_identify_exact_ledger_facts() {
+        use stellar_agent_core::approval::{
+            ClassicIntent, IntentAsset, IntentBase, IntentPayload, MemoFact,
+        };
+        let source = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        for asset in [
+            IntentAsset::Native,
+            IntentAsset::Issued {
+                code: "UsD".into(),
+                issuer: source.into(),
+            },
+        ] {
+            let intent = ClassicIntent::new(
+                IntentBase::new(
+                    "stellar:testnet".into(),
+                    source.into(),
+                    [1; 32],
+                    500,
+                    MemoFact::None,
+                )
+                .unwrap(),
+                IntentPayload::Claim {
+                    balance_id: format!("00000000{}", "ab".repeat(32)),
+                    claimant: source.into(),
+                    asset: asset.clone(),
+                    amount_stroops: 71,
+                },
+            )
+            .unwrap();
+            let mut out = Vec::new();
+            super::write(&intent, &mut out).unwrap();
+            let text = String::from_utf8(out).unwrap();
+            assert!(
+                text.contains("Action: Claim\nBalance ID (ledger entry): B"),
+                "{text}"
+            );
+            assert!(text.contains("Amount (ledger entry): 71 stroops"), "{text}");
+            assert!(
+                text.contains(&format!(
+                    "Claimant (selected source in ledger entry): {source}"
+                )),
+                "{text}"
+            );
+            let asset = match asset {
+                IntentAsset::Native => "XLM".into(),
+                IntentAsset::Issued { code, issuer } => format!("{code}:{issuer}"),
+            };
+            assert!(
+                text.contains(&format!("Asset (ledger entry): {asset}")),
+                "{text}"
+            );
+            assert!(text.contains("Fee at most: 500 stroops"), "{text}");
+        }
     }
 }

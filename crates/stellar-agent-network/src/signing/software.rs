@@ -26,20 +26,18 @@ use crate::signing::{
 ///
 /// # Secret-material policy
 ///
-/// Boxed homes expose their bytes through `expose_secret_for_signing` to
-/// `SoftwareSigningKey::sign_raw` and `SoftwareSigningKey::public_key` only.
+/// Boxed homes build temporary keys for signing and public-key derivation.
 /// Locked homes use their in-page key directly.
 ///
-/// This type deliberately does not implement `Debug`, `Display`, `Clone`, or
-/// `Serialize` — the type system prevents the inner bytes from leaking through
-/// log formatting or JSON serialisation.
+/// This type implements neither `Debug`, `Display`, `Clone`, nor `Serialize`.
+/// Callers cannot format, clone, or serialize it through those traits.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use stellar_agent_network::SoftwareSigningKey;
 ///
-/// // In production code the 32 bytes come from the decrypted keyring.
+/// // Fixture seed for constructing a boxed signing key.
 /// let raw = zeroize::Zeroizing::new([0u8; 32]);
 /// let key = SoftwareSigningKey::new_from_zeroizing(raw);
 /// drop(key); // inner bytes zeroed by SecretBox::drop
@@ -122,13 +120,13 @@ impl SoftwareSigningKey {
     }
 
     /// Take ownership of a wallet's stable seed home without copying its bytes.
-    pub(crate) fn from_locked_seed(seed: LockedSeed) -> Self {
+    pub(in crate::signing) fn from_locked_seed(seed: LockedSeed) -> Self {
         Self(SeedHome::Locked(seed))
     }
 
     /// Exposes the seed bytes of either home. Production signing calls it for
     /// a boxed home, to build a temporary key.
-    pub(crate) fn expose_secret_for_signing(&self) -> &[u8; 32] {
+    pub(in crate::signing) fn expose_secret_for_signing(&self) -> &[u8; 32] {
         match &self.0 {
             SeedHome::Boxed(seed) => seed.expose_secret(),
             SeedHome::Locked(seed) => seed.seed(),
@@ -157,12 +155,24 @@ impl SoftwareSigningKey {
             }
         }
     }
-}
 
-/// Both seed homes zeroize through their field's drop implementation.
-impl Drop for SoftwareSigningKey {
-    fn drop(&mut self) {
-        // SecretBox zeroizes before freeing; LockedSeed zeroizes before unlocking.
+    /// Returns the ed25519 public key derived synchronously from the secret seed.
+    pub(crate) fn public_key_sync(&self) -> stellar_strkey::ed25519::PublicKey {
+        use ed25519_dalek::SigningKey;
+
+        let verifying_key = |key: &SigningKey| {
+            #[cfg(test)]
+            record_key_address(key);
+            key.verifying_key()
+        };
+        let vk = match &self.0 {
+            SeedHome::Locked(seed) => verifying_key(seed.signing_key()),
+            SeedHome::Boxed(_) => {
+                let signing_key = SigningKey::from_bytes(self.expose_secret_for_signing());
+                verifying_key(&signing_key)
+            }
+        };
+        stellar_strkey::ed25519::PublicKey(vk.to_bytes())
     }
 }
 
@@ -176,8 +186,8 @@ impl Signer for SoftwareSigningKey {
     /// names another signer key or its authorization is not valid
     /// immediately before signing.
     async fn sign_tx_payload(&self, payload: &TxSigningPayload) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
-        payload.check_mainnet_interval()?;
+        payload.check_authorized_signer(self).await?;
+        payload.check_authorization_interval()?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
@@ -206,7 +216,7 @@ impl Signer for SoftwareSigningKey {
         &self,
         payload: &SorobanAuthPayload,
     ) -> Result<[u8; 64], WalletError> {
-        payload.check_mainnet_binding(self).await?;
+        payload.check_authorized_signer(self).await?;
         Ok(self.sign_raw(payload.as_bytes()))
     }
 
@@ -222,15 +232,10 @@ impl Signer for SoftwareSigningKey {
     /// Software ed25519 signers cannot produce WebAuthn assertions; passkey
     /// signing requires a dedicated `PasskeySignHandle`.
     ///
-    /// Always returns [`AuthError::SignerKindMismatch`] with
-    /// `signer_kind = "software"`. The `_auth_digest` and `_credential_id`
-    /// parameters are unused; the underscore prefix silences the unused-variable
-    /// lint without requiring `#[allow]`.
-    ///
     /// # Errors
     ///
-    /// - [`WalletError::Auth`] wrapping [`AuthError::SignerKindMismatch`] —
-    ///   always, on every call.
+    /// Always returns [`WalletError::Auth`] wrapping
+    /// [`AuthError::SignerKindMismatch`] with `signer_kind = "software"`.
     async fn sign_webauthn_assertion(
         &self,
         _auth_digest: &SmartAccountAuthDigest,
@@ -249,21 +254,7 @@ impl Signer for SoftwareSigningKey {
     /// This implementation does not return errors; the public key is derived
     /// deterministically from the seed, which is always 32 bytes.
     async fn public_key(&self) -> Result<stellar_strkey::ed25519::PublicKey, WalletError> {
-        use ed25519_dalek::SigningKey;
-
-        let verifying_key = |key: &SigningKey| {
-            #[cfg(test)]
-            record_key_address(key);
-            key.verifying_key()
-        };
-        let vk = match &self.0 {
-            SeedHome::Locked(seed) => verifying_key(seed.signing_key()),
-            SeedHome::Boxed(_) => {
-                let signing_key = SigningKey::from_bytes(self.expose_secret_for_signing());
-                verifying_key(&signing_key)
-            }
-        };
-        Ok(stellar_strkey::ed25519::PublicKey(vk.to_bytes()))
+        Ok(self.public_key_sync())
     }
 }
 
@@ -319,7 +310,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn soroban_mainnet_binding_refuses_another_key() {
+    async fn soroban_binding_refuses_another_key() {
         let key = SoftwareSigningKey::new_from_bytes([7; 32]);
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
@@ -343,7 +334,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
-    async fn transaction_mainnet_binding_refuses_another_key() {
+    async fn transaction_binding_refuses_another_key() {
         let key = SoftwareSigningKey::new_from_bytes([7; 32]);
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
@@ -370,7 +361,7 @@ mod tests {
         let own_key = key.public_key().await.unwrap().0;
         let bytes = [0x3c; 32];
         let payload = TxSigningPayload::bound_between_for_test(bytes, own_key, 1_000, 2_000);
-        let clock = crate::mainnet::clock::set_now_ms_for_test(1_000);
+        let clock = crate::clock::set_now_ms_for_test(1_000);
         for (now_ms, label) in [(999, "not_yet_valid"), (2_000, "expired")] {
             clock.set(now_ms);
             KEY_ADDRESSES.with_borrow_mut(Vec::clear);
@@ -425,23 +416,9 @@ mod tests {
         assert_eq!(key.expose_secret_for_signing(), &[0xff_u8; 32]);
     }
 
-    /// Verifies that secret bytes are accessible before drop and match the
-    /// input — the positive-case assertion for the zeroize-on-drop contract.
+    /// Checks that bytes remain accessible and match the input before drop.
     ///
-    /// `secrecy::SecretBox` guarantees that the heap-allocated byte array is
-    /// zeroed when `drop` fires, via `zeroize::Zeroize::zeroize`. A classical
-    /// "read the freed pointer" volatile-read smoke check would require `unsafe
-    /// code`, which the workspace forbids (`#![forbid(unsafe_code)]`). Instead
-    /// this test verifies the behavioural contract at the type level:
-    ///
-    /// 1. `SoftwareSigningKey` has an explicit `impl Drop` (audit point).
-    /// 2. After construction from non-zero bytes, the secret bytes are
-    ///    accessible before drop and match the input.
-    /// 3. A `Zeroizing<[u8; 32]>` wrapper was used to construct the key,
-    ///    meaning the stack copy was cleared when it went out of scope.
-    ///
-    /// The zeroise-on-heap guarantee is verified by inspecting the `secrecy`
-    /// and `zeroize` crate source.
+    /// See [`SoftwareSigningKey::new_from_zeroizing`] for the custody contract.
     #[test]
     fn secret_accessible_before_drop() {
         // Verify that the key can be constructed and the bytes are accessible
@@ -455,20 +432,10 @@ mod tests {
             "bytes must be accessible before drop"
         );
         drop(key);
-        // After drop: SecretBox::drop called zeroize::Zeroize::zeroize.
-        // We cannot read the freed pointer without unsafe code; the contract
-        // is verified by code review of secrecy 0.10.x and the explicit
-        // `impl Drop for SoftwareSigningKey` audit point above this function.
-        // See also: `secret_accessible_before_drop` test name chosen to reflect
-        // what this test actually asserts (pre-drop access + value match).
-    }
-
-    #[tokio::test]
-    async fn sign_tx_payload_produces_64_bytes() {
-        let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-        let payload = TxSigningPayload::from_bytes_for_test([0xDE_u8; 32]);
-        let sig = key.sign_tx_payload(&payload).await.unwrap();
-        assert_eq!(sig.len(), 64);
+        // After drop, field-owned cleanup runs `SecretBox::drop`, which calls
+        // `zeroize::Zeroize::zeroize`. We cannot read the freed pointer
+        // without unsafe code; the contract relies on `secrecy` and
+        // `LockedSeed` field drops.
     }
 
     #[tokio::test]
@@ -477,14 +444,6 @@ mod tests {
         let pk1 = key.public_key().await.unwrap();
         let pk2 = key.public_key().await.unwrap();
         assert_eq!(pk1.0, pk2.0, "public key must be deterministic");
-    }
-
-    #[tokio::test]
-    async fn sign_auth_digest_produces_64_bytes() {
-        let key = SoftwareSigningKey::new_from_bytes([1u8; 32]);
-        let digest = SmartAccountAuthDigest::from_bytes_for_test([0xAD_u8; 32]);
-        let sig = key.sign_auth_digest(&digest).await.unwrap();
-        assert_eq!(sig.len(), 64);
     }
 
     /// Every typed method signs its payload's bytes with the one ed25519

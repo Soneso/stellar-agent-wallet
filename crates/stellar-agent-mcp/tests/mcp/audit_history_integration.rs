@@ -111,7 +111,15 @@ async fn settle_then_rotate(seed: [u8; 32]) -> RotatedSettlement {
         .unwrap();
     let receipts = ReceiptStore::open(&name).unwrap();
     receipts
-        .begin_submission(&envelope_hash, &tx_hash, source, 43, max_time, 1_000)
+        .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+            &envelope_hash,
+            &tx_hash,
+            source,
+            43,
+            max_time,
+            1_000,
+        )
         .unwrap();
     receipts.mark_submitted(&envelope_hash).unwrap();
     let client = stellar_agent_network::StellarRpcClient::new(&rpc.uri()).unwrap();

@@ -94,14 +94,31 @@ impl Respond for StatusRpc {
                 "cursor": "2000",
                 "ledgers": [],
             }),
-            "getLedgerEntries" => json!({
-                "entries": [{
-                    "key": account_ledger_key_xdr(SOURCE),
-                    "xdr": account_entry_xdr_with_seq(SOURCE, 100_000_000_000, 0, ACCOUNT_SEQUENCE),
-                    "lastModifiedLedgerSeq": 1_000,
-                }],
-                "latestLedger": 2_000,
-            }),
+            "getLedgerEntries" => {
+                let requested: Vec<&str> = body["params"]["keys"]
+                    .as_array()
+                    .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                    .unwrap_or_default();
+                let source_key = account_ledger_key_xdr(SOURCE);
+                let entries = if requested.contains(&source_key.as_str()) {
+                    vec![json!({
+                        "key": source_key,
+                        "xdr": account_entry_xdr_with_seq(
+                            SOURCE,
+                            100_000_000_000,
+                            0,
+                            ACCOUNT_SEQUENCE,
+                        ),
+                        "lastModifiedLedgerSeq": 1_000,
+                    })]
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "entries": entries,
+                    "latestLedger": 2_000,
+                })
+            }
             "sendTransaction" => {
                 self.sends.fetch_add(1, Ordering::SeqCst);
                 return ResponseTemplate::new(500);
@@ -145,6 +162,7 @@ pub(super) fn seed_receipt(profile_name: &str, sequence: i64, max_time: u64) {
     let receipts = ReceiptStore::open(profile_name).unwrap();
     receipts
         .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             ENVELOPE_HASH,
             TX_HASH,
             SOURCE,
@@ -211,6 +229,78 @@ async fn status(server: &WalletServer) -> Value {
     let json: Value = serde_json::from_str(&text).unwrap();
     assert_ne!(result.is_error, Some(true), "{json}");
     json
+}
+
+/// Missing mainnet authority reports `UNKNOWN` with no primary lookup for a
+/// wallet-owned recorded mainnet receipt, while genuinely unrecorded hashes
+/// still perform a primary lookup without settlement.
+#[tokio::test]
+#[serial]
+async fn missing_mainnet_evidence_preserves_recorded_status_lookup() {
+    let _data_root = crate::common::isolated_data_root();
+    keyring_mock::install().unwrap();
+    let rpc = StatusRpc::new("NOT_FOUND", 1);
+    let endpoint = rpc.endpoint().await;
+    let mut profile = Profile::builder_mainnet(
+        endpoint.uri(),
+        "svc",
+        "missing-mainnet-evidence",
+        "n-svc",
+        "n-acct",
+    )
+    .with_noop_engine()
+    .build();
+    profile.submit_timeout_seconds = Some(1);
+    crate::common::install_test_audit_key(&mut profile);
+    let server = WalletServer::new(profile.clone()).unwrap();
+    let name = server.profile_name_for_approval();
+    seed_receipt(&name, ACCOUNT_SEQUENCE + 1, 0);
+    let receipts = ReceiptStore::open(&name).unwrap();
+    let before = std::fs::read(receipts.file_path().unwrap()).unwrap();
+    let mut client = super::halt_integration::Client::connect(server).await;
+    let response = client
+        .call(
+            "stellar_transaction_status",
+            serde_json::json!({
+                "chain_id": "stellar:mainnet", "tx_hash": TX_HASH, "retry_recovery": false
+            }),
+        )
+        .await;
+    let result: rmcp::model::CallToolResult =
+        serde_json::from_value(response["result"].clone()).unwrap();
+    let value: Value = serde_json::from_str(&result.content[0].as_text().unwrap().text).unwrap();
+    assert_ne!(result.is_error, Some(true), "{value}");
+    assert_eq!(value["data"]["tx_hash"], TX_HASH, "{value}");
+    assert_eq!(value["data"]["chain_status"], "UNKNOWN", "{value}");
+    assert!(value["data"]["ledger"].is_null(), "{value}");
+    assert!(
+        endpoint.received_requests().await.unwrap().is_empty(),
+        "wallet-owned mainnet receipt without checked evidence must not fall back to primary"
+    );
+    assert_eq!(
+        std::fs::read(receipts.file_path().unwrap()).unwrap(),
+        before
+    );
+    assert_eq!(rpc.sends(), 0);
+    assert!(rows_naming(&profile, "value_action_failed").is_empty());
+
+    // A genuinely unrecorded hash still uses the primary read lookup.
+    let unrecorded = "99".repeat(32);
+    let foreign = client
+        .call(
+            "stellar_transaction_status",
+            serde_json::json!({
+                "chain_id": "stellar:mainnet", "tx_hash": unrecorded, "retry_recovery": false
+            }),
+        )
+        .await;
+    let foreign_res: rmcp::model::CallToolResult =
+        serde_json::from_value(foreign["result"].clone()).unwrap();
+    let foreign_val: Value =
+        serde_json::from_str(&foreign_res.content[0].as_text().unwrap().text).unwrap();
+    assert_ne!(foreign_res.is_error, Some(true), "{foreign_val}");
+    assert_eq!(foreign_val["data"]["tx_hash"], unrecorded, "{foreign_val}");
+    assert!(!endpoint.received_requests().await.unwrap().is_empty());
 }
 
 /// The rows of `kind` naming `ENVELOPE_HASH` in the profile's audit log.
@@ -682,6 +772,7 @@ fn seed_expired_hold(
     let receipts = ReceiptStore::open(profile_name).unwrap();
     receipts
         .begin_submission(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             envelope_hash,
             tx_hash,
             SOURCE,
@@ -988,9 +1079,16 @@ async fn chain_flip_refuses_status_without_rpc_or_state_changes() {
     let edited = status_profile(&primary.uri(), "acct-status-chain-scope");
     let mut server = WalletServer::new(edited.clone()).unwrap();
     let name = server.profile_name_for_approval();
-    let mut original = edited.clone();
-    original.chain_id = stellar_agent_core::profile::caip2::Caip2::Mainnet;
-    original.rpc_url = "https://primary.example".to_owned();
+    let mut original = Profile::builder_mainnet(
+        "https://primary.example",
+        &edited.mcp_signer_default.service,
+        &edited.mcp_signer_default.account,
+        &edited.mcp_nonce_key_alias.service,
+        &edited.mcp_nonce_key_alias.account,
+    )
+    .with_noop_engine()
+    .build();
+    original.policy_window_state_key_id = edited.policy_window_state_key_id.clone();
     let window = seed_reservation(&original, &name, ACCOUNT_SEQUENCE + 1);
     seed_receipt(&name, ACCOUNT_SEQUENCE + 1, 0);
     let receipts = ReceiptStore::open(&name).unwrap();

@@ -146,7 +146,11 @@ fn rid() -> String {
 
 /// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -291,7 +295,11 @@ async fn agent_delegation_full_flow_testnet_acceptance() {
         .expect("bootstrap signer G-strkey must parse");
 
     // ── Step 3 (part 2): fresh External-Ed25519 agent signer ────────────────
-    let agent_signing_key = SigningKey::generate(&mut OsRng);
+    let agent_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let agent_pubkey_bytes: [u8; 32] = agent_signing_key.verifying_key().to_bytes();
     let agent_seed: Zeroizing<[u8; 32]> = Zeroizing::new(agent_signing_key.to_bytes());
     let agent_signer_box: Box<dyn Signer + Send + Sync> =

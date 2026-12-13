@@ -1,0 +1,4 @@
+- Accept canonical G/M addresses for CLI balance reads, fetching the G base and preserving the full address in JSON.
+- Limit balance reads to 100 raw asset entries, including duplicates and native/XLM aliases. Native aliases use the account balance without requesting native trustlines. Account reads accept each requested ledger key at most once. Native trustlines, substituted accounts or assets, and unrequested, duplicate, or conflicting entries refuse with `network.rpc_response_malformed`.
+- Flush balance table output after writing, sanitize balance table errors, and use shared JSON format-character escaping. Failed JSON or table writes and flushes exit 1.
+- Share read endpoint construction while preserving URL admission and exact primary credential binding. Fee-stats reads classify HTTP 401 and 403 as `network.rpc_credential_refused`, and MCP fee errors use the shared envelope boundary with existing error codes and redaction.

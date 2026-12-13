@@ -2,23 +2,53 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, reason = "test assertions")]
 
+/// Proves shutdown from the server's tasks, independent of reuse of its port.
+pub(crate) fn assert_listeners_stopped(tasks: &[tokio::task::AbortHandle], expected: usize) {
+    assert_eq!(tasks.len(), expected, "one listener task per bound family");
+    for task in tasks {
+        assert!(task.is_finished(), "the listener task must have stopped");
+    }
+}
+
+/// Snapshot entry recorded by [`tree`].
+///
+/// Lock files (`*.lock`) are recorded by metadata length without reading their
+/// contents so Windows `LockFileEx` locks held by another handle never block
+/// snapshotting.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TreeEntry {
+    Directory,
+    File(Vec<u8>),
+    Lock { len: u64 },
+}
+
+fn is_lock_file(path: &std::path::Path) -> bool {
+    path.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|name| name.ends_with(".lock"))
+}
+
 /// Snapshots sorted relative paths and file contents beneath the root.
-pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+pub(crate) fn tree(root: &std::path::Path) -> Vec<(std::path::PathBuf, TreeEntry)> {
     fn walk(
         root: &std::path::Path,
         dir: &std::path::Path,
-        out: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+        out: &mut Vec<(std::path::PathBuf, TreeEntry)>,
     ) {
         for entry in std::fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
-            out.push((
-                path.strip_prefix(root).unwrap().to_owned(),
-                if path.is_file() {
-                    std::fs::read(&path).unwrap()
+            let value = if path.is_file() {
+                if is_lock_file(&path) {
+                    TreeEntry::Lock {
+                        len: std::fs::metadata(&path).unwrap().len(),
+                    }
                 } else {
-                    Vec::new()
-                },
-            ));
+                    TreeEntry::File(std::fs::read(&path).unwrap())
+                }
+            } else {
+                TreeEntry::Directory
+            };
+            out.push((path.strip_prefix(root).unwrap().to_owned(), value));
             if path.is_dir() {
                 walk(root, &path, out);
             }

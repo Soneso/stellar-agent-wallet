@@ -27,6 +27,14 @@ use super::tests::{Typing, Wrap};
 use super::*;
 use crate::common::test_support::tree;
 
+thread_local! {
+    static LISTENER_TASKS: std::cell::Cell<Option<[tokio::task::AbortHandle; 1]>> = const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn record_listener_tasks(tasks: [tokio::task::AbortHandle; 1]) {
+    LISTENER_TASKS.set(Some(tasks));
+}
+
 /// A signed origin with a nondefault public port.
 const SIGNED_NONDEFAULT: &str = "https://approve.example.invalid:8443";
 /// The same host at the default port.
@@ -45,6 +53,10 @@ struct SignedSetup {
 
 impl SignedSetup {
     fn new(origin: &str) -> Self {
+        Self::on_chain(origin, stellar_agent_core::profile::caip2::Caip2::Mainnet)
+    }
+
+    fn on_chain(origin: &str, chain: stellar_agent_core::profile::caip2::Caip2) -> Self {
         let files = tempfile::tempdir().unwrap();
         let leaf = pinned_leaf(SIGNED_RP_ID);
         let cert = files.path().join("cert.pem");
@@ -61,6 +73,12 @@ impl SignedSetup {
             .local_addr()
             .unwrap();
         let mut fixture = MainnetConsentFixture::with_profile("main", |profile| {
+            let mut value = serde_json::to_value(&*profile).unwrap();
+            value["chain_id"] = chain.caip2_str().into();
+            value["network_passphrase"] = chain.network_passphrase().into();
+            value["protections"] = "mainnet-equivalent".into();
+            value["version"] = if chain.is_mainnet() { 2 } else { 3 }.into();
+            *profile = serde_json::from_value(value).unwrap();
             profile.remote_approval = Some(
                 serde_json::from_value(serde_json::json!({
                     "enabled": true, "bind": bind.to_string(), "rp_id": SIGNED_RP_ID,
@@ -92,7 +110,12 @@ impl SignedSetup {
             &[],
             Some((&self.origin, &self.leaf.pin)),
         );
+        let body = body.replace(
+            "stellar:mainnet",
+            self.fixture.profile().chain_id.caip2_str(),
+        );
         let mut doc: toml_edit::DocumentMut = body.parse().unwrap();
+        doc["mainnet"]["chain"] = toml_edit::value(self.fixture.profile().chain_id.caip2_str());
         doc["mainnet"]
             .as_table_mut()
             .unwrap()
@@ -130,10 +153,6 @@ impl SignedSetup {
             &self.fixture.home().join("profiles"),
         )
         .unwrap();
-    }
-
-    fn socket_is_free(&self) -> bool {
-        std::net::TcpListener::bind(self.bind).is_ok()
     }
 
     async fn request(
@@ -212,6 +231,7 @@ async fn signed_run(
     args: EnrollApprovalCredentialArgs,
     browser: Browser,
 ) -> SignedRun {
+    LISTENER_TASKS.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let (typed_tx, typed_rx) = tokio::sync::oneshot::channel::<io::Result<Option<String>>>();
     let (interrupt_tx, interrupt_rx) = tokio::sync::oneshot::channel::<()>();
@@ -326,14 +346,19 @@ async fn signed_run(
         Duration::from_secs(60),
         capture_enroll_output(async {
             tokio::join!(
-                super::run_enroll(args, on_code, interrupt, read_code),
+                super::run_enroll(args, on_code, interrupt, read_code, refuse_opener),
                 driver
             )
         }),
     )
     .await
     .expect("the signed run ends");
-    assert!(setup.socket_is_free(), "the listener is released");
+    let tasks = LISTENER_TASKS.take();
+    if driven.is_some() {
+        crate::common::test_support::assert_listeners_stopped(&tasks.unwrap(), 1);
+    } else {
+        assert!(tasks.is_none(), "a refused start creates no listener task");
+    }
     let (code, page_code) = driven.map_or((None, None), |(code, page)| (Some(code), page));
     SignedRun {
         exit,
@@ -386,7 +411,7 @@ async fn substitute_headers(setup: &SignedSetup) {
 }
 
 /// One refused signed run: exit 1, one envelope with `code`, no code
-/// handed out and the configured socket free. Returns the envelope.
+/// handed out and no listener task started. Returns the envelope.
 async fn refused(
     setup: &SignedSetup,
     args: EnrollApprovalCredentialArgs,
@@ -565,7 +590,6 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
                 );
                 assert!(run.code.is_none());
                 drop(socket);
-                assert!(setup.socket_is_free());
             }
             let (cert, key) = stellar_agent_approval_remote::tls::tls_file_paths("main").unwrap();
             assert!(
@@ -576,21 +600,29 @@ async fn signed_enrollment_refuses_missing_pem_without_fallback() {
     }
 }
 
-/// [`signed_run`] for a refusal that may happen while the test holds the
-/// configured socket, so the release check is the caller's.
+/// [`signed_run`] for a refusal while the test may hold the configured socket.
 async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs) -> SignedRun {
+    LISTENER_TASKS.take();
     let (code_tx, code_rx) = tokio::sync::oneshot::channel::<String>();
     let on_code = move |code: &str| {
         let _ = code_tx.send(code.to_owned());
     };
     let ((exit, code), rendered, logs) = capture_enroll_output(async {
-        let exit = super::run_enroll(args, on_code, std::future::pending(), || async {
-            panic!("no prompt after a startup refusal")
-        })
+        let exit = super::run_enroll(
+            args,
+            on_code,
+            std::future::pending(),
+            || async { panic!("no prompt after a startup refusal") },
+            refuse_opener,
+        )
         .await;
         (exit, code_rx.await.ok())
     })
     .await;
+    assert!(
+        LISTENER_TASKS.take().is_none(),
+        "a refused start creates no listener task"
+    );
     let _ = setup;
     SignedRun {
         exit,
@@ -609,8 +641,7 @@ async fn signed_run_held(setup: &SignedSetup, args: EnrollApprovalCredentialArgs
 async fn origin_from_enrollment_url_carries_no_secret() {
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
-    let (origin, pin) =
-        signed_origin_from(&path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(&path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -858,7 +889,6 @@ async fn origin_from_refuses_before_bind_with_existing_codes() {
     assert_eq!(run.rendered[0]["error"]["code"], "approval.listener_busy");
     assert!(run.code.is_none());
     drop(held);
-    assert!(setup.socket_is_free());
 
     setup.edit_remote(|remote| remote["enabled"] = serde_json::json!(false));
     let envelope = refused(&setup, setup.args(&path, &[]), "internal.unexpected_state").await;
@@ -1085,8 +1115,7 @@ async fn origin_from_accepts_wrapper_argv() {
 
     let setup = SignedSetup::new(SIGNED_NONDEFAULT);
     let path = setup.write_body(&setup.body());
-    let (origin, pin) =
-        signed_origin_from(&path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(&path, "main", setup.fixture.profile()).unwrap();
     let handle = start_signed_enrollment(
         SignedEnrollmentConfig::new(
             "main",
@@ -1214,8 +1243,7 @@ async fn origin_from_prints_the_code_once_and_logs_it_nowhere() {
 /// shared ceremony loop ends unavailable. The handle's `Debug` output is
 /// checked for the code before the ceremony starts.
 async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedRun {
-    let (origin, pin) =
-        signed_origin_from(path, "main", &setup.fixture.profile().network_passphrase).unwrap();
+    let (origin, pin, _) = signed_origin_from(path, "main", setup.fixture.profile()).unwrap();
     let config = SignedEnrollmentConfig::new(
         "main",
         setup.fixture.profile().clone(),
@@ -1232,6 +1260,7 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         .await
         .unwrap();
         assert!(!format!("{handle:?}").contains(handle.enrollment_code()));
+        let tasks = handle.listener_tasks();
         let stop = handle.stop_trigger();
         let code = code_rx.await.unwrap();
         let driver = async {
@@ -1257,11 +1286,11 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
             driver
         );
         assert!(matches!(end, EnrollmentEnd::Unavailable), "{end:?}");
-        (report(end, "main", SIGNED_RP_ID), code)
+        crate::common::test_support::assert_listeners_stopped(&tasks, 1);
+        (report(end, "main", SIGNED_RP_ID, None), code)
     })
     .await;
     assert_eq!(exit, 1);
-    assert!(setup.socket_is_free(), "the stopped listener is released");
     SignedRun {
         exit,
         rendered,
@@ -1269,5 +1298,76 @@ async fn unavailable_run(setup: &SignedSetup, path: &std::path::Path) -> SignedR
         code: Some(code),
         page_code: None,
         registrar: SoftwareRegistrar::new([0x21; 32], vec![0x5a; 20]),
+    }
+}
+
+#[test]
+#[serial_test::serial]
+fn signed_origin_from_accepts_protections_table_alias() {
+    let setup = SignedSetup::new(SIGNED_NONDEFAULT);
+    let legacy_body = setup.body();
+    let legacy_path = setup.write_body(&legacy_body);
+    let legacy = signed_origin_from(&legacy_path, "main", setup.fixture.profile()).unwrap();
+
+    let mut alias_doc = legacy_body.parse::<toml_edit::DocumentMut>().unwrap();
+    let table = alias_doc.remove("mainnet").unwrap();
+    alias_doc.insert("protections", table);
+    let alias_path = setup.write_body(&alias_doc.to_string());
+    let alias = signed_origin_from(&alias_path, "main", setup.fixture.profile()).unwrap();
+
+    assert_eq!((&alias.0, alias.1), (&legacy.0, legacy.1));
+    assert_eq!(alias.2, "protections");
+    assert_eq!(legacy.2, "mainnet");
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[serial_test::serial]
+async fn protected_credential_enrollment_exports_only_confirmed_public_key() {
+    if let Some((_stdout, stderr)) = crate::common::test_support::capture(
+        "protected_credential_enrollment_exports_only_confirmed_public_key",
+    ) {
+        for alias in ["mainnet", "protections"] {
+            assert_eq!(stderr.matches(&format!("Add this approval credential to [{alias}].approval_credentials in the policy file")).count(), 1, "{stderr}");
+        }
+        assert!(
+            !stderr.contains("legacy [mainnet]"),
+            "an available body must select its table"
+        );
+        return;
+    }
+    let _tty = crate::common::tty::tests::test_tty(true, true);
+    let setup = SignedSetup::on_chain(
+        SIGNED_NONDEFAULT,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    );
+    for alias in ["mainnet", "protections"] {
+        let mut body: toml_edit::DocumentMut = setup.body().parse().unwrap();
+        body.remove("sequence");
+        if alias == "protections" {
+            body[alias] = body.remove("mainnet").unwrap();
+        }
+        let path = setup.write_body(&body.to_string());
+        let before = tree(setup.fixture.home());
+        let mutations = stellar_agent_test_support::keyring_mock::record_mutations().unwrap();
+        let run = signed_run(
+            &setup,
+            setup.args(&path, &[]),
+            Browser::Register(Typing::PageCode),
+        )
+        .await;
+        assert_eq!(run.exit, 0, "{:?}", run.rendered);
+        let data = &run.rendered[0]["data"];
+        assert_eq!(
+            data["credential_id_b64url"],
+            run.registrar.credential_id_b64url()
+        );
+        let credential = MainnetApprovalCredential::from_encoded(
+            data["credential_id_b64url"].as_str().unwrap(),
+            data["public_key_sec1_b64url"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(data["policy_entry_toml"], credential.policy_entry_toml());
+        assert_eq!(tree(setup.fixture.home()), before);
+        assert!(mutations.mutations().is_empty());
     }
 }

@@ -1253,10 +1253,11 @@ impl<'a> MigrationPlanner<'a> {
     /// enumeration (sparse-ID-safe: correctly handles deleted rule IDs without
     /// silently missing rules beyond the count value).
     ///
-    /// # Stage 1: gap count from list_active_context_rules
+    /// # Stage 1: skip and gap counts from list_active_context_rules
     ///
-    /// `enumeration.rules_skipped` reflects IDs in `[0, max_scan_id)` that
-    /// returned `Ok(None)` from `get_rule` — deleted or unallocated IDs.
+    /// `enumeration.rules_skipped` counts failed per-rule probes.
+    /// `enumeration.gaps_seen` counts deleted or unallocated IDs.
+    /// The plan's skipped count includes both.
     ///
     /// # Stage 2: per-rule inventory
     ///
@@ -1266,8 +1267,8 @@ impl<'a> MigrationPlanner<'a> {
     ///
     /// Returns `(affected_rules, rules_skipped_count, audit_log_missing)` on success.
     ///
-    /// Returns a `SaError` on RPC failure in the count-fetch, enumeration, rule
-    /// read or wasm-hash-fetch phases, and on a rule the wallet cannot decode.
+    /// Returns a `SaError` on count-fetch, full-rule-read or wasm-hash-fetch
+    /// failure, an incomplete enumeration, or a rule the wallet cannot decode.
     /// The caller passes a `VerifierMigrationFailed` through unchanged and
     /// wraps any other error as `VerifierMigrationFailed { phase: "plan_build" }`.
     async fn collect_affected_rules(
@@ -1296,9 +1297,8 @@ impl<'a> MigrationPlanner<'a> {
             crm_config.with_audit_writer(self.signers_manager.audit_writer_arc_migration());
         let crm = ContextRuleManager::new(crm_config)?;
 
-        let source_strkey = stellar_agent_core::constants::SIMULATE_SENTINEL_G;
         let enumeration = crm
-            .list_active_context_rules(smart_account.clone(), source_strkey, self.max_scan_id)
+            .list_active_context_rules(smart_account.clone(), None, self.max_scan_id)
             .await?;
 
         let audit_log_missing = enumeration.audit_log_missing.clone();
@@ -2668,5 +2668,240 @@ mod tests {
         assert!(result.pending_add.is_none());
         assert_eq!(key_accesses, 0);
         assert_eq!(requests, 0);
+    }
+
+    /// `MigrationPlanner::build` succeeds when the RPC fixture has no account
+    /// entry for `SIMULATE_SENTINEL_G`: rule enumeration simulates from the
+    /// sentinel with a synthetic sequence and makes no account lookup.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn build_plan_succeeds_when_sentinel_account_is_absent_from_rpc() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::managers::signers::SignersManagerConfig;
+        use stellar_agent_core::audit_log::writer::AuditWriter;
+        use stellar_agent_core::constants::SIMULATE_SENTINEL_G;
+        use stellar_agent_test_support::xdr_fixtures::contract_instance_ledger_entries_json;
+        use stellar_xdr::{
+            LedgerKey, Limits, MuxedAccount, OperationBody, ReadXdr, ScMap, ScMapEntry, ScString,
+            ScSymbol, ScVal, ScVec, TransactionEnvelope, Uint256, WriteXdr,
+        };
+        use wiremock::{
+            Mock, MockServer, Request, Respond, ResponseTemplate,
+            matchers::{method, path},
+        };
+
+        let smart_account = ScAddress::Contract(ContractId(Hash([0x21; 32])));
+        let from_verifier_addr = ScAddress::Contract(ContractId(Hash([0x22; 32])));
+        let to_verifier_addr = ScAddress::Contract(ContractId(Hash([0x23; 32])));
+        let from_hash = VERIFIER_ALLOWLIST[1].wasm_hash;
+        let to_hash = VERIFIER_ALLOWLIST[0].wasm_hash;
+        let from_verifier_strkey = stellar_strkey::Contract([0x22; 32]).to_string();
+        let to_verifier_strkey = stellar_strkey::Contract([0x23; 32]).to_string();
+
+        let from_entry: serde_json::Value = serde_json::from_str(
+            &contract_instance_ledger_entries_json(&from_verifier_strkey, from_hash),
+        )
+        .unwrap();
+        let to_entry: serde_json::Value = serde_json::from_str(
+            &contract_instance_ledger_entries_json(&to_verifier_strkey, to_hash),
+        )
+        .unwrap();
+        let from_key_b64 = from_entry["result"]["entries"][0]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let to_key_b64 = to_entry["result"]["entries"][0]["key"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let sym = |s: &str| ScVal::Symbol(ScSymbol::try_from(s).unwrap());
+        let vec_scval = |items: Vec<ScVal>| ScVal::Vec(Some(ScVec(items.try_into().unwrap())));
+        let external_signer =
+            build_external_signer_scval(&from_verifier_addr, &[0x44; 65]).unwrap();
+        let rule_scval = ScVal::Map(Some(ScMap(
+            vec![
+                ScMapEntry {
+                    key: sym("context_type"),
+                    val: vec_scval(vec![sym("Default")]),
+                },
+                ScMapEntry {
+                    key: sym("id"),
+                    val: ScVal::U32(0),
+                },
+                ScMapEntry {
+                    key: sym("name"),
+                    val: ScVal::String(ScString("rule-0".as_bytes().to_vec().try_into().unwrap())),
+                },
+                ScMapEntry {
+                    key: sym("policies"),
+                    val: vec_scval(vec![]),
+                },
+                ScMapEntry {
+                    key: sym("policy_ids"),
+                    val: vec_scval(vec![]),
+                },
+                ScMapEntry {
+                    key: sym("signer_ids"),
+                    val: vec_scval(vec![ScVal::U32(7)]),
+                },
+                ScMapEntry {
+                    key: sym("signers"),
+                    val: vec_scval(vec![external_signer]),
+                },
+                ScMapEntry {
+                    key: sym("valid_until"),
+                    val: ScVal::Void,
+                },
+            ]
+            .try_into()
+            .unwrap(),
+        )));
+        let count_xdr = ScVal::U32(1).to_xdr_base64(Limits::none()).unwrap();
+        let rule_xdr = rule_scval.to_xdr_base64(Limits::none()).unwrap();
+        let expected_sentinel =
+            stellar_strkey::ed25519::PublicKey::from_string(SIMULATE_SENTINEL_G)
+                .unwrap()
+                .0;
+
+        struct SentinelAbsentResponder {
+            from_key_b64: String,
+            from_result: serde_json::Value,
+            to_key_b64: String,
+            to_result: serde_json::Value,
+            count_xdr: String,
+            rule_xdr: String,
+            expected_sentinel: [u8; 32],
+            account_lookups: Arc<AtomicUsize>,
+            simulate_calls: Arc<AtomicUsize>,
+        }
+
+        impl Respond for SentinelAbsentResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let id = body["id"].clone();
+                let result = match body["method"].as_str().unwrap() {
+                    "getLedgerEntries" => {
+                        let key_b64 = body["params"]["keys"][0].as_str().unwrap();
+                        let key = LedgerKey::from_xdr_base64(key_b64, Limits::none()).unwrap();
+                        if matches!(key, LedgerKey::Account(_)) {
+                            self.account_lookups.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({ "entries": [], "latestLedger": 1000 })
+                        } else if key_b64 == self.to_key_b64 {
+                            self.to_result.clone()
+                        } else if key_b64 == self.from_key_b64 {
+                            self.from_result.clone()
+                        } else {
+                            panic!("unexpected ledger key: {key:?}");
+                        }
+                    }
+                    "simulateTransaction" => {
+                        self.simulate_calls.fetch_add(1, Ordering::SeqCst);
+                        let env = TransactionEnvelope::from_xdr_base64(
+                            body["params"]["transaction"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap();
+                        let TransactionEnvelope::Tx(tx_env) = env else {
+                            panic!("expected V1 transaction envelope");
+                        };
+                        let MuxedAccount::Ed25519(Uint256(src)) = tx_env.tx.source_account else {
+                            panic!("expected Ed25519 source account");
+                        };
+                        assert_eq!(src, self.expected_sentinel);
+                        assert_eq!(tx_env.tx.seq_num.0, 1);
+                        let OperationBody::InvokeHostFunction(invoke_op) =
+                            &tx_env.tx.operations[0].body
+                        else {
+                            panic!("expected InvokeHostFunction operation");
+                        };
+                        let HostFunction::InvokeContract(invoke) = &invoke_op.host_function else {
+                            panic!("expected InvokeContract host function");
+                        };
+                        let xdr = match invoke.function_name.to_utf8_string_lossy().as_str() {
+                            "get_context_rules_count" => &self.count_xdr,
+                            "get_context_rule" => &self.rule_xdr,
+                            other => panic!("unexpected simulated entrypoint: {other}"),
+                        };
+                        serde_json::json!({
+                            "results": [{ "auth": [], "xdr": xdr }],
+                            "latestLedger": 1000,
+                        })
+                    }
+                    other => panic!("unexpected RPC method: {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }))
+            }
+        }
+
+        let account_lookups = Arc::new(AtomicUsize::new(0));
+        let simulate_calls = Arc::new(AtomicUsize::new(0));
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(SentinelAbsentResponder {
+                from_key_b64,
+                from_result: from_entry["result"].clone(),
+                to_key_b64,
+                to_result: to_entry["result"].clone(),
+                count_xdr,
+                rule_xdr,
+                expected_sentinel,
+                account_lookups: Arc::clone(&account_lookups),
+                simulate_calls: Arc::clone(&simulate_calls),
+            })
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_log_path = dir.path().join("audit.jsonl");
+        let manager = SignersManager::new(SignersManagerConfig::new(
+            server.uri(),
+            server.uri(),
+            Arc::new(std::sync::Mutex::new(
+                AuditWriter::open(audit_log_path.clone(), None).unwrap(),
+            )),
+            audit_log_path,
+            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE.to_owned(),
+            "test".to_owned(),
+            std::time::Duration::from_secs(5),
+            "stellar:testnet".to_owned(),
+        ))
+        .unwrap();
+
+        let plan = MigrationPlanner::new(&manager)
+            .build(
+                smart_account.clone(),
+                from_hash,
+                to_verifier_addr.clone(),
+                "req-sentinel-absent",
+            )
+            .await
+            .expect("plan build must succeed without sentinel account on chain");
+
+        assert_eq!(
+            account_lookups.load(Ordering::SeqCst),
+            0,
+            "migration planning must perform no account lookup for the sentinel"
+        );
+        assert_eq!(
+            simulate_calls.load(Ordering::SeqCst),
+            3,
+            "count + rule enumeration + external signer fetch"
+        );
+        assert_eq!(plan.smart_account, smart_account);
+        assert_eq!(plan.from_hash, from_hash);
+        assert_eq!(plan.to_hash, to_hash);
+        assert_eq!(plan.to_verifier_addr, to_verifier_addr);
+        assert_eq!(plan.affected_rules.len(), 1);
+        assert_eq!(plan.affected_rules[0].rule_id, 0);
+        assert_eq!(plan.affected_rules[0].signer_steps.len(), 1);
+        assert_eq!(plan.affected_rules[0].signer_steps[0].signer_id, 7);
     }
 }

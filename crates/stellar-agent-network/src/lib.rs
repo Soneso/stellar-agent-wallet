@@ -1,36 +1,31 @@
-//! Stellar RPC network client, account query, transaction assembly, and
-//! hardware-signing adapter for the Stellar agent wallet.
+//! Stellar RPC access, account queries, transaction assembly, signing, and
+//! submission for the Stellar agent wallet.
 //!
-//! # What this crate does
+//! Uses `stellar-rpc-client` for JSON-RPC transport and `stellar-baselib` for
+//! classic-operation XDR.
 //!
-//! Provides a typed wrapper around `stellar-rpc-client` (`StellarRpcClient`),
-//! the account-view projection (`AccountView`, `fetch_account`), transaction
-//! assembly (`ClassicOpBuilder`, `builder::Asset`), SEP-29 memo-required
-//! enforcement (`sep29`), hardware-signer preparation (`SigningKey`), Friendbot
-//! funding (`fund_with_friendbot`), the submission primitive
-//! (`submit_transaction_and_wait`), and the idempotent submit wrapper
-//! ([`idempotent_submit::submit_transaction_idempotent`]).
+//! # API catalog
 //!
-//! # Primary consumers
+//! - [`StellarRpcClient`] provides typed RPC access; [`AccountView`],
+//!   [`fetch_account`], and [`read_balances`] provide account and balance queries.
+//! - [`ClassicOpBuilder`] and [`builder::Asset`] support transaction assembly;
+//!   [`sep29`] checks whether a destination requires a memo.
+//! - The [`Signer`] implementations are [`SoftwareSigningKey`],
+//!   [`HardwareSigningKey`] for Ledger devices, and [`KeyringSignHandle`] for
+//!   keyring-backed signing. [`SigningKey`] aliases [`SoftwareSigningKey`].
+//! - [`fund_with_friendbot`] funds accounts through Friendbot.
+//! - [`submit_transaction_and_wait`], [`submit_transaction_and_wait_sent_by`],
+//!   and [`submit_authorized_transaction_and_wait`] submit transactions and
+//!   wait for confirmation.
+//! - [`idempotent_submit::submit_transaction_idempotent`] provides
+//!   receipt-backed idempotent submission.
 //!
-//! - `stellar-agent-cli` — CLI binary; invokes `fetch_account` for the
-//!   `balances` command and `submit_transaction_and_wait` for write commands.
-//! - `stellar-agent-mcp` — MCP server binary.
+//! # Responsibility boundaries
 //!
-//! # Non-goals
-//!
-//! - This crate does not implement policy evaluation; that lives in
-//!   `stellar-agent-core`.
-//! - This crate does not speak to the Horizon REST API. All account and
-//!   submission traffic goes through Stellar RPC (`getLedgerEntries`,
-//!   `sendTransaction`, `getTransaction`).
-//! - Smart-account signing flows remain in `stellar-agent-core::smart_account`.
-//!
-//! # Related crates
-//!
-//! - `stellar-agent-core` — typed errors, amounts, envelopes.
-//! - `stellar-rpc-client` — underlying JSON-RPC transport.
-//! - `stellar-baselib` — classic-operation XDR builders.
+//! - Policy evaluation belongs to `stellar-agent-core`.
+//! - Account queries and transaction submission use Stellar RPC.
+//! - Smart-account signing orchestration and auth-entry assembly belong to
+//!   `stellar-agent-smart-account`; this crate supplies signer primitives.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
@@ -42,14 +37,14 @@ const _: () = assert!(
 );
 
 pub mod account;
+pub mod audit_acquisition;
 pub mod builder;
 pub mod client;
+pub mod clock;
 pub mod context;
 pub mod counterparty;
 pub mod cross_check;
 pub mod endpoint_identity;
-pub mod fee_bump;
-pub mod fee_bump_retry;
 pub mod fees;
 pub mod friendbot;
 pub mod idempotent_submit;
@@ -71,6 +66,7 @@ mod muxed_destination_tests;
 pub mod redact;
 pub mod retry;
 pub mod rpc_endpoint;
+pub mod sac_payment;
 pub mod sep29;
 pub mod sep41;
 pub mod sequence_floor;
@@ -82,6 +78,7 @@ pub mod submit;
 mod transaction_record;
 pub mod wasm_hash;
 
+#[cfg(any(test, feature = "test-helpers"))]
 pub use counterparty::fetch::build_bounded_https_client;
 pub use counterparty::{
     CounterpartyCacheSnapshot, CounterpartyError, CounterpartyKindParseError, CounterpartyResolver,
@@ -91,74 +88,78 @@ pub use counterparty::{
 pub use memo::parse_memo_fields;
 pub use redact::{
     MAX_SERVER_TEXT_CHARS, escape_server_text, quote_server_text, redact_rpc_error,
-    redact_rpc_error_display, redact_url_authority,
+    redact_url_authority,
 };
 
 pub use account::{
-    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceView, SignerView,
-    ThresholdsView, fetch_account, fetch_account_observed, fetch_data_entry, fetch_trustline_entry,
+    AccountView, AssetType, AssetView, BASE_RESERVE_STROOPS, BalanceReadCompositionError,
+    BalanceReadError, BalanceView, LedgerReadError, MAX_TRUSTLINE_ASSETS_PER_CALL, SignerView,
+    ThresholdsView, fetch_account, fetch_claimable_balance_entry, fetch_data_entry,
+    fetch_trustline_entry, read_balances,
 };
 pub use builder::{Asset, ClassicOpBuilder};
-pub use client::{
-    ObservedTransaction, PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView,
+pub(crate) use client::ObservedTransaction;
+pub use client::{PreparedSigningLedgerRead, StellarRpcClient, TransactionStatusView};
+pub use context::{
+    CheckedChain, CheckedWriteContext, Mainnet, MainnetEndpointFlags, MainnetWriteContext,
+    NetworkContext, Testnet,
 };
-pub use context::{MainnetEndpointFlags, MainnetWriteContext, NetworkContext};
+pub(crate) use endpoint_identity::MainnetOracle;
 pub use endpoint_identity::{
-    EndpointIdentity, MUXED_CONTRACT_MIN_PROTOCOL, MainnetOracle, MuxedContractAdmission,
-    SUPPORTED_PROTOCOL_VERSIONS, SigningLedgerObservation, check_protocol_version,
+    EndpointIdentity, MuxedContractAdmission, ReadOracle, SUPPORTED_PROTOCOL_VERSIONS,
+    SigningLedgerObservation,
 };
-pub use fee_bump::{FeeBumpError, build_and_sign_fee_bump};
-pub use fee_bump_retry::submit_fee_bump_idempotent;
 #[cfg(any(test, feature = "test-loopback"))]
 pub use fees::validate_rpc_url_allowing_loopback;
 pub use fees::{
     CLASSIC_SINGLE_OPERATION_COUNT, ClassicFeeChoice, ClassicFeeSelection, FeeDistribution,
-    FeePercentile, FeeStatsView, RpcUrlError, check_built_fee_cap, check_classic_fee_cap,
-    check_contract_transfer_fee_cap, classic_fee_source, classic_fee_source_for_argument,
-    contract_transfer_fee_cap, fetch_fee_stats, parse_classic_fee_choice,
-    resolve_classic_fee_selection, validate_profile_rpc_url, validate_rpc_url,
+    FeePercentile, FeeReadCompositionError, FeeStatsView, RpcUrlError, check_built_fee_cap,
+    check_classic_fee_cap, check_contract_transfer_fee_cap, classic_fee_source,
+    classic_fee_source_for_argument, contract_transfer_fee_cap,
+    contract_transfer_fee_cap_for_requirements, fetch_fee_stats, parse_classic_fee_choice,
+    read_fee_statistics, resolve_classic_fee_selection, select_signed_classic_fee_cap,
+    validate_profile_rpc_url, validate_rpc_url,
 };
 pub use friendbot::{
-    ALLOWED_FRIENDBOT_HOSTS, FriendbotResult, FriendbotUrlError, default_friendbot_url,
-    fund_with_friendbot, redact_url_userinfo, validate_friendbot_url,
+    FriendbotResult, FriendbotUrlError, default_friendbot_url, fund_with_friendbot,
+    fund_with_friendbot_unchecked_development, redact_url_userinfo, validate_friendbot_url,
 };
 pub use idempotent_submit::{reconcile_receipt, submit_transaction_idempotent};
 pub use keyring::{
-    KeyringSignHandle, enrolled_keyring_signer, init_platform_keyring_store, read_rpc_credential,
-    rpc_credential_present, signer_from_keyring, write_rpc_credential,
+    KeyringSignHandle, enrolled_keyring_signer, enrolled_keyring_signer_sync,
+    init_platform_keyring_store, read_rpc_credential, rpc_credential_present, signer_from_keyring,
+    write_rpc_credential,
 };
-pub use retry::RetryPolicy;
-pub use rpc_endpoint::{is_credential_error, profile_rpc_client};
-pub use sequence_floor::{
-    CATCHUP_MAX_POLLS, CATCHUP_POLL_INTERVAL, SequenceFloorHook,
-    fetch_account_with_sequence_catchup,
-};
+pub use rpc_endpoint::{ReadClientError, ReadEndpoint, is_credential_error, profile_rpc_client};
+pub use sequence_floor::{SequenceFloorHook, fetch_account_with_sequence_catchup};
 pub use signing::source::{signer_from_env, signer_from_ledger};
 pub use signing::wallet::signer_from_wallet;
 pub use signing::{
-    AuthorizedPayloadError, HardwareSigningKey, MainnetSorobanAuthPayload, MessagePayload, Signer,
-    SigningKey, SmartAccountAuthDigest, SoftwareSigningKey, SorobanAuthPayload, TxSigningPayload,
-    WebAuthnAssertion,
+    AuthorizedPayloadError, AuthorizedSorobanAuthPayload, HardwareSigningKey,
+    MainnetSorobanAuthPayload, MessagePayload, Signer, SigningKey, SmartAccountAuthDigest,
+    SoftwareSigningKey, SorobanAuthPayload, TxSigningPayload, WebAuthnAssertion,
 };
 pub use simulation_audit::{
     AuthEntryFingerprint, fingerprint_soroban_auth_entries, verify_auth_entries_unchanged,
 };
 pub use stellar_rpc_client::{GetLedgerEntriesResponse, LedgerEntryResult};
 pub mod signed_intent;
+#[cfg(any(test, feature = "test-helpers"))]
+pub use signed_intent::intent_xdr_hash;
 pub use signed_intent::{
     AuthSubject, BindFacts, ExposedIntent, IntentBinding, IntentProof, IntentPurpose,
     IntentSubject, NoValueAdmission, PermittedSigning, PlannedPayload, SignedIntentPlan,
-    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind, intent_xdr_hash,
+    SignerDescriptor, SigningAdmission, SigningPayload, SubjectKind,
 };
 pub use submission_record::{
     ApprovalTombstone, AttemptEnd, AuditWriterHandle, OperationAttempt, SubmissionIntent,
     SubmissionOutcome, SubmissionRecorder, WalletSubmissionRecorder, end_operation_attempt,
 };
 pub use submit::{
-    MainnetSubmitGrant, PRE_SEND_BUDGET, PreSendStage, SentByError, SubmissionResult,
-    SubmissionSignerKind, envelope_hash_hex, redact_tx_hash, refuse_mainnet_write,
-    submit_authorized_transaction_and_wait, submit_transaction_and_wait,
-    submit_transaction_and_wait_sent_by,
+    MainnetSubmitGrant, PRE_SEND_BUDGET, PreSendBudget, PreSendStage, RecorderSubmitGrant,
+    SentByError, SubmissionResult, SubmissionSignerKind, SubmitGrant, envelope_hash_hex,
+    redact_tx_hash, refuse_mainnet_write, submit_authorized_transaction_and_wait,
+    submit_transaction_and_wait, submit_transaction_and_wait_sent_by,
 };
 pub use transaction_record::TransactionRecord;
 pub use wasm_hash::{

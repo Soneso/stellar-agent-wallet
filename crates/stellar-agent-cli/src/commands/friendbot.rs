@@ -34,7 +34,8 @@ use stellar_agent_core::envelope::{Envelope, OutputFormat};
 use stellar_agent_core::error::{InternalError, NetworkError, WalletError};
 use stellar_agent_core::profile::caip2::{Caip2, TESTNET_PASSPHRASE};
 use stellar_agent_network::{
-    FriendbotResult, default_friendbot_url, fund_with_friendbot, validate_friendbot_url,
+    FriendbotResult, default_friendbot_url, fund_with_friendbot,
+    fund_with_friendbot_unchecked_development,
 };
 
 use crate::common::network::{EndpointUrlFlag, TESTNET_RPC_URL};
@@ -158,8 +159,10 @@ pub struct FriendbotArgs {
 /// Runs the `friendbot` subcommand.
 ///
 /// Rejects `--network mainnet` structurally before any HTTP call is made.
-/// For testnet and futurenet, calls [`fund_with_friendbot`] and renders the
-/// result according to `args.output`.
+/// For testnet and futurenet, calls [`fund_with_friendbot`] (or
+/// [`fund_with_friendbot_unchecked_development`] when
+/// `--friendbot-url-unchecked` is set) and renders the result according to
+/// `args.output`.
 ///
 /// Returns an exit code: `0` on success, `1` on any error.
 ///
@@ -184,11 +187,7 @@ pub async fn run(args: &FriendbotArgs) -> i32 {
         return 1;
     }
 
-    // ── Friendbot URL allow-list validation ───────────────────────────────────
-    // By default, validate the URL against the production allow-list.
-    // The --friendbot-url-unchecked flag bypasses this check for development
-    // and integration-test use (e.g. pointing at a wiremock server on loopback).
-    // The MCP tool has no equivalent escape.
+    // ── Friendbot URL resolution ──────────────────────────────────────────────
     let friendbot_url = match &args.friendbot_url {
         Some(url) => url.clone(),
         None => match default_friendbot_url(Caip2::Testnet) {
@@ -203,33 +202,6 @@ pub async fn run(args: &FriendbotArgs) -> i32 {
             }
         },
     };
-
-    if args.friendbot_url_unchecked {
-        // Warn immediately when the allow-list is bypassed.  The warning fires
-        // BEFORE any network call and AFTER the mainnet rejection above, so it
-        // is only reached for testnet/futurenet calls.  It does not affect
-        // control flow — it is a pure audit-log entry.
-        tracing::warn!(
-            "friendbot URL allow-list bypassed via --friendbot-url-unchecked; \
-             proceed only in development/test environments"
-        );
-    }
-    if !args.friendbot_url_unchecked
-        && let Err(err) = validate_friendbot_url(&friendbot_url)
-    {
-        // Map the URL validation error to a network-layer wallet error so the
-        // envelope has the right category and exit code.  The friendbot URL is
-        // a network endpoint; a non-allowlisted URL is surfaced as RpcUnreachable
-        // with a diagnostic message describing the allow-list rejection.
-        // The refused endpoint is described without any part of its value.
-        let wallet_err = WalletError::Network(NetworkError::RpcUnreachable {
-            url: "the friendbot endpoint".to_owned(),
-            reason: err.to_string(),
-        });
-        let envelope = Envelope::<()>::err(&wallet_err);
-        print_error(&envelope, args.output);
-        return 1;
-    }
 
     let (network_passphrase, default_rpc_url) = match args.network {
         FriendbotNetwork::Testnet => (TESTNET_PASSPHRASE, TESTNET_RPC_URL),
@@ -259,7 +231,26 @@ pub async fn run(args: &FriendbotArgs) -> i32 {
     // verification always queries the network the funding targeted.
     let rpc_url = args.rpc_url.as_deref().unwrap_or(default_rpc_url);
 
-    match fund_with_friendbot(&friendbot_url, &args.account, network_passphrase, rpc_url).await {
+    let funding = if args.friendbot_url_unchecked {
+        // Warn immediately when the allow-list is bypassed. The warning fires
+        // before any network call and after the mainnet rejection above, so it
+        // runs only for testnet/futurenet calls.
+        tracing::warn!(
+            "friendbot URL allow-list bypassed via --friendbot-url-unchecked; \
+             proceed only in development/test environments"
+        );
+        fund_with_friendbot_unchecked_development(
+            &friendbot_url,
+            &args.account,
+            network_passphrase,
+            rpc_url,
+        )
+        .await
+    } else {
+        fund_with_friendbot(&friendbot_url, &args.account, network_passphrase, rpc_url).await
+    };
+
+    match funding {
         Ok(result) => {
             let envelope = Envelope::ok(result);
             print_success(&envelope, args.output);
@@ -417,50 +408,73 @@ mod tests {
         assert_eq!(exit_code, 1, "mainnet must return exit code 1");
     }
 
-    /// URL allow-list validation: non-allowlisted URL returns exit code 1
-    /// and the mainnet check fires BEFORE the URL check.
+    /// URL allow-list validation: a non-allow-listed URL exits 1 with zero
+    /// HTTP requests reaching the mock server.
     #[tokio::test]
     async fn non_allowlisted_url_returns_exit_code_1() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&mock)
+            .await;
+
         let args = FriendbotArgs {
             account: "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI".to_owned(),
             network: FriendbotNetwork::Testnet,
-            friendbot_url: Some("https://evil.example.com/friendbot".to_owned()),
+            friendbot_url: Some(mock.uri()),
             friendbot_url_unchecked: false,
-            // Non-routable: the allow-list check must fire before this is ever used.
-            rpc_url: Some("http://127.0.0.1:1".to_owned()),
+            rpc_url: Some(mock.uri()),
             output: OutputFormat::Json,
         };
 
         let exit_code = run(&args).await;
         assert_eq!(exit_code, 1, "non-allowlisted URL must return exit code 1");
+        mock.verify().await;
+        assert!(mock.received_requests().await.unwrap().is_empty());
     }
 
-    /// URL allow-list bypass via --friendbot-url-unchecked lets non-standard
-    /// URLs through (used by integration tests pointing at wiremock).
-    /// This test does not make an HTTP call; the URL is deliberately invalid so
-    /// the HTTP layer would fail — but we only assert the function runs past the
-    /// allow-list check (it returns 1 from the network error, not from the
-    /// allow-list check).
-    #[tokio::test]
+    /// URL allow-list bypass via `--friendbot-url-unchecked` reaches the mock
+    /// server once, warns that the allow-list is bypassed, and exits 1 on its
+    /// HTTP 400 response.
+    #[tokio::test(flavor = "current_thread")]
     async fn unchecked_flag_bypasses_allowlist_url_proceeds_to_network() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(400).set_body_string(r#"{"detail":"invalid address"}"#),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+
         let args = FriendbotArgs {
             account: "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI".to_owned(),
             network: FriendbotNetwork::Testnet,
-            // Use a URL that the allow-list would normally reject.
-            friendbot_url: Some("http://127.0.0.1:1/friendbot".to_owned()),
+            friendbot_url: Some(mock.uri()),
             friendbot_url_unchecked: true,
-            // Non-routable: the Friendbot HTTP call itself must fail before
-            // verification would ever poll this.
-            rpc_url: Some("http://127.0.0.1:1".to_owned()),
+            rpc_url: Some(mock.uri()),
             output: OutputFormat::Json,
         };
 
-        // Should return 1 because the HTTP call fails (connection refused),
-        // not because the allow-list rejects it.  The key assertion is that it
-        // returns an error — if the allow-list fired we'd also get 1, but the
-        // test is just ensuring the unchecked path compiles and runs.
+        let (capture, guard) = stellar_agent_test_support::WarningCapture::capture(None);
         let exit_code = run(&args).await;
-        assert_eq!(exit_code, 1, "network error must return exit code 1");
+        drop(guard);
+        assert_eq!(exit_code, 1, "HTTP 400 error must return exit code 1");
+        let warnings = capture.seen();
+        let bypass = "friendbot URL allow-list bypassed via --friendbot-url-unchecked";
+        assert!(
+            warnings
+                .iter()
+                .any(|fields| fields.get("message").is_some_and(|m| m.contains(bypass))),
+            "{warnings:?}"
+        );
+        mock.verify().await;
+        assert_eq!(mock.received_requests().await.unwrap().len(), 1);
     }
 
     /// FriendbotNetwork FromStr round-trips for every variant.

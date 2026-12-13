@@ -240,6 +240,72 @@ pub fn trustline_entry_xdr(
         .unwrap_or_else(|err| panic!("TrustLine XDR encoding failed: {err}"))
 }
 
+/// Builds a base64-encoded `LedgerKey::Data` XDR for `account_address` and `data_key`.
+///
+/// # Panics
+///
+/// Panics if `account_address` is not a valid G-strkey, `data_key` exceeds 64
+/// bytes, or XDR encoding fails.
+#[must_use]
+pub fn data_ledger_key_xdr(account_address: &str, data_key: &str) -> String {
+    use stellar_xdr::{
+        AccountId, LedgerKey, LedgerKeyData, Limits, PublicKey, String64, StringM, Uint256,
+        WriteXdr,
+    };
+
+    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
+        .unwrap_or_else(|err| panic!("invalid account address {account_address}: {err}"))
+        .0;
+    let account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
+    let data_name = String64::from(
+        StringM::<64>::try_from(data_key.as_bytes().to_vec())
+            .unwrap_or_else(|err| panic!("data key exceeds 64 bytes: {err}")),
+    );
+    LedgerKey::Data(LedgerKeyData {
+        account_id,
+        data_name,
+    })
+    .to_xdr_base64(Limits::none())
+    .unwrap_or_else(|err| panic!("LedgerKey::Data XDR encoding failed: {err}"))
+}
+
+/// Builds a base64-encoded `LedgerEntryData::Data` XDR for `account_address`,
+/// `data_key`, and `value`.
+///
+/// # Panics
+///
+/// Panics if `account_address` is not a valid G-strkey, `data_key` or `value`
+/// exceeds 64 bytes, or XDR encoding fails.
+#[must_use]
+pub fn data_entry_xdr(account_address: &str, data_key: &str, value: &[u8]) -> String {
+    use stellar_xdr::{
+        AccountId, BytesM, DataEntry, DataEntryExt, DataValue, LedgerEntryData, Limits, PublicKey,
+        String64, StringM, Uint256, WriteXdr,
+    };
+
+    let pk_bytes = stellar_strkey::ed25519::PublicKey::from_string(account_address)
+        .unwrap_or_else(|err| panic!("invalid account address {account_address}: {err}"))
+        .0;
+    let account_id = AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk_bytes)));
+    let data_name = String64::from(
+        StringM::<64>::try_from(data_key.as_bytes().to_vec())
+            .unwrap_or_else(|err| panic!("data key exceeds 64 bytes: {err}")),
+    );
+    let data_value = DataValue(
+        BytesM::<64>::try_from(value.to_vec())
+            .unwrap_or_else(|err| panic!("data value exceeds 64 bytes: {err}")),
+    );
+    let entry = DataEntry {
+        account_id,
+        data_name,
+        data_value,
+        ext: DataEntryExt::V0,
+    };
+    LedgerEntryData::Data(entry)
+        .to_xdr_base64(Limits::none())
+        .unwrap_or_else(|err| panic!("LedgerEntryData::Data XDR encoding failed: {err}"))
+}
+
 /// Builds a JSON-RPC `getLedgerEntries` response body containing a single
 /// `ContractData` entry for a WASM contract instance.
 ///

@@ -7,16 +7,18 @@
 # directory link. The directories belong to the account that runs the script.
 # The caller compares the bytes afterwards.
 
-copy_alias() {
+copy_alias() (
   local source=$1 destination=$2 temp
   if [ -L "$destination" ] || { [ -e "$destination" ] && [ ! -f "$destination" ]; }; then
     echo "copy_alias: $destination is not a regular file" >&2
     return 1
   fi
   temp=$(mktemp "$(dirname "$destination")/.stellar-agent-mcp.XXXXXX")
+  trap 'rm -f -- "$temp"' EXIT
+  trap 'exit 1' HUP INT TERM
   if ! cp -p "$source" "$temp" ||
     ! perl -e 'rename($ARGV[0], $ARGV[1]) or die "copy_alias: $ARGV[1]: $!\n"' "$temp" "$destination"; then
     rm -f -- "$temp"
     return 1
   fi
-}
+)

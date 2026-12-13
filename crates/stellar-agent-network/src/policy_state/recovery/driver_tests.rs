@@ -225,6 +225,13 @@ impl Fixture {
             .clone()
     }
 
+    fn store_run(&self, run: &WireRecoveryRun) {
+        self.fx.rewrite(|wire| {
+            wire.operations.as_mut().unwrap().records[0].attempts[0].recovery_run =
+                Some(serde_json::from_value(serde_json::to_value(run).unwrap()).unwrap())
+        });
+    }
+
     async fn pair(&self, tips: [u32; 2], now: u64, sequence: i64) -> [MockServer; 2] {
         let pair = [
             endpoint(tips[0], now / 1_000).await,
@@ -433,70 +440,6 @@ async fn driver_quality_stop_then_fresh_account_pair() {
 #[tokio::test]
 #[serial(mainnet_clock)]
 #[serial]
-async fn driver_hash_peer_failure_keeps_successful_side() {
-    let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-    let _storage_home =
-        stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-    let fx = Fixture::new(1, NOW / 1000 - 10);
-    let pair = fx.pair([60, 60], NOW, 0).await;
-    let mut primary = absence(60, NOW);
-    primary["oldestLedger"] = json!(30);
-    override_answer(&pair[0], "getTransaction", primary).await;
-    Mock::given(method("POST"))
-        .and(body_partial_json(json!({"method":"getTransaction"})))
-        .respond_with(wiremock::ResponseTemplate::new(500))
-        .with_priority(1)
-        .mount(&pair[1])
-        .await;
-    let report = fx.run(&pair).await.unwrap();
-    assert_eq!(
-        report.requests,
-        RecoveryRequests {
-            shared: 4,
-            attempt: 2
-        }
-    );
-    let stop = report.attempts[0].stop.as_ref().unwrap();
-    assert_eq!(
-        (
-            stop.reason,
-            stop.stage,
-            stop.roles.clone(),
-            stop.earliest_retry_ms,
-            stop.target
-        ),
-        (
-            RecoveryStopReason::Transport,
-            RecoveryStage::Hash,
-            vec![RecoveryRole::Oracle],
-            Some(NOW + 30_000),
-            Some(60)
-        )
-    );
-    let record = fx.fx.record(fx.ids[0]);
-    assert_eq!(fx.run_record(0).phase, RecoveryRunPhase::Stopped);
-    assert!(record.attempts[0].recovery.is_some());
-    assert!(
-        record.attempts[0]
-            .recovery
-            .as_ref()
-            .unwrap()
-            .history_incomplete
-    );
-    assert_eq!(record.attempts[0].evidence.len(), 1);
-    assert_eq!(
-        record.attempts[0].evidence[0].endpoint,
-        EvidenceEndpoint::Primary
-    );
-    assert!(record.attempts[0].sequence_released.is_none());
-    assert!(record.attempts[0].decision.is_none());
-    assert!(fx.fx.wire().last_observation.is_some());
-    assert_eq!(fx.fx.wire().last_observation.as_ref().unwrap().ledger, 60);
-}
-
-#[tokio::test]
-#[serial(mainnet_clock)]
-#[serial]
 async fn driver_untimed_matched_release_stays_automatic() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -592,9 +535,7 @@ async fn driver_untimed_cap_and_backoff() {
                 (stop.reason, stop.stage, stop.target),
                 (RecoveryStopReason::Untimed, RecoveryStage::Hash, None)
             );
-            let delay = [
-                30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-            ][usize::from(spent - 1).min(7)];
+            let delay = crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
             assert_eq!(stop.earliest_retry_ms, Some(now + delay));
             now += delay;
             if spent == 16 {
@@ -726,9 +667,7 @@ async fn driver_cap_counts_completed_and_interrupted_reservations() {
                 .unwrap(),
             125
         );
-        let delay = [
-            30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-        ][usize::from(spent - 1).min(7)];
+        let delay = crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
         now += delay + if interrupted { 20_000 } else { 0 };
     }
     let before = serde_json::to_vec(&fx.fx.record(fx.ids[0])).unwrap();
@@ -782,9 +721,7 @@ async fn driver_sixteenth_reservation_can_finish_its_decision() {
         assert_eq!(report.evaluated, 1);
         assert_eq!(fx.run_record(0).automatic_runs, spent);
         assert!(fx.fx.record(fx.ids[0]).attempts[0].decision.is_none());
-        now += [
-            30_000, 60_000, 120_000, 240_000, 480_000, 960_000, 1_920_000, 3_600_000,
-        ][usize::from(spent - 1).min(7)];
+        now += crate::policy_state::recovery_run::tests::expected_backoff_ms(spent - 1);
     }
     fx.fx.clock.set(now);
     let pair = fx.pair([62, 62], now, 0).await;
@@ -911,37 +848,6 @@ async fn driver_commit_seams_use_verified_context() {
     )
     .await;
 }
-
-macro_rules! commit_seam_test {
-    ($name:ident, $stage:literal, $seam:ident) => {
-        #[tokio::test]
-        #[serial]
-        async fn $name() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use super::super::store::$seam;
-            commit_seams(&[$stage], &[$seam]).await;
-        }
-    };
-}
-
-commit_seam_test!(driver_seam_w1_prepared, 1, COMMIT_FAULT_AFTER_PREPARED);
-commit_seam_test!(driver_seam_w1_counter, 1, COMMIT_FAULT_AFTER_COUNTER);
-commit_seam_test!(driver_seam_w1_compaction, 1, COMMIT_FAULT_COMPACTION);
-commit_seam_test!(driver_seam_release_prepared, 2, COMMIT_FAULT_AFTER_PREPARED);
-commit_seam_test!(driver_seam_release_counter, 2, COMMIT_FAULT_AFTER_COUNTER);
-commit_seam_test!(driver_seam_release_compaction, 2, COMMIT_FAULT_COMPACTION);
-commit_seam_test!(driver_seam_stop_prepared, 3, COMMIT_FAULT_AFTER_PREPARED);
-commit_seam_test!(driver_seam_stop_counter, 3, COMMIT_FAULT_AFTER_COUNTER);
-commit_seam_test!(driver_seam_stop_compaction, 3, COMMIT_FAULT_COMPACTION);
-commit_seam_test!(
-    driver_seam_decision_prepared,
-    4,
-    COMMIT_FAULT_AFTER_PREPARED
-);
-commit_seam_test!(driver_seam_decision_counter, 4, COMMIT_FAULT_AFTER_COUNTER);
-commit_seam_test!(driver_seam_decision_compaction, 4, COMMIT_FAULT_COMPACTION);
 
 /// The reservation, release and decision writes each refuse after their audit
 /// append and before their prepared image: the prior generation and run stay
@@ -1650,16 +1556,167 @@ struct ProxyCredential {
     user: String,
 }
 
-fn proxy(address: &str, request: &Value) -> Value {
+/// The read bound for a bridge request the parent answers at once.
+const BRIDGE_REPLY: Duration = Duration::from_secs(15);
+
+/// The bound for a wait on the other child process: its process start under
+/// an instrumented build can take longer than [`BRIDGE_REPLY`].
+const PEER_WAIT: Duration = Duration::from_secs(120);
+
+/// The real-time bound for both child processes together from the spawn of the
+/// first child.
+const CHILDREN_WAIT: Duration = Duration::from_secs(300);
+
+struct ChildGuard {
+    child: std::process::Child,
+    status: Option<std::process::ExitStatus>,
+    cleaned_up: bool,
+}
+
+impl ChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self {
+            child,
+            status: None,
+            cleaned_up: false,
+        }
+    }
+
+    fn take_stdout(&mut self) -> Option<std::process::ChildStdout> {
+        self.child.stdout.take()
+    }
+
+    fn take_stderr(&mut self) -> Option<std::process::ChildStderr> {
+        self.child.stderr.take()
+    }
+
+    fn status(&self) -> Option<std::process::ExitStatus> {
+        self.status
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        if self.status.is_none() {
+            self.status = self.child.try_wait()?;
+        }
+        Ok(self.status)
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        if self.status.is_some() || self.cleaned_up {
+            return Ok(());
+        }
+        self.child.kill()
+    }
+
+    fn wait_for_cleanup(&mut self) {
+        if self.status.is_none() && !self.cleaned_up {
+            if let Ok(status) = self.child.wait() {
+                self.status = Some(status);
+            }
+            self.cleaned_up = true;
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.status.is_none() && !self.cleaned_up {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.cleaned_up = true;
+        }
+    }
+}
+
+struct SpawnedChild {
+    child: ChildGuard,
+    stdout: std::thread::JoinHandle<Vec<u8>>,
+    stderr: std::thread::JoinHandle<Vec<u8>>,
+}
+
+fn spawn_pipe_reader(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
+fn wait_children_bounded(
+    mut children: Vec<SpawnedChild>,
+    deadline: std::time::Instant,
+) -> (bool, Vec<std::process::Output>) {
+    let mut timed_out = false;
+    loop {
+        if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            break;
+        }
+        let mut all_exited = true;
+        for entry in &mut children {
+            if entry.child.status().is_none() && entry.child.try_wait().unwrap().is_none() {
+                all_exited = false;
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        if all_exited {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
+    }
+    if timed_out {
+        for entry in &mut children {
+            let _ = entry.child.kill();
+        }
+        for entry in &mut children {
+            entry.child.wait_for_cleanup();
+        }
+        for entry in children {
+            let SpawnedChild {
+                child,
+                stdout,
+                stderr,
+            } = entry;
+            drop(child);
+            let _ = stdout.join();
+            let _ = stderr.join();
+        }
+        return (true, Vec::new());
+    }
+    let outputs = children
+        .into_iter()
+        .map(|entry| std::process::Output {
+            status: entry.child.status().unwrap(),
+            stdout: entry.stdout.join().unwrap(),
+            stderr: entry.stderr.join().unwrap(),
+        })
+        .collect();
+    (false, outputs)
+}
+
+fn try_proxy(address: &str, request: &Value, read_timeout: Duration) -> Result<Value, String> {
     use std::io::{BufRead, BufReader, Write};
-    let mut stream = std::net::TcpStream::connect(address).unwrap();
+    let mut stream = std::net::TcpStream::connect(address).map_err(|error| error.to_string())?;
     stream
-        .set_read_timeout(Some(Duration::from_secs(15)))
-        .unwrap();
-    writeln!(stream, "{request}").unwrap();
+        .set_read_timeout(Some(read_timeout))
+        .map_err(|error| error.to_string())?;
+    writeln!(stream, "{request}").map_err(|error| error.to_string())?;
     let mut line = String::new();
-    BufReader::new(stream).read_line(&mut line).unwrap();
-    serde_json::from_str(&line).unwrap()
+    BufReader::new(stream)
+        .read_line(&mut line)
+        .map_err(|error| error.to_string())?;
+    serde_json::from_str(&line).map_err(|error| error.to_string())
+}
+
+fn proxy(address: &str, request: &Value, read_timeout: Duration) -> Value {
+    try_proxy(address, request, read_timeout).unwrap()
 }
 
 impl keyring_core::api::CredentialStoreApi for ProxyStore {
@@ -1693,7 +1750,8 @@ impl keyring_core::api::CredentialApi for ProxyCredential {
         assert_eq!(
             proxy(
                 &self.address,
-                &json!({"op":"set","service":self.service,"user":self.user,"secret":secret})
+                &json!({"op":"set","service":self.service,"user":self.user,"secret":secret}),
+                BRIDGE_REPLY,
             ),
             true
         );
@@ -1703,6 +1761,7 @@ impl keyring_core::api::CredentialApi for ProxyCredential {
         let result = proxy(
             &self.address,
             &json!({"op":"get","service":self.service,"user":self.user}),
+            BRIDGE_REPLY,
         );
         if result.is_null() {
             Err(keyring_core::Error::NoEntry)
@@ -1714,6 +1773,7 @@ impl keyring_core::api::CredentialApi for ProxyCredential {
         let result = proxy(
             &self.address,
             &json!({"op":"delete","service":self.service,"user":self.user}),
+            BRIDGE_REPLY,
         );
         if result == true {
             Ok(())
@@ -1745,7 +1805,7 @@ async fn driver_process_child() {
     let config: Value = serde_json::from_str(&config).unwrap();
     let address = config["bridge"].as_str().unwrap().to_owned();
     keyring_core::set_default_store(Arc::new(ProxyStore(address.clone())));
-    let _clock = crate::mainnet::clock::set_now_ms_for_test(NOW);
+    let _clock = crate::clock::set_now_ms_for_test(NOW);
     let profile: Profile = serde_json::from_value(config["profile"].clone()).unwrap();
     let store = PersistedWindowStore::at_path(config["window"].as_str().unwrap().into());
     let audit_path = profile
@@ -1756,13 +1816,19 @@ async fn driver_process_child() {
     WRITE_HOOK.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move |stage| {
             if stage == 1 {
-                assert_eq!(proxy(&bridge, &json!({"op":"ready"})), true);
+                // The parent answers only when both children are ready.
+                assert_eq!(proxy(&bridge, &json!({"op":"ready"}), PEER_WAIT), true);
             }
         }))
     });
     let hook = Hook;
     let left = StellarRpcClient::new(config["primary"].as_str().unwrap()).unwrap();
     let right = StellarRpcClient::new(config["oracle"].as_str().unwrap()).unwrap();
+    // The driver ages its shared observations (5 s) and pass deadline (20 s) on
+    // the Tokio clock. Keep the paused clock still across real loopback I/O and
+    // the peer barrier so host load cannot expire the prefix before stage 1.
+    tokio::time::pause();
+    let clock_hold = stellar_agent_test_support::timing::ClockHold::new();
     let result = recover_outcomes(
         &store,
         &profile,
@@ -1771,19 +1837,36 @@ async fn driver_process_child() {
         None,
     )
     .await;
+    drop(clock_hold);
+    tokio::time::resume();
     drop(hook);
-    let success = result.is_ok();
-    if let Err(error) = result {
-        assert_eq!(error.code(), "submission.record_unavailable");
-        assert!(
-            losing_refusal(&error).is_some(),
-            "the loser refuses safely: {error:?}"
-        );
-    }
     assert_eq!(
-        proxy(&address, &json!({"op":"done","success":success})),
+        proxy(
+            &address,
+            &json!({"op":"done","success":result.is_ok()}),
+            BRIDGE_REPLY
+        ),
         true
     );
+    match result {
+        Ok(report) => {
+            assert_eq!(
+                report.evaluated, 1,
+                "the winner evaluates the attempt: {report:?}"
+            );
+            assert!(
+                report.missing.is_none(),
+                "the winner finishes without missing evidence: {report:?}"
+            );
+        }
+        Err(error) => {
+            assert_eq!(error.code(), "submission.record_unavailable");
+            assert!(
+                losing_refusal(&error).is_some(),
+                "the loser refuses safely: {error:?}"
+            );
+        }
+    }
 }
 
 /// The safe refusal of a driver that loses the reservation race, named by
@@ -1866,7 +1949,7 @@ async fn driver_two_processes_race_reservation() {
         .respond_with(move |request: &wiremock::Request| {
             let (lock, condition) = &*signal;
             let (seen, timeout) = condition
-                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |seen| !*seen)
+                .wait_timeout_while(lock.lock().unwrap(), PEER_WAIT, |seen| !*seen)
                 .unwrap();
             if !*seen || timeout.timed_out() {
                 return wiremock::ResponseTemplate::new(503);
@@ -1880,25 +1963,38 @@ async fn driver_two_processes_race_reservation() {
     let address = listener.local_addr().unwrap().to_string();
     let credentials = keyring_core::get_default_store().unwrap();
     let server = std::thread::spawn(move || {
-        let mut ready = Vec::new();
+        let mut ready: Vec<std::net::TcpStream> = Vec::new();
         let mut results = Vec::new();
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
             let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap())
+            if BufReader::new(stream.try_clone().unwrap())
                 .read_line(&mut line)
-                .unwrap();
+                .is_err()
+                || !line.ends_with('\n')
+            {
+                continue;
+            }
             let request: Value = serde_json::from_str(&line).unwrap();
             let op = request["op"].as_str().unwrap();
             if op == "shutdown" {
-                writeln!(stream, "true").unwrap();
+                for mut waiter in ready.drain(..) {
+                    let _ = writeln!(waiter, "false");
+                }
+                *stale_done.0.lock().unwrap() = true;
+                stale_done.1.notify_all();
+                let _ = writeln!(stream, "true");
                 break;
             }
             if op == "ready" {
-                ready.push(stream);
-                if ready.len() == 2 {
-                    for mut stream in ready.drain(..) {
-                        writeln!(stream, "true").unwrap();
+                if !results.is_empty() {
+                    let _ = writeln!(stream, "false");
+                } else {
+                    ready.push(stream);
+                    if ready.len() == 2 {
+                        for mut stream in ready.drain(..) {
+                            let _ = writeln!(stream, "true");
+                        }
                     }
                 }
                 continue;
@@ -1906,11 +2002,14 @@ async fn driver_two_processes_race_reservation() {
             if op == "done" {
                 let success = request["success"].as_bool().unwrap();
                 results.push(success);
+                for mut stream in ready.drain(..) {
+                    let _ = writeln!(stream, "false");
+                }
                 if !success {
                     *stale_done.0.lock().unwrap() = true;
                     stale_done.1.notify_all();
                 }
-                writeln!(stream, "true").unwrap();
+                let _ = writeln!(stream, "true");
                 continue;
             }
             let entry = credentials
@@ -1935,14 +2034,15 @@ async fn driver_two_processes_race_reservation() {
                 "delete" => json!(entry.delete_credential().is_ok()),
                 _ => panic!("unknown bridge operation"),
             };
-            writeln!(stream, "{response}").unwrap();
+            let _ = writeln!(stream, "{response}");
         }
         results
     });
     let mut children = Vec::new();
+    let mut deadline = None;
     for index in 0..2 {
         let config = json!({"bridge":address, "profile":fx.fx.profile, "window":fx.fx.store.path(), "primary":pair[0].uri(), "oracle":pair[1].uri(), "audit":format!("child-{index}.jsonl")}).to_string();
-        children.push(
+        let mut child = ChildGuard::new(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
@@ -1955,24 +2055,45 @@ async fn driver_two_processes_race_reservation() {
                 .spawn()
                 .unwrap(),
         );
+        deadline.get_or_insert_with(|| std::time::Instant::now() + CHILDREN_WAIT);
+        let stdout = spawn_pipe_reader(child.take_stdout().unwrap());
+        let stderr = spawn_pipe_reader(child.take_stderr().unwrap());
+        children.push(SpawnedChild {
+            child,
+            stdout,
+            stderr,
+        });
     }
-    let output = tokio::task::spawn_blocking(move || {
-        children
-            .into_iter()
-            .map(|child| child.wait_with_output().unwrap())
-            .collect::<Vec<_>>()
-    })
-    .await
-    .unwrap();
-    assert_eq!(proxy(&address, &json!({"op":"shutdown"})), true);
-    for output in output {
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    let mut results = server.join().unwrap();
+    let deadline = deadline.unwrap();
+    let (timed_out, output) =
+        tokio::task::spawn_blocking(move || wait_children_bounded(children, deadline))
+            .await
+            .unwrap();
+    let shutdown_reply = try_proxy(&address, &json!({"op":"shutdown"}), BRIDGE_REPLY);
+    let server_result = shutdown_reply
+        .as_ref()
+        .is_ok_and(|reply| reply.as_bool() == Some(true))
+        .then(|| server.join());
+    assert!(
+        !timed_out,
+        "race children did not finish within the {}s real-time bound",
+        CHILDREN_WAIT.as_secs()
+    );
+    let failures: Vec<_> = output
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| !output.status.success())
+        .map(|(index, output)| {
+            format!(
+                "child {index} ({}):\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+        .collect();
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(shutdown_reply.unwrap(), true);
+    let mut results = server_result.unwrap().unwrap();
     results.sort();
     assert_eq!(results, [false, true]);
     assert_eq!(fx.run_record(0).automatic_runs, 1);
@@ -1990,23 +2111,6 @@ async fn driver_new_owner_refuses_old_release_stop_and_decision() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     replaced_owner(&[2, 3, 5]).await;
 }
-
-macro_rules! replaced_owner_test {
-    ($name:ident, $stage:literal) => {
-        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-        #[serial]
-        async fn $name() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            replaced_owner(&[$stage]).await;
-        }
-    };
-}
-
-replaced_owner_test!(driver_old_release_owner, 2);
-replaced_owner_test!(driver_old_stop_owner, 3);
-replaced_owner_test!(driver_old_decision_owner, 5);
 
 async fn replaced_owner(stages: &[u8]) {
     use super::super::store::COMMIT_FAULT_AFTER_COUNTER;
@@ -2050,7 +2154,7 @@ async fn replaced_owner(stages: &[u8]) {
                 let (store, profile, writer, urls) =
                     (store.clone(), profile.clone(), writer.clone(), urls.clone());
                 let guard = std::thread::spawn(move || {
-                    let guard = crate::mainnet::clock::set_now_ms_for_test(NOW + 50_000);
+                    let guard = crate::clock::set_now_ms_for_test(NOW + 50_000);
                     tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -2216,8 +2320,7 @@ async fn driver_remaining_lease_bounds_pending_future() {
     WRITE_HOOK.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move |stage| {
             if stage == 1 {
-                *changed.lock().unwrap() =
-                    Some(crate::mainnet::clock::set_now_ms_for_test(NOW + 19_000));
+                *changed.lock().unwrap() = Some(crate::clock::set_now_ms_for_test(NOW + 19_000));
             }
         }))
     });
@@ -2309,8 +2412,7 @@ async fn driver_clock_regression_stores_one_stable_stop() {
     WRITE_HOOK.with_borrow_mut(|hook| {
         *hook = Some(Box::new(move |stage| {
             if stage == 1 {
-                *changed.lock().unwrap() =
-                    Some(crate::mainnet::clock::set_now_ms_for_test(NOW - 1_000));
+                *changed.lock().unwrap() = Some(crate::clock::set_now_ms_for_test(NOW - 1_000));
             }
         }))
     });
@@ -2661,6 +2763,15 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
             } else {
                 fx.run(&pair).await.unwrap()
             };
+            if stage == RecoveryStage::Hash {
+                assert_eq!(
+                    report.requests,
+                    RecoveryRequests {
+                        shared: 4,
+                        attempt: 2
+                    }
+                );
+            }
             let stop = report.attempts[0].stop.as_ref().unwrap();
             let reason = match defect {
                 0 => RecoveryStopReason::Transport,
@@ -2681,12 +2792,16 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
             assert_eq!(stop.earliest_retry_ms, Some(NOW + 30_000));
             let record = fx.fx.record(fx.ids[0]);
             let attempt = &record.attempts[0];
+            assert_eq!(fx.run_record(0).phase, RecoveryRunPhase::Stopped);
             assert!(attempt.decision.is_none());
             assert_eq!(
                 attempt.sequence_released.is_some(),
                 stage == RecoveryStage::Account
             );
             assert!(attempt.recovery.as_ref().unwrap().history_incomplete);
+            if stage == RecoveryStage::Hash {
+                assert_eq!(attempt.evidence.len(), 1);
+            }
             assert!(
                 attempt
                     .evidence
@@ -2698,6 +2813,10 @@ async fn driver_each_peer_failure_preserves_only_successful_evidence() {
                                 | (Answer::Ledger { .. }, RecoveryStage::Target)
                                 | (Answer::Account { .. }, RecoveryStage::Account)
                         ))
+            );
+            assert_eq!(
+                fx.fx.wire().last_observation.as_ref().map(|o| o.ledger),
+                Some(60)
             );
             assert_eq!(
                 OperationStatus::new(&fx.fx.store, &fx.fx.profile)
@@ -2769,28 +2888,6 @@ async fn driver_public_decision_then_separate_receipt_repair() {
     ])
     .await;
 }
-
-#[cfg(feature = "mainnet-write")]
-macro_rules! receipt_seam_test {
-    ($name:ident, $seam:ident) => {
-        #[tokio::test]
-        #[serial]
-        async fn $name() {
-            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-            let _storage_home =
-                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-            use super::super::store::$seam;
-            receipt_seams(&[$seam]).await;
-        }
-    };
-}
-
-#[cfg(feature = "mainnet-write")]
-receipt_seam_test!(driver_seam_ack_prepared, COMMIT_FAULT_AFTER_PREPARED);
-#[cfg(feature = "mainnet-write")]
-receipt_seam_test!(driver_seam_ack_counter, COMMIT_FAULT_AFTER_COUNTER);
-#[cfg(feature = "mainnet-write")]
-receipt_seam_test!(driver_seam_ack_compaction, COMMIT_FAULT_COMPACTION);
 
 #[cfg(feature = "mainnet-write")]
 async fn receipt_seams(seams: &[u8]) {

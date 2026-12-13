@@ -31,8 +31,21 @@ const ROOT_KEYS: &[&str] = &[
     "owner_rotation",
 ];
 
-/// Keys of the signed mainnet installation binding, in canonical order.
-pub(crate) const MAINNET_KEYS: &[&str] = &[
+/// Preferred table name for the signed protections table in a version 2 policy.
+pub const PROTECTIONS_TABLE: &str = "protections";
+
+/// Legacy table name for the signed protections table in a version 2 policy,
+/// and the canonical output slot shared by both spellings.
+pub const LEGACY_PROTECTIONS_TABLE: &str = "mainnet";
+
+/// Detail reported when a policy document carries both `[protections]` and
+/// `[mainnet]`.
+pub(crate) const BOTH_PROTECTIONS_TABLES_DETAIL: &str =
+    "the policy file holds both [protections] and [mainnet]; keep one table";
+
+/// Keys of the signed protections table, in canonical order.
+pub(crate) const PROTECTIONS_KEYS: &[&str] = &[
+    "chain",
     "profile",
     "endpoint_host",
     "oracle_host",
@@ -44,6 +57,47 @@ pub(crate) const MAINNET_KEYS: &[&str] = &[
     "approval_origin",
     "approval_cert_spki_sha256",
 ];
+
+/// Returns the key name of the protections table present in `doc`, or `None`
+/// when neither `[protections]` nor `[mainnet]` is present.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both
+/// `[protections]` and `[mainnet]`.
+pub fn protections_table_key(doc: &DocumentMut) -> Result<Option<&'static str>, PolicyError> {
+    match (
+        doc.contains_key(PROTECTIONS_TABLE),
+        doc.contains_key(LEGACY_PROTECTIONS_TABLE),
+    ) {
+        (true, true) => Err(PolicyError::PolicyFileParseFailed {
+            detail: BOTH_PROTECTIONS_TABLES_DETAIL.to_owned(),
+        }),
+        (true, false) => Ok(Some(PROTECTIONS_TABLE)),
+        (false, true) => Ok(Some(LEGACY_PROTECTIONS_TABLE)),
+        (false, false) => Ok(None),
+    }
+}
+
+/// Returns the protections table item from `doc` under `[protections]` or
+/// `[mainnet]`, or `None` when neither key is present.
+///
+/// # Errors
+///
+/// Returns [`PolicyError::PolicyFileParseFailed`] when `doc` holds both
+/// `[protections]` and `[mainnet]`.
+pub fn protections_item(doc: &DocumentMut) -> Result<Option<&Item>, PolicyError> {
+    Ok(protections_table_key(doc)?.and_then(|key| doc.get(key)))
+}
+
+/// Returns `true` when `doc` carries `[protections]`, `[mainnet]`, or both.
+///
+/// Boolean checks that must fail closed use this accessor instead of testing
+/// either table key directly.
+#[must_use]
+pub fn has_protections_table(doc: &DocumentMut) -> bool {
+    doc.contains_key(PROTECTIONS_TABLE) || doc.contains_key(LEGACY_PROTECTIONS_TABLE)
+}
 
 /// Keys of the previous owner's rotation statement, in canonical order.
 pub(crate) const OWNER_ROTATION_KEYS: &[&str] = &["previous_owner", "new_owner", "sig"];
@@ -102,9 +156,9 @@ pub(crate) const CRITERION_KEY_SETS: &[(&str, &[&str])] = &[
     ("memo_binding", &["kind", "bindings"]),
 ];
 
-/// Keys of the inline `unlisted` table of a `counterparty_allowlist`
-/// criterion. Modes `deny` and `approval` admit `mode` alone; the loader
-/// refuses the other keys with them.
+/// Keys of the `unlisted` table of a `counterparty_allowlist` criterion. Modes
+/// `deny` and `approval` admit `mode` alone; the loader refuses the other keys
+/// with them.
 pub(crate) const UNLISTED_KEYS: &[&str] = &[
     "mode",
     "per_tx_stroops",
@@ -131,15 +185,18 @@ pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 /// Checks these containers in order:
 ///
 /// 1. The top level, against the key set of the document's `version`: a
-///    version 2 document also accepts `sequence` and `mainnet`.
-/// 2. The `[mainnet]` table, then its `cross_check_thresholds` table, whose
-///    keys must be `native` or a pinned asset identity.
+///    version 2 document also accepts `sequence`, `engine`, and one of
+///    `mainnet` or `protections` (both together are refused).
+/// 2. The `[protections]` or `[mainnet]` table, then its
+///    `cross_check_thresholds` table, whose keys must be `native` or a pinned
+///    asset identity.
 /// 3. The `[signature]` and `[owner_rotation]` tables.
 /// 4. Each rule of a `[[rules]]` array or an inline `rules = [...]` array in
-///    order, with its `match` table and its criteria. Each criterion is checked
-///    against the key set of its `kind`, then an inline `unlisted` table of a
-///    `counterparty_allowlist` criterion and each inline element of a
-///    `memo_binding` criterion's `bindings` array against their own sets.
+///    order, with its `match` table and its criteria (whether an inline
+///    `criteria = [...]` array or nested `[[rules.criteria]]` tables). Each
+///    criterion is checked against the key set of its `kind`, then any
+///    `unlisted` table of a `counterparty_allowlist` criterion and each element
+///    of a `memo_binding` criterion's `bindings` array against their own sets.
 ///
 /// A container of another shape, and a criterion whose `kind` is absent, not
 /// a string, or not a supported kind, is left to the loader's own diagnostics.
@@ -157,8 +214,9 @@ pub(crate) fn criterion_keys(kind: &str) -> Option<&'static [&'static str]> {
 ///
 /// # Errors
 ///
-/// Returns [`PolicyError::PolicyFileParseFailed`] naming the location of the
-/// first unknown key and the keys its container accepts.
+/// Returns [`PolicyError::PolicyFileParseFailed`] when both `[protections]`
+/// and `[mainnet]` appear together, or naming the location of the first
+/// unknown key and the keys its container accepts.
 ///
 /// # Examples
 ///
@@ -191,7 +249,8 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
             "contract_transfer_max_fee_stroops",
             "sequence",
             "engine",
-            "mainnet",
+            LEGACY_PROTECTIONS_TABLE,
+            PROTECTIONS_TABLE,
             "rules",
             "signature",
             "owner_rotation",
@@ -201,8 +260,13 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
     };
     reject_unknown_keys(doc.as_table(), root, None, "the policy file")?;
     signed_engine(doc)?;
-    if let Some(mainnet) = doc.get("mainnet").and_then(Item::as_table_like) {
-        reject_unknown_keys(mainnet, MAINNET_KEYS, Some("mainnet"), "the mainnet table")?;
+    if let Some(mainnet) = protections_item(doc)?.and_then(Item::as_table_like) {
+        reject_unknown_keys(
+            mainnet,
+            PROTECTIONS_KEYS,
+            Some("mainnet"),
+            "the mainnet table",
+        )?;
         super::approval_credentials::reject_unknown_fields(mainnet.get("approval_credentials"))?;
         if let Some(thresholds) = mainnet
             .get("cross_check_thresholds")
@@ -240,20 +304,8 @@ pub fn validate_policy_keys(doc: &DocumentMut) -> Result<(), PolicyError> {
         )?;
     }
 
-    match doc.get("rules") {
-        Some(Item::ArrayOfTables(rules)) => {
-            for (idx, rule) in rules.iter().enumerate() {
-                validate_rule_keys(rule, idx)?;
-            }
-        }
-        Some(Item::Value(Value::Array(rules))) => {
-            for (idx, rule) in rules.iter().enumerate() {
-                if let Some(rule) = rule.as_inline_table() {
-                    validate_rule_keys(rule, idx)?;
-                }
-            }
-        }
-        _ => {}
+    for (idx, rule) in indexed_tables(doc.get("rules")) {
+        validate_rule_keys(rule, idx)?;
     }
 
     Ok(())
@@ -301,6 +353,29 @@ pub(super) fn signed_engine(
     }
 }
 
+/// Collects table items from either an array of tables (`[[...]]`) or an
+/// inline array of inline tables (`[{ ... }]`), preserving original element
+/// indexes.
+pub(super) fn indexed_tables(item: Option<&Item>) -> Vec<(usize, &dyn TableLike)> {
+    match item {
+        Some(Item::ArrayOfTables(tables)) => tables
+            .iter()
+            .enumerate()
+            .map(|(idx, table)| (idx, table as &dyn TableLike))
+            .collect(),
+        Some(Item::Value(Value::Array(values))) => values
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, value)| {
+                value
+                    .as_inline_table()
+                    .map(|table| (idx, table as &dyn TableLike))
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// Checks the keys of the rule at index `idx`, its `match` table, and its
 /// criteria.
 fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyError> {
@@ -316,54 +391,43 @@ fn validate_rule_keys(rule: &dyn TableLike, idx: usize) -> Result<(), PolicyErro
         )?;
     }
 
-    if let Some(Item::Value(Value::Array(criteria))) = rule.get("criteria") {
-        for (criterion_idx, criterion) in criteria.iter().enumerate() {
-            let Some(criterion) = criterion.as_inline_table() else {
-                continue;
-            };
-            let Some((kind, keys)) = criterion
-                .get("kind")
-                .and_then(Value::as_str)
-                .and_then(|kind| criterion_keys(kind).map(|keys| (kind, keys)))
-            else {
-                continue;
-            };
-            let criterion_loc = format!("{loc}.criteria[{criterion_idx}]");
-            reject_unknown_keys(
-                criterion,
-                keys,
-                Some(&criterion_loc),
-                &format!("a `{kind}` criterion"),
-            )?;
-            match kind {
-                "counterparty_allowlist" => {
-                    if let Some(unlisted) =
-                        criterion.get("unlisted").and_then(Value::as_inline_table)
-                    {
-                        reject_unknown_keys(
-                            unlisted,
-                            UNLISTED_KEYS,
-                            Some(&format!("{criterion_loc}.unlisted")),
-                            "an `unlisted` table",
-                        )?;
-                    }
+    for (criterion_idx, criterion) in indexed_tables(rule.get("criteria")) {
+        let Some((kind, keys)) = criterion
+            .get("kind")
+            .and_then(Item::as_str)
+            .and_then(|kind| criterion_keys(kind).map(|keys| (kind, keys)))
+        else {
+            continue;
+        };
+        let criterion_loc = format!("{loc}.criteria[{criterion_idx}]");
+        reject_unknown_keys(
+            criterion,
+            keys,
+            Some(&criterion_loc),
+            &format!("a `{kind}` criterion"),
+        )?;
+        match kind {
+            "counterparty_allowlist" => {
+                if let Some(unlisted) = criterion.get("unlisted").and_then(Item::as_table_like) {
+                    reject_unknown_keys(
+                        unlisted,
+                        UNLISTED_KEYS,
+                        Some(&format!("{criterion_loc}.unlisted")),
+                        "an `unlisted` table",
+                    )?;
                 }
-                "memo_binding" => {
-                    if let Some(bindings) = criterion.get("bindings").and_then(Value::as_array) {
-                        for (binding_idx, binding) in bindings.iter().enumerate() {
-                            if let Some(binding) = binding.as_inline_table() {
-                                reject_unknown_keys(
-                                    binding,
-                                    MEMO_BINDING_KEYS,
-                                    Some(&format!("{criterion_loc}.bindings[{binding_idx}]")),
-                                    "a binding",
-                                )?;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            "memo_binding" => {
+                for (binding_idx, binding) in indexed_tables(criterion.get("bindings")) {
+                    reject_unknown_keys(
+                        binding,
+                        MEMO_BINDING_KEYS,
+                        Some(&format!("{criterion_loc}.bindings[{binding_idx}]")),
+                        "a binding",
+                    )?;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -480,6 +544,87 @@ match = { tool = "*", chain = "*" }
 criteria = ["per_tx_cap", { foo = 1 }, { kind = 7, foo = 1 }, { kind = "made_up_thing", foo = 1 }]
 decision = "allow"
 "#,
+        )
+        .unwrap();
+        validate_policy_keys(&doc).unwrap();
+    }
+
+    #[test]
+    fn the_table_is_accepted_under_both_names() {
+        let valid = DocumentMut::from_str(
+            "version = 2\nscope = \"profile:alice\"\nsequence = 1\n\n\
+             [protections]\nclassic_max_fee_per_op_stroops = 500\n",
+        )
+        .unwrap();
+        validate_policy_keys(&valid).unwrap();
+
+        let unknown_in_table = DocumentMut::from_str(
+            "version = 2\nscope = \"profile:alice\"\nsequence = 1\n\n\
+             [protections]\nclassic_max_fee_per_op_stroops = 500\nunknown_field = 1\n",
+        )
+        .unwrap();
+        let expected_table_detail = format!(
+            "mainnet: unknown key; the mainnet table accepts {}",
+            PROTECTIONS_KEYS.join(", ")
+        );
+        let err = validate_policy_keys(&unknown_in_table).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PolicyError::PolicyFileParseFailed { ref detail } if *detail == expected_table_detail
+            ),
+            "{err:?}"
+        );
+
+        let v1_with_protections = DocumentMut::from_str(
+            "version = 1\nscope = \"profile:alice\"\n\n\
+             [protections]\nclassic_max_fee_per_op_stroops = 500\n",
+        )
+        .unwrap();
+        let expected_root_detail = format!(
+            "unknown key; the policy file accepts {}",
+            ROOT_KEYS.join(", ")
+        );
+        let err = validate_policy_keys(&v1_with_protections).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PolicyError::PolicyFileParseFailed { ref detail } if *detail == expected_root_detail
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn both_table_names_together_refuse() {
+        let doc = DocumentMut::from_str(
+            "version = 2\nscope = \"profile:alice\"\nsequence = 1\n\n\
+             [protections]\nclassic_max_fee_per_op_stroops = 500\n\n\
+             [mainnet]\nclassic_max_fee_per_op_stroops = 500\n",
+        )
+        .unwrap();
+        assert!(has_protections_table(&doc));
+        for err in [
+            validate_policy_keys(&doc).unwrap_err(),
+            protections_table_key(&doc).unwrap_err(),
+            protections_item(&doc).unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    PolicyError::PolicyFileParseFailed { ref detail }
+                        if detail == BOTH_PROTECTIONS_TABLES_DETAIL
+                ),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_table_accepts_a_chain_key() {
+        let doc = DocumentMut::from_str(
+            "version = 2\nscope = \"profile:alice\"\nsequence = 1\n\n\
+             [mainnet]\nchain = \"stellar:mainnet\"\nclassic_max_fee_per_op_stroops = 500\n",
         )
         .unwrap();
         validate_policy_keys(&doc).unwrap();

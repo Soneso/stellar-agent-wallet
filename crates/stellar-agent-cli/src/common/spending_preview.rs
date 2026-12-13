@@ -311,7 +311,7 @@ mod tests {
         AuthorityStatus, DerivedSpending, PresetAsset, PresetInput, derive, find_preset, plan,
         policy_body, summarize,
     };
-    use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
+    use stellar_agent_core::profile::caip2::{Caip2, MAINNET_PASSPHRASE};
 
     const ISSUER: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
 
@@ -331,7 +331,9 @@ mod tests {
 
     fn summary_and_plan(name: &str, unlisted_budget: bool) -> (SpendingSummary, PresetPlan) {
         let derived = derived(name, unlisted_budget);
-        let body = policy_body("agent", &derived).parse().unwrap();
+        let body = policy_body("agent", Caip2::Mainnet, &derived)
+            .parse()
+            .unwrap();
         (
             summarize(&body, MAINNET_PASSPHRASE, AuthorityStatus::Draft),
             plan(&derived),

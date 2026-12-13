@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs stellar-agent-cli of a published tag from crates.io, copies its
 # stellar-agent executable to stellar-agent-mcp with copy_alias of
-# copy-alias.sh, requires equal bytes, and checks the mainnet-write marker
+# copy-alias.sh, requires equal bytes, and checks the name, version, and mainnet-write marker
 # under both names. The install log is a new mktemp file in a new mode-700
 # mktemp directory under RUNNER_TEMP, so no existing path or link is written. The index can lag a
 # completed publish, so an install that cargo reports as missing from the
@@ -24,7 +24,9 @@ fi
 V=${TAG#v}
 script_dir=$(cd "$(dirname "$0")/.." && pwd)
 log_dir=$(mktemp -d "$RUNNER_TEMP/verify-install-log.XXXXXX")
-trap 'rm -rf -- "$log_dir"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf -- "$log_dir"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 log=$(mktemp "$log_dir/install.XXXXXX")
 package=stellar-agent-cli
 installed=0
@@ -46,5 +48,6 @@ bin="$RUNNER_TEMP/verify-install/bin"
 copy_alias "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 cmp "$bin/stellar-agent" "$bin/stellar-agent-mcp"
 for binary in stellar-agent stellar-agent-mcp; do
-  bash "$script_dir/check-binary-marker.sh" "$bin/$binary" "$expected"
+  bash "$script_dir/check-binary-marker.sh" "$bin/$binary" "$expected" "$binary $V"
 done
+DONE=1

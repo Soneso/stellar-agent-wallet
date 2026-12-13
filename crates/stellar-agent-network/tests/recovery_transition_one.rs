@@ -25,8 +25,8 @@ use stellar_agent_core::profile::receipt::{
 };
 use stellar_agent_core::profile::schema::Profile;
 use stellar_agent_network::StellarRpcClient;
+use stellar_agent_network::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::MainnetConsumer;
-use stellar_agent_network::mainnet::clock::{TestClockGuard, set_now_ms_for_test};
 use stellar_agent_network::mainnet::digest::BindingFacts;
 use stellar_agent_network::policy_state::ledger::MintAuthority;
 use stellar_agent_network::policy_state::*;
@@ -85,7 +85,7 @@ impl Fixture {
         .unwrap();
         let opened = OperationRecorder::new(&window, &profile, &mut audit, "request")
             .open(&OpenRequest {
-                business_id: BusinessId::parse("recovery-1").unwrap(),
+                business_id: Some(BusinessId::parse("recovery-1").unwrap()),
                 tool: OperationTool::CliPay,
                 kind: OperationKind::Pay,
                 intent: IntentSlot::Canonical {
@@ -101,6 +101,7 @@ impl Fixture {
             panic!("new operation required")
         };
         let mint = MintRequest {
+            pair_policy: stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
             intent_digest: Some(handle.intent().intent_digest()),
             predecessor: None,
             approval_operation: None,
@@ -111,6 +112,7 @@ impl Fixture {
                 tx_hash: [3; 32],
                 source: source.clone(),
                 sequence: 7,
+                max_time: None,
             },
             policy_sequence: 7,
             policy_digest: [7; 32],
@@ -168,7 +170,9 @@ impl Fixture {
             )
             .unwrap();
         let minted = started.minted.unwrap();
-        recovery::claim_fixture_authorization(&window, &profile, &mint, &minted).unwrap();
+        window
+            .claim_minted_for_test(&profile, &mint, &minted)
+            .unwrap();
         let mut recorder = OperationRecorder::new(&window, &profile, &mut audit, "request");
         recorder
             .expose(
@@ -193,8 +197,19 @@ impl Fixture {
             )
             .unwrap();
         let receipts = ReceiptStore::open_at(dir.path(), "recovery").unwrap();
+        let initial_status = OperationStatus::new(&window, &profile);
         receipts
-            .begin_submission(&"02".repeat(32), &"03".repeat(32), &source, 7, max_time, 1)
+            .begin_submission_releasing(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                &"02".repeat(32),
+                &"03".repeat(32),
+                &source,
+                7,
+                max_time,
+                1,
+                None,
+                &initial_status,
+            )
             .unwrap();
         Self {
             _dir: dir,
@@ -457,6 +472,7 @@ async fn recovery_receipt_claim_honors_sequence_release() {
     assert!(matches!(
         fx.receipts
             .begin_submission_releasing(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 &"04".repeat(32),
                 &"05".repeat(32),
                 &fx.source,
@@ -472,6 +488,7 @@ async fn recovery_receipt_claim_honors_sequence_release() {
     assert!(matches!(
         fx.receipts
             .begin_submission_releasing(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
                 &"06".repeat(32),
                 &"07".repeat(32),
                 &fx.source,

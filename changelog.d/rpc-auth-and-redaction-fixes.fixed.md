@@ -1,0 +1,5 @@
+- Mainnet CLI `pay` and MCP tools `stellar_pay_commit` and `stellar_x402_authenticated_payment` return `network.mainnet_authorization_refused` when a clock rollback leaves an audit proof dated in the future. They no longer treat such proofs as fresh.
+- CLI `smart-account migrate-verifier --dry-run` builds its plan without fetching the nonexistent simulation sentinel account, instead of failing during plan construction.
+- CLI `pay` keyring signing logs redact account coordinates in construction, success, and failure events; full signer addresses no longer appear, and Unicode coordinates no longer panic.
+- CLI `pay` signer-set reads return `network.rpc_credential_refused` immediately for HTTP 401/403, instead of retrying rejected credentials until the deadline.
+- CLI `pay` readiness checks return `network.endpoint_not_ready` after one HTTP 401/403 ledger response, instead of retrying rejected credentials.

@@ -84,7 +84,7 @@ zeroize = { workspace = true }
 serde = { workspace = true }
 # In-process keypair generation for --generate (accounts/create.rs).
 ed25519-dalek = { workspace = true }
-# OsRng in SigningKey::generate (accounts/create.rs).
+# OsRng fills the --generate seed for SigningKey::from_bytes (accounts/create.rs).
 rand_core = { workspace = true }
 # Entry::new / set_password / get_password (key_ops.rs).
 keyring-core = { workspace = true }
@@ -129,6 +129,7 @@ stellar-agent-windows-identity = { workspace = true }
 libc = { workspace = true }
 
 [dev-dependencies]
+stellar-agent-webauthn-bridge = { workspace = true, features = ["test-helpers"] }
 # Independent TLS fixtures for signed-origin binary ceremonies.
 stellar-agent-approval-remote = { path = "../stellar-agent-approval-remote", features = ["test-helpers"] }
 # test-helpers exposes the enrollment test support: a software registrar and
@@ -194,6 +195,10 @@ toml = { workspace = true }
 # Parse Rust source via AST and walk the advisory module's `use` graph in
 # tests/cli/advisory_no_network_deps.rs (the `visit` feature provides syn::visit::Visit).
 syn = { workspace = true, features = ["visit"] }
+# Real Chromium CDP virtual-authenticator driver for gated browser-origin acceptance.
+chromiumoxide = { workspace = true }
+# Stream polling for the chromiumoxide CDP handler task.
+futures = { workspace = true }
 
 [features]
 # On by default, so release, cargo install and source builds carry it, and
@@ -207,6 +212,11 @@ mainnet-write = ["stellar-agent-core/mainnet-write", "stellar-agent-network/main
 # injection API.
 test-helpers = ["stellar-agent-mcp/test-helpers", "stellar-agent-core/test-helpers"]
 live-platform-keyring = ["test-helpers", "stellar-agent-network/live-platform-keyring"]
+# Enables the `accounts create --fund-with-friendbot` loopback test hook
+# (`stellar-agent-network/test-loopback`). The hook activates only when this
+# feature is enabled and `STELLAR_AGENT_TEST_FRIENDBOT_LOOPBACK=1` is set.
+# No product feature enables this feature.
+test-loopback = ["stellar-agent-network/test-loopback"]
 # Gate end-to-end testnet acceptance tests that require a live Friendbot + RPC.
 # These tests are NOT run under default `cargo test`; invoke with:
 #   cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance \
@@ -231,6 +241,18 @@ testnet-acceptance = [
 ]
 
 [[test]]
+name = "browser_origin_testnet_acceptance"
+required-features = ["testnet-acceptance", "live-platform-keyring"]
+
+[[test]]
+name = "platform_provisioning_testnet_acceptance"
+required-features = ["testnet-acceptance", "live-platform-keyring"]
+
+[[test]]
+name = "provider_preflight_testnet_acceptance"
+required-features = ["testnet-acceptance"]
+
+[[test]]
 name = "cap85_external_ref_cli_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 
@@ -248,6 +270,10 @@ required-features = ["testnet-acceptance"]
 
 [[test]]
 name = "pay_timeout_reconcile_testnet_acceptance"
+required-features = ["testnet-acceptance"]
+
+[[test]]
+name = "status_receipt_testnet_acceptance"
 required-features = ["testnet-acceptance"]
 
 [[test]]

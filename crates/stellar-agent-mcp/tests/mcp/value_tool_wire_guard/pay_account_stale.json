@@ -1,0 +1,8 @@
+{
+  "ok": false,
+  "error": {
+    "code": "account.stale",
+    "message": "policy denied this operation: {\"AccountStale\":{\"age_ms\":120001}}"
+  },
+  "request_id": "REQUEST_ID"
+}

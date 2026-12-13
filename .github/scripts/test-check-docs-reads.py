@@ -2,9 +2,13 @@
 """Run check-docs-reads.py against scratch workspaces and check each verdict."""
 
 import subprocess
+import importlib.util
+import os
 import sys
 import tempfile
 from pathlib import Path
+
+from docs_paths import is_documentation, is_docs_only_path
 
 SCRIPT = Path(__file__).with_name("check-docs-reads.py")
 WORKSPACE = '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n'
@@ -223,7 +227,8 @@ def workspace(tmp, lib_extra="", tests=None, files=None):
 
 def run(root, registry):
     path = root / "registry.tsv"
-    path.write_text("".join("\t".join(row) + "\n" for row in registry))
+    path.write_text(registry if isinstance(registry, str) else
+                    "".join("\t".join(row) + "\n" for row in registry))
     result = subprocess.run([sys.executable, str(SCRIPT.resolve()), "--root", str(root), "--registry", str(path)],
                             capture_output=True, text=True, check=False)
     return result.returncode, result.stdout + result.stderr
@@ -231,6 +236,53 @@ def run(root, registry):
 
 # label, lib.rs extra, tests/ files, other files, registry rows, expected exit, fragments the output holds.
 CASES = [
+    ("surplus row", COVERED_TEST, None, None,
+     [("alpha", "lib", "tests::guide_names_the_value"), ("alpha", "lib", "unrelated")],
+     1, ["registry.tsv:2: row has no scanned documentation read"]),
+    ("surplus doc row", "", None, None, [("alpha", "doc", "-")],
+     1, ["row has no scanned documentation read"]),
+    ("duplicate row", COVERED_TEST, None, None,
+     [("alpha", "lib", "tests::guide_names_the_value")] * 2, 1, ["registry.tsv:2: duplicate row"]),
+    ("manual blind spot", '#[test] fn manual() {}', None, None,
+     "# manual: walks the root and filters by extension\nalpha\tlib\tmanual\n", 0, ["1 registry rows"]),
+    ("empty manual marker", "", None, None, "# manual: \nalpha\tlib\tmanual\n", 1, ["manual declaration needs a reason"]),
+    ("orphan manual marker", "", None, None, "# manual: root walk\n", 1, ["orphan manual declaration"]),
+    ("ambiguous manual markers", "", None, None,
+     "# manual: root walk\n# manual: extension filter\nalpha\tlib\tmanual\n", 1, ["orphan manual declaration"]),
+    ("separated manual marker", "", None, None,
+     "# manual: root walk\n\nalpha\tlib\tmanual\n", 1, ["orphan manual declaration"]),
+    ("manual applies once", "", None, None,
+     "# manual: root walk\nalpha\tlib\tmanual\nalpha\tlib\tother\n", 1,
+     ["registry.tsv:3: row has no scanned documentation read"]),
+    ("manual retains target validation", "", None, None,
+     "# manual: root walk\nalpha\tinvalid\tmanual\n", 1, ["unknown target invalid"]),
+    ("manual retains package validation", "", None, None,
+     "# manual: root walk\nmissing\tlib\tmanual\n", 1, ["missing is not a workspace member"]),
+    ("manual malformed row", "", None, None,
+     "# manual: root walk\nalpha\tlib\n", 1, ["expected package", "orphan manual declaration"]),
+    ("manual malformed marker", "", None, None,
+     "# manual root walk\nalpha\tlib\tmanual\n", 1, ["manual declaration needs a reason"]),
+    ("manual preserves missing reads", COVERED_TEST, None, None,
+     "# manual: root walk\nalpha\tlib\tunrelated\n", 1, ["has no registry row"]),
+    ("shared source one variant", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [("alpha", "lib", "tests::guide_names_the_value")], 0, ["1 documentation reads covered"]),
+    ("shared source every variant", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [("alpha", "lib", "tests::guide_names_the_value"), ("alpha", "bin:other", "tests::guide_names_the_value")],
+     0, ["1 documentation reads covered by 2 registry rows"]),
+    ("shared crate doc suggests one row", "", None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n',
+      "crates/alpha/src/lib.rs": CRATE_DOC + LIB_HEAD}, [], 1,
+     ["crate docs include docs/guide.md; add: alpha\tdoc\t-\n"]),
+    ("shared test suggestions keep target order", COVERED_TEST, None,
+     {"crates/alpha/Cargo.toml": PACKAGE.format(name="alpha") + '\n[[bin]]\nname="other"\npath="src/lib.rs"\n'},
+     [], 1, ["add: alpha\tlib\ttests::guide_names_the_value; alpha\tbin:other\ttests::guide_names_the_value\n"]),
+    ("same-line reads suggest one test row", '#[test]\nfn repeated() { let _ = '
+     '(include_str!("../../../docs/guide.md"), include_str!("../../../docs/guide.md")); }\n',
+     None, None, [], 1, ["add: alpha\tlib\trepeated\n", "1 uncovered read(s)"]),
+    ("conservative display literal", '#[test] fn display() { let hint = "docs/guide.md"; }', None, None,
+     [("alpha", "lib", "display")], 0, ["1 documentation reads covered"]),
     ("covered read", COVERED_TEST, None, None,
      [("alpha", "lib", "tests::guide_names_the_value")], 0, ["1 documentation reads covered"]),
     ("uncovered read", COVERED_TEST + UNCOVERED_TEST, None, None,
@@ -245,6 +297,10 @@ CASES = [
     ("crate-doc include with a doc row", "", None, {"crates/alpha/src/lib.rs": CRATE_DOC + LIB_HEAD},
      [("alpha", "doc", "-")], 0, ["1 documentation reads covered"]),
     ("non-documentation include needs no entry", NON_DOC, None, None, [], 0,
+     ["0 documentation reads covered by 0 registry rows"]),
+    ("PR template stays outside read scope",
+     '\npub const TEMPLATE: &str = include_str!("../../../.github/PULL_REQUEST_TEMPLATE.md");\n',
+     None, {".github/PULL_REQUEST_TEMPLATE.md": "# Pull request\n"}, [], 0,
      ["0 documentation reads covered by 0 registry rows"]),
     ("helper read reached by a test", "", {"history.rs": HELPER_TEST}, None,
      [("alpha", "test:history", "changelog_has_an_entry")], 0, ["1 documentation reads covered"]),
@@ -313,15 +369,53 @@ CASES = [
     ("registry row for an absent package", COVERED_TEST, None, None,
      [("alpha", "lib", "tests::guide_names_the_value"), ("beta", "lib", "x")], 1,
      ["beta is not a workspace member"]),
+    ("nested crates share reads covered by the second package", "", None,
+     {"Cargo.toml": '[workspace]\nmembers = ["a", "a/b"]\nresolver = "2"\n',
+      "a/Cargo.toml": PACKAGE.format(name="alpha") + '\n[lib]\npath = "b/src/lib.rs"\n',
+      "a/b/Cargo.toml": PACKAGE.format(name="beta"),
+      "a/b/src/lib.rs": CRATE_DOC + COVERED_TEST},
+     [("beta", "doc", "-"), ("beta", "lib", "tests::guide_names_the_value")], 0,
+     ["2 documentation reads covered by 2 registry rows"]),
 ]
+
+# Path order pins first-seen suggestions and sorted diagnostic package names.
+for label, source, fragment in (
+        ("shared crate doc keeps package order", CRATE_DOC,
+         "crate docs include docs/guide.md; add: zeta\tdoc\t-; alpha\tdoc\t-\n"),
+        ("shared unreachable read names both packages", '#[cfg(test)]\nfn unused() { let path = "docs/guide.md"; }\n',
+         "which no test of alpha, zeta reaches"),
+        ("shared untested read names both packages", PRODUCTION_INCLUDE,
+         "never change a built artifact (packages: alpha, zeta)")):
+    CASES.append((label, "", None,
+                  {"Cargo.toml": '[workspace]\nmembers = ["a", "a/b"]\nresolver = "2"\n',
+                   "a/Cargo.toml": PACKAGE.format(name="zeta") + '\n[lib]\npath = "b/src/lib.rs"\n',
+                   "a/b/Cargo.toml": PACKAGE.format(name="alpha"),
+                   "a/b/src/lib.rs": source}, [], 1, [fragment, "1 uncovered read(s)"]))
 
 
 def main():
-    scratch = SCRIPT.resolve().parents[2] / "target" / "tmp"
+    scratch = Path(os.environ.get("TMPDIR") or SCRIPT.resolve().parents[2] / "target" / "tmp")
     scratch.mkdir(parents=True, exist_ok=True)
     failures = []
+    for name, predicate in (("check-docs-reads.py", is_documentation),
+                            ("classify-docs-only.py", is_docs_only_path)):
+        spec = importlib.util.spec_from_file_location("docs_consumer", SCRIPT.with_name(name))
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        if getattr(module, predicate.__name__, None) is not predicate:
+            failures.append(f"{name} must import {predicate.__name__}")
+    for path, expected in [("README.md", True), ("docs/deep/guide.md", True),
+                           ("changelog.d/fix.fixed.md", True), ("changelog.d/deep/fix.md", False),
+                           ("skills/stellar-agent-wallet/references/guide.md", True),
+                           ("skills/other/guide.md", False), ("src/guide.md", False),
+                           ("docs/code.rs", False), ("docs/../code.md", False),
+                           (".github/PULL_REQUEST_TEMPLATE.md", False)]:
+        if is_documentation(path) != expected:
+            failures.append(f"shared documentation rule: {path}")
     with tempfile.TemporaryDirectory(prefix="check-docs-reads-", dir=scratch) as tmp:
         for label, lib_extra, tests, files, registry, expected, fragments in CASES:
+            if len(sys.argv) == 3 and sys.argv[1] == "--case" and label != sys.argv[2]:
+                continue
             root = workspace(tmp, lib_extra, tests, files)
             rc, output = run(root, registry)
             missing = [fragment for fragment in fragments if fragment not in output]

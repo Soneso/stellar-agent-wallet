@@ -50,9 +50,9 @@ pub(super) fn invalid_observation() -> WalletError {
 #[derive(Debug, Clone)]
 pub struct DestinationObservation {
     /// Canonical destination address.
-    pub account_id: String,
+    pub(super) account_id: String,
     /// Present account's projected home domain and authorization flags.
-    pub present: Option<(Option<String>, Option<AccountFlagsView>)>,
+    pub(super) present: Option<(Option<String>, Option<AccountFlagsView>)>,
 }
 
 impl DestinationObservation {
@@ -70,9 +70,9 @@ impl DestinationObservation {
 #[derive(Debug, Clone)]
 pub struct IssuerObservation {
     /// Issuer account address.
-    pub account_id: String,
+    pub(super) account_id: String,
     /// Outer `None` means the account is absent.
-    pub flags: Option<Option<AccountFlagsView>>,
+    pub(super) flags: Option<Option<AccountFlagsView>>,
 }
 
 impl IssuerObservation {
@@ -90,11 +90,11 @@ impl IssuerObservation {
 #[derive(Debug, Clone)]
 pub struct TrustlineObservation {
     /// Trustline owner.
-    pub account_id: String,
+    pub(super) account_id: String,
     /// Classic asset identity.
-    pub asset: CanonicalAsset,
+    pub(super) asset: CanonicalAsset,
     /// Present trustline's balance, limit, and raw authorization flags.
-    pub state: Option<(i64, i64, u32)>,
+    pub(super) state: Option<(i64, i64, u32)>,
 }
 
 impl TrustlineObservation {
@@ -103,7 +103,7 @@ impl TrustlineObservation {
     ///
     /// # Errors
     /// Refuses an unsupported asset or a balance the projection rejects.
-    pub fn from_entry(
+    pub(crate) fn from_entry(
         account_id: &str,
         asset: CanonicalAsset,
         entry: Option<&stellar_xdr::TrustLineEntry>,
@@ -133,7 +133,8 @@ impl TrustlineObservation {
     /// # Errors
     /// Refuses an asset outside the canonical classic alphabet with
     /// `validation.asset_invalid`, and passes through the refusals of
-    /// [`crate::account::fetch_trustline_entry`] and [`Self::from_entry`].
+    /// [`crate::account::fetch_trustline_entry`] and trustline entry
+    /// projection.
     pub async fn read_send_asset(
         client: &crate::client::StellarRpcClient,
         account_id: &str,

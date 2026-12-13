@@ -40,13 +40,10 @@
 //!
 //! ## Scope note
 //!
-//! A full happy-path commit (mock keyring signer + `sendTransaction` /
-//! `getTransaction` polling asserting `{tx_hash, ledger}`) is intentionally not
-//! included here.  The sibling `pay_integration.rs` suite establishes no
-//! submit-mocking precedent (its commit tests stop at the nonce/divergence
-//! gates), so a full on-chain submit round-trip is disproportionate for an
-//! offline unit-level file.  End-to-end submit coverage is provided by the CLI
-//! three-stage tests and the live testnet acceptance suite.
+//! Legacy envelope claim cases use mock signing and submission for native and
+//! issued assets. They check trustline eligibility and oracle agreement before
+//! signing, retry the same nonce after a refused witness, and reject nonce replay
+//! after submission. Live testnet acceptance remains a separate suite.
 //!
 //! # Keyring isolation
 //!
@@ -1817,6 +1814,14 @@ enum ClaimCase {
     /// The oracle disagrees first; the same nonce is committed again once it
     /// agrees, and then replayed.
     NonceRetry,
+    /// The issued balance's trustline loses authorization after preparation.
+    FrozenTrustline,
+    MissingTrustline,
+    FullTrustline,
+    ValidTrustline,
+    DivergingTrustline,
+    WrongIdPrepare,
+    WrongIdCommit,
 }
 
 /// How long the [`ClaimCase::Expiring`] nonce stays valid after the test
@@ -1858,7 +1863,7 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         .unwrap();
     crate::common::store_signer_identity("svc", &account, [0x74; 32]);
     let id = test_balance_id();
-    let entries = vec![
+    let mut entries = vec![
         (
             account_ledger_key_xdr(&source),
             account_entry_xdr_with_seq(&source, SOURCE_BALANCE_STROOPS, 0, SOURCE_SEQ),
@@ -1873,6 +1878,43 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
             ),
         ),
     ];
+    if matches!(
+        case,
+        ClaimCase::FrozenTrustline
+            | ClaimCase::MissingTrustline
+            | ClaimCase::FullTrustline
+            | ClaimCase::ValidTrustline
+            | ClaimCase::DivergingTrustline
+    ) {
+        use stellar_agent_test_support::xdr_fixtures::{
+            trustline_entry_xdr, trustline_ledger_key_xdr,
+        };
+        use stellar_xdr::{
+            Asset, LedgerEntryData, Limits, ReadXdr as _, TrustLineAsset, WriteXdr as _,
+        };
+        let mut line = LedgerEntryData::from_xdr_base64(
+            trustline_entry_xdr(&source, "USD", OTHER_G, 0),
+            Limits::none(),
+        )
+        .unwrap();
+        let LedgerEntryData::Trustline(trustline) = &mut line else {
+            unreachable!()
+        };
+        trustline.flags = 1;
+        let TrustLineAsset::CreditAlphanum4(asset) = &trustline.asset else {
+            unreachable!()
+        };
+        let mut balance = LedgerEntryData::from_xdr_base64(&entries[1].1, Limits::none()).unwrap();
+        let LedgerEntryData::ClaimableBalance(entry) = &mut balance else {
+            unreachable!()
+        };
+        entry.asset = Asset::CreditAlphanum4(asset.clone());
+        entries[1].1 = balance.to_xdr_base64(Limits::none()).unwrap();
+        entries.push((
+            trustline_ledger_key_xdr(&source, "USD", OTHER_G),
+            line.to_xdr_base64(Limits::none()).unwrap(),
+        ));
+    }
     let primary = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(TimeoutRpc::new(entries.clone()).confirming_in(1005))
@@ -1913,6 +1955,20 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         ClaimCase::Construction => Some(url::Url::parse("ftp://oracle.test").unwrap()),
         _ => Some(url::Url::parse(&oracle.uri()).unwrap()),
     };
+    if case == ClaimCase::WrongIdPrepare {
+        let mut wrong = entries.clone();
+        wrong[1].1 = claim_entry_xdr(
+            &stellar_agent_claimable::id::BalanceId::parse(&"cd".repeat(32)).unwrap(),
+            &source,
+            stellar_xdr::ClaimPredicate::Unconditional,
+            CLAIM_AMOUNT_STROOPS,
+        );
+        primary.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(TimeoutRpc::new(wrong))
+            .mount(&primary)
+            .await;
+    }
     let server = WalletServer::new(profile.clone()).unwrap();
     let prepared = server
         .call_stellar_claim(StellarClaimArgs {
@@ -1923,6 +1979,22 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         })
         .await
         .unwrap();
+    if case == ClaimCase::WrongIdPrepare {
+        assert_eq!(
+            call_result_json(&prepared)["error"]["code"],
+            "protocol.xdr_codec_failed"
+        );
+        assert!(call_result_json(&prepared)["data"]["approval"].is_null());
+        assert!(received_methods(&oracle).await.is_empty());
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert!(
+            !received_methods(&primary)
+                .await
+                .iter()
+                .any(|m| m == "sendTransaction")
+        );
+        return;
+    }
     assert_ne!(
         prepared.is_error,
         Some(true),
@@ -1931,6 +2003,56 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
     );
     assert!(received_methods(&oracle).await.is_empty());
     let (nonce, expires_at_unix_ms, envelope_xdr) = extract_commit_triple(&prepared);
+    let prepared_entries = entries.clone();
+    if case == ClaimCase::WrongIdCommit {
+        entries[1].1 = claim_entry_xdr(
+            &stellar_agent_claimable::id::BalanceId::parse(&"cd".repeat(32)).unwrap(),
+            &source,
+            stellar_xdr::ClaimPredicate::Unconditional,
+            CLAIM_AMOUNT_STROOPS,
+        );
+        primary.reset().await;
+        Mock::given(method("POST"))
+            .respond_with(TimeoutRpc::new(entries.clone()))
+            .mount(&primary)
+            .await;
+    }
+    if matches!(
+        case,
+        ClaimCase::FrozenTrustline
+            | ClaimCase::MissingTrustline
+            | ClaimCase::FullTrustline
+            | ClaimCase::DivergingTrustline
+    ) {
+        use stellar_xdr::{LedgerEntryData, Limits, ReadXdr as _, WriteXdr as _};
+        let mut line = LedgerEntryData::from_xdr_base64(&entries[2].1, Limits::none()).unwrap();
+        let LedgerEntryData::Trustline(trustline) = &mut line else {
+            unreachable!()
+        };
+        match case {
+            ClaimCase::FrozenTrustline => trustline.flags = 0,
+            ClaimCase::FullTrustline => trustline.balance = trustline.limit,
+            ClaimCase::DivergingTrustline => trustline.balance = 1,
+            _ => {}
+        }
+        entries[2].1 = line.to_xdr_base64(Limits::none()).unwrap();
+        if case == ClaimCase::MissingTrustline {
+            entries.pop();
+        }
+        for endpoint in [&primary, &oracle] {
+            endpoint.reset().await;
+            let served = if case == ClaimCase::DivergingTrustline && endpoint.uri() == oracle.uri()
+            {
+                prepared_entries.clone()
+            } else {
+                entries.clone()
+            };
+            Mock::given(method("POST"))
+                .respond_with(TimeoutRpc::new(served).confirming_in(1005))
+                .mount(endpoint)
+                .await;
+        }
+    }
     let (nonce, expires_at_unix_ms) = if case == ClaimCase::Expiring {
         // A nonce over the same envelope that expires shortly after the commit
         // starts and before the delayed oracle has answered.
@@ -1968,6 +2090,7 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         server
     };
     reads.store(0, Ordering::SeqCst);
+    let signs = stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread();
     let result = server
         .call_stellar_claim_commit(commit.clone())
         .await
@@ -1977,6 +2100,10 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
         let (code, text, _) = crate::common::assert_business_envelope(&result);
         assert_eq!(code, expected, "{body}");
         assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            stellar_agent_network::signing::envelope_signing::sign_requests_on_this_thread(),
+            signs
+        );
         assert!(
             !received_methods(&primary)
                 .await
@@ -2000,10 +2127,22 @@ async fn witness_claim_case(case: ClaimCase, expected: &str) {
                 "the witness read ran before the nonce check"
             );
         }
-        if case == ClaimCase::NonceRetry {
+        if matches!(
+            case,
+            ClaimCase::NonceRetry
+                | ClaimCase::FrozenTrustline
+                | ClaimCase::MissingTrustline
+                | ClaimCase::FullTrustline
+                | ClaimCase::DivergingTrustline
+        ) {
+            primary.reset().await;
+            Mock::given(method("POST"))
+                .respond_with(TimeoutRpc::new(prepared_entries.clone()).confirming_in(1005))
+                .mount(&primary)
+                .await;
             oracle.reset().await;
             Mock::given(method("POST"))
-                .respond_with(TimeoutRpc::new(entries))
+                .respond_with(TimeoutRpc::new(prepared_entries))
                 .mount(&oracle)
                 .await;
             let retried = server
@@ -2104,4 +2243,27 @@ async fn claim_nonce_expiring_during_witness_refuses() {
 #[serial]
 async fn claim_witness_refusal_keeps_nonce_usable() {
     witness_claim_case(ClaimCase::NonceRetry, "simulation.divergence").await;
+}
+
+#[tokio::test]
+#[serial]
+async fn legacy_claim_commit_rechecks_trustline_before_signing() {
+    witness_claim_case(ClaimCase::FrozenTrustline, "claim.trustline_not_authorized").await;
+    witness_claim_case(ClaimCase::MissingTrustline, "claim.trustline_missing").await;
+    witness_claim_case(ClaimCase::FullTrustline, "claim.trustline_limit").await;
+    witness_claim_case(ClaimCase::ValidTrustline, "passed").await;
+    witness_claim_case(ClaimCase::Pass, "passed").await;
+}
+
+#[tokio::test]
+#[serial]
+async fn issued_claim_witness_checks_the_trustline() {
+    witness_claim_case(ClaimCase::DivergingTrustline, "simulation.divergence").await;
+}
+
+#[tokio::test]
+#[serial]
+async fn legacy_claim_wrong_balance_refuses_before_approval() {
+    witness_claim_case(ClaimCase::WrongIdPrepare, "protocol.xdr_codec_failed").await;
+    witness_claim_case(ClaimCase::WrongIdCommit, "protocol.xdr_codec_failed").await;
 }

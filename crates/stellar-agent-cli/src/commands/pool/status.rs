@@ -85,7 +85,7 @@ pub struct PoolStatusResult {
 ///
 /// Never panics.
 /// The acknowledgement command for a pending initialization whose submission
-/// receipt records an unknown outcome or a failure report.
+/// receipt records an unknown outcome or `failed`.
 ///
 /// `pool init --resume` retries a sent attempt only once an operator states
 /// out of band that it did not apply, so the states that need the statement,

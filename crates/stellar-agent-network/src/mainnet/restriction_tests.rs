@@ -3,7 +3,9 @@
 //! The outer `stellar_toolset_invoke` rules below are built under the
 //! fixture's signed-text loader and substituted below the minimum validator.
 //! These focused rules isolate resolution; signed admission is exercised by
-//! the MCP public-route tests with complete payment minimums.
+//! the MCP public-route tests with complete payment minimums. The Mainnet runs
+//! of the `submit::lease_tests` case bodies at the end use the genuine classic
+//! case fixture and the toolsets runtime's real grant lease.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +30,8 @@ use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGr
 use stellar_agent_core::mainnet::verified_policy::VerifiedPolicy;
 use stellar_agent_core::policy::Decision;
 use stellar_agent_core::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
+use stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE;
 
-const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
 const UNREACHABLE: &str = "http://127.0.0.1:0";
 
 type ObservationHook = Box<dyn Fn(&str, &serde_json::Value, u64)>;
@@ -72,6 +74,7 @@ struct Facts {
     destination: String,
     asset: String,
     amount_stroops: i64,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
 }
 
 struct Evidence {
@@ -96,6 +99,10 @@ impl ToolsetGrantEvidence for Evidence {
             amount_stroops: self.facts.amount_stroops,
         }
     }
+
+    fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+        self.facts.requirements
+    }
 }
 
 impl Drop for Evidence {
@@ -119,6 +126,7 @@ impl Facts {
             destination: destination.to_owned(),
             asset: "native".to_owned(),
             amount_stroops: 10,
+            requirements: f.profile.protection_requirements(),
         }
     }
 
@@ -348,6 +356,18 @@ async fn restricted_resolution_binds_the_checked_invocation() {
             P::ToolsetRestrictionMismatch,
         ),
         (
+            "requirements",
+            |facts| {
+                facts.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
+                    "operator", "s", "a", "n", "a",
+                )
+                .build()
+                .protection_requirements()
+            },
+            MainnetConsumer::McpPay,
+            P::ToolsetRestrictionMismatch,
+        ),
+        (
             "destination",
             |facts| facts.destination = crate::mainnet::fixtures::account([9; 32]),
             MainnetConsumer::McpPay,
@@ -392,6 +412,7 @@ async fn restricted_resolution_binds_the_checked_invocation() {
         .await;
         assert_eq!(refused(result), expected, "{case}");
         assert_eq!(f.wire(), before, "a refused binding mints nothing: {case}");
+        assert_eq!(live.load(Ordering::SeqCst), 0, "{case}");
     }
     // A muxed ID of the same base account is another invocation.
     let client = unreachable.primary_client().unwrap();
@@ -664,7 +685,7 @@ async fn unrestricted_resolution_keeps_literal_singleton_facts() {
     assert_eq!(auth.expires_at_ms(), f.now + 60_000);
     assert_eq!(
         f.wire()["authorizations"][0]["bindings_digest"],
-        stellar_agent_core::hex::encode(&auth.0.header.bindings_digest),
+        stellar_agent_core::hex::encode(&auth.header.bindings_digest),
         "the unrestricted stored binding is the returned authorization binding"
     );
     assert_eq!(
@@ -1051,4 +1072,160 @@ async fn restriction_never_bypasses_routed_authority() {
     restricted(&f, &requiring, &approval, fixture_facts(&f), &live)
         .await
         .expect("an approval covers both permitting decisions");
+}
+
+/// The resolver compares captured requirements before it attempts an endpoint probe.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn restricted_resolution_checks_requirements_before_endpoint() {
+    let f = ResolverFixture::new();
+    let host = endpoint_host(&f);
+    let context = f.context_with_routes(&[(&host, UNREACHABLE)]);
+    let client = context.primary_client().unwrap();
+    let decision = f.captured_decision();
+    let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+    let envelope = envelope(&f, None);
+    let live = Arc::new(AtomicUsize::new(0));
+    let before = f.wire();
+    for canonical in [false, true] {
+        for mismatch in [false, true] {
+            let mut facts = Facts::new(&f, &destination_of(&envelope));
+            if mismatch {
+                facts.requirements = stellar_agent_core::profile::Profile::builder_testnet_named(
+                    "operator", "s", "a", "n", "a",
+                )
+                .build()
+                .protection_requirements();
+            }
+            let req = request(
+                &f,
+                &context,
+                &client,
+                &f.policy,
+                &authority,
+                &envelope,
+                MainnetConsumer::McpPay,
+                Some(facts.restriction(&live)),
+            );
+            let actual = if canonical {
+                refused(crate::mainnet::resolve::resolve_canonical_tx_sign(req).await)
+            } else {
+                refused(resolve_tx_sign(req).await)
+            };
+            assert_eq!(
+                actual,
+                if mismatch {
+                    P::ToolsetRestrictionMismatch
+                } else {
+                    P::EndpointUnavailable
+                },
+                "canonical={canonical}, requirements mismatch={mismatch}"
+            );
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "every refusal releases exactly the retained evidence"
+            );
+            assert_eq!(f.wire(), before);
+        }
+    }
+}
+
+/// The checked Mainnet context of a case fixture.
+fn mainnet(
+    f: &stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture,
+) -> Result<crate::CheckedWriteContext<crate::Mainnet>, stellar_agent_core::error::WalletError> {
+    crate::NetworkContext::mainnet_write(
+        f.profile(),
+        &stellar_agent_core::profile::ResolvedProfileName::from_flag(f.name()),
+        &f.home().join("profiles"),
+        crate::MainnetEndpointFlags::default(),
+    )
+}
+
+/// The real runtime lease restricts Mainnet payments through checked
+/// resolution and submission, as `submit::lease_tests` proves on Testnet.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_runtime_lease_reaches_checked_payment_submission() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::runtime_lease_cases(
+        "mainnet::restriction::tests::mainnet_runtime_lease_reaches_checked_payment_submission",
+        mainnet,
+    )
+    .await;
+}
+
+/// The real runtime lease excludes every writer through each Mainnet outcome.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_writers_stay_excluded_until_outcome_completion() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::outcome_lease_cases(
+        "mainnet::restriction::tests::mainnet_writers_stay_excluded_until_outcome_completion",
+        mainnet,
+    )
+    .await;
+}
+
+/// Mainnet refusals and cancellations release only the local real lease.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_refusal_and_cancellation_release_only_local_lease() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::refusal_lease_cases(
+        "mainnet::restriction::tests::mainnet_refusal_and_cancellation_release_only_local_lease",
+        mainnet,
+    )
+    .await;
+}
+
+/// A Mainnet restricted approval is consumed only after the real lease drops.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::approval_lease_cases(
+        "mainnet::restriction::tests::mainnet_restricted_submission_consumes_its_approval_after_the_lease_drops",
+        mainnet,
+    )
+    .await;
+}
+
+/// Real runtime leases of a foreign scope refuse in Mainnet's checked
+/// resolver, a protected Testnet lease among them, with no chain conversion.
+#[tokio::test]
+#[serial_test::serial(keyring, mainnet_clock)]
+#[serial_test::serial]
+async fn mainnet_restricted_scope_refuses_before_execution() {
+    if crate::submit::lease_tests::peer() {
+        return;
+    }
+    crate::submit::lease_tests::scope_refusal_cases(
+        "mainnet::restriction::tests::mainnet_restricted_scope_refuses_before_execution",
+        mainnet,
+        (
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            stellar_agent_core::profile::ProtectionRequirements::derive(
+                stellar_agent_core::profile::caip2::Caip2::Testnet,
+                Some(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent),
+            )
+            .unwrap(),
+        ),
+        None,
+    )
+    .await;
 }

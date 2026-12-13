@@ -35,8 +35,9 @@ the review approves with no blocking findings.
 
 ### 3. Tests and coverage
 
-- A pull request that changes Rust code carries the `coverage` label, and the
-  `coverage` check on its head is green.
+- Required checks pass on the pull request head.
+  [Gate suite](building.md#gate-suite) describes the checkout's CI selection and coverage policy.
+  Review script exceptions against skipped jobs and crate reads when changing an allowlist.
 - Line coverage clears the per-crate floors enforced by
   `.github/scripts/check-coverage.py` (a regression ratchet set a few points
   below current offline coverage); 90% per crate is the aspirational target,
@@ -105,15 +106,13 @@ the review approves with no blocking findings.
 
 ### 8. Build gates
 
-Run the local preflight and the issue-specific acceptance commands as the
-[gate suite](building.md#gate-suite) describes. Record each local gate's exit
-code or unavailable status.
+Follow the contributor [Gate suite](../../CONTRIBUTING.md#gate-suite) and record each command's exit code.
 
 ## Self-review before you open a pull request
 
 ### Test teeth
 
-For each new test, revert the production lines it checks in a scratch copy, or
+For each new or changed test, revert the production lines it checks in a scratch copy, or
 introduce the specific defect. Run the test alone and confirm the relevant
 assertion fails. Restore the scratch copy afterward. A test that still passes
 has no teeth; fix it before the pull request. Name the tests you probed this
@@ -139,6 +138,21 @@ way in the pull request description.
 7. House style: the change follows the writing rules of
    [CONTRIBUTING.md](../../CONTRIBUTING.md), the lint posture of the root
    `Cargo.toml`, and the test naming of the crate it changes.
+
+## Contribution automation
+
+`welcome.yml` checks the author's combined issue and pull request history before posting a first-contribution greeting.
+It excludes bots, owners, members, and collaborators, and checks existing bot greetings before posting.
+The greeting points contributors to the next step; API failures prevent the comment.
+Issue events use the default branch's workflow; `pull_request_target` uses the pull request's base branch.
+
+`triage.yml` updates waiting labels after issue events, pull request events, and comments.
+It excludes bots and claim comments; existing labels need no repeated write.
+Contributor activity marks `waiting on maintainer`; a maintainer's pull request comment marks `waiting on author`.
+A maintainer's issue comment removes `waiting on maintainer`.
+A human close removes both waiting labels; the stale workflow's close starts no triage run.
+Review events reach the sweep through `triage-review.yml`; [Building](building.md#preflight) describes that route.
+The scheduled sweep provides a fallback, so label changes can lag behind reviews.
 
 ## Mainnet release reviews
 

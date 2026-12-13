@@ -1,0 +1,5 @@
+- Share rule proposal and installation coordination while preserving operator approval and replay protection.
+- Refuse direct rule proposals on an unhalted mainnet server before parsing, credential access, audit or dispatch, using the canonical business error envelope. On the toolset route and on a halted profile, an earlier refusal can answer first.
+- Classify consumed approvals from other operations as approval-required at direct rule commit when no nonce marker exists.
+- Refuse mainnet rule simulation and validate local definitions and invocation arguments before verifier and policy contract pin RPCs.
+- Clarify rule proposal input validation for direct calls on a server that is not mainnet and not halted and whose profile is not protected. On the toolset route and on a halted or protected profile, an earlier refusal can answer first.

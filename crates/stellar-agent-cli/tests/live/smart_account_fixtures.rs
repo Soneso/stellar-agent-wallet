@@ -53,7 +53,11 @@ const DEPLOY_FEE_STROOPS: u32 = 1_000_000;
 
 /// Generates a fresh ed25519 keypair. Returns `(g_strkey, seed, raw_pubkey)`.
 pub fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>, [u8; 32]) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = stellar_strkey::ed25519::PublicKey(verifying_key.to_bytes())
         .to_string()

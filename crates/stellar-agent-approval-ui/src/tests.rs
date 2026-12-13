@@ -110,7 +110,8 @@ impl Harness {
             stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
             audit_writer,
             Some(grant_path),
-        );
+        )
+        .with_consent_recording(Arc::new(RecordingConsent::default()));
         let bootstrap = OpaqueToken::generate();
         let bootstrap_hex = bootstrap.to_hex();
         let clock = SessionClock::manual();
@@ -239,6 +240,11 @@ pub(crate) struct RecordingConsent {
     pub(crate) calls: StdMutex<Vec<CompletionCall>>,
     pub(crate) refuse: std::sync::atomic::AtomicBool,
     pub(crate) missing_record: std::sync::atomic::AtomicBool,
+    pub(crate) revoked: std::sync::atomic::AtomicBool,
+    pub(crate) revocation_calls: std::sync::atomic::AtomicUsize,
+    pub(crate) origin_unavailable: std::sync::atomic::AtomicBool,
+    pub(crate) origin_protected: std::sync::atomic::AtomicBool,
+    pub(crate) origin_calls: std::sync::atomic::AtomicUsize,
     pub(crate) publish: std::sync::atomic::AtomicBool,
     pub(crate) published: StdMutex<Vec<bool>>,
 }
@@ -251,6 +257,32 @@ impl RecordingConsent {
     }
 }
 impl crate::decision::ConsentRecording for RecordingConsent {
+    fn check_revocation(&self, _: &str) -> Result<(), stellar_agent_core::WalletError> {
+        self.revocation_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self.revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(stellar_agent_core::WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresenceUnavailable,
+            ));
+        }
+        Ok(())
+    }
+    fn has_protected_origin(&self, _: &str) -> Result<bool, stellar_agent_core::WalletError> {
+        self.origin_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if self
+            .origin_unavailable
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(stellar_agent_core::WalletError::Approval(
+                stellar_agent_core::ApprovalFailure::PresencePolicyUnavailable,
+            ));
+        }
+        Ok(self
+            .origin_protected
+            .load(std::sync::atomic::Ordering::SeqCst))
+    }
+
     fn precheck(&self, _: &PendingApproval) -> Result<(), stellar_agent_core::error::WalletError> {
         if self
             .missing_record
@@ -629,6 +661,8 @@ pub(crate) fn unaffected_outputs() -> Vec<(&'static str, String)> {
 }
 
 /// The pinned digests of [`unaffected_outputs`] from fixed rendering inputs.
+/// Consent page titles and browser messages use neutral protected-consent copy;
+/// the remaining renderings and scripts retain their prior byte pins.
 const BASE_OUTPUTS: &[(&str, &str)] = &[
     (
         "summary",
@@ -644,7 +678,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "consent",
-        "1f4be3d25f09f27b7050cc998b914ba3517c245a920485106cbe44a8726401ec",
+        "138bd9d9093c856f84f49915ec3d6d1787250b530c7a51621e4a6f5335c4b0ed",
     ),
     (
         "intent_pay",
@@ -660,11 +694,12 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "intent_claim",
-        "d312ad91c8c553b131e4aeb76a8ea7b18f2d924fb08a134d29d618a3ba2ff515",
+        // Canonical claim labels name ledger-entry facts; other snapshots stay unchanged.
+        "868acfa84eb594c21b1ea727285b6ce2a343f884f3a4fe2ec50fe9381f472fcc",
     ),
     (
         "consent_intent",
-        "fab2c2bf57bbb5d6f811dd63eb03b60ab65e4ed9e4ac16f7f393f77f9cf9a650",
+        "4ac295c97237d2aa3affd3e87bdc4b6f01d7b7c8fa2cc763b373de702b28d689",
     ),
     (
         "app.js",
@@ -676,7 +711,7 @@ const BASE_OUTPUTS: &[(&str, &str)] = &[
     ),
     (
         "mainnet-presence.js",
-        "33e1630b8b2a4a35c30bacebbd0c1ea0fa13c422accb78798b85836fb6d870f4",
+        "e05448996a93e07c41572775e4e934824ec2badad48a3741f27664210999a07b",
     ),
 ];
 
@@ -689,7 +724,11 @@ fn unaffected_approval_outputs_keep_base_bytes() {
     let outputs = unaffected_outputs();
     assert_eq!(outputs.len(), BASE_OUTPUTS.len());
     for ((label, digest), (base_label, base)) in outputs.iter().zip(BASE_OUTPUTS) {
-        assert_eq!((*label, digest.as_str()), (*base_label, *base));
+        assert_eq!(
+            (*label, digest.as_str()),
+            (*base_label, *base),
+            "{outputs:?}"
+        );
     }
 }
 
@@ -1506,12 +1545,11 @@ async fn the_mainnet_inbox_binds_both_families() {
         std::net::TcpListener::bind(ipv6).unwrap_err().kind(),
         std::io::ErrorKind::AddrInUse
     );
+    let tasks = handle.listener_tasks();
+    assert_eq!(tasks.len(), 2, "one listener task per bound family");
     handle.shutdown().await.unwrap();
-    for addr in [SocketAddr::from(([127, 0, 0, 1], port)), ipv6] {
-        assert!(
-            tokio::net::TcpStream::connect(addr).await.is_err(),
-            "{addr} closed after shutdown"
-        );
+    for task in tasks {
+        assert!(task.is_finished(), "listener stopped after shutdown");
     }
 }
 
@@ -1527,22 +1565,31 @@ async fn the_testnet_inbox_keeps_one_listener() {
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let dir = TempDir::new().unwrap();
-    let (held_v6, port) = (0..64)
-        .find_map(|_| {
-            let held = std::net::TcpListener::bind("[::1]:0").unwrap();
-            let port = held.local_addr().unwrap().port();
-            std::net::TcpListener::bind(("127.0.0.1", port))
-                .is_ok()
-                .then_some((held, port))
-        })
-        .expect("a port free on 127.0.0.1 among 64 held on ::1");
-    let handle = start_serve(config_for(
-        SocketAddr::from(([127, 0, 0, 1], port)),
-        dir.path().join("default.toml"),
-        dir.path().join("audit.log"),
-    ))
-    .await
-    .expect("the testnet inbox needs only 127.0.0.1");
+    // Retry the actual start while IPv6 is held, without reserving and then
+    // releasing an IPv4 port that another test could take.
+    let mut started = None;
+    for _ in 0..64 {
+        let held_v6 = std::net::TcpListener::bind("[::1]:0").unwrap();
+        let port = held_v6.local_addr().unwrap().port();
+        match start_serve(config_for(
+            SocketAddr::from(([127, 0, 0, 1], port)),
+            dir.path().join("default.toml"),
+            dir.path().join("audit.log"),
+        ))
+        .await
+        {
+            Ok(handle) => {
+                started = Some((held_v6, port, handle));
+                break;
+            }
+            Err(ServeStartError::Bind {
+                kind: std::io::ErrorKind::AddrInUse,
+                ..
+            }) => {}
+            Err(error) => panic!("the testnet inbox needs only 127.0.0.1: {error}"),
+        }
+    }
+    let (held_v6, port, handle) = started.expect("an IPv4 listener alongside a held IPv6 socket");
     assert_eq!(
         handle.local_addr(),
         SocketAddr::from(([127, 0, 0, 1], port))
@@ -1552,16 +1599,16 @@ async fn the_testnet_inbox_keeps_one_listener() {
         handle.bootstrap_url(),
         format!("http://127.0.0.1:{port}/bootstrap/{token}")
     );
-    drop(held_v6);
-    let ipv6 = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
-    assert!(
-        std::net::TcpListener::bind(ipv6).is_ok(),
-        "the testnet inbox binds nothing on [::1]"
+    assert_eq!(
+        handle.listener_tasks().len(),
+        1,
+        "only IPv4 has a listener task"
     );
     let bootstrap =
         localhost_request(handle.local_addr(), &format!("/bootstrap/{token}"), None).await;
     assert!(bootstrap.starts_with("HTTP/1.1 200"), "{bootstrap}");
     handle.shutdown().await.unwrap();
+    drop(held_v6);
 }
 
 #[tokio::test]
@@ -2116,7 +2163,8 @@ async fn approve_with_unseeded_keyring_returns_unavailable_status() {
         stellar_agent_core::profile::owner_key::OwnerKeyContext::for_profile_name("ui-test"),
         audit_writer,
         Some(dir.path().join("grants.toml")),
-    );
+    )
+    .with_consent_recording(Arc::new(RecordingConsent::default()));
     let bootstrap = OpaqueToken::generate();
     let bootstrap_hex = bootstrap.to_hex();
     let state = ServeState {

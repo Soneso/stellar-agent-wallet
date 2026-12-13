@@ -199,7 +199,11 @@ fn rid() -> String {
 
 /// Generates a fresh ed25519 keypair. Returns `(g_strkey, software_signer)`.
 fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let g_strkey = format!(
         "{}",
@@ -216,7 +220,11 @@ fn fresh_signer() -> (String, Box<dyn Signer + Send + Sync>) {
 /// SAME underlying key (needed to re-run a deploy with an identical deployer
 /// G-key for the idempotent-address proof).
 fn fresh_reusable_seed() -> (String, [u8; 32]) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = format!(
         "{}",
         stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
@@ -745,7 +753,11 @@ async fn weighted_threshold_ordering_proof_testnet_acceptance() {
     let operator_signer_sc =
         parse_g_strkey_to_signer_address(&operator_g).expect("operator G-strkey must parse");
 
-    let agent_signing_key = SigningKey::generate(&mut OsRng);
+    let agent_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let agent_pubkey_bytes: [u8; 32] = agent_signing_key.verifying_key().to_bytes();
 
     let weighted_install_param = build_weighted_threshold_install_param(
@@ -1265,7 +1277,11 @@ async fn deploy_c_external_ed25519_genesis_testnet_acceptance() {
     let verifier_sc_addr = parse_c_strkey_to_smart_account(&verifier_result.verifier_address)
         .expect("verifier C-strkey must parse");
 
-    let genesis_signing_key = SigningKey::generate(&mut OsRng);
+    let genesis_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let genesis_pubkey_bytes: [u8; 32] = genesis_signing_key.verifying_key().to_bytes();
     let genesis_scval = build_external_signer_scval(verifier_sc_addr, &genesis_pubkey_bytes)
         .expect("genesis External signer ScVal must encode");
@@ -2236,7 +2252,11 @@ async fn deploy_c_webauthn_genesis_and_batch_add_testnet_acceptance() {
     let delegated_scval =
         build_delegated_signer_scval(&delegated_g).expect("delegated signer ScVal must encode");
 
-    let ed25519_agent_signing_key = SigningKey::generate(&mut OsRng);
+    let ed25519_agent_signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let ed25519_agent_pubkey_bytes: [u8; 32] = ed25519_agent_signing_key.verifying_key().to_bytes();
     let (ed25519_agent_verifier_deployer_g, ed25519_agent_verifier_deployer) =
         fresh_deployer_keypair();

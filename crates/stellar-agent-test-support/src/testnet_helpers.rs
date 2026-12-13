@@ -196,7 +196,9 @@ where
     Fut: Future<Output = TestnetHelperResult<DeploySmartAccountOutcome>>,
 {
     eprintln!("{log_prefix} Step 1: generating fresh ed25519 signer");
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let mut signer_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *signer_key_seed);
+    let signing_key = SigningKey::from_bytes(&signer_key_seed);
     let verifying_key = signing_key.verifying_key();
     let signer_g_strkey = format!(
         "{}",
@@ -216,7 +218,9 @@ where
     );
 
     eprintln!("{log_prefix} Step 2: deploying fresh smart-account");
-    let deployer_sk = SigningKey::generate(&mut OsRng);
+    let mut deployer_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *deployer_key_seed);
+    let deployer_sk = SigningKey::from_bytes(&deployer_key_seed);
     let deployer_vk = deployer_sk.verifying_key();
     let deployer_g_strkey = format!(
         "{}",
@@ -304,7 +308,9 @@ where
 {
     eprintln!("{log_prefix} funding smart-account with SAC balance");
 
-    let funder_sk = SigningKey::generate(&mut OsRng);
+    let mut funder_key_seed = Zeroizing::new([0u8; 32]);
+    rand_core::RngCore::fill_bytes(&mut OsRng, &mut *funder_key_seed);
+    let funder_sk = SigningKey::from_bytes(&funder_key_seed);
     let funder_vk = funder_sk.verifying_key();
     let funder_g = format!(
         "{}",
@@ -1104,15 +1110,14 @@ async fn read_failure_body_prefix(response: &mut reqwest::Response) -> Vec<u8> {
     prefix
 }
 
-/// Whether a Friendbot failure body reports that the account is already
-/// funded, compared without regard to ASCII case.
+/// Whether the body contains `already funded` or `createAccountAlreadyExist`,
+/// compared without regard to ASCII case.
 ///
 /// Its twin is `reports_already_funded` in `stellar-agent-network`'s
 /// Friendbot module, which production funding uses; both keep one rule.
 fn reports_already_funded(body: &[u8]) -> bool {
-    String::from_utf8_lossy(body)
-        .to_ascii_lowercase()
-        .contains("already funded")
+    let body = String::from_utf8_lossy(body).to_ascii_lowercase();
+    body.contains("already funded") || body.contains("createaccountalreadyexist")
 }
 
 /// Runs the Friendbot request at `url` under `policy` and returns the last
@@ -1328,15 +1333,15 @@ impl Error for FriendbotFundingError {
 /// became visible on `rpc_url` before returning.
 ///
 /// The funding REQUESTS are best-effort; on-RPC visibility is the sole pass
-/// criterion. This shape covers three distinct environmental flakes without
-/// weakening the check: Friendbot accepting a request whose transaction fails
-/// to land under load (the `TxNoAccount` class), the HTTP request itself
-/// timing out even though Friendbot may still process it, and a re-request
-/// against an account that landed late (Friendbot rejects double funding, but
-/// the account IS there). After one bounded confirm-wait the funding is
-/// re-requested ONCE and a second bounded wait runs before giving up. A flow
-/// whose account never becomes visible fails exactly as it did before — this
-/// never converts a persistent Friendbot outage into a pass.
+/// criterion. This shape covers three environmental flakes without weakening
+/// the check. First, Friendbot accepts a request whose transaction fails to
+/// land under load (the `TxNoAccount` class). Second, the HTTP request times
+/// out while Friendbot may still process it. Third, a re-request reaches an
+/// account that landed late. Friendbot answers it with an already funded 400,
+/// which [`request_friendbot_funding`] counts as funded. After one bounded
+/// confirm-wait the funding is re-requested ONCE and a second bounded wait runs
+/// before giving up. A flow whose account never becomes visible fails, so a
+/// persistent Friendbot outage never becomes a pass.
 async fn fund_with_friendbot(
     friendbot_url: &str,
     rpc_url: &str,
@@ -1370,22 +1375,33 @@ async fn fund_with_friendbot(
     ))))
 }
 
-/// Issues the Friendbot HTTP funding request. Does not confirm the account
-/// became visible — see [`fund_with_friendbot`] for the confirm-wait.
+/// Requests Friendbot funding for `account_id` through [`friendbot_fund`] at
+/// `{friendbot_url}?addr={account_id}`. It does not confirm that the account
+/// became visible; [`fund_with_friendbot`] runs the confirm-wait.
+///
+/// The request counts as funded on a successful HTTP status. Friendbot answers
+/// an account that already exists with a 400 response. Such a 400 counts as
+/// funded when its bounded body reports `already funded` or
+/// `createAccountAlreadyExist`, compared without regard to ASCII case.
+///
+/// # Errors
+///
+/// Every other outcome is an error. Its text is `Friendbot must fund {label}: `
+/// followed by the [`FriendbotFundingError`] display. That display names the
+/// attempt count and the cause: the final status, the transport error, or the
+/// elapsed deadline. It adds the bounded body prefix when a response arrived.
 async fn request_friendbot_funding(
     friendbot_url: &str,
     account_id: &str,
     label: &str,
 ) -> TestnetHelperResult<()> {
-    let response = friendbot_funding_request(format!("{friendbot_url}?addr={account_id}")).await?;
-    if response.status().is_success() {
-        Ok(())
-    } else {
-        Err(Box::new(TestnetHelperError::new(format!(
-            "Friendbot must fund {label}; got {}",
-            response.status()
-        ))))
-    }
+    friendbot_fund(&format!("{friendbot_url}?addr={account_id}"))
+        .await
+        .map_err(|error| {
+            Box::new(TestnetHelperError::new(format!(
+                "Friendbot must fund {label}: {error}"
+            ))) as Box<dyn Error + Send + Sync>
+        })
 }
 
 /// Polls `account_id`'s presence on `client`, bounded by
@@ -1421,8 +1437,12 @@ mod tests {
 
     const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
     const BUSY: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
-    const ALREADY_FUNDED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 63\r\n\r\n\
-        {\"detail\": \"createAccountAlreadyExist: Account Already Funded\"}";
+    const ALREADY_FUNDED: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nContent-Length: 126\r\n\r\n\
+        {\"type\":\"https://stellar.org/horizon-errors/bad_request\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"Account Already Funded\"}";
+    const ACCOUNT_EXISTS: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nContent-Length: 176\r\n\r\n\
+        {\"type\":\"https://stellar.org/horizon-errors/bad_request\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"createAccountAlreadyExist (AAAAAAAAAGT/////AAAAAQAAAAAAAAAA/////AAAAAA=)\"}";
+    const ACCOUNT_EXISTS_UPPER: &[u8] = b"HTTP/1.1 400 Bad Request\r\nContent-Type: application/problem+json\r\nContent-Length: 129\r\n\r\n\
+        {\"type\":\"https://stellar.org/horizon-errors/bad_request\",\"title\":\"Bad Request\",\"status\":400,\"detail\":\"CREATEACCOUNTALREADYEXIST\"}";
 
     /// What the fixture does with one request, chosen by the request's
     /// position among all requests the fixture received.
@@ -1475,7 +1495,18 @@ mod tests {
         fn closed(&self) -> Vec<(usize, Instant)> {
             self.record.lock().expect("record").closed.clone()
         }
+
+        /// The fixture's URL without the `addr` query, the form
+        /// [`request_friendbot_funding`] receives.
+        fn base_url(&self) -> &str {
+            self.url
+                .strip_suffix(&format!("?addr={FIXTURE_ACCOUNT}"))
+                .expect("the fixture URL ends in its addr query")
+        }
     }
+
+    /// The account every fixture request carries in its `addr` query.
+    const FIXTURE_ACCOUNT: &str = "test-account";
 
     impl Drop for Friendbot {
         fn drop(&mut self) {
@@ -1484,7 +1515,7 @@ mod tests {
     }
 
     fn friendbot_url(address: SocketAddr) -> String {
-        format!("http://{address}/?addr=test-account")
+        format!("http://{address}/?addr={FIXTURE_ACCOUNT}")
     }
 
     /// Serves `answers` on a new loopback listener. A request beyond the
@@ -1549,7 +1580,8 @@ mod tests {
                 pending.extend_from_slice(&chunk[..count]);
             };
             let request: Vec<u8> = pending.drain(..end).collect();
-            assert!(request.starts_with(b"GET /?addr=test-account "));
+            let request_line = format!("GET /?addr={FIXTURE_ACCOUNT} ");
+            assert!(request.starts_with(request_line.as_bytes()));
             let ordinal = {
                 let mut record = record.lock().expect("record");
                 record.requests.push(connection);
@@ -1982,6 +2014,8 @@ mod tests {
             OK,
             b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".as_slice(),
             ALREADY_FUNDED,
+            ACCOUNT_EXISTS,
+            ACCOUNT_EXISTS_UPPER,
         ] {
             let friendbot = friendbot_serving(vec![bytes(response)]).await;
             friendbot_fund_with_policy(&friendbot.url, &quick())
@@ -2022,7 +2056,7 @@ mod tests {
 
     #[tokio::test]
     async fn friendbot_timeout_then_already_funded_succeeds() {
-        let friendbot = friendbot_serving(vec![stall(), bytes(ALREADY_FUNDED)]).await;
+        let friendbot = friendbot_serving(vec![stall(), bytes(ACCOUNT_EXISTS)]).await;
 
         friendbot_fund_with_policy(&friendbot.url, &policy(3, 150, [50, 50], 10_000))
             .await
@@ -2115,5 +2149,253 @@ mod tests {
             assert!(!text.contains("first"), "{text}");
             assert!(!text.contains("500"), "{text}");
         }
+    }
+
+    /// A successful status and each already funded 400 count as funded, each
+    /// after one request.
+    #[tokio::test]
+    async fn request_friendbot_funding_accepts_success_and_already_funded() {
+        let mut refused = Vec::new();
+        for (name, response) in [
+            ("OK", OK),
+            ("ALREADY_FUNDED", ALREADY_FUNDED),
+            ("ACCOUNT_EXISTS", ACCOUNT_EXISTS),
+            ("ACCOUNT_EXISTS_UPPER", ACCOUNT_EXISTS_UPPER),
+        ] {
+            let friendbot = friendbot_serving(vec![bytes(response)]).await;
+            if let Err(error) =
+                request_friendbot_funding(friendbot.base_url(), FIXTURE_ACCOUNT, "funder").await
+            {
+                refused.push(format!("{name}: {error}"));
+            }
+            assert_eq!(friendbot.requests(), [0], "{name}: one request");
+        }
+        assert!(refused.is_empty(), "each counts as funded: {refused:#?}");
+    }
+
+    /// A 400 of another kind fails with the label, the attempt count, the
+    /// status and the body.
+    #[tokio::test]
+    async fn request_friendbot_funding_names_label_and_status_of_other_400() {
+        let friendbot = friendbot_serving(vec![bytes(
+            b"HTTP/1.1 400 Bad Request\r\nContent-Length: 30\r\n\r\nthe address is not a valid key",
+        )])
+        .await;
+
+        let error = request_friendbot_funding(friendbot.base_url(), FIXTURE_ACCOUNT, "deployer")
+            .await
+            .expect_err("a 400 of another kind refuses");
+
+        assert_eq!(
+            error.to_string(),
+            "Friendbot must fund deployer: Friendbot did not fund the account after 1 attempt: \
+             HTTP status 400 Bad Request; body \"the address is not a valid key\""
+        );
+        assert_eq!(friendbot.requests(), [0], "one request");
+    }
+
+    // ── Fresh key generation of the deploy and funding helpers ───────────────
+
+    /// A loopback stub for Friendbot and Soroban RPC. A `GET` (Friendbot) gets
+    /// `200 OK`. A `POST` (JSON-RPC `getLedgerEntries`) gets one account
+    /// entry under the request's own `id`, so every account is visible.
+    struct FundingStub {
+        friendbot_url: String,
+        rpc_url: String,
+        server: JoinHandle<()>,
+    }
+
+    impl Drop for FundingStub {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn funding_stub() -> FundingStub {
+        use stellar_baselib::xdr::{
+            AccountEntry, AccountEntryExt, LedgerEntryData, String32, Thresholds,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let address = listener.local_addr().expect("address");
+        let entry_xdr = LedgerEntryData::Account(AccountEntry {
+            account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([0; 32]))),
+            balance: 100_000_000_000,
+            seq_num: SequenceNumber(1),
+            num_sub_entries: 0,
+            inflation_dest: None,
+            flags: 0,
+            home_domain: String32::default(),
+            thresholds: Thresholds([1, 0, 0, 0]),
+            signers: VecM::default(),
+            ext: AccountEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .expect("account entry XDR");
+        let server = tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.expect("accept request");
+                tokio::spawn(answer_funding_connection(socket, entry_xdr.clone()));
+            }
+        });
+        FundingStub {
+            friendbot_url: format!("http://{address}/friendbot"),
+            rpc_url: format!("http://{address}/rpc"),
+            server,
+        }
+    }
+
+    async fn answer_funding_connection(mut socket: TcpStream, entry_xdr: String) {
+        let mut pending = Vec::new();
+        loop {
+            let end = loop {
+                if let Some(end) = pending.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break end + 4;
+                }
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&chunk[..count]);
+            };
+            let head = String::from_utf8_lossy(&pending[..end]).to_ascii_lowercase();
+            let body_len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| {
+                    value.trim().parse::<usize>().expect("content length")
+                });
+            while pending.len() < end + body_len {
+                let mut chunk = [0; 4096];
+                let count = socket.read(&mut chunk).await.unwrap_or(0);
+                if count == 0 {
+                    return;
+                }
+                pending.extend_from_slice(&chunk[..count]);
+            }
+            let request: Vec<u8> = pending.drain(..end + body_len).collect();
+            let response = if head.starts_with("get ") {
+                OK.to_vec()
+            } else {
+                let body = String::from_utf8_lossy(&request[end..]);
+                let id_start = body.find("\"id\":").expect("JSON-RPC id") + 5;
+                let id_len = body[id_start..]
+                    .find([',', '}'])
+                    .expect("end of JSON-RPC id");
+                let id = &body[id_start..id_start + id_len];
+                let json = format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"entries\":[{{\"key\":\"\",\
+                     \"xdr\":\"{entry_xdr}\",\"lastModifiedLedgerSeq\":1}}],\"latestLedger\":1}}}}"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}",
+                    json.len()
+                )
+                .into_bytes()
+            };
+            socket.write_all(&response).await.expect("write response");
+        }
+    }
+
+    fn stop_here<T>() -> TestnetHelperResult<T> {
+        Err(Box::new(TestnetHelperError::new("the test stops here")))
+    }
+
+    /// None of the four signer and deployer seeds of two deploys is the
+    /// all-zero seed, and no two are equal. This detects an omitted RNG fill.
+    /// Each seed stays in its `Zeroizing` wrapper and is compared by borrow.
+    #[tokio::test]
+    async fn deploy_funded_smart_account_draws_fresh_signer_and_deployer_seeds() {
+        let stub = funding_stub().await;
+        let seeds: Arc<Mutex<Vec<Zeroizing<[u8; 32]>>>> = Arc::default();
+        for _ in 0..2 {
+            let captured = Arc::clone(&seeds);
+            let outcome = deploy_funded_smart_account(
+                "[seed test]",
+                "UNUSED_KEYPAIR_VAR",
+                &stub.rpc_url,
+                "Test SDF Network ; September 2015",
+                &stub.friendbot_url,
+                move |seed: Zeroizing<[u8; 32]>| captured.lock().expect("seeds").push(seed),
+                |_request: DeploySmartAccountRequest<()>| async { stop_here() },
+            )
+            .await;
+            assert!(outcome.is_err(), "the deploy closure stops the helper");
+        }
+        let seeds = seeds.lock().expect("seeds");
+        assert_eq!(seeds.len(), 4, "a signer and a deployer seed per deploy");
+        let names = [
+            "first signer",
+            "first deployer",
+            "second signer",
+            "second deployer",
+        ];
+        for (seed, name) in seeds.iter().zip(names) {
+            assert!(
+                seed.as_slice() != [0u8; 32].as_slice(),
+                "{name} seed must not be the zero seed"
+            );
+        }
+        for (i, seed) in seeds.iter().enumerate() {
+            for (j, other) in seeds.iter().enumerate().skip(i + 1) {
+                assert!(
+                    seed.as_slice() != other.as_slice(),
+                    "{} and {} seeds must differ",
+                    names[i],
+                    names[j]
+                );
+            }
+        }
+    }
+
+    /// The funder account of two funding runs is fresh: neither is the
+    /// account of the all-zero seed and the two differ.
+    #[tokio::test]
+    async fn fund_sac_balance_draws_a_fresh_funder_seed() {
+        let stub = funding_stub().await;
+        let zero_seed_g = format!(
+            "{}",
+            stellar_strkey::ed25519::PublicKey(
+                SigningKey::from_bytes(&[0u8; 32])
+                    .verifying_key()
+                    .to_bytes()
+            )
+        );
+        let mut funders = Vec::new();
+        for _ in 0..2 {
+            let mut funder = None;
+            let outcome = fund_sac_balance(
+                "[seed test]",
+                &stub.rpc_url,
+                "Test SDF Network ; September 2015",
+                &stub.friendbot_url,
+                "UNUSED_SAC",
+                "UNUSED_TO",
+                1,
+                |_sac: &str, funder_g: &str, _to: &str, _amount: i128| {
+                    funder = Some(funder_g.to_owned());
+                    Err::<InvokeContractArgs, _>(TestnetHelperError::new("the test stops here"))
+                },
+                |_account: &str| async { stop_here::<i64>() },
+                |_xdr: String, _seed: Zeroizing<[u8; 32]>, _passphrase: &str| async {
+                    stop_here::<String>()
+                },
+                |_signed: String| async { stop_here::<()>() },
+            )
+            .await;
+            assert!(outcome.is_err(), "the invoke builder stops the helper");
+            funders.push(funder.expect("the invoke builder saw the funder"));
+        }
+        assert_ne!(
+            funders[0], zero_seed_g,
+            "first funder must not use the zero seed"
+        );
+        assert_ne!(
+            funders[1], zero_seed_g,
+            "second funder must not use the zero seed"
+        );
+        assert_ne!(funders[0], funders[1], "the two funders must differ");
     }
 }

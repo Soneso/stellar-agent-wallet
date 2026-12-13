@@ -28,20 +28,33 @@ Inbox cancellation shows the result and keeps Approve and Reject available for
 a new ceremony. Disabled buttons have half opacity and a not-allowed cursor.
 Retryable failures keep decisions available.
 Summary rows render challenge-bound entry data. Header rows come from the serving profile. The profile and network rows are inputs of the view digest the challenge covers; the endpoint authority and enrolled signer rows are display context.
-A payment, claim, or trustline summary is decoded from the transaction envelope whose digest the challenge and the attestation bind, so the page shows the transaction an approval signs.
+Canonical summaries render the stored intent. A canonical claim labels its balance
+ID, asset and amount as ledger-entry facts, and its claimant as the selected source
+in that entry. Legacy payment, claim and trustline summaries decode the attested envelope.
+Standalone `approve --id` and inbox consent show stored facts without a witness read.
+The wallet compares them with the second endpoint before signing.
+A mismatch refuses with `simulation.divergence`, preserving the operation and approval;
+use a new business ID for changed facts.
 The detail page carries a digest of the request it renders: its terms, nonce, requester, lifetime, profile, and network. Approve sends that digest when it asks for a challenge. The listener mints a challenge only while the digest names the current pending request, and the challenge is derived over it, so the passkey assertion commits to the request the page showed. The approval gate compares the same digest with the request it attests.
 A request that changed after the page loaded is refused with HTTP 409 `approval.presence_changed` before any passkey prompt, or at the decision when it changed after the prompt, and nothing is attested. Reload the page to review the current request.
 Every summary value renders control characters as visible escapes such as `\u{1b}` and `\u{202e}`.
 Memos retain their type: `none`, `text "<escaped value>"`, `id <n>`, `hash <hex>`, or `return <hex>`.
 MPP terms and the network are checked against the authorization fingerprint before display or attestation; the charge commit checks the transport, authority, and target against the prepared request.
 The simulated fee reads `not bound to this approval`.
-A request whose stored digest is not the digest of its stored envelope, whose envelope does not decode, whose MPP terms do not match its fingerprint, or whose rule proposal digest does not match what it shows appears as `INCONSISTENT` and offers only Reject; an approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
+A legacy request whose stored digest is not the digest of its stored envelope, a request whose envelope does not decode, one whose MPP terms do not match its fingerprint, or one whose rule proposal digest does not match what it shows appears as `INCONSISTENT`.
+The local inbox and the standard-testnet listener offer only Reject on it.
+A signed-origin listener shows it without actions.
+An approve of it answers HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
+A canonical request whose stored intent or challenge envelope does not match its approval record renders no page.
+Its detail request and an approve of it answer HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
+When its envelope does not decode, they answer HTTP 409 with `approval.entry_inconsistent` and status `inconsistent`.
 An approve of an entry of another kind answers HTTP 409 with `approval.wrong_kind` and status `wrong_kind`.
 Neither refusal attests anything.
 Each pending approval records who approved it: the local operator, or the operator credential the remote listener verified. The HMAC covers that approver, so an edited or deleted approver invalidates the approval.
-Mainnet remote consent requires an approval origin and leaf SPKI pin in the current verified owner-signed policy.
-Without them, startup refuses with `approval.mainnet_remote_unsupported` before binding.
-Ordinary remote authorization never supplies mainnet presence.
+Mainnet and protected Stellar Testnet remote consent require an approval origin and leaf SPKI pin in the current verified owner-signed policy.
+A mainnet context without protected authority retains its early unsupported-start refusal before profile or TLS access.
+Ordinary remote authorization refuses protected requirements with `approval.remote_authorization_unavailable` before allowlist or enrollment lookup.
+The CLI retains `approval.mainnet_remote_unsupported` when a protected profile declares no usable signed origin.
 Signed-origin consent records attestation version 5 for an envelope and version 6 for a canonical intent digest. Each carries a version 2 presence receipt and a mainnet passkey approver.
 The receipt binds the signed origin, policy digest and served leaf pin.
 The audit log distinguishes remote `approval_attested_remote` / `approval_rejected_remote` events from loopback `approval_attested` / `approval_rejected` events.
@@ -52,7 +65,7 @@ per-operation fee when chosen, otherwise the tighter profile or signed policy ca
 Contract payment intent pages show `Total fee cap (stroops)` and a separate
 `Inclusion bid (stroops)` row.
 
-On testnet, two independent layers must hold for an approve or reject to take effect:
+On standard testnet, two independent layers must hold for an approve or reject to take effect:
 
 - The HTTP layer verifies a fresh WebAuthn passkey assertion, computed over a
   challenge cryptographically bound to the exact pending entry you are
@@ -87,23 +100,23 @@ allowed_credentials = ["c9k3JGxPq1c_..."]
   listener. The block alone is not consent; both are required.
 - `bind`: the socket address to bind, e.g. `"0.0.0.0:8443"` to listen on
   all interfaces, or a specific interface address. Validated as a real socket
-  address before anything else happens; a malformed value refuses to start.
+  address before TLS provisioning or binding; a malformed value refuses to start.
 - `rp_id`: the WebAuthn Relying Party ID. This must be a DNS hostname
   that resolves to the wallet host from the device you will approve from. An
   IP address is not a valid Relying Party ID per WebAuthn Level 2 §5.1.2 and
   is refused outright, not silently accepted. See the worked example below.
-- `cert_path` and `key_path`: explicit PEM files, both required on mainnet.
+- `cert_path` and `key_path`: explicit PEM files, both required for protected profiles.
   Use absolute paths for both files.
   Relative values resolve against the process working directory.
-  Testnet loads an explicit pair or provisions its default pair when both fields are absent.
+  Standard testnet loads an explicit pair or provisions its default pair when both fields are absent.
   An incomplete pair refuses on every network; configured files never trigger generation.
-- `allowed_credentials` (testnet only): the base64url WebAuthn credential IDs permitted
+- `allowed_credentials` (standard testnet only): the base64url WebAuthn credential IDs permitted
   to approve or reject. A credential enrolled (see below) but absent from
   this list is refused exactly like an unrecognized credential. Enrollment
   and authorization are two separate, both-required steps. The running
   listener reads this list at every login and every decision. Removing an
   id revokes that credential at once: its next login is refused, and its open
-  sessions cannot approve or reject. This list does not change the mainnet
+  sessions cannot approve or reject. This list does not change the protected
   approval credentials of the signed policy. An empty list authorizes no
   one. To revoke a credential for good, remove its id here first, then run
   `approve operator remove --credential-id <B64URL>` (see
@@ -131,7 +144,27 @@ ways, depending on your setup:
 Either way, `rp_id` is never an IP literal. WebAuthn binds credentials to a
 domain, not an address, and a browser will not run the ceremony against one.
 
-## Signed-origin mainnet consent
+## Signed-origin protected consent
+
+The [protected provisioning sequence](profiles.md#provision-a-protected-testnet-profile)
+covers first enrollment, initial signing, installation enablement, re-signing and check.
+Enrollment validates unsigned bootstrap inputs; consent requires current signed authority.
+
+The library admits mainnet and protected Stellar Testnet using their actual stored requirements.
+Protected-testnet CLI serving, credential enrollment and installation provisioning work in both builds.
+Listener admission and verified presence grant no transaction execution authority; protected-testnet runtime writes remain latched.
+`from_profile` validates current profile identity, enabled configuration and RP before TLS preparation; `start_remote_serve` repeats admission.
+Standalone one-shot presence retains its admission snapshots through TLS preparation and startup, including remote and backend bind settings.
+The remote authority must use the default profile directory, including for standard Testnet.
+Protected source profiles must be structurally equal in every parsed field, including wallet, thresholds, fees, MCP, scan, session-rule horizon (`session_rule_max_horizon_ledgers`), pool and remote settings.
+Both stored and requested backend addresses are validated; a caller may override the backend without changing the signed public origin.
+`start_remote_serve` rereads the policy and validates the actual public PEM fields after preparation.
+One-shot context, authority, store and presented-entry checks finish before binding.
+One-shot consent through `start_remote_presence` on standard Testnet refuses with `approval.presence_policy_unavailable`.
+A `start_remote_serve` one-shot without a protected authority returns `MainnetPresenceUnsupported`.
+With signed authority supplied, an absent or disabled remote section refuses consent startup with `approval.remote_authorization_unavailable`.
+The CLI `approve serve --remote` refuses an absent or disabled remote section with `internal.unexpected_state`, whose detail starts with `approve.remote_not_configured`.
+A protected profile without a usable signed origin refuses before that check with `approval.mainnet_remote_unsupported`.
 
 Sign `approval_origin` and `approval_cert_spki_sha256` in the policy.
 The pin is SHA-256 over the leaf certificate's SPKI DER.
@@ -141,8 +174,9 @@ Configure the backend `bind`, `enabled = true`, `cert_path` and `key_path`.
 The public origin may use a different port from the backend socket.
 
 Only credentials in the current verified policy authorize login, approval and rejection.
-The profile allowlist and enrolled public keys grant no mainnet trust.
-The operator store supplies counters only; missing rows are created with policy metadata.
+The profile allowlist and enrolled public keys grant no protected trust.
+The canonical profile operator store supplies counters only; a custom store path refuses signed startup.
+Missing counter rows are created with policy metadata.
 Each verified login or decision updates the counter once under the store lock.
 Login waits up to two seconds for the credential store lock.
 If the store stays busy, the listener returns HTTP 503 with `{"error":"store_busy","retriable":true}`.
@@ -163,7 +197,10 @@ Certificate issuance, renewal automation and TLS-terminating proxies are outside
 Replace files and restart after TLS rotation.
 Running listeners never reload TLS.
 Restart after policy signing, including a same-pin re-sign.
-Fresh challenges and persistence reject a stale policy identity with `approval.listener_policy_stale`.
+A same-pin re-sign preserves the login/session gate, but fresh consent challenges and persistence reject the stale identity with `approval.listener_policy_stale`.
+A changed pin invalidates the session gate, so consent challenge requests return redacted HTTP 404 before snapshot checks.
+Login challenges, authenticated reads and actions reread current scope, profile, RP, origin and pin.
+Switching protection in either direction invalidates the running listener's mode and requires restart.
 
 Missing, unreadable, malformed or mismatched PEM files report `approve.remote_tls_unavailable`, naming the field.
 On Unix, a private key with permissions looser than `0600` refuses startup with `internal.unexpected_state`; the message names `approve.remote_tls_provision_failed`.
@@ -205,13 +242,20 @@ The command writes no profile, policy, store or keyring item.
 Add the entry to `approval_credentials`, sign the policy and restart the listener.
 Run enrollment and the `[remote_approval]` setup in the provisioning tier, never as a runtime service.
 
-## Starting the testnet listener
+Protected Testnet [browser-origin acceptance](maintainers/building.md#protected-browser-origin-acceptance)
+exercises library enrollment, short-lived readiness checks, independent browser
+TLS trust and wallet SPKI pinning, separate real CLI consent children and
+verified delivered consent with a virtual authenticator. Queued CLI persistence
+(`audit.outbox_queued`) is distinct from verified delivered consent, and
+protected runtime writes remain latched.
+
+## Starting the standard-testnet listener
 
 ```bash
 stellar-agent approve serve --remote --confirm-remote-exposure --profile default
 ```
 
-When both TLS paths are absent, testnet provisions a self-signed TLS certificate (via
+When both TLS paths are absent, standard testnet provisions a self-signed TLS certificate (via
 `rcgen`) for `rp_id` and prints:
 
 ```
@@ -322,12 +366,13 @@ approval, names another `rp_id` or another chain, or cannot be read.
 2. Click it and complete the passkey prompt your platform shows (Touch ID,
    Windows Hello, or a security key), same as any other passkey sign-in.
 3. You land on the inbox: the pending approvals list, updating automatically.
-4. Click an entry to see the wallet-decoded summary of the parked action:
-   payment, claim, or trustline, decoded from its transaction envelope. A
+4. Click an entry to see the summary of the parked action. Canonical entries
+   render their stored intent. Legacy payment, claim, or trustline entries
+   decode their transaction envelope. A
    trustline names the full holder and issuer, asset code, and limit.
    Its headline reads `Remove <code> trustline` for a zero limit and
-   `Add or change <code> trustline` otherwise, with the issuer in its own row. A claim
-   names the balance by id; its asset and amount are not part of the signed
+   `Add or change <code> trustline` otherwise, with the issuer in its own row. A legacy
+   envelope-only claim names the balance by ID; its asset and amount are not part of the signed
    claim transaction.
 5. Click Approve or Reject. Each one prompts a FRESH passkey assertion.
    The browser calls out to your authenticator again, over a challenge bound

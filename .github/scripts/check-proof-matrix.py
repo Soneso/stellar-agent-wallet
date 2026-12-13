@@ -16,7 +16,7 @@ each executable with ``--list --format terse``, then again with
 ``--ignored``, under the dynamic library search path cargo gives a test it
 runs. The selection is ``--workspace`` with that flag, else one
 ``-p`` per package the refs name, with the features those packages declare.
-The features of each configuration equal the offline test steps of the CI
+The features of each configuration equal the shard test steps of the CI
 workflow, so the build compiles nothing the test step did not.
 ``--listing-file`` names a JSON listing instead: an array of objects with
 ``package``, ``kind`` (the target kinds cargo reports), ``name``, ``list`` and
@@ -27,6 +27,10 @@ target, ``bin:<name>`` a binary target and ``test:<name>`` an integration
 test target. A ``-`` in a package or target name reads ``_``.
 
 The check refuses:
+- missing or empty row, claim, or cell arrays, and a requested configuration
+  without an applicable claim/row pair; optional arrays may be empty;
+- an empty package reference set before Cargo listing unless --workspace or
+  --listing-file was supplied;
 - a listing without an executable or without a test, an entry that is not
   an object of strings, and an executable whose target kind is neither a
   library, a binary nor a test;
@@ -69,7 +73,7 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MATRIX = pathlib.Path(__file__).resolve().with_name("proof-matrix.toml")
 
-# The cargo feature arguments of each configuration, equal to the offline test
+# The cargo feature arguments of each configuration, equal to the shard test
 # steps of the CI workflow.
 NO_DEFAULT_FEATURES = {"feature-off": True, "feature-on": False}
 FEATURES = {
@@ -244,9 +248,12 @@ def load(path, problems):
         problems.append(f"{path.name}: unknown table {table!r}")
     for table in sorted(TABLES):
         value = document.get(table, [])
+        if table in ("row", "claim", "cell") and not value:
+            problems.append(f"{path.name}: {table} must be a nonempty array")
         if not isinstance(value, list) or not all(isinstance(e, dict) for e in value):
             problems.append(f"{path.name}: {table} is not an array of tables")
-            document[table] = []
+            value = []
+        document[table] = value
     return document
 
 
@@ -374,15 +381,20 @@ def check_matrix(document, root, configuration, complete, problems):
                 problems.append(f"{where}: claim {claim} does not apply to row {row}")
                 continue
             covered.setdefault((claim, row), []).append(where)
+    applicable = 0
     for claim, spec in claims.items():
         for row, phase in rows.items():
             if phase not in spec["phases"]:
                 continue
+            if configuration in spec["builds"]:
+                applicable += 1
             cells = covered.get((claim, row), [])
             if not cells:
                 problems.append(f"claim {claim} row {row}: no cell covers the pair")
             elif len(cells) > 1:
                 problems.append(f"claim {claim} row {row}: covered by {len(cells)} cells")
+    if not applicable:
+        problems.append(f"{configuration}: no applicable claim/row pair")
     for key, uses in keys.items():
         if uses == 0:
             problems.append(f"delivery {key!r}: no cell uses the key")
@@ -607,6 +619,9 @@ def main(argv):
             return report(problems)
     else:
         packages = sorted({ref["package"] for _, ref in refs})
+        if not packages and not args.workspace:
+            problems.append("no references: supply --listing-file or --workspace before Cargo listing")
+            return report(problems)
         entries = cargo_listing(args.configuration, packages, args.workspace, problems)
         if entries is None:
             return report(problems)

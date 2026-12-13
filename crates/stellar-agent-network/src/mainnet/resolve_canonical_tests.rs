@@ -23,11 +23,306 @@ struct CanonicalFx {
     claim: Option<stellar_xdr::ClaimableBalanceEntry>,
 }
 
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_resolver_refuses_stored_chain_mismatch_without_sockets() {
+    use stellar_xdr::{ReadXdr, TransactionEnvelope};
+    for chain in ["stellar:mainnet", "stellar:testnet"] {
+        let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+        let intent = classic_intent(
+            IntentBaseFacts {
+                chain_id: chain,
+                source: fx.f.source.source(),
+                policy_digest: fx.f.policy.digest(),
+                signed_fee_cap: Some(500),
+                profile_fee_cap: None,
+                fee_choice: crate::fees::ClassicFeeChoice::ProfileDefault,
+                memo: MemoFact::Text("approved".to_owned()),
+            },
+            fx.intent.payload().clone(),
+        )
+        .unwrap();
+        let mut rows = ApprovalRows;
+        let OpenOutcome::New(handle) =
+            OperationRecorder::new(&fx.f.window, &fx.f.profile, &mut rows, "chain-check")
+                .open(&OpenRequest {
+                    business_id: Some(BusinessId::parse("chain-check").unwrap()),
+                    tool: OperationTool::StellarPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Canonical {
+                        intent_digest: *intent.digest().as_bytes(),
+                        intent: serde_json::to_value(&intent).unwrap(),
+                    },
+                    envelope_xdr: None,
+                    prepared_decision: None,
+                    rule_ttl_ms: Some(900_000),
+                })
+                .unwrap()
+        else {
+            panic!("new canonical operation")
+        };
+        let context = &fx.f.context;
+        let client = context.primary_client().unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+        let TransactionEnvelope::Tx(tx) =
+            TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none()).unwrap()
+        else {
+            panic!("classic payment")
+        };
+        let mut req = request(&fx.f, context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.operation = Some(OperationLink {
+            operation_id: handle.id(),
+            attempt_index: 1,
+        });
+        let before = fx.f.wire();
+        let (identity, _) = OperationContext::classic(context, req.consumer).unwrap();
+        let identity = identity
+            .classic_source(
+                &tx.tx.source_account,
+                Some(fx.f.source.source()),
+                fx.f.signer.public_key(),
+            )
+            .unwrap();
+        let result =
+            super::super::enabled::canonical_resolution(&req, &tx, &identity, 500, fx.f.now).await;
+        if chain == "stellar:mainnet" {
+            assert!(matches!(result, Ok(Some(_))), "matching chain resolves");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MainnetAuthorizationError::Refused(P::IntentMismatch))
+                ),
+                "the resolver refuses the stored chain before minting"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "chain checking mints no attempt");
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn final_canonical_match_refuses_changed_payment_without_sockets() {
+    use stellar_xdr::{OperationBody, ReadXdr, TransactionEnvelope, WriteXdr};
+    let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+    let context = &fx.f.context;
+    let client = context.primary_client().unwrap();
+    let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+    let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+    for changed in [false, true] {
+        let mut envelope =
+            TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none()).unwrap();
+        let TransactionEnvelope::Tx(tx) = &mut envelope else {
+            panic!("classic")
+        };
+        if changed {
+            let mut operations = tx.tx.operations.to_vec();
+            let OperationBody::Payment(payment) = &mut operations[0].body else {
+                panic!("payment")
+            };
+            payment.amount += 1;
+            tx.tx.operations = operations.try_into().unwrap();
+        }
+        let tx = tx.clone();
+        let envelope = envelope.to_xdr_base64(Limits::none()).unwrap();
+        let mut req = request(&fx.f, context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        let before = fx.f.wire();
+        let (identity, _) = OperationContext::classic(context, req.consumer).unwrap();
+        let identity = identity
+            .classic_source(
+                &tx.tx.source_account,
+                Some(fx.f.source.source()),
+                fx.f.signer.public_key(),
+            )
+            .unwrap();
+        let result =
+            super::super::enabled::canonical_resolution(&req, &tx, &identity, 500, fx.f.now).await;
+        if changed {
+            assert!(
+                matches!(
+                    result,
+                    Err(MainnetAuthorizationError::Refused(P::IntentDivergence))
+                ),
+                "changed amount must fail final canonical matching"
+            );
+        } else {
+            assert!(
+                matches!(result, Ok(Some(_))),
+                "matching candidate resolves the retained intent"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "comparison alone mints no attempt");
+    }
+}
+
+#[test]
+fn clipped_canonical_deadline_has_a_strict_millisecond_margin_without_sockets() {
+    use stellar_xdr::{Preconditions, TimeBounds, TimePoint};
+    let now = 1_000_999;
+    let margin_ms = MAINNET_SEND_MARGIN_SECONDS * 1000;
+    let boundary_s = now / 1000 + MAINNET_SEND_MARGIN_SECONDS + 1;
+    let boundary_ms = boundary_s * 1000;
+    for (end, expected) in [
+        (boundary_ms, Err(P::DeadlineWithinMargin)),
+        (boundary_ms + 1, Ok(boundary_s)),
+    ] {
+        let maximum = crate::operation_entry::canonical_max_time_s(now, end);
+        assert_eq!(maximum, (end - 1) / 1000);
+        let cond = Preconditions::Time(TimeBounds {
+            min_time: TimePoint(0),
+            max_time: TimePoint(maximum),
+        });
+        assert_eq!(check_classic_deadline(&cond, now), expected);
+    }
+    let cond = Preconditions::Time(TimeBounds {
+        min_time: TimePoint(0),
+        max_time: TimePoint(boundary_s),
+    });
+    assert_eq!(check_classic_deadline(&cond, now), Ok(boundary_s));
+    assert_eq!(boundary_ms - now, margin_ms + 1);
+    assert_eq!(
+        check_classic_deadline(&cond, now + 1),
+        Err(P::DeadlineWithinMargin)
+    );
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_toolset_deadline_past_grant_refuses_before_mint() {
+    use stellar_agent_core::mainnet::toolset_grant::{ToolsetGrantEvidence, ToolsetGrantFacts};
+    struct Evidence {
+        end: u64,
+        destination: String,
+        profile: String,
+        requirements: stellar_agent_core::profile::ProtectionRequirements,
+    }
+    impl ToolsetGrantEvidence for Evidence {
+        fn facts(&self) -> ToolsetGrantFacts<'_> {
+            ToolsetGrantFacts {
+                grant_id: "deadline-grant",
+                expires_at_unix_ms: self.end,
+                install_id: "installation",
+                package_version: "1",
+                package_shasum: "digest",
+                profile_name: &self.profile,
+                chain_id: "stellar:mainnet",
+                toolset_name: "payments",
+                action: "stellar_pay_commit",
+                destination: &self.destination,
+                asset: "XLM",
+                amount_stroops: 10,
+            }
+        }
+        fn requirements(&self) -> stellar_agent_core::profile::ProtectionRequirements {
+            self.requirements
+        }
+    }
+    for offset in [-1, 0, 1] {
+        let fx = CanonicalFx::new(false, 900_000, |raw| {
+            let rules = &raw[raw.find("[[rules]]").unwrap()..];
+            format!(
+                "{raw}\n{}\n{}",
+                rules.replace("\"stellar_pay\"", "\"stellar_pay_commit\""),
+                rules.replace("\"stellar_pay\"", "\"stellar_toolset_invoke\""),
+            )
+        });
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let end = (fx.f.now / 1000 + 45) * 1000;
+        let envelope = fx.envelope_until((end / 1000).checked_add_signed(offset).unwrap(), 1);
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, None).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.consumer = MainnetConsumer::McpPay;
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        req.restriction = Some(crate::mainnet::restriction::ToolsetRestriction::new(
+            Box::new(Evidence {
+                end,
+                destination: fx.f.source.destination().to_owned(),
+                profile: context.profile_name().to_owned(),
+                requirements: fx.f.profile.protection_requirements(),
+            }),
+        ));
+        let before = fx.f.wire();
+        let result = resolve_canonical_tx_sign(req).await;
+        if offset < 0 {
+            let pending = result.unwrap();
+            let _authorization = fx.begin(&envelope, pending);
+        } else {
+            assert!(matches!(
+                result,
+                Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar))
+            ));
+            assert_eq!(
+                fx.f.wire(),
+                before,
+                "refusal mints no authorization or attempt"
+            );
+        }
+    }
+}
+
 fn claim_policy(raw: &str) -> String {
     raw.lines()
         .filter(|line| !line.contains("kind = \"asset_allowlist\""))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_signed_fee_cap_refuses_before_intent_comparison() {
+    let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+    assert_eq!(fx.f.profile.classic_max_fee_per_op_stroops, None);
+    assert_eq!(
+        fx.f.policy
+            .mainnet()
+            .unwrap()
+            .classic_max_fee_per_op_stroops,
+        500
+    );
+    let server = fx.f.server().await;
+    let context = fx.context(&server);
+    for fee in [500, 501] {
+        let envelope = intent_envelope(
+            &fx.intent,
+            context.network_passphrase(),
+            1,
+            fee,
+            fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
+        )
+        .unwrap();
+        let before = fx.f.wire();
+        let result = fx
+            .resolve_with(&context, &envelope, fx.f.now, false, |_| ())
+            .await;
+        if fee == 500 {
+            assert!(
+                result.is_ok(),
+                "valid signed policy permits its cap: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MainnetAuthorizationError::Refused(P::FeeAboveCap))
+                ),
+                "signed cap must precede intent comparison: {result:?}"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "resolution mints no attempt");
+    }
 }
 
 impl CanonicalFx {
@@ -42,12 +337,7 @@ impl CanonicalFx {
 
     /// The fixture whose consent happens at `now`, so its approval's
     /// execution end is `now + ttl`.
-    fn new_at(
-        claim: bool,
-        ttl: u64,
-        policy_edit: impl FnOnce(&str) -> String,
-        now: u64,
-    ) -> Self {
+    fn new_at(claim: bool, ttl: u64, policy_edit: impl FnOnce(&str) -> String, now: u64) -> Self {
         let mut f = ResolverFixture::configured(
             |profile| {
                 if claim {
@@ -123,7 +413,7 @@ impl CanonicalFx {
             f.context.network_passphrase(),
             1,
             100,
-            f.now / 1000 + 120,
+            f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
         )
         .unwrap();
         let mut entry = if claim {
@@ -182,7 +472,7 @@ impl CanonicalFx {
         let OpenOutcome::New(handle) =
             OperationRecorder::new(&f.window, &f.profile, &mut rows, "open")
                 .open(&OpenRequest {
-                    business_id: BusinessId::parse(witness.nonce()).unwrap(),
+                    business_id: Some(BusinessId::parse(witness.nonce()).unwrap()),
                     tool: if claim {
                         OperationTool::CliClaim
                     } else {
@@ -307,14 +597,17 @@ impl CanonicalFx {
     }
 
     fn envelope_at(&self, now: u64, sequence: i64) -> String {
-        self.envelope_until(now / 1000 + 120, sequence)
+        self.envelope_until(now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS, sequence)
     }
 
     /// The envelope a caller rebuilds at `now` under an authority ending at
-    /// `end_ms`: its deadline is the earlier of 120 seconds after `now` and
-    /// the last whole second strictly before the end.
+    /// `end_ms`: its deadline is the earlier of the classic deadline after
+    /// `now` and the last whole second strictly before the end.
     fn envelope_under(&self, now: u64, end_ms: u64, sequence: i64) -> String {
-        self.envelope_until((now / 1000 + 120).min(end_ms.saturating_sub(1) / 1000), sequence)
+        self.envelope_until(
+            (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS).min(end_ms.saturating_sub(1) / 1000),
+            sequence,
+        )
     }
 
     /// The intent's envelope at `sequence` with the deadline `max_time_s`.
@@ -397,7 +690,7 @@ impl CanonicalFx {
         if self.claim.is_some() {
             req.consumer = MainnetConsumer::CliClaim;
         }
-        let oracle_witness = self.claim.as_ref().map(|_| {
+        let oracle_witness = self.claim.as_ref().map(|entry| {
             let decoded =
                 stellar_xdr::TransactionEnvelope::from_xdr_base64(envelope, Limits::none())
                     .unwrap();
@@ -415,7 +708,11 @@ impl CanonicalFx {
                 [1; 32],
                 vec![],
             )
-            .bound_for_crate_tests(stellar_agent_core::hex::decode_hex32(&hash).unwrap())
+            .claim_for_crate_tests(
+                self.intent.base().source(),
+                entry.clone(),
+                stellar_agent_core::hex::decode_hex32(&hash).unwrap(),
+            )
         });
         req.witness = oracle_witness.as_ref();
         Ok(finish(resolve_canonical_tx_sign(req).await?))
@@ -477,6 +774,41 @@ impl CanonicalFx {
 #[tokio::test]
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
+async fn canonical_begin_rejects_envelope_not_bound_to_pending() {
+    let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+    let server = fx.f.server().await;
+    let context = fx.context(&server);
+    let other = fx.envelope_at(fx.f.now, 2);
+    let before = fx.f.wire();
+    let writer = crate::submission_flow::recovery::tests::writer_at(
+        &fx.f.dir.path().join("mismatch-audit.jsonl"),
+    );
+    let result = fx
+        .resolve_with(&context, &fx.f.envelope, fx.f.now, true, |pending| {
+            crate::operation_entry::begin_canonical_attempt(
+                &writer, "mismatch", &fx.handle, &other, pending,
+            )
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            result,
+            Err(stellar_agent_core::error::WalletError::Network(
+                stellar_agent_core::error::NetworkError::IntentDivergence
+            ))
+        ),
+        "different execution bytes must refuse before writing: {result:?}"
+    );
+    assert_eq!(fx.f.wire(), before);
+    fx.resolve(&context, &fx.f.envelope, fx.f.now, true)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
 async fn canonical_resolver_binds_intent_and_envelope() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
     let server = fx.f.server().await;
@@ -486,11 +818,11 @@ async fn canonical_resolver_binds_intent_and_envelope() {
         .await
         .unwrap();
     assert_eq!(
-        auth.0.header.intent_digest,
+        auth.header.intent_digest,
         Some(*fx.intent.digest().as_bytes())
     );
-    assert_eq!(auth.0.header.operation, Some(fx.link));
-    assert_eq!(auth.0.header.predecessor, None);
+    assert_eq!(auth.header.operation, Some(fx.link));
+    assert_eq!(auth.header.predecessor, None);
     auth.check_unsigned_envelope(&approval_subject_classic(&fx.f.envelope))
         .unwrap();
     let other = fx.envelope_at(fx.f.now, 2);
@@ -566,7 +898,26 @@ async fn a_canonical_deadline_lies_strictly_before_the_authority_end() {
 #[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn canonical_resolver_rereads_the_claim() {
-    for changed in ["same", "amount", "vanished", "transport", "decode"] {
+    for changed in [
+        "same",
+        "amount",
+        "vanished",
+        "transport",
+        "decode",
+        "key",
+        "id",
+        "kind",
+        "extra",
+    ] {
+        claim_reread(changed).await;
+    }
+}
+
+/// Resolves the canonical claim fixture with its balance reread answered as
+/// `changed` names, and returns the refusal, or `None` when it signs.
+async fn claim_reread(changed: &'static str) -> Option<P> {
+    let mut refused = None;
+    {
         let fx = CanonicalFx::new(true, 900_000, claim_policy);
         let server = fx.f.server().await;
         let context = fx.context(&server);
@@ -574,9 +925,57 @@ async fn canonical_resolver_rereads_the_claim() {
         if changed == "amount" {
             entry.amount += 1;
         }
-        if !matches!(changed, "transport" | "decode") {
+        if matches!(changed, "same" | "amount" | "vanished") {
             fx.claim_response(&server, (changed != "vanished").then_some(&entry))
                 .await;
+        }
+        if matches!(changed, "key" | "id" | "kind" | "extra") {
+            let requested =
+                stellar_xdr::LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance {
+                    balance_id: entry.balance_id.clone(),
+                });
+            let mut answer_key = requested.clone();
+            if changed == "key" {
+                answer_key = stellar_xdr::LedgerKey::ClaimableBalance(
+                    stellar_xdr::LedgerKeyClaimableBalance {
+                        balance_id: stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(
+                            stellar_xdr::Hash([99; 32]),
+                        ),
+                    },
+                );
+            }
+            if changed == "id" {
+                entry.balance_id = stellar_xdr::ClaimableBalanceId::ClaimableBalanceIdTypeV0(
+                    stellar_xdr::Hash([99; 32]),
+                );
+            }
+            let data = if changed == "kind" {
+                stellar_xdr::LedgerEntryData::Data(stellar_xdr::DataEntry {
+                    account_id: entry
+                        .claimants
+                        .iter()
+                        .map(|c| {
+                            let stellar_xdr::Claimant::ClaimantTypeV0(c) = c;
+                            c.destination.clone()
+                        })
+                        .next()
+                        .unwrap(),
+                    data_name: stellar_xdr::String64(b"other".to_vec().try_into().unwrap()),
+                    data_value: vec![1].try_into().unwrap(),
+                    ext: stellar_xdr::DataEntryExt::V0,
+                })
+            } else {
+                stellar_xdr::LedgerEntryData::ClaimableBalance(entry.clone())
+            };
+            let record = serde_json::json!({"key": answer_key.to_xdr_base64(Limits::none()).unwrap(), "xdr": data.to_xdr_base64(Limits::none()).unwrap(), "lastModifiedLedgerSeq": 1});
+            let entries = if changed == "extra" {
+                vec![record.clone(), record]
+            } else {
+                vec![record]
+            };
+            wiremock::Mock::given(wiremock::matchers::body_partial_json(serde_json::json!({"method": "getLedgerEntries", "params": {"keys": [requested.to_xdr_base64(Limits::none()).unwrap()]}})))
+                .respond_with(move |request: &wiremock::Request| wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"jsonrpc": "2.0", "id": serde_json::from_slice::<serde_json::Value>(&request.body).unwrap()["id"], "result": {"entries": entries, "latestLedger": 1}}))).with_priority(1).mount(&server).await;
+            entry.balance_id = fx.claim.as_ref().unwrap().balance_id.clone();
         }
         if matches!(changed, "transport" | "decode") {
             let response = move |request: &wiremock::Request| {
@@ -616,8 +1015,18 @@ async fn canonical_resolver_rereads_the_claim() {
                 "claim reread {changed}: {result:?}"
             );
             assert_eq!(fx.f.wire(), before);
+            refused = Some(expected);
         }
         let reads = server.received_requests().await.unwrap();
+        if refused.is_some() {
+            assert!(
+                !reads.iter().any(|r| {
+                    serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["method"]
+                        == "sendTransaction"
+                }),
+                "claim reread {changed}: a refusal sends nothing"
+            );
+        }
         let key =
             stellar_xdr::LedgerKey::ClaimableBalance(stellar_xdr::LedgerKeyClaimableBalance {
                 balance_id: entry.balance_id,
@@ -628,6 +1037,113 @@ async fn canonical_resolver_rereads_the_claim() {
             |r| serde_json::from_slice::<serde_json::Value>(&r.body).unwrap()["params"]["keys"]
                 == serde_json::json!([key])
         ));
+    }
+    refused
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_claim_witness_order_preserves_oracle_and_subject_refusals() {
+    for case in [
+        "oracle_missing",
+        "wrong_subject_and_amount",
+        "missing_claim_evidence",
+        "diverging_claim_evidence",
+    ] {
+        let mut fx = CanonicalFx::new(true, 900_000, claim_policy);
+        if case == "oracle_missing" {
+            fx.f.profile.oracle_provider_url = None;
+            if let Some(providers) = fx.f.profile.providers.as_mut() {
+                providers.oracle = None;
+            }
+            stellar_agent_core::profile::loader::save_to_dir(
+                "operator",
+                &fx.f.profile,
+                &fx.f.dir.path().join("profiles"),
+            )
+            .unwrap();
+        }
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let entry = fx.claim.clone().unwrap();
+        fx.claim_response(&server, Some(&entry)).await;
+        fx.f.clock.set(fx.f.now);
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.unsigned_envelope_xdr = &fx.f.envelope;
+        req.operation = Some(fx.link);
+        req.consumer = MainnetConsumer::CliClaim;
+        let decoded =
+            stellar_xdr::TransactionEnvelope::from_xdr_base64(&fx.f.envelope, Limits::none())
+                .unwrap();
+        let tx_hash = stellar_agent_core::hex::decode_hex32(
+            &crate::submit::compute_local_tx_hash_hex(&decoded, context.network_passphrase())
+                .unwrap(),
+        )
+        .unwrap();
+        let mut other_entry = entry.clone();
+        other_entry.amount += 1;
+        let witness = match case {
+            "oracle_missing" => None,
+            "wrong_subject_and_amount" => {
+                let mut wrong_hash = tx_hash;
+                wrong_hash[0] ^= 0xff;
+                Some(
+                    crate::cross_check::CrossCheckWitness::for_crate_tests(
+                        fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                        1,
+                        [1; 32],
+                        vec![],
+                    )
+                    .claim_for_crate_tests(
+                        fx.intent.base().source(),
+                        other_entry,
+                        wrong_hash,
+                    ),
+                )
+            }
+            "missing_claim_evidence" => Some(
+                crate::cross_check::CrossCheckWitness::for_crate_tests(
+                    fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                    1,
+                    [1; 32],
+                    vec![],
+                )
+                .bound_for_crate_tests(tx_hash),
+            ),
+            "diverging_claim_evidence" => Some(
+                crate::cross_check::CrossCheckWitness::for_crate_tests(
+                    fx.f.profile.oracle_provider_url.as_ref().unwrap().as_str(),
+                    1,
+                    [1; 32],
+                    vec![],
+                )
+                .claim_for_crate_tests(
+                    fx.intent.base().source(),
+                    other_entry,
+                    tx_hash,
+                ),
+            ),
+            _ => unreachable!(),
+        };
+        req.witness = witness.as_ref();
+        let before = fx.f.wire();
+        let refused = resolve_canonical_tx_sign(req).await.unwrap_err();
+        let expected = match case {
+            "oracle_missing" => P::WitnessOracleMissing,
+            "wrong_subject_and_amount" => P::WitnessSubject,
+            "missing_claim_evidence" => P::WitnessRequired,
+            "diverging_claim_evidence" => P::IntentDivergence,
+            _ => unreachable!(),
+        };
+        assert!(
+            matches!(refused, MainnetAuthorizationError::Refused(p) if p == expected),
+            "{case}: {refused:?}"
+        );
+        assert_eq!(fx.f.wire(), before);
     }
 }
 
@@ -665,7 +1181,8 @@ async fn intent_clock_reaches_real_signing() {
             } else {
                 fx.envelope_at(now, 1)
             };
-            let deadline_ms = (now / 1000 + 120).min((end - 1) / 1000) * 1000;
+            let deadline_ms =
+                (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS).min((end - 1) / 1000) * 1000;
             if offset.is_none() {
                 let early = fx
                     .resolve(
@@ -698,7 +1215,7 @@ async fn intent_clock_reaches_real_signing() {
                 );
             }
             let result = fx.resolve(&context, &envelope, now, true).await;
-            if now < end && deadline_ms <= now + 30_000 {
+            if now < end && deadline_ms <= now + MAINNET_SEND_MARGIN_SECONDS * 1000 {
                 // Within the send margin of the last second before the end,
                 // no envelope can sign: that second has passed, or lies
                 // within the margin.
@@ -794,7 +1311,7 @@ async fn rebuilt_policy_governs() {
             let auth = result.unwrap();
             assert_eq!(
                 matches!(
-                    auth.0.header.authority,
+                    auth.header.authority,
                     super::super::super::authorization::AuthorityBinding::Approval(_)
                 ),
                 approval,
@@ -958,43 +1475,48 @@ async fn consented_unminted_intent_survives_waiting_end() {
                 .unwrap();
                 let authorization =
                     AttemptAuthorization::Mint(Box::new(crate::policy_state::MintRequest {
-                    chain: fx.f.profile.chain_id,
-                    binding: crate::policy_state::DomainBinding::Transaction {
-                        unsigned_envelope_sha256: approval_subject_classic(&envelope),
-                        tx_hash: stellar_agent_core::hex::decode_hex32(&tx_hash).unwrap(),
-                        source: fx.intent.base().source().to_owned(),
-                        sequence: 2,
-                    },
-                    consumer: MainnetConsumer::CliPay,
-                    policy_sequence: fx.f.policy.sequence(),
-                    policy_digest: fx.f.policy.digest(),
-                    authority: crate::policy_state::MintAuthority::Approval {
-                        nonce: fx.witness.nonce().to_owned(),
-                        expires_at_ms: fx.witness.execution_expires_at_ms(),
-                    },
-                    chain_deadline_ms: Some((now / 1000 + 120) * 1000),
-                    restriction_end_ms: None,
-                    authorization_ttl_ms: 60_000,
-                    bindings: crate::mainnet::digest::BindingFacts {
-                        endpoint: None,
-                        signer: [1; 32],
-                        policy: [2; 32],
-                        enablement: [3; 32],
-                        witness: None,
-                        reservation: None,
-                        authority: [4; 32],
-                        audit: [5; 32],
-                        restriction: None,
-                    },
-                    holds: vec![],
-                    parent: None,
-                    operation: Some(fx.link),
-                    intent_digest: Some(*fx.intent.digest().as_bytes()),
-                    predecessor: None,
-                    approval_operation: None,
-                    native_reservation: None,
-                    floor: None,
-                }));
+                        pair_policy:
+                            stellar_agent_core::profile::receipt::PairExclusionPolicy::Checked,
+                        chain: fx.f.profile.chain_id,
+                        binding: crate::policy_state::DomainBinding::Transaction {
+                            unsigned_envelope_sha256: approval_subject_classic(&envelope),
+                            tx_hash: stellar_agent_core::hex::decode_hex32(&tx_hash).unwrap(),
+                            source: fx.intent.base().source().to_owned(),
+                            sequence: 2,
+                            max_time: None,
+                        },
+                        consumer: MainnetConsumer::CliPay,
+                        policy_sequence: fx.f.policy.sequence(),
+                        policy_digest: fx.f.policy.digest(),
+                        authority: crate::policy_state::MintAuthority::Approval {
+                            nonce: fx.witness.nonce().to_owned(),
+                            expires_at_ms: fx.witness.execution_expires_at_ms(),
+                        },
+                        chain_deadline_ms: Some(
+                            (now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS) * 1000,
+                        ),
+                        restriction_end_ms: None,
+                        authorization_ttl_ms: 60_000,
+                        bindings: crate::mainnet::digest::BindingFacts {
+                            endpoint: None,
+                            signer: [1; 32],
+                            policy: [2; 32],
+                            enablement: [3; 32],
+                            witness: None,
+                            reservation: None,
+                            authority: [4; 32],
+                            audit: [5; 32],
+                            restriction: None,
+                        },
+                        holds: vec![],
+                        parent: None,
+                        operation: Some(fx.link),
+                        intent_digest: Some(*fx.intent.digest().as_bytes()),
+                        predecessor: None,
+                        approval_operation: None,
+                        native_reservation: None,
+                        floor: None,
+                    }));
                 let first =
                     OperationRecorder::new(&fx.f.window, &fx.f.profile, &mut ApprovalRows, "first")
                         .begin_attempt(
@@ -1034,29 +1556,28 @@ async fn canonical_header_binds_attempt_and_intent() {
             .unwrap();
         let expected = match field {
             "intent" => {
-                auth.0.header.intent_digest = Some([0xff; 32]);
+                auth.header.intent_digest = Some([0xff; 32]);
                 P::IntentMismatch
             }
             "operation" => {
-                auth.0.header.operation = None;
+                auth.header.operation = None;
                 P::BindingMismatch
             }
             _ => {
-                auth.0.header.predecessor = Some(AuthorizationId::from_bytes([0xff; 32]));
+                auth.header.predecessor = Some(AuthorizationId::from_bytes([0xff; 32]));
                 P::PredecessorMismatch
             }
         };
         let before = fx.f.wire();
         assert!(
-            matches!(auth.0.header.claim(), Err(MainnetAuthorizationError::Refused(p)) if p == expected),
+            matches!(auth.header.claim(), Err(MainnetAuthorizationError::Refused(p)) if p == expected),
             "header lineage claim: {field}"
         );
         assert_eq!(fx.f.wire(), before);
     }
-    use crate::policy_state::{
-        DecidedTransition, EvidenceInput, ExposureIdentity, OperationState, SequenceReleaseInput,
-        TransitionEvidence,
-    };
+    use crate::policy_state::operations::{EvidenceInput, SequenceReleaseInput};
+    use crate::policy_state::recovery::DecidedTransition;
+    use crate::policy_state::{ExposureIdentity, OperationState, TransitionEvidence};
     let mut fx = CanonicalFx::new(false, 900_000, str::to_owned);
     let server = fx.f.server().await;
     let context = fx.context(&server);
@@ -1067,7 +1588,7 @@ async fn canonical_header_binds_attempt_and_intent() {
     fx.sign(&context, &fx.f.envelope, &first).await;
     let crate::policy_state::DomainBinding::Transaction {
         tx_hash, sequence, ..
-    } = &first.0.binding
+    } = &first.payload.binding
     else {
         panic!("transaction")
     };
@@ -1082,7 +1603,7 @@ async fn canonical_header_binds_attempt_and_intent() {
                 envelope_sha256: [5; 32],
                 tx_hash,
                 sequence: *sequence,
-                max_time: fx.f.now / 1000 + 120,
+                max_time: fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
                 receipt: stellar_agent_core::hex::encode(&[5; 32]),
             },
             Some(10),
@@ -1130,13 +1651,13 @@ async fn canonical_header_binds_attempt_and_intent() {
         .await
         .unwrap();
     assert_eq!(
-        next.0.header.predecessor,
-        Some(first.0.header.id),
+        next.header.predecessor,
+        Some(first.header.id),
         "second header names the prior attempt"
     );
-    assert_eq!(next.0.header.operation, Some(fx.link));
+    assert_eq!(next.header.operation, Some(fx.link));
     assert_eq!(
-        next.0.header.intent_digest,
+        next.header.intent_digest,
         Some(*fx.intent.digest().as_bytes())
     );
     fx.sign(&context, &envelope, &next).await;
@@ -1169,7 +1690,7 @@ async fn legacy_binding_is_never_promoted() {
             let OpenOutcome::New(handle) =
                 OperationRecorder::new(&f.window, &f.profile, &mut ApprovalRows, "x402")
                     .open(&OpenRequest {
-                        business_id: BusinessId::parse("legacy-x402").unwrap(),
+                        business_id: Some(BusinessId::parse("legacy-x402").unwrap()),
                         tool: OperationTool::X402CreatePayment,
                         kind: OperationKind::X402Payment,
                         intent: IntentSlot::X402 {
@@ -1219,8 +1740,8 @@ async fn legacy_binding_is_never_promoted() {
             continue;
         }
         let auth = resolved.unwrap();
-        assert_eq!(auth.0.header.intent_digest, None);
-        assert_eq!(auth.0.header.predecessor, None);
+        assert_eq!(auth.header.intent_digest, None);
+        assert_eq!(auth.header.predecessor, None);
         let signer = crate::signing::test_doubles::CountingSigner::new(
             super::super::super::fixtures::SIGNER_SEED,
         );
@@ -1304,7 +1825,7 @@ async fn bad_canonical_slots_refuse_only_use() {
 fn consented_waiters_keep_capacity_until_execution_end() {
     let fx = CanonicalFx::new(false, 900_000, str::to_owned);
     let open = |name: &str| OpenRequest {
-        business_id: BusinessId::parse(name).unwrap(),
+        business_id: Some(BusinessId::parse(name).unwrap()),
         tool: OperationTool::CliPay,
         kind: OperationKind::Pay,
         intent: fx.handle.intent().clone(),
@@ -1428,9 +1949,14 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
         },
     )
     .unwrap();
-    let diverged =
-        intent_envelope(&other, context.network_passphrase(), 1, 100, fx.f.now / 1000 + 120)
-            .unwrap();
+    let diverged = intent_envelope(
+        &other,
+        context.network_passphrase(),
+        1,
+        100,
+        fx.f.now / 1000 + MAINNET_CLASSIC_DEADLINE_SECONDS,
+    )
+    .unwrap();
     let elapsed = intent_envelope(
         &fx.intent,
         context.network_passphrase(),
@@ -1440,11 +1966,7 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
     )
     .unwrap();
     for (envelope, precondition, code) in [
-        (
-            &diverged,
-            P::IntentDivergence,
-            "simulation.divergence",
-        ),
+        (&diverged, P::IntentDivergence, "simulation.divergence"),
         (
             &elapsed,
             P::DeadlineElapsed,
@@ -1465,5 +1987,89 @@ async fn canonical_divergence_renders_at_the_resolver_exit() {
             code
         );
         assert_eq!(fx.f.wire(), before);
+    }
+}
+
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_resolver_checks_final_agreement_before_begin() {
+    for future in [false, true] {
+        let fx = CanonicalFx::new(false, 900_000, str::to_owned);
+        let server = fx.f.server().await;
+        let context = fx.context(&server);
+        let client = context.primary_client().unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let enablement = changed_fee_enablement(&fx.f);
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.operation = Some(fx.link);
+        req.enablement = &enablement;
+        if future {
+            fx.f.clock.set(fx.f.now + 1);
+            req.audit = fx.f.audit();
+            fx.f.clock.set(fx.f.now);
+        }
+        let before = fx.f.wire();
+        assert_refused(
+            resolve_canonical_tx_sign(req).await,
+            if future {
+                P::AuditStale
+            } else {
+                P::EnablementMismatch
+            },
+            &fx.f,
+            &before,
+        );
+    }
+}
+
+/// The original grant also caps a canonical envelope while broader authority remains live.
+#[tokio::test]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn canonical_deadline_preserves_original_restriction_end() {
+    let fx = CanonicalFx::new(false, 900_000, |raw| {
+        let rules = &raw[raw.find("[[rules]]").unwrap()..];
+        format!(
+            "{raw}\n{}\n{}",
+            rules.replace("stellar_pay", "stellar_pay_commit"),
+            rules.replace("stellar_pay", "stellar_toolset_invoke")
+        )
+    });
+    let server = fx.f.server().await;
+    let context = fx.context(&server);
+    let end = (fx.f.now / 1000 + 60) * 1000;
+    for seconds in [end / 1000, end / 1000 + 1, end / 1000 - 1] {
+        let envelope = fx.envelope_until(seconds, 1);
+        let args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &envelope,
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        let decision = CanonicalFx::decision_for(&fx.f, 900_000, fx.f.now);
+        let authority = MainnetAuthority::from_decision(&decision, Some(&fx.witness)).unwrap();
+        let client = context.primary_client().unwrap();
+        let mut req = request(&fx.f, &context, &client, &authority);
+        req.unsigned_envelope_xdr = &envelope;
+        req.operation = Some(fx.link);
+        req.consumer = MainnetConsumer::McpPay;
+        req.restriction = Some(super::super::accounting_tests::Evidence::payment(
+            &context, &args, end,
+        ));
+        let before = fx.f.wire();
+        let result = resolve_canonical_tx_sign(req).await;
+        if seconds * 1000 < end {
+            assert!(result.is_ok(), "strictly before the grant end: {result:?}");
+        } else {
+            assert!(
+                matches!(
+                    result,
+                    Err(MainnetAuthorizationError::Refused(P::DeadlineTooFar))
+                ),
+                "{result:?}"
+            );
+        }
+        assert_eq!(fx.f.wire(), before, "resolution alone begins no attempt");
     }
 }

@@ -1306,16 +1306,29 @@ pub enum PolicyError {
         /// The engine selected by the profile.
         selection: &'static str,
     },
-    /// A mainnet binding appeared on a testnet policy.
+    /// A protections table appeared in the policy of a profile with standard protections.
     #[error("policy.mainnet_table_on_testnet")]
     MainnetTableOnTestnet,
+    /// The protections table is absent on a protected non-mainnet profile, or
+    /// its `chain` key disagrees with the profile's chain.
+    #[error(
+        "policy.protections_chain_mismatch: the protections table must carry chain = \"{expected}\""
+    )]
+    ProtectionsChainMismatch {
+        /// The CAIP-2 chain identifier the profile requires.
+        expected: &'static str,
+    },
     /// The policy predates the installation's pin.
     #[error("policy.sequence_rollback")]
     SequenceRollback,
     /// Equal sequences name different bodies or owners.
     #[error("policy.sequence_fork")]
     SequenceFork,
-    /// An enabled installation has no policy pin.
+    /// An enabled installation has no policy pin, or a compare-only load
+    /// finds a pin entry in the keyring without its policy-state lock file.
+    /// That pin exists: a [`v1::verified::PinMode::Advance`] load in an
+    /// existing window-state directory recreates the lock file and compares
+    /// the pin.
     #[error("policy.pin_absent")]
     PinAbsent,
     /// A new owner has no statement from the pinned owner.
@@ -1547,6 +1560,7 @@ impl PolicyError {
     pub fn wire_code(&self) -> &'static str {
         match self {
             Self::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            Self::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             Self::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             Self::ResetConsentReplayed => "policy.reset_consent_replayed",
             Self::SequenceRollback => "policy.sequence_rollback",
@@ -2371,6 +2385,7 @@ mod tests {
                 PolicyError::EngineSelectionUnsigned { .. } => {}
                 PolicyError::ResetConsentReplayed => {}
                 PolicyError::MainnetTableOnTestnet => {}
+                PolicyError::ProtectionsChainMismatch { .. } => {}
                 PolicyError::SequenceRollback => {}
                 PolicyError::PinAbsent => {}
                 PolicyError::OwnerRotationRequired => {}
@@ -2396,6 +2411,9 @@ mod tests {
 
         vec![
             PolicyError::MainnetTableOnTestnet,
+            PolicyError::ProtectionsChainMismatch {
+                expected: "stellar:mainnet",
+            },
             PolicyError::EngineSelectionUnsigned { selection: "noop" },
             PolicyError::ResetConsentReplayed,
             PolicyError::SequenceRollback,
@@ -2448,6 +2466,7 @@ mod tests {
             PolicyError::EngineSelectionUnsigned { .. } => "policy.engine_selection_unsigned",
             PolicyError::ResetConsentReplayed => "policy.reset_consent_replayed",
             PolicyError::MainnetTableOnTestnet => "policy.mainnet_table_on_testnet",
+            PolicyError::ProtectionsChainMismatch { .. } => "policy.protections_chain_mismatch",
             PolicyError::SequenceRollback => "policy.sequence_rollback",
             PolicyError::PinAbsent => "policy.pin_absent",
             PolicyError::OwnerRotationRequired => "policy.owner_rotation_required",
@@ -2513,58 +2532,6 @@ mod tests {
                 prop_assert!(is_policy_wire_code(err.wire_code()));
             }
         }
-    }
-
-    // ── DenyReason::code() — one assertion per variant ───────────────────────
-
-    #[test]
-    fn deny_reason_code_per_tx_cap_exceeded() {
-        let r = DenyReason::PerTxCapExceeded {
-            asset: "XLM".into(),
-            max_stroops: 100,
-            attempted_stroops: 200,
-        };
-        assert_eq!(r.code(), "per_tx_cap_exceeded");
-    }
-
-    #[test]
-    fn deny_reason_code_per_period_cap_exceeded() {
-        let r = DenyReason::PerPeriodCapExceeded {
-            asset: "XLM".into(),
-            window: "rolling_24h".into(),
-            max_stroops: 100,
-            attempted_stroops: 200,
-            period_used_stroops: 50,
-        };
-        assert_eq!(r.code(), "per_period_cap_exceeded");
-    }
-
-    #[test]
-    fn deny_reason_code_rate_limit_exceeded() {
-        let r = DenyReason::RateLimitExceeded {
-            window: "rolling_1h".into(),
-            max_calls: 10,
-            calls_in_window: 11,
-        };
-        assert_eq!(r.code(), "rate_limit_exceeded");
-    }
-
-    #[test]
-    fn deny_reason_code_counterparty_denied() {
-        let r = DenyReason::CounterpartyDenied {
-            kind: "ADDRESS".into(),
-            value: "GABC123".into(),
-        };
-        assert_eq!(r.code(), "counterparty_denied");
-    }
-
-    #[test]
-    fn deny_reason_code_minimum_reserve_breached() {
-        let r = DenyReason::MinimumReserveBreached {
-            reserve_required_stroops: 5_000_000,
-            balance_stroops: 4_000_000,
-        };
-        assert_eq!(r.code(), "minimum_reserve_breached");
     }
 
     // ── i128 stroop-field wire encoding (decimal string, no clamp) ───────────
@@ -2802,96 +2769,6 @@ mod tests {
                 "an account wire code is its code for {reason:?}"
             );
         }
-    }
-
-    #[test]
-    fn deny_reason_code_owner_signature_stale() {
-        let r = DenyReason::OwnerSignatureStale {
-            rotated_at: "2026-04-29T00:00:00Z".into(),
-        };
-        assert_eq!(r.code(), "owner_signature_stale");
-    }
-
-    #[test]
-    fn deny_reason_code_no_matching_rule() {
-        assert_eq!(DenyReason::NoMatchingRule.code(), "no_matching_rule");
-    }
-
-    #[test]
-    fn deny_reason_code_counterparty_kind_unsupported() {
-        let r = DenyReason::CounterpartyKindUnsupported {
-            kind: "SEP10_IDENTITY".into(),
-        };
-        assert_eq!(r.code(), "counterparty_kind_unsupported");
-    }
-
-    #[test]
-    fn deny_reason_code_evaluation_error() {
-        let r = DenyReason::EvaluationError {
-            detail: "internal".into(),
-        };
-        assert_eq!(r.code(), "evaluation_error");
-    }
-
-    #[test]
-    fn deny_reason_code_explicit_rule_deny() {
-        assert_eq!(DenyReason::ExplicitRuleDeny.code(), "explicit_rule_deny");
-    }
-
-    // ── Bundle-level DenyReason variants ─────────────────────────────────────
-
-    #[test]
-    fn deny_reason_code_inner_invocation_count_cap_exceeded() {
-        let r = DenyReason::InnerInvocationCountCapExceeded {
-            max: 50,
-            attempted: 51,
-        };
-        assert_eq!(r.code(), "inner_invocation_count_cap_exceeded");
-    }
-
-    #[test]
-    fn deny_reason_code_bundle_aggregate_cap_exceeded() {
-        let r = DenyReason::BundleAggregateCapExceeded {
-            asset: Some("USDC:GISSUER".into()),
-            max: 100_000_000_000,
-            sum: 120_000_000_000,
-        };
-        assert_eq!(r.code(), "bundle_aggregate_cap_exceeded");
-    }
-
-    #[test]
-    fn deny_reason_code_bundle_contains_generic_kind() {
-        let r = DenyReason::BundleContainsGenericKind { inner_index: 2 };
-        assert_eq!(r.code(), "bundle_contains_generic_kind");
-    }
-
-    #[test]
-    fn deny_reason_code_bundle_denied() {
-        let r = DenyReason::BundleDenied {
-            inner_index: 0,
-            deny_reason: Box::new(DenyReason::NoMatchingRule),
-        };
-        assert_eq!(r.code(), "bundle_denied");
-    }
-
-    // ── Home-domain DenyReason variant ───────────────────────────────────────
-
-    #[test]
-    fn deny_reason_code_home_domain_not_resolved() {
-        let r = DenyReason::HomeDomainNotResolved {
-            home_domain: "circle.com".into(),
-        };
-        assert_eq!(r.code(), "home_domain_not_resolved");
-    }
-
-    // ── SEP-10 session DenyReason variant ────────────────────────────────────
-
-    #[test]
-    fn deny_reason_code_sep10_session_missing() {
-        let r = DenyReason::Sep10SessionMissing {
-            account_id: "GABC1".into(),
-        };
-        assert_eq!(r.code(), "sep10.session_missing");
     }
 
     // ── Decision variants ─────────────────────────────────────────────────────

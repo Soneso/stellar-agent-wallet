@@ -256,7 +256,8 @@ or
 issue, comment "I'll take this" on it. The release notes of each release name
 its contributors.
 [Start here with your agent](CONTRIBUTING.md#start-here-with-your-agent) has a
-prompt for your agent and describes the review. Questions and ideas go to
+prompt for your agent, including reviewing changes and handling review feedback.
+It requires your own approval before publication. Questions and ideas go to
 [Discussions](https://github.com/Soneso/stellar-agent-wallet/discussions).
 
 ## Security and license

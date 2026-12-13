@@ -136,6 +136,9 @@ use tokio::sync::Mutex as TokioMutex;
 use zeroize::Zeroizing;
 
 mod common;
+
+#[path = "../../stellar-agent-mcp/tests/common/consent_record.rs"]
+mod consent_record;
 use common::RequireApprovalEngine;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -162,7 +165,11 @@ const REQUIRE_APPROVAL_REASON: &str = "rule-proposal-remote-browser-testnet-acce
 // ─────────────────────────────────────────────────────────────────────────────
 
 fn fresh_keypair() -> (String, Zeroizing<[u8; 32]>) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let g_strkey = stellar_strkey::ed25519::PublicKey(signing_key.verifying_key().to_bytes())
         .to_string()
         .as_str()
@@ -464,7 +471,11 @@ async fn start_remote_serve_for_profile(
         ),
         audit_writer,
         None,
-    );
+    )
+    .with_consent_recording(Arc::new(consent_record::TestConsents::new(
+        &profile_name,
+        profile,
+    )));
 
     let tls = provision_or_load(
         "rule-proposal-remote-browser-testnet-acceptance",
@@ -474,7 +485,8 @@ async fn start_remote_serve_for_profile(
 
     // The listener reads its allowlist from the profile file at every
     // check, so the served profile is written with `allowed_credentials`.
-    let profile_dir = approval_dir.path().join("profiles");
+    let profile_dir = stellar_agent_core::profile::schema::default_profile_dir()
+        .expect("profile directory in the wallet sandbox");
     let mut served = profile.clone();
     served.remote_approval = Some(
         serde_json::from_value(serde_json::json!({
@@ -1205,6 +1217,7 @@ async fn rule_proposal_remote_browser_drives_real_rule_install() {
     //         proposal snapshot ───────────────────────────────────────────────
     let get_result = server
         .call_stellar_rules_get(StellarRulesGetArgs {
+            source_account: None,
             chain_id: TESTNET_CHAIN_ID.to_owned(),
             smart_account: smart_account_strkey.clone(),
             rule_id: rule_id as u32,

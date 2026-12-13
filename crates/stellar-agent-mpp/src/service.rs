@@ -798,6 +798,8 @@ mod tests {
             )
             .expect("attest MPP entry");
             if commit {
+                let path = directory.path().join("approvals.toml");
+                let snapshot = std::fs::read(&path).expect("pending snapshot");
                 let error = commit_authorization(
                     &state,
                     Some(&approvals),
@@ -838,6 +840,40 @@ mod tests {
                 )
                 .await
                 .expect("commit must accept the attested binding");
+                let calls = rpc.call_count();
+                approvals.allow_collection_with(|entry| {
+                    state
+                        .load_by_approval_nonce(&entry.approval_nonce)
+                        .is_ok_and(|record| record.status() == AuthorizationStatus::Authorized)
+                });
+                assert_eq!(approvals.gc_expired(u64::MAX).expect("collection"), 1);
+                drop(approvals);
+                for payload_state in ["collected", "deleted", "restored"] {
+                    if payload_state == "deleted" {
+                        std::fs::remove_file(&path).expect("delete pending file");
+                    } else if payload_state == "restored" {
+                        std::fs::write(&path, &snapshot).expect("restore pending file");
+                    }
+                    let restored = PendingApprovalStore::open(path.clone()).expect("reopen");
+                    let error = commit_authorization(
+                        &state,
+                        Some(&restored),
+                        Some(&key),
+                        &binding,
+                        &preview.authorization_id,
+                        now + 1,
+                        TESTNET_PASSPHRASE,
+                        &signer,
+                        &rpc,
+                        |_, _, _| Ok(()),
+                        |_| Ok(()),
+                        |_| {},
+                    )
+                    .await
+                    .expect_err("collected or restored consent remains consumed");
+                    assert_eq!(error.code(), "mpp.authorization_replayed");
+                    assert_eq!(rpc.call_count(), calls);
+                }
             } else {
                 let error = verify_pending_approval(
                     &state,

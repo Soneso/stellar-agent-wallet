@@ -4,20 +4,22 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_rpc_client::GetLedgersResponse;
 
+use super::SHA256_HEX_LEN;
+use super::operations::is_lower_hex;
 use super::recovery_run::RecoveryStopReason as Reason;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RecoveryScan {
-    pub configuration: String,
-    pub next_unread: u32,
-    pub preceding_close: Option<u64>,
-    pub digest: String,
-    pub end: Option<(u32, u64)>,
+    pub(super) configuration: String,
+    pub(super) next_unread: u32,
+    pub(super) preceding_close: Option<u64>,
+    pub(super) digest: String,
+    pub(super) end: Option<(u32, u64)>,
 }
 
 impl RecoveryScan {
-    pub fn new(configuration: String, exposure: &str, start: u32) -> Self {
+    pub(super) fn new(configuration: String, exposure: &str, start: u32) -> Self {
         let mut hash = Sha256::new();
         hash.update(b"stellar-agent/recovery-scan/v1\0");
         hash.update(exposure.as_bytes());
@@ -31,17 +33,12 @@ impl RecoveryScan {
         }
     }
 
-    pub fn valid(&self, start: Option<u32>, release: Option<u32>, max_time: u64) -> bool {
+    pub(super) fn valid(&self, start: Option<u32>, release: Option<u32>, max_time: u64) -> bool {
         let (Some(start), Some(release)) = (start, release) else {
             return false;
         };
-        let digest = |s: &str| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-        };
-        digest(&self.configuration)
-            && digest(&self.digest)
+        is_lower_hex(&self.configuration, SHA256_HEX_LEN)
+            && is_lower_hex(&self.digest, SHA256_HEX_LEN)
             && start > 0
             && start <= release
             && self.next_unread >= start
@@ -62,7 +59,7 @@ impl RecoveryScan {
             }
     }
 
-    pub fn accept(&mut self, closes: [u64; 2], max_time: u64) -> Result<(), Reason> {
+    pub(super) fn accept(&mut self, closes: [u64; 2], max_time: u64) -> Result<(), Reason> {
         if closes[0] != closes[1] {
             return Err(Reason::Disagreement);
         }

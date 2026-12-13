@@ -283,8 +283,9 @@ fn policy_clock_refusal(error: &WalletLifecycleError) -> ToolError {
     ToolError::Business(policy_clock_result(error))
 }
 
-/// The tool result of [`policy_clock_refusal`].
-fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
+/// The tool result of [`policy_clock_refusal`]. The owned payment and
+/// toolset clock reads return it for an unreadable core clock.
+pub(crate) fn policy_clock_result(error: &WalletLifecycleError) -> rmcp::model::CallToolResult {
     ledger_err_result(&WalletError::WalletState(WalletStateError::clock_error(
         error,
     )))
@@ -389,17 +390,20 @@ pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
 /// Asks the RPC endpoint which network it serves and which protocol it runs,
 /// and requires the network to be the profile's.
 ///
-/// The classic prepare and commit tools run this on their client before the
-/// first read on it. The fee, the sequence, the claim entry, and the account
+/// After entry admission, classic prepare and commit tools run this on their
+/// client before its first read. Without `mainnet-write`, classic prepares
+/// refuse a mainnet profile before reaching this probe. The fee, the sequence,
+/// the claim entry, and the account
 /// views they read feed the envelope that is signed or the policy gate, so an
 /// endpoint serving a different network answers none of them. A commit tool's
 /// client is also the one it submits with. Refusing there consumes no nonce,
 /// so the caller can correct the endpoint and retry with the same approval.
 ///
 /// The submit layer runs the same check on the same client before the send;
-/// a refusal there comes after the nonce is consumed. This check runs under
-/// its own deadline, `timeout` from now. `stellar_pay` is the exception: it
-/// calls the identity check directly under the shared pay deadline.
+/// a refusal there comes after the nonce is consumed. This adapter preserves
+/// the absolute deadline from Server. `stellar_pay` reaches it through Server
+/// under its shared pay deadline. An ordinary mainnet context retains the
+/// legacy mainnet endpoint refusal; protected testnet enforces the protocol range.
 ///
 /// # Errors
 ///
@@ -411,43 +415,134 @@ pub(crate) fn submit_timeout(profile: &Profile) -> std::time::Duration {
 pub(crate) async fn probe_endpoint_network(
     client: &stellar_agent_network::StellarRpcClient,
     context: &stellar_agent_network::NetworkContext,
-    timeout: std::time::Duration,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+    deadline: tokio::time::Instant,
 ) -> Result<(), stellar_agent_core::error::WalletError> {
-    let deadline = tokio::time::Instant::now() + timeout;
-    client
-        .endpoint_identity(context.network_passphrase(), deadline)
-        .await?;
+    debug_assert_eq!(context.chain_id, requirements.chain());
+    if requirements.chain().is_mainnet() {
+        client
+            .endpoint_identity(context.network_passphrase(), deadline)
+            .await?;
+    } else {
+        client.probe_endpoint(requirements, deadline).await?;
+    }
     Ok(())
+}
+
+/// Holds one lazily built primary RPC client for a single x402 payment call so
+/// W-payee eligibility, payer preparation, entry readiness, and the payment
+/// library share one `StellarRpcClient`, while local refusals and no-read
+/// approval preparations construct none.
+pub(crate) struct LazyPrimaryClient<F> {
+    build: Option<F>,
+    client: Option<stellar_agent_network::StellarRpcClient>,
+}
+
+impl<F> LazyPrimaryClient<F>
+where
+    F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+{
+    pub(crate) fn new(build: F) -> Self {
+        Self {
+            build: Some(build),
+            client: None,
+        }
+    }
+
+    pub(crate) fn get(&mut self) -> Result<&stellar_agent_network::StellarRpcClient, WalletError> {
+        if self.client.is_none() {
+            let build = self.build.take().ok_or_else(|| {
+                WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
+                    url: String::new(),
+                    reason: "primary client builder already consumed".to_owned(),
+                })
+            })?;
+            self.client = Some(build()?);
+        }
+        self.client.as_ref().ok_or_else(|| {
+            WalletError::Network(stellar_agent_core::error::NetworkError::RpcUnreachable {
+                url: String::new(),
+                reason: "primary client unavailable".to_owned(),
+            })
+        })
+    }
+}
+
+/// A lazily started readiness deadline shared across early x402 RPCs
+/// (W-payee eligibility, payer preparation, and execution entry).
+///
+/// The 30-second budget starts on the first required RPC and never restarts
+/// for subsequent early-phase calls; local no-read approval preparation never
+/// starts it.
+#[derive(Default)]
+pub(crate) struct LazyReadinessDeadline(Option<tokio::time::Instant>);
+
+impl LazyReadinessDeadline {
+    pub(crate) fn new() -> Self {
+        Self(None)
+    }
+
+    pub(crate) fn get(&mut self) -> tokio::time::Instant {
+        *self
+            .0
+            .get_or_insert_with(stellar_agent_network::operational::readiness_deadline)
+    }
 }
 
 /// Checks W eligibility before a payment enters policy or persistent state.
 /// Other payee forms need no additional endpoint request.
-pub(crate) async fn check_x402_payee_protocol(
+///
+/// Shares the payment's lazily started early readiness budget (30 seconds)
+/// rather than the profile submit timeout, and reuses the payment's lazy
+/// primary client.
+pub(crate) async fn check_x402_payee_protocol<F>(
     pay_to: &str,
     profile: &Profile,
-    primary_client: impl FnOnce() -> Result<
-        stellar_agent_network::StellarRpcClient,
-        stellar_agent_core::error::WalletError,
-    >,
-) -> Result<(), rmcp::model::CallToolResult> {
+    primary: &mut LazyPrimaryClient<F>,
+    early_deadline: &mut LazyReadinessDeadline,
+) -> Result<(), rmcp::model::CallToolResult>
+where
+    F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+{
     if !matches!(
         stellar_strkey::Strkey::from_string(pay_to),
         Ok(stellar_strkey::Strkey::MuxedContract(_))
     ) {
         return Ok(());
     }
-    let client = primary_client().map_err(|error| endpoint_refusal_result(&error))?;
-    let deadline = tokio::time::Instant::now() + submit_timeout(profile);
-    let identity = if profile.chain_id.is_mainnet() {
-        client.mainnet_endpoint(deadline).await
-    } else {
-        client
-            .endpoint_identity(profile.chain_id.network_passphrase(), deadline)
-            .await
-    }
-    .map_err(|error| endpoint_refusal_result(&error))?;
+    let client = primary
+        .get()
+        .map_err(|error| endpoint_refusal_result(&error))?;
+    let deadline = early_deadline.get();
+    let identity = client
+        .probe_endpoint(profile.protection_requirements(), deadline)
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))?;
     stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
         .map_err(|error| x402_error_to_tool_result(&error))
+}
+
+/// Enforces the shared x402 entry gate on `client`: endpoint identity probe,
+/// W-payee protocol check, and shared operational readiness under `deadline`.
+pub(crate) async fn check_x402_entry_ready(
+    server: &WalletServer,
+    client: &stellar_agent_network::StellarRpcClient,
+    pay_to: &str,
+    deadline: tokio::time::Instant,
+) -> Result<stellar_agent_network::operational::OperationalReport, rmcp::model::CallToolResult> {
+    let identity = client
+        .probe_endpoint(
+            server.security_profile().protection_requirements(),
+            deadline,
+        )
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))?;
+    stellar_agent_x402::exact::check_payee_protocol(pay_to, &identity)
+        .map_err(|error| x402_error_to_tool_result(&error))?;
+    server
+        .check_write_endpoint_ready(client, deadline)
+        .await
+        .map_err(|error| endpoint_refusal_result(&error))
 }
 
 /// Renders an endpoint identity refusal of a prepare or commit tool as an
@@ -643,7 +738,7 @@ pub(crate) fn ledger_err_result(
 // business_error_result — documented business-error envelope
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Validates the deadline a mainnet commit copies into its rebuilt envelope
+/// Validates the deadline a protected commit copies into its rebuilt envelope
 /// and returns its `max_time` in Unix seconds.
 ///
 /// # Errors
@@ -652,10 +747,10 @@ pub(crate) fn ledger_err_result(
 /// does not decode as a classic `Tx` envelope, and naming the deadline's own
 /// label (`deadline_missing`, `deadline_elapsed`, `deadline_within_margin` or
 /// `deadline_too_far`) for an envelope whose deadline
-/// [`check_classic_deadline`] refuses; the wallet error of a mainnet clock
+/// [`check_classic_deadline`] refuses; the wallet error of the common clock
 /// that cannot be read. A deadline within
 /// [`MAINNET_SEND_MARGIN_SECONDS`] of the clock is refused as
-/// `deadline_within_margin`, before any signature or record, because a send
+/// `deadline_within_margin`, before any signature or pre-send record, because a send
 /// that starts then may not reach the network before the deadline.
 ///
 /// [`check_classic_deadline`]: stellar_agent_network::mainnet::resolve::check_classic_deadline
@@ -663,29 +758,96 @@ pub(crate) fn ledger_err_result(
 pub(crate) fn presented_classic_deadline(
     envelope_xdr: &str,
 ) -> Result<u64, rmcp::model::CallToolResult> {
-    use stellar_agent_network::mainnet::{
-        MainnetPrecondition, clock, resolve::check_classic_deadline,
-    };
+    let condition = presented_classic_bounds(envelope_xdr)?;
+    let now = stellar_agent_network::clock::now_ms().map_err(|error| ledger_err_result(&error))?;
+    stellar_agent_network::mainnet::resolve::check_classic_deadline(&condition, now)
+        .map_err(|error| deadline_invalid(error.label()))
+}
+
+fn deadline_invalid(label: &str) -> rmcp::model::CallToolResult {
+    business_error_result(
+        "simulation.deadline_invalid",
+        format!(
+            "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for \
+             a fresh envelope"
+        ),
+    )
+}
+
+/// Extracts exact classic preconditions without validation or a clock read.
+///
+/// Malformed XDR and non-Tx envelopes refuse with `envelope_shape` before validation.
+pub(super) fn presented_classic_bounds(
+    envelope_xdr: &str,
+) -> Result<stellar_xdr::Preconditions, rmcp::model::CallToolResult> {
+    use stellar_agent_network::mainnet::MainnetPrecondition;
     use stellar_xdr::{ReadXdr as _, TransactionEnvelope};
-    let invalid = |label: &str| {
-        business_error_result(
-            "simulation.deadline_invalid",
-            format!(
-                "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for \
-                 a fresh envelope"
-            ),
-        )
-    };
     let envelope = TransactionEnvelope::from_xdr_base64(
         envelope_xdr,
         stellar_agent_xdr_limits::untrusted_decode_limits(envelope_xdr.len()),
     )
-    .map_err(|_| invalid(MainnetPrecondition::EnvelopeShape.label()))?;
+    .map_err(|_| deadline_invalid(MainnetPrecondition::EnvelopeShape.label()))?;
     let TransactionEnvelope::Tx(tx) = envelope else {
-        return Err(invalid(MainnetPrecondition::EnvelopeShape.label()));
+        return Err(deadline_invalid(MainnetPrecondition::EnvelopeShape.label()));
     };
-    let now = clock::now_ms().map_err(|error| ledger_err_result(&error))?;
-    check_classic_deadline(&tx.tx.cond, now).map_err(|error| invalid(error.label()))
+    Ok(tx.tx.cond)
+}
+
+/// Selects the presented deadline for an envelope commit's protection requirements.
+pub(super) fn commit_classic_deadline(
+    envelope_xdr: &str,
+    requirements: stellar_agent_core::profile::ProtectionRequirements,
+) -> Result<Option<u64>, rmcp::model::CallToolResult> {
+    if requirements.is_protected() {
+        presented_classic_deadline(envelope_xdr).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Rebuild facts retain the actual context independently of protection selection.
+pub(super) struct ClassicCommit<'a> {
+    pub requirements: stellar_agent_core::profile::ProtectionRequirements,
+    pub context: &'a stellar_agent_network::NetworkContext,
+    pub source: &'a str,
+    pub sequence: i64,
+    pub fee: u32,
+}
+
+impl ClassicCommit<'_> {
+    /// Copies accepted bounds; standard rebuilds retain absent preconditions.
+    pub fn builder(
+        self,
+        envelope_xdr: &str,
+    ) -> Result<stellar_agent_network::ClassicOpBuilder, rmcp::model::CallToolResult> {
+        let deadline = commit_classic_deadline(envelope_xdr, self.requirements)?;
+        let mut builder = stellar_agent_network::ClassicOpBuilder::new(
+            self.source,
+            self.sequence,
+            self.context.network_passphrase(),
+            self.fee,
+        );
+        if let Some(max_time) = deadline {
+            builder.with_presented_deadline(max_time);
+        }
+        Ok(builder)
+    }
+
+    /// Exact equality establishes rebuild freshness. The nonce still binds presented bytes.
+    pub fn finish(
+        builder: stellar_agent_network::ClassicOpBuilder,
+        envelope_xdr: &str,
+    ) -> Result<String, rmcp::model::CallToolResult> {
+        let rebuilt = builder.build().map_err(commit_path_error_result)?;
+        if rebuilt != envelope_xdr {
+            return Err(business_error_result(
+                "simulation.divergence",
+                "re-built envelope does not match presented envelope_xdr; \
+                 re-simulate to obtain a fresh envelope",
+            ));
+        }
+        Ok(rebuilt)
+    }
 }
 
 /// Builds the documented result envelope `{ ok: false, error: { code, message },
@@ -733,6 +895,973 @@ pub(super) fn check_sep43_envelope_address_forms(
 ) -> Result<(), rmcp::model::CallToolResult> {
     stellar_agent_network::signing::envelope_signing::check_envelope_address_forms(envelope_xdr)
         .map_err(|err| business_error_result("sep43.invalid_xdr", err.to_string()))
+}
+
+#[cfg(test)]
+pub(super) mod bounds_test_support {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test assertions"
+    )]
+    use sha2::{Digest as _, Sha256};
+    use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+    use stellar_xdr::{
+        Hash, Limits, Preconditions, ReadXdr, TransactionEnvelope, TransactionSignaturePayload,
+        TransactionSignaturePayloadTaggedTransaction, WriteXdr,
+    };
+
+    pub const NOW: u64 = 1_800_000_000_123;
+    mod commit_bounds {
+        use super::*;
+        use crate::server::WalletServer;
+        use crate::tools::common::{
+            ClassicCommit, assert_business_envelope, commit_classic_deadline,
+            commit_envelope_and_verify_nonce, presented_classic_bounds,
+        };
+        use crate::tools::{claim, create_account, pay, trustline};
+        use stellar_agent_claimable::id::BalanceId;
+        use stellar_agent_core::{
+            StellarAmount,
+            profile::{ProtectionRequirements, ProtectionSetting, caip2::Caip2},
+        };
+        use stellar_agent_network::Asset;
+        use stellar_xdr::{
+            Duration, FeeBumpTransaction, FeeBumpTransactionEnvelope, FeeBumpTransactionExt,
+            FeeBumpTransactionInnerTx, Memo, PreconditionsV2, SequenceNumber, TimeBounds,
+            TimePoint, TransactionV0, TransactionV0Envelope, TransactionV0Ext, Uint256,
+        };
+
+        fn requirements(chain: Caip2, protected: bool) -> ProtectionRequirements {
+            ProtectionRequirements::derive(
+                chain,
+                Some(if protected {
+                    ProtectionSetting::MainnetEquivalent
+                } else {
+                    ProtectionSetting::Standard
+                }),
+            )
+            .unwrap()
+        }
+
+        fn with_condition(envelope: &str, condition: Preconditions) -> String {
+            let TransactionEnvelope::Tx(mut tx) = decode(envelope) else {
+                panic!("classic")
+            };
+            tx.tx.cond = condition;
+            TransactionEnvelope::Tx(tx)
+                .to_xdr_base64(Limits::none())
+                .unwrap()
+        }
+
+        fn time(min: u64, max: u64) -> Preconditions {
+            Preconditions::Time(TimeBounds {
+                min_time: TimePoint(min),
+                max_time: TimePoint(max),
+            })
+        }
+
+        fn conditions() -> Vec<Preconditions> {
+            let v2 = PreconditionsV2 {
+                time_bounds: None,
+                ledger_bounds: None,
+                min_seq_num: None,
+                min_seq_age: Duration(0),
+                min_seq_ledger_gap: 0,
+                extra_signers: Default::default(),
+            };
+            vec![
+                Preconditions::None,
+                time(0, 0),
+                time(1, NOW / 1000 + 60),
+                time(0, NOW / 1000 + 60),
+                Preconditions::V2(v2.clone()),
+                Preconditions::V2(PreconditionsV2 {
+                    time_bounds: Some(TimeBounds {
+                        min_time: TimePoint(0),
+                        max_time: TimePoint(NOW / 1000 + 60),
+                    }),
+                    ..v2
+                }),
+            ]
+        }
+
+        fn plain() -> String {
+            stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
+                .unsigned()
+                .build()
+                .envelope_xdr()
+                .to_owned()
+        }
+
+        fn wrong_shapes() -> Vec<String> {
+            let TransactionEnvelope::Tx(tx) = decode(&plain()) else {
+                panic!("classic")
+            };
+            let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
+                tx: TransactionV0 {
+                    source_account_ed25519: Uint256([8; 32]),
+                    fee: 100,
+                    seq_num: SequenceNumber(2),
+                    time_bounds: None,
+                    memo: Memo::None,
+                    operations: Default::default(),
+                    ext: TransactionV0Ext::V0,
+                },
+                signatures: Default::default(),
+            });
+            let bump = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+                tx: FeeBumpTransaction {
+                    fee_source: tx.tx.source_account.clone(),
+                    fee: 200,
+                    inner_tx: FeeBumpTransactionInnerTx::Tx(tx),
+                    ext: FeeBumpTransactionExt::V0,
+                },
+                signatures: Default::default(),
+            });
+            vec![
+                "not base64".into(),
+                "AAAA".into(),
+                v0.to_xdr_base64(Limits::none()).unwrap(),
+                bump.to_xdr_base64(Limits::none()).unwrap(),
+            ]
+        }
+
+        fn refusal(result: &rmcp::model::CallToolResult, code: &str, label: Option<&str>) {
+            let (actual, message, _) = assert_business_envelope(result);
+            assert_eq!(actual, code, "{message}");
+            if code == "simulation.divergence" {
+                assert_eq!(
+                    message,
+                    "re-built envelope does not match presented envelope_xdr; re-simulate to obtain a fresh envelope"
+                );
+            }
+            if let Some(label) = label {
+                assert_eq!(
+                    message,
+                    format!(
+                        "envelope_xdr carries no valid on-chain deadline ({label}); simulate again for a fresh envelope"
+                    )
+                );
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn presented_bounds_extraction_is_clock_free() {
+            let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+            for condition in conditions() {
+                assert_eq!(
+                    presented_classic_bounds(&with_condition(&plain(), condition.clone())).unwrap(),
+                    condition
+                );
+            }
+            for shape in wrong_shapes() {
+                refusal(
+                    &presented_classic_bounds(&shape).unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("envelope_shape"),
+                );
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_commit_deadline_boundary_matrix() {
+            let now = NOW - NOW % 1000;
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                let req = requirements(chain, true);
+                for cond in conditions()
+                    .into_iter()
+                    .filter(|c| *c != time(0, NOW / 1000 + 60))
+                {
+                    refusal(
+                        &commit_classic_deadline(&with_condition(&plain(), cond), req).unwrap_err(),
+                        "simulation.deadline_invalid",
+                        Some("deadline_missing"),
+                    );
+                }
+                for (now_delta, max_delta, label) in [
+                    (0, 0, Some("deadline_elapsed")),
+                    (1, 0, Some("deadline_elapsed")),
+                    (0, 1, Some("deadline_within_margin")),
+                    (0, 30, Some("deadline_within_margin")),
+                    (-1, 30, None),
+                    (0, 120, None),
+                    (-1, 120, Some("deadline_too_far")),
+                ] {
+                    clock.set(now.checked_add_signed(now_delta).unwrap());
+                    let max = now / 1000 + max_delta;
+                    let result =
+                        commit_classic_deadline(&with_condition(&plain(), time(0, max)), req);
+                    if let Some(label) = label {
+                        refusal(
+                            &result.unwrap_err(),
+                            "simulation.deadline_invalid",
+                            Some(label),
+                        );
+                    } else {
+                        assert_eq!(result.unwrap(), Some(max));
+                    }
+                }
+                clock.set(now);
+                refusal(
+                    &commit_classic_deadline(&with_condition(&plain(), time(0, u64::MAX)), req)
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("deadline_too_far"),
+                );
+            }
+            drop(clock);
+            let _clock = stellar_agent_network::clock::set_clock_error_for_test();
+            for cond in conditions() {
+                let xdr = with_condition(&plain(), cond);
+                for chain in [Caip2::Testnet, Caip2::Mainnet] {
+                    refusal(
+                        &commit_classic_deadline(&xdr, requirements(chain, true)).unwrap_err(),
+                        "wallet.clock_error",
+                        None,
+                    );
+                }
+                assert_eq!(
+                    commit_classic_deadline(&xdr, requirements(Caip2::Testnet, false)).unwrap(),
+                    None
+                );
+            }
+            for shape in wrong_shapes() {
+                refusal(
+                    &commit_classic_deadline(&shape, requirements(Caip2::Testnet, true))
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("envelope_shape"),
+                );
+                assert_eq!(
+                    commit_classic_deadline(&shape, requirements(Caip2::Testnet, false)).unwrap(),
+                    None
+                );
+            }
+        }
+
+        #[derive(Clone, Debug)]
+        enum Case {
+            Pay {
+                destination: String,
+                asset: Asset,
+                memo: Memo,
+            },
+            Create,
+            Claim(BalanceId),
+            Trustline {
+                asset: Asset,
+                limit: Option<i64>,
+            },
+        }
+
+        fn nonce_wire(result: &rmcp::model::CallToolResult) {
+            let expected = crate::tools::common::commit_path_error_result("nonce parse failed");
+            let (code, message, _) = assert_business_envelope(result);
+            let (expected_code, expected_message, _) = assert_business_envelope(&expected);
+            assert_eq!((code, message), (expected_code, expected_message));
+            assert_eq!(result.is_error, expected.is_error);
+        }
+
+        fn error_case(kind: &str) {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            let envelope = with_condition(&plain(), time(0, NOW / 1000 + 60));
+            let src = source();
+            let facts = facts(&server, &src);
+            let error = match kind {
+                "payment" => pay::rebuild_commit(
+                    facts,
+                    &envelope,
+                    "invalid",
+                    StellarAmount::from_stroops(234),
+                    &Asset::Native,
+                    &Memo::None,
+                ),
+                "memo" => pay::rebuild_commit(
+                    facts,
+                    &envelope,
+                    &destination(),
+                    StellarAmount::from_stroops(234),
+                    &Asset::Native,
+                    &Memo::Text(vec![255].try_into().unwrap()),
+                ),
+                "create" => create_account::rebuild_commit(
+                    facts,
+                    &envelope,
+                    "invalid",
+                    StellarAmount::from_stroops(10_000_000),
+                ),
+                "trustline" => trustline::rebuild_commit(facts, &envelope, &Asset::Native, None),
+                _ => unreachable!(),
+            }
+            .unwrap_err();
+            nonce_wire(&error);
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn pay_commit_operation_errors_keep_nonce_wire() {
+            error_case("payment");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn pay_commit_memo_errors_keep_nonce_wire() {
+            error_case("memo");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn create_commit_operation_errors_keep_nonce_wire() {
+            error_case("create");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn trustline_commit_operation_errors_keep_nonce_wire() {
+            error_case("trustline");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn classic_commit_build_errors_keep_nonce_wire() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            for case in Case::cases()
+                .into_iter()
+                .filter(|case| !matches!(case, Case::Claim(_)))
+            {
+                nonce_wire(
+                    &case
+                        .rebuild(facts(&server, "invalid"), &case.prepare(&server))
+                        .unwrap_err(),
+                );
+            }
+        }
+
+        impl Case {
+            fn cases() -> Vec<Self> {
+                let credit = Asset::from_code_and_issuer("USD", &destination()).unwrap();
+                let muxed = stellar_strkey::ed25519::MuxedAccount {
+                    ed25519: [2; 32],
+                    id: 45,
+                }
+                .to_string()
+                .to_string();
+                let mut cases = vec![
+                    Self::Create,
+                    Self::Claim(BalanceId::parse(&"ab".repeat(32)).unwrap()),
+                    Self::Claim(BalanceId::parse(&"cd".repeat(32)).unwrap()),
+                ];
+                for asset in [Asset::Native, credit.clone()] {
+                    for dest in [destination(), muxed.clone()] {
+                        for memo in [
+                            Memo::None,
+                            Memo::Text(b"hello".to_vec().try_into().unwrap()),
+                            Memo::Id(45),
+                            Memo::Hash(Hash([3; 32])),
+                            Memo::Return(Hash([4; 32])),
+                        ] {
+                            cases.push(Self::Pay {
+                                destination: dest.clone(),
+                                asset: asset.clone(),
+                                memo,
+                            });
+                        }
+                    }
+                }
+                for limit in [None, Some(12345), Some(0)] {
+                    cases.push(Self::Trustline {
+                        asset: credit.clone(),
+                        limit,
+                    });
+                }
+                cases
+            }
+            fn tool(&self) -> &'static str {
+                match self {
+                    Self::Pay { .. } => "stellar_pay_commit",
+                    Self::Create => "stellar_create_account_commit",
+                    Self::Claim(_) => "stellar_claim_commit",
+                    Self::Trustline { .. } => "stellar_trustline_commit",
+                }
+            }
+            fn prepare(&self, server: &WalletServer) -> String {
+                match self {
+                    Self::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => pay::tests::prepare_commit_test(server, destination, asset, memo),
+                    Self::Create => create_account::tests::prepare_commit_test(server),
+                    Self::Claim(id) => claim::tests::prepare_commit_test(server, id),
+                    Self::Trustline { asset, limit } => {
+                        trustline::tests::prepare_commit_test(server, asset, *limit)
+                    }
+                }
+            }
+            fn rebuild(
+                &self,
+                facts: ClassicCommit<'_>,
+                envelope: &str,
+            ) -> Result<String, rmcp::model::CallToolResult> {
+                match self {
+                    Self::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => pay::rebuild_commit(
+                        facts,
+                        envelope,
+                        destination,
+                        StellarAmount::from_stroops(234),
+                        asset,
+                        memo,
+                    ),
+                    Self::Create => create_account::rebuild_commit(
+                        facts,
+                        envelope,
+                        &destination(),
+                        StellarAmount::from_stroops(10_000_000),
+                    ),
+                    Self::Claim(id) => claim::rebuild_commit(facts, envelope, id),
+                    Self::Trustline { asset, limit } => {
+                        trustline::rebuild_commit(facts, envelope, asset, *limit)
+                    }
+                }
+            }
+        }
+
+        fn facts<'a>(server: &'a WalletServer, source: &'a str) -> ClassicCommit<'a> {
+            ClassicCommit {
+                requirements: server.security_profile().protection_requirements(),
+                context: &server.context,
+                source,
+                sequence: 91,
+                fee: 137,
+            }
+        }
+
+        fn preserves(tool: &str) {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let server = server(true);
+            for case in Case::cases().into_iter().filter(|c| c.tool() == tool) {
+                clock.set(NOW);
+                let prepared = case.prepare(&server);
+                clock.set(NOW + 10_000);
+                assert_eq!(
+                    case.rebuild(facts(&server, &source()), &prepared).unwrap(),
+                    prepared,
+                    "{case:?}"
+                );
+                bounds(&prepared, NOW / 1000 + 120);
+            }
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_pay_commit_preserves_presented_bounds() {
+            preserves("stellar_pay_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_create_commit_preserves_presented_bounds() {
+            preserves("stellar_create_account_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_claim_commit_preserves_presented_bounds() {
+            preserves("stellar_claim_commit");
+        }
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn protected_trustline_commit_preserves_presented_bounds() {
+            preserves("stellar_trustline_commit");
+        }
+
+        #[test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        fn classic_commit_standard_compatibility_and_divergence() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let standard = server(false);
+            let protected = server(true);
+            for case in Case::cases() {
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                let prepared = case.prepare(&protected);
+                assert_eq!(
+                    case.rebuild(facts(&protected, &source()), &prepared)
+                        .unwrap(),
+                    prepared
+                );
+                let untimed = case.prepare(&standard);
+                drop(clock);
+                let failure = stellar_agent_network::clock::set_clock_error_for_test();
+                assert_eq!(
+                    case.rebuild(facts(&standard, &source()), &untimed).unwrap(),
+                    untimed
+                );
+                for cond in conditions()
+                    .into_iter()
+                    .filter(|c| *c != Preconditions::None)
+                {
+                    refusal(
+                        &case
+                            .rebuild(facts(&standard, &source()), &with_condition(&untimed, cond))
+                            .unwrap_err(),
+                        "simulation.divergence",
+                        None,
+                    );
+                }
+                drop(failure);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                refusal(
+                    &case
+                        .rebuild(facts(&protected, &source()), &untimed)
+                        .unwrap_err(),
+                    "simulation.deadline_invalid",
+                    Some("deadline_missing"),
+                );
+                for field in [
+                    "sequence",
+                    "fee",
+                    "source",
+                    "destination",
+                    "memo",
+                    "signatures",
+                    "operation",
+                ] {
+                    let TransactionEnvelope::Tx(mut changed) = decode(&prepared) else {
+                        panic!("classic")
+                    };
+                    match field {
+                        "sequence" => changed.tx.seq_num.0 += 1,
+                        "fee" => changed.tx.fee += 1,
+                        "source" => {
+                            changed.tx.source_account =
+                                stellar_xdr::MuxedAccount::Ed25519(Uint256([9; 32]))
+                        }
+                        "destination" => {
+                            let mut operations = changed.tx.operations.to_vec();
+                            match &mut operations[0].body {
+                                stellar_xdr::OperationBody::Payment(op) => {
+                                    op.destination =
+                                        stellar_xdr::MuxedAccount::Ed25519(Uint256([9; 32]));
+                                }
+                                stellar_xdr::OperationBody::CreateAccount(op) => {
+                                    op.destination = stellar_xdr::AccountId(
+                                        stellar_xdr::PublicKey::PublicKeyTypeEd25519(Uint256(
+                                            [9; 32],
+                                        )),
+                                    );
+                                }
+                                _ => continue,
+                            }
+                            changed.tx.operations = operations.try_into().unwrap();
+                        }
+                        "memo" => changed.tx.memo = Memo::Id(987),
+                        "signatures" => {
+                            changed.signatures = vec![stellar_xdr::DecoratedSignature {
+                                hint: stellar_xdr::SignatureHint([0; 4]),
+                                signature: vec![1; 64].try_into().unwrap(),
+                            }]
+                            .try_into()
+                            .unwrap()
+                        }
+                        "operation" => {
+                            changed.tx.operations = vec![stellar_xdr::Operation {
+                                source_account: None,
+                                body: stellar_xdr::OperationBody::Inflation,
+                            }]
+                            .try_into()
+                            .unwrap()
+                        }
+                        _ => unreachable!(),
+                    }
+                    refusal(
+                        &case
+                            .rebuild(
+                                facts(&protected, &source()),
+                                &TransactionEnvelope::Tx(changed)
+                                    .to_xdr_base64(Limits::none())
+                                    .unwrap(),
+                            )
+                            .unwrap_err(),
+                        "simulation.divergence",
+                        None,
+                    );
+                }
+                let src = source();
+                let mut changed = facts(&protected, &src);
+                changed.sequence += 1;
+                refusal(
+                    &case.rebuild(changed, &prepared).unwrap_err(),
+                    "simulation.divergence",
+                    None,
+                );
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_commit_bounds_preserve_routes_and_actual_chain() {
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+            let protected = server(true);
+            let standard = server(false);
+            for case in Case::cases() {
+                let envelope = case.prepare(&protected);
+                let rebuilt = case
+                    .rebuild(facts(&protected, &source()), &envelope)
+                    .unwrap();
+                terms(&case.prepare(&standard), &rebuilt);
+                // The shared production builder retains the actual passphrase. Sign the
+                // same operation to observe its domain, which unsigned XDR cannot encode.
+                let mut builder = facts(&protected, &source()).builder(&envelope).unwrap();
+                match &case {
+                    Case::Pay {
+                        destination,
+                        asset,
+                        memo,
+                    } => {
+                        builder
+                            .payment(destination, StellarAmount::from_stroops(234), asset)
+                            .unwrap();
+                        builder.memo(memo).unwrap();
+                    }
+                    Case::Create => {
+                        builder
+                            .create_account(&destination(), StellarAmount::from_stroops(10_000_000))
+                            .unwrap();
+                    }
+                    Case::Claim(id) => {
+                        builder.claim_claimable_balance(&id.to_hex64()).unwrap();
+                    }
+                    Case::Trustline { asset, limit } => {
+                        builder.change_trust(asset, *limit).unwrap();
+                    }
+                }
+                signature(builder, &envelope).await;
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn protected_commit_deadlines_do_not_spend_protocol_nonce() {
+            {
+                let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+                let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(NOW);
+                let server = server(true);
+                for case in Case::cases() {
+                    let envelope = case.prepare(&server);
+                    for (cond, label) in [
+                        (Preconditions::None, "deadline_missing"),
+                        (time(0, NOW / 1000), "deadline_elapsed"),
+                        (time(0, NOW / 1000 + 30), "deadline_within_margin"),
+                        (time(0, NOW / 1000 + 121), "deadline_too_far"),
+                    ] {
+                        refusal(
+                            &case
+                                .rebuild(
+                                    facts(&server, &source()),
+                                    &with_condition(&envelope, cond),
+                                )
+                                .unwrap_err(),
+                            "simulation.deadline_invalid",
+                            Some(label),
+                        );
+                    }
+                }
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_commit_changed_deadline_keeps_nonce_binding() {
+            nonce_case(false).await;
+            nonce_case(true).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn routed_pay_changed_deadline_keeps_nonce_binding() {
+            nonce_case(true).await;
+        }
+
+        async fn nonce_case(routed: bool) {
+            use base64::Engine as _;
+            use std::sync::Arc;
+            use stellar_agent_nonce::{NonceMint, ReplayWindow};
+            use tokio::sync::Mutex;
+            struct Catalogue;
+            impl stellar_agent_nonce::ToolCatalogue for Catalogue {
+                fn is_registered(&self, name: &str) -> bool {
+                    Case::cases().iter().any(|c| c.tool() == name)
+                }
+            }
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let server = server(true);
+            let alias = &server.profile.mcp_nonce_key_alias;
+            keyring_core::Entry::new(&alias.service, &alias.account)
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([37; 32]))
+                .unwrap();
+            let mint = Arc::new(NonceMint::from_profile(&server.profile, "bounds").unwrap());
+            let expiry = now + 300_000;
+            let restriction =
+                routed.then(|| crate::tools::common::restricted_nonce_tests::lease(home.path()).0);
+            for case in Case::cases()
+                .into_iter()
+                .filter(|case| !routed || matches!(case, Case::Pay { .. }))
+            {
+                let envelope = case.prepare(&server);
+                let nonce = mint
+                    .mint(
+                        &Catalogue,
+                        envelope.as_bytes(),
+                        now,
+                        expiry,
+                        case.tool(),
+                        "stellar:testnet",
+                    )
+                    .unwrap();
+                let window = Mutex::new(ReplayWindow::new());
+                {
+                    let changed = with_condition(&envelope, time(0, now / 1000 + 80));
+                    assert_eq!(
+                        case.rebuild(facts(&server, &source()), &changed).unwrap(),
+                        changed
+                    );
+                    for (bytes, chain, tool, end) in [
+                        (changed.as_str(), "stellar:testnet", case.tool(), expiry),
+                        (envelope.as_str(), "stellar:mainnet", case.tool(), expiry),
+                        (envelope.as_str(), "stellar:testnet", "stellar_sign", expiry),
+                        (
+                            envelope.as_str(),
+                            "stellar:testnet",
+                            case.tool(),
+                            expiry + 1,
+                        ),
+                    ] {
+                        let error = commit_envelope_and_verify_nonce(
+                            &mint,
+                            &window,
+                            &nonce,
+                            bytes,
+                            end,
+                            chain,
+                            tool,
+                            now,
+                            restriction.as_ref(),
+                        )
+                        .await
+                        .unwrap_err();
+                        let crate::tools::common::ToolError::Business(result) = error else {
+                            panic!("business refusal")
+                        };
+                        refusal(
+                            &result,
+                            if chain == "stellar:mainnet" {
+                                "nonce.chain_mismatch"
+                            } else {
+                                "nonce.expired"
+                            },
+                            None,
+                        );
+                        assert!(window.lock().await.is_empty());
+                    }
+                }
+                if let Some(restriction) = restriction.as_ref() {
+                    clock.set(restriction.facts().expires_at_unix_ms);
+                    let error = commit_envelope_and_verify_nonce(
+                        &mint,
+                        &window,
+                        &nonce,
+                        &envelope,
+                        expiry,
+                        "stellar:testnet",
+                        case.tool(),
+                        now,
+                        Some(restriction),
+                    )
+                    .await
+                    .unwrap_err();
+                    let crate::tools::common::ToolError::Business(result) = error else {
+                        panic!("business refusal")
+                    };
+                    refusal(&result, "toolset.grant_expired", None);
+                    assert!(window.lock().await.is_empty());
+                    clock.set(now);
+                }
+                assert_eq!(
+                    case.rebuild(facts(&server, &source()), &envelope).unwrap(),
+                    envelope
+                );
+                commit_envelope_and_verify_nonce(
+                    &mint,
+                    &window,
+                    &nonce,
+                    &envelope,
+                    expiry,
+                    "stellar:testnet",
+                    case.tool(),
+                    now,
+                    restriction.as_ref(),
+                )
+                .await
+                .unwrap();
+                assert_eq!(window.lock().await.len(), 1);
+                let error = commit_envelope_and_verify_nonce(
+                    &mint,
+                    &window,
+                    &nonce,
+                    &envelope,
+                    expiry,
+                    "stellar:testnet",
+                    case.tool(),
+                    now,
+                    restriction.as_ref(),
+                )
+                .await
+                .unwrap_err();
+                let crate::tools::common::ToolError::Business(result) = error else {
+                    panic!("business refusal")
+                };
+                refusal(&result, "nonce.replayed", None);
+            }
+        }
+    }
+    pub fn source() -> String {
+        stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn destination() -> String {
+        stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn server(protected: bool) -> crate::server::WalletServer {
+        let profile =
+            stellar_agent_core::profile::Profile::builder_testnet("svc", "acct", "n", "a")
+                .with_noop_engine()
+                .protections(if protected {
+                    stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent
+                } else {
+                    stellar_agent_core::profile::ProtectionSetting::Standard
+                })
+                .build();
+        crate::server::WalletServer::new(profile).unwrap()
+    }
+    pub fn decode(xdr: &str) -> TransactionEnvelope {
+        TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+    }
+    pub fn bounds(xdr: &str, max: u64) {
+        let TransactionEnvelope::Tx(tx) = decode(xdr) else {
+            panic!("classic")
+        };
+        let Preconditions::Time(bounds) = tx.tx.cond else {
+            panic!("protected bounds required")
+        };
+        assert_eq!((bounds.min_time.0, bounds.max_time.0), (0, max));
+        assert_eq!(tx.tx.operations.len(), 1);
+        assert_eq!(tx.tx.seq_num.0, 92);
+        assert_eq!(tx.tx.fee, 137);
+        assert_eq!(
+            tx.tx.source_account,
+            stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256([1; 32]))
+        );
+        assert!(tx.signatures.is_empty());
+    }
+    fn hash(envelope: &TransactionEnvelope) -> [u8; 32] {
+        let TransactionEnvelope::Tx(tx) = envelope else {
+            panic!("classic")
+        };
+        let payload = TransactionSignaturePayload {
+            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.tx.clone()),
+        };
+        Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into()
+    }
+    pub fn terms(standard: &str, protected: &str) {
+        bounds(protected, NOW / 1000 + 120);
+        let standard = decode(standard);
+        let protected = decode(protected);
+        let actual = stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &protected,
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let expected: String = hash(&protected)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            stellar_agent_network::submit::compute_local_tx_hash_hex(
+                &protected,
+                MAINNET_PASSPHRASE
+            )
+            .unwrap()
+        );
+        let TransactionEnvelope::Tx(mut bounded) = protected else {
+            panic!("classic")
+        };
+        bounded.tx.cond = Preconditions::None;
+        assert_eq!(TransactionEnvelope::Tx(bounded), standard);
+    }
+    pub async fn signature(builder: stellar_agent_network::ClassicOpBuilder, unsigned: &str) {
+        use ed25519_dalek::Signer as _;
+        let key = stellar_agent_network::signing::SoftwareSigningKey::new_from_bytes([1; 32]);
+        let signed = builder.build_and_sign(&key).await.unwrap();
+        let TransactionEnvelope::Tx(tx) = decode(&signed) else {
+            panic!("classic")
+        };
+        let expected =
+            ed25519_dalek::SigningKey::from_bytes(&[1; 32]).sign(&hash(&decode(unsigned)));
+        assert_eq!(tx.signatures.len(), 1);
+        assert_eq!(tx.signatures[0].signature.as_slice(), expected.to_bytes());
+        let TransactionEnvelope::Tx(unsigned) = decode(unsigned) else {
+            panic!("classic")
+        };
+        assert_eq!(tx.tx, unsigned.tx);
+    }
 }
 
 /// Test-only: asserts the shared business-error envelope invariants
@@ -1113,7 +2242,7 @@ pub(crate) fn build_tool_registry()
 
 /// Renders a typed policy denial as the wire error an agent branches on.
 ///
-/// The wire code is the reason's own `policy.deny.*` code and the message
+/// The wire code is the reason's `policy.deny.*` or `account.*` code; the message
 /// carries the redacted reason, so no structured detail is lost in the move
 /// from the JSON-RPC `data` field.
 ///
@@ -1289,8 +2418,9 @@ pub(crate) fn approval_consumed_error() -> rmcp::model::CallToolResult {
 /// Maps a payment recovery refusal to its wire result.
 ///
 /// Expiry and absence keep the uniform `policy.approval_required`; only an
-/// inconsistent recovery binding is `approval.entry_inconsistent`. Every other
-/// error returns `None`, and the caller keeps its own refusal for it.
+/// inconsistent recovery binding is `approval.entry_inconsistent`. Rejected and
+/// consumed approvals map to their policy refusals. Other errors return `None`,
+/// and the caller keeps its own refusal for them.
 pub(crate) fn payment_recovery_wire_error(
     error: &stellar_agent_core::approval::ApprovalError,
     profile_name: &str,
@@ -1705,9 +2835,12 @@ impl WalletServer {
         .await
     }
 
-    /// Evaluates a toolset payment's effects before the routed account read.
-    /// Account reserve and balance floor checks run strictly at the routed
-    /// gate. This gate records no spending and supplies no account views.
+    /// Evaluates a toolset payment's effects before the routed account read,
+    /// in its own frame and instant, deferring `minimum_reserve` and
+    /// `balance_floor`. The off-mainnet route carries this provisional outer
+    /// outcome as a constraint, and [`Self::toolset_governing_outcome`]
+    /// evaluates the same outer rule strictly in the routed frame.
+    /// This gate records no spending and supplies no account views.
     /// Its only caller passes a value on a server without mainnet context.
     pub(crate) async fn dispatch_gate_provisional(
         &self,
@@ -1820,16 +2953,19 @@ impl WalletServer {
     /// that was skipped or refused, so obligations of earlier passes are
     /// delivered too.
     ///
-    /// A call whose `business_id` is already stored replays or conflicts
-    /// before it builds anything, so its pass runs no recovery stage. The
-    /// stored-id read is local and sends no request.
+    /// [`submission_flow::reconcile_dispatch`] selects the stages: a call
+    /// whose `business_id` is already stored replays or conflicts before it
+    /// builds anything, so its pass runs no recovery stage, and neither does
+    /// a call whose stored-id read fails, which is logged once. The stored-id
+    /// read is local and sends no request. On testnet the pass keeps pending
+    /// every hold whose exposure classification is protected or ambiguous.
+    ///
+    /// [`submission_flow::reconcile_dispatch`]: stellar_agent_network::submission_flow::reconcile_dispatch
     async fn reconcile_open_reservations(&self, business_id: Option<&str>) {
         use stellar_agent_network::submission_flow::{self, ReconcilePass};
         let profile_name = self.profile_name_for_approval();
         let receipts = submission_flow::open_receipts(&profile_name).ok();
         let window = self.window_store.clone();
-        let stored =
-            submission_flow::business_id_is_stored(self.security_profile(), &window, business_id);
         let pass = match (
             stellar_agent_core::timefmt::now_unix_ms(),
             self.context.primary_client(),
@@ -1838,36 +2974,23 @@ impl WalletServer {
             (Ok(_), Err(_)) => ReconcilePass::ClientUnavailable,
             (Ok(now_ms), Ok(client)) => {
                 let oracle = self.settlement_oracle();
-                let writer = || {
-                    crate::tools::value_audit::require_value_audit_writer(
-                        self.security_profile(),
-                        &profile_name,
-                        self.audit_binding,
-                    )
-                };
-                if stored {
-                    submission_flow::reconcile_legacy_pass(
-                        self.security_profile(),
-                        &window,
-                        &client,
-                        oracle.as_ref(),
-                        receipts.as_ref(),
-                        now_ms,
-                        writer,
-                    )
-                    .await
-                } else {
-                    submission_flow::reconcile_pass(
-                        self.security_profile(),
-                        &window,
-                        &client,
-                        oracle.as_ref(),
-                        receipts.as_ref(),
-                        now_ms,
-                        writer,
-                    )
-                    .await
-                }
+                submission_flow::reconcile_dispatch(
+                    self.security_profile(),
+                    &window,
+                    &client,
+                    oracle.as_ref(),
+                    receipts.as_ref(),
+                    now_ms,
+                    business_id,
+                    || {
+                        crate::tools::value_audit::require_value_audit_writer(
+                            self.security_profile(),
+                            &profile_name,
+                            self.audit_binding,
+                        )
+                    },
+                )
+                .await
             }
         };
         let _ = submission_flow::finish_reconciliation(
@@ -1887,7 +3010,7 @@ impl WalletServer {
     }
 
     /// Checks policy inputs against the profile-bound descriptor.
-    fn checked_policy_descriptor(
+    pub(super) fn checked_policy_descriptor(
         &self,
         tool_name: &'static str,
         args_value: &Value,
@@ -2211,9 +3334,9 @@ impl WalletServer {
         }))
     }
 
-    /// The observed source facts of the classic mainnet evaluations of
-    /// `tools`: `Some` when the server evaluates under a verified mainnet
-    /// policy whose first rule matching one of the tools carries a balance
+    /// The observed source facts of the classic evaluations of `tools`:
+    /// `Some` when the server evaluates under a verified policy whose
+    /// first rule matching one of the supplied tools carries a balance
     /// floor. One preparation or commit passes the same facts to each of its
     /// evaluations.
     ///
@@ -2245,33 +3368,66 @@ impl WalletServer {
         trustline_assets: &[stellar_agent_network::Asset],
         tools: &[&'static str],
     ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
-        use stellar_agent_network::policy_state::{FloorSource, floor_rule_matches};
-        let Some(policy) = self.mainnet_evaluation_policy() else {
+        use stellar_agent_network::policy_state::{ClassicFloorRequest, read_classic_floor};
+        let Some(policy) = self.verified_policy.as_deref() else {
             return Ok(None);
         };
         let engine = policy.engine();
-        if !tools
+        let descriptors: Vec<_> = tools
             .iter()
             .filter_map(|tool| self.policy_descriptor(tool))
-            .any(|tool| floor_rule_matches(&engine, &tool))
-        {
-            return Ok(None);
-        }
-        FloorSource::read_requesting(
+            .collect();
+        read_classic_floor(ClassicFloorRequest {
             client,
             source,
             trustline_assets,
-            &self.window_store,
-            self.security_profile(),
-            stellar_agent_network::operational::readiness_deadline(),
-        )
-        .await
-        .map(Some)
-        .map_err(|error| {
-            ToolError::Business(ledger_err_result(&stellar_agent_core::WalletError::from(
-                error,
-            )))
+            store: &self.window_store,
+            profile: self.security_profile(),
+            engine: &engine,
+            tools: &descriptors,
+            deadline: stellar_agent_network::operational::readiness_deadline(),
         })
+        .await
+        .map_err(|error| {
+            let wallet_error = stellar_agent_core::WalletError::from(error);
+            ToolError::Business(
+                crate::tools::submission_record::policy_denial_result(&wallet_error)
+                    .unwrap_or_else(|| ledger_err_result(&wallet_error)),
+            )
+        })
+    }
+
+    pub(crate) async fn classic_commit_floor_source(
+        &self,
+        client: &stellar_agent_network::StellarRpcClient,
+        source: &str,
+        commit_tool: &'static str,
+        prepare_tool: &'static str,
+    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
+        self.classic_commit_floor_source_requesting(client, source, &[], commit_tool, prepare_tool)
+            .await
+    }
+
+    pub(crate) async fn classic_commit_floor_source_requesting(
+        &self,
+        client: &stellar_agent_network::StellarRpcClient,
+        source: &str,
+        trustline_assets: &[stellar_agent_network::Asset],
+        commit_tool: &'static str,
+        prepare_tool: &'static str,
+    ) -> Result<Option<stellar_agent_network::policy_state::FloorSource>, ToolError> {
+        if self.mainnet_context.is_some() {
+            self.classic_floor_source_requesting(
+                client,
+                source,
+                trustline_assets,
+                &[commit_tool, prepare_tool],
+            )
+            .await
+        } else {
+            self.classic_floor_source_requesting(client, source, trustline_assets, &[commit_tool])
+                .await
+        }
     }
 
     /// Evaluates the paired commit before an admitted preparation persists approval.
@@ -2360,13 +3516,14 @@ impl WalletServer {
     ///
     /// # Errors
     ///
-    /// `policy.deny.<reason>` when the preparation name denies, and the
+    /// `policy.deny.<reason>` or `account.*` when the preparation name denies, and the
     /// evaluation's own refusal, such as `policy.engine_required` or
     /// `wallet.clock_error`, when it cannot evaluate. `account.unread` when
     /// the preparation name's rule carries a native `balance_floor` and the
     /// commit name's rule carries none, or a lower one. Signing resolution
-    /// evaluates the commit name alone, so the locked mint rechecks only that
-    /// name's floor, which must be the highest floor that admitted the call.
+    /// binds the commit name's floor, which must cover the prepare name's floor.
+    /// A restricted payment also binds the outer toolset rule's floor;
+    /// the greater minimum constrains the same locked mint.
     pub(crate) async fn commit_governing_outcome(
         &self,
         outcome: DispatchOutcome,
@@ -2421,20 +3578,28 @@ impl WalletServer {
     /// commit's governing outcome, composed with the invocation's outer
     /// `stellar_toolset_invoke` rule.
     ///
-    /// Without a mainnet context the outer outcome is `carried`, the
-    /// invocation's outer gate outcome. With one, the outer rule evaluates
+    /// On every chain the outer rule evaluates strictly: over
     /// `authoritative_args` plus the raw `toolset` and `action`, with the
-    /// payment's value class and views, in `routed`'s frame and instant.
-    /// An approval requirement of either rule governs, the routed one on a
-    /// tie. When only the outer rule requires approval, its request and
-    /// mainnet decision govern. The routed effects stay the audit and hold
-    /// source, and the earlier absolute end of both rules bounds the result.
+    /// payment's value class and the supplied account and identity views, in
+    /// `routed`'s frame and instant. The strict outcome composes with
+    /// `routed` first: an approval requirement of either rule governs, the
+    /// routed one on a tie, and when only the outer rule requires approval
+    /// its request and mainnet decision govern. The routed effects stay the
+    /// audit and hold source, and the earlier absolute end bounds the
+    /// result.
+    ///
+    /// `carried`, the off-mainnet invocation's provisional outer gate
+    /// outcome, then composes as a further constraint: its approval
+    /// requirement governs when the fresh result allows, a fresh request
+    /// wins a tie with it, and its absolute end, never restarted, bounds the
+    /// result.
     ///
     /// # Errors
     ///
-    /// `policy.deny.<reason>` when the outer rule denies, on every chain;
-    /// `policy.unexpected_decision` for an end that does not lie after the
-    /// routed instant; and the outer evaluation's own refusals.
+    /// The denial's wire code when the strict outer rule denies, on every
+    /// chain and before any check of `carried`; `policy.unexpected_decision`
+    /// for an end, `carried`'s included, that does not lie after the routed
+    /// instant; and the outer evaluation's own refusals.
     #[allow(
         clippy::too_many_arguments,
         reason = "the outer rule reads the raw names, the payment's arguments, and its views"
@@ -2452,28 +3617,34 @@ impl WalletServer {
     ) -> Result<DispatchOutcome, ToolError> {
         let snapshot = Arc::clone(routed.snapshot()?);
         let now_ms = snapshot.policy.now_ms();
-        let outer = match carried {
-            Some(carried) => carried_outer_evaluation(carried, now_ms)?,
-            None => {
-                let mut outer_args = authoritative_args.clone();
-                outer_args["toolset"] = Value::String(toolset.to_owned());
-                outer_args["action"] = Value::String(action.to_owned());
-                self.evaluate_policy_in_snapshot(
-                    "stellar_toolset_invoke",
-                    &outer_args,
-                    chain_id,
-                    Some(stellar_agent_core::policy::v1::value::derive_value_class(
-                        "stellar_pay_commit",
-                        authoritative_args,
-                    )),
-                    account_view,
-                    identity_view,
-                    &snapshot,
-                )
-                .await?
-            }
-        };
-        compose_toolset_outer(routed, outer, now_ms, self.mainnet_context.is_some())
+        let mainnet = self.mainnet_context.is_some();
+        let mut outer_args = authoritative_args.clone();
+        outer_args["toolset"] = Value::String(toolset.to_owned());
+        outer_args["action"] = Value::String(action.to_owned());
+        let strict = self
+            .evaluate_policy_in_snapshot(
+                "stellar_toolset_invoke",
+                &outer_args,
+                chain_id,
+                Some(stellar_agent_core::policy::v1::value::derive_value_class(
+                    "stellar_pay_commit",
+                    authoritative_args,
+                )),
+                account_view,
+                identity_view,
+                &snapshot,
+            )
+            .await?;
+        let governing = compose_toolset_outer(routed, strict, now_ms, mainnet)?;
+        match carried {
+            Some(carried) => compose_toolset_outer(
+                governing,
+                carried_outer_evaluation(carried, now_ms)?,
+                now_ms,
+                mainnet,
+            ),
+            None => Ok(governing),
+        }
     }
 
     /// The payer's account input of a mainnet x402 preparation of `tool`
@@ -2487,12 +3658,16 @@ impl WalletServer {
     /// The client, readiness, account read, and native exposure refusals,
     /// as business results.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) async fn x402_payer_view(
+    pub(crate) async fn x402_payer_view<F>(
         &self,
-        client: impl FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+        primary: &mut LazyPrimaryClient<F>,
+        early_deadline: &mut LazyReadinessDeadline,
         payer: &str,
         tool: &'static str,
-    ) -> Result<Option<stellar_agent_network::policy_state::PayerView>, ToolError> {
+    ) -> Result<Option<stellar_agent_network::policy_state::PayerView>, ToolError>
+    where
+        F: FnOnce() -> Result<stellar_agent_network::StellarRpcClient, WalletError>,
+    {
         use stellar_agent_network::policy_state::{
             FloorSource, PayerView, floor_rule_matches, reserve_rule_matches,
         };
@@ -2508,11 +3683,11 @@ impl WalletServer {
         if !floor && !reserve_rule_matches(&engine, &descriptor) {
             return Ok(None);
         }
-        let client = client().map_err(|error| refusal(&error))?;
-        let deadline = stellar_agent_network::operational::readiness_deadline();
+        let client = primary.get().map_err(|error| refusal(&error))?;
+        let deadline = early_deadline.get();
         if floor {
             return FloorSource::read(
-                &client,
+                client,
                 payer,
                 &self.window_store,
                 self.security_profile(),
@@ -2522,9 +3697,18 @@ impl WalletServer {
             .map(|floor| Some(PayerView::Floor(floor)))
             .map_err(|error| refusal(&WalletError::from(error)));
         }
+        // Reserve-only payer preparation enforces endpoint identity and
+        // operational readiness under the shared deadline before reading the
+        // account.
+        self.probe_write_endpoint(client, deadline)
+            .await
+            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
+        self.check_write_endpoint_ready(client, deadline)
+            .await
+            .map_err(|error| ToolError::Business(endpoint_refusal_result(&error)))?;
         stellar_agent_network::operational::read_within_readiness_deadline(
             deadline,
-            stellar_agent_network::fetch_account(&client, payer, &[]),
+            stellar_agent_network::fetch_account(client, payer, &[]),
         )
         .await
         .map(|view| Some(PayerView::Plain(view)))
@@ -2603,9 +3787,10 @@ impl WalletServer {
         // keyring reads, an HMAC verify and a receipt-store read per call for
         // an answer nothing in that call uses.
         //
-        // On mainnet the pass runs only on the startup enablement record and
-        // a fresh per-call check of it; a failed check refuses the dispatch as
-        // the value tools refuse it.
+        // Outside preparation, non-read-only dispatches with a window store
+        // reconcile reservations when settlement is allowed, then observe the
+        // window store before policy evaluation. On mainnet, settlement checks
+        // the startup enablement record again; a failed check refuses dispatch.
         if !matches!(mode, GateMode::Preparation)
             && descriptor.value_kind != stellar_agent_core::policy::ToolValueKind::ReadOnly
             && self.policy_engine.window_state_store().is_some()
@@ -2730,7 +3915,10 @@ enum GateMode<'a> {
     )]
     Preparation,
     /// Settles reservations like `Strict` and defers `minimum_reserve` and
-    /// `balance_floor` to a later strict gate with a live account read.
+    /// `balance_floor`. The routed gate checks its own criteria against a live
+    /// account read, and the strict outer evaluation in the routed frame
+    /// checks the outer rule's; the off-mainnet route carries this
+    /// provisional outer outcome as a constraint.
     Provisional,
     /// Hydrates from the approval facade's verified image. The frame
     /// evaluates at the instant the facade read that image.
@@ -2790,7 +3978,7 @@ fn invalid_policy_interval() -> ToolError {
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` for a mainnet denial and
+/// `policy.deny.<reason>` or `account.*` for a mainnet denial and
 /// `policy.unexpected_decision` for a decision this build does not map or a
 /// lifetime the request cannot carry.
 fn stricter_outcome(
@@ -2874,7 +4062,8 @@ fn stricter_outcome(
 
 /// The outer rule's outcome a toolset invocation carries from its outer
 /// gate, as an evaluation read at the routed instant `now_ms`: its lifetime
-/// is what remains of its absolute end.
+/// is what remains of its absolute end. It constrains the strict outer
+/// composition and never replaces the strict evaluation.
 ///
 /// # Errors
 ///
@@ -2909,7 +4098,7 @@ fn carried_outer_evaluation(
 ///
 /// # Errors
 ///
-/// `policy.deny.<reason>` for an outer denial and the refusals of
+/// The denial's wire code for an outer denial and the refusals of
 /// [`stricter_outcome`].
 fn compose_toolset_outer(
     routed: DispatchOutcome,
@@ -2954,28 +4143,35 @@ fn envelope_decode_error_kind(
 ///    On failure: indistinguishability — `Expired`/`HmacMismatch` collapse
 ///    to a single generic message; other variants use `wire_code()` + Display.
 /// 2. Acquire `replay_window` lock briefly (no I/O inside lock). With a
-///    `restriction`, refuse `toolset.grant_expired` when its grant has ended
-///    on a fresh mainnet clock, recording nothing. Then evict expired and
-///    record the nonce. On `Replayed` → typed `nonce.replayed` error.
+///    `restriction` or a rebuilt `candidate`, on any chain, read the
+///    authorization clock once after the lock. A `restriction` whose grant
+///    has ended at that time refuses `toolset.grant_expired`. Then a
+///    `candidate` deadline that leaves at most the send margin, or reaches its
+///    authority end or the ceiling, refuses
+///    `network.mainnet_authorization_refused`. An unreadable clock refuses
+///    `wallet.clock_error`. Each refusal records nothing. Then evict expired
+///    and record the nonce. On `Replayed` → typed
+///    `nonce.replayed` error.
 ///
 /// The caller keeps ownership of the restriction for the signing that follows.
 ///
 /// # Errors
 ///
-/// Returns `rmcp::ErrorData::internal_error` with the wire codes below.  All
-/// wire codes are byte-identical to the pre-extraction inline code; see
-/// [`stellar_agent_nonce::NonceError::wire_code`] for the source of truth on
-/// the per-variant mapping (the table below mirrors that mapping plus the
-/// indistinguishability collapse).
+/// Returns [`ToolError::Business`] with the wire codes below, except a
+/// `spawn_blocking` join failure, which is [`ToolError::Protocol`]
+/// `internal_error`. The nonce wire codes follow
+/// [`stellar_agent_nonce::NonceError::wire_code`] (the table below mirrors
+/// that mapping plus the indistinguishability collapse).
 ///
-/// | Wire code | Trigger | Detail format |
-/// |---|---|---|
-/// | `nonce.expired` | `NonceError::Expired` OR `NonceError::HmacMismatch` (indistinguishability collapse) | `"nonce expired or invalid; re-simulate to obtain a fresh nonce"` |
-/// | `nonce.replayed` | replay window already contains this nonce | `"this nonce has already been used; re-simulate to obtain a fresh nonce"` |
-/// | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
-/// | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
-/// | `toolset.grant_expired` | the restricting grant ended before the window lock was held | fixed message |
-/// | `internal_error` | the mainnet clock is unavailable for a restriction | `"clock unavailable: <e>"` |
+/// | Channel | Wire code | Trigger | Detail format |
+/// |---|---|---|---|
+/// | business | `nonce.expired` | `NonceError::Expired` OR `NonceError::HmacMismatch` (indistinguishability collapse) | `"nonce expired or invalid; re-simulate to obtain a fresh nonce"` |
+/// | business | `nonce.replayed` | replay window already contains this nonce | `"this nonce has already been used; re-simulate to obtain a fresh nonce"` |
+/// | business | `<other wire_code>` | any other typed `NonceError` variant | the variant's Display message WITHOUT the wire-code prefix |
+/// | protocol | `internal_error` | tokio `spawn_blocking` join failure | `"spawn_blocking join error: <e>"` |
+/// | business | `toolset.grant_expired` | the restricting grant has ended at the clock read after the replay lock | fixed message |
+/// | business | `network.mainnet_authorization_refused` | after the grant check, the candidate's `max_time_s` leaves at most the 30-second send margin or its authority end is zero (`DeadlineWithinMargin`), or it reaches the authority end or exceeds the 120-second ceiling (`DeadlineTooFar`) | the refusal's message |
+/// | business | `wallet.clock_error` | the authorization clock is unavailable after the replay lock, for a restriction or a candidate, recording nothing | the wallet clock error envelope |
 ///
 /// # Design notes
 ///
@@ -3011,6 +4207,39 @@ pub(crate) async fn commit_envelope_and_verify_nonce(
     now_ms: u64,
     restriction: Option<&stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
 ) -> Result<(), ToolError> {
+    commit_envelope_and_verify_nonce_with_candidate(
+        nonce_mint,
+        replay_window,
+        nonce,
+        envelope_xdr,
+        expires_at_unix_ms,
+        chain_id,
+        tool_name,
+        now_ms,
+        restriction,
+        None,
+    )
+    .await
+}
+
+/// Authenticates original preparation bytes and checks the rebuilt candidate's
+/// timing after the replay wait. The candidate contains no replacement nonce facts.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "original proof plus checked candidate timing"
+)]
+pub(crate) async fn commit_envelope_and_verify_nonce_with_candidate(
+    nonce_mint: &Arc<NonceMint>,
+    replay_window: &TokioMutex<ReplayWindow>,
+    nonce: &Nonce,
+    envelope_xdr: &str,
+    expires_at_unix_ms: u64,
+    chain_id: &str,
+    tool_name: &'static str,
+    now_ms: u64,
+    restriction: Option<&stellar_agent_network::mainnet::restriction::ToolsetRestriction>,
+    candidate: Option<(u64, u64)>,
+) -> Result<(), ToolError> {
     // Phase 1 — HMAC + expiry + chain check inside spawn_blocking (keyring sync I/O;
     // must not block the Tokio executor).
     let nonce_mint_clone = Arc::clone(nonce_mint);
@@ -3042,25 +4271,31 @@ pub(crate) async fn commit_envelope_and_verify_nonce(
         return Err(ToolError::Business(nonce_verification_error_result(&err)));
     }
 
-    // Phase 2: replay window lock is held only for evict_expired + record_verified_nonce
+    // Phase 2: replay window lock is held for the clock read and the grant and
+    // candidate checks below, then evict_expired + record_verified_nonce
     // (no I/O; sub-microsecond on non-contended path).
     #[cfg(test)]
     restricted_nonce_tests::replay_waiting();
     let mut replay_window_guard = replay_window.lock().await;
-    // A restricting grant must still be live after both waits above, on a
-    // clock read now, before the window records the nonce.
-    if let Some(restriction) = restriction {
-        let now = stellar_agent_network::mainnet::clock::now_ms().map_err(|e| {
-            ToolError::Protocol(ErrorData::internal_error(
-                format!("internal_error: clock unavailable: {e}"),
-                None,
-            ))
-        })?;
-        if restriction.check_unexpired(now).is_err() {
+    // A restricting grant must still be live, and a rebuilt candidate's
+    // deadline still timely, after both waits above, on a clock read now,
+    // before the window records the nonce.
+    if restriction.is_some() || candidate.is_some() {
+        let now = stellar_agent_network::clock::now_ms()
+            .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
+        if restriction.is_some_and(|restriction| restriction.check_unexpired(now).is_err()) {
             return Err(ToolError::Business(business_error_result(
                 "toolset.grant_expired",
                 "the verified grant has expired; the first-invoke approval is required again",
             )));
+        }
+        if let Some((max_time_s, authority_end_ms)) = candidate {
+            stellar_agent_network::operation_entry::canonical_candidate_timing(
+                max_time_s,
+                now,
+                authority_end_ms,
+            )
+            .map_err(|error| ToolError::Business(ledger_err_result(&error.into())))?;
         }
     }
     // Evict before record to bound HashMap memory growth.
@@ -3280,8 +4515,8 @@ pub(crate) fn authority_refusal_result(
 /// The attestation binds the profile name and chain id. Call this gate
 /// **before** [`commit_envelope_and_verify_nonce`] per the commit-step ordering:
 ///
-/// > dispatch_gate → re-derive args → re-evaluate → **attestation gate** →
-/// > nonce HMAC+replay → sign+submit+persist
+/// > decode arguments → validate addresses → probe endpoint → policy gate →
+/// > **attestation gate** → nonce HMAC+replay → sign+submit+persist
 ///
 /// Calling nonce-verify before attestation would allow a timing oracle: a
 /// forged attestation could observe whether it reached the nonce-expiry check,
@@ -3300,7 +4535,7 @@ pub(crate) fn authority_refusal_result(
 /// 5. Entry is not expired.
 /// 6. The kind matches the tool, and the envelope SHA-256 matches the stored hash.
 /// 7. Attestation key loads from the keyring.
-/// 8. HMAC-SHA256 verifies byte-for-byte (constant-time).
+/// 8. A version 4 scope verifies HMAC-SHA256 byte-for-byte (constant-time).
 ///
 /// This wrapper names no operation, so it admits no mainnet proof: on a
 /// mainnet server, after the receipt check, every supplied proof refuses.
@@ -3310,7 +4545,13 @@ pub(crate) fn authority_refusal_result(
 ///
 /// Live rejection and consumption markers retain their terminal error codes.
 /// A durable receipt holding the nonce also reports `policy.approval_consumed`.
-/// Other failures produce [`approval_required_indistinguishable`].
+/// Off mainnet, nonce-marker tools (`stellar_sep43_sign_transaction`,
+/// `stellar_x402_create_payment`, `stellar_x402_authenticated_payment`)
+/// propagate `approval.spent_record_unavailable` when the protected spent
+/// record cannot be used, or its lock is unavailable without a matching nonce
+/// marker. A matching marker reports consumption even while the lock is held.
+/// Other failures produce
+/// [`approval_required_indistinguishable`].
 /// Internal debug tracing identifies the refusal for operator forensics.
 ///
 /// Returns `Ok(None)` when `dispatch_outcome` is `DispatchOutcome::Allow` off
@@ -3424,6 +4665,12 @@ pub(crate) async fn verify_attestation_subject_gate(
     if matches!(&receipt_hold, Ok(Some(_))) {
         return Err(approval_consumed_error());
     }
+    let uses_nonce_marker = matches!(
+        tool_name,
+        "stellar_sep43_sign_transaction"
+            | "stellar_x402_create_payment"
+            | "stellar_x402_authenticated_payment"
+    );
 
     // A mainnet approval verifies only against its durable record, so the
     // version 4 HMAC below never admits a mainnet commit, also on a server
@@ -3443,6 +4690,14 @@ pub(crate) async fn verify_attestation_subject_gate(
         .await
         .map(Some);
     }
+
+    let spent = uses_nonce_marker
+        .then(|| {
+            server
+                .lock_approval_spent(approval_nonce_str)
+                .map_err(|err| err.into_result(approval_consumed_error))
+        })
+        .transpose()?;
 
     // 3. Open store and look up entry.
     //
@@ -3495,6 +4750,9 @@ pub(crate) async fn verify_attestation_subject_gate(
     };
 
     // 5. Confirm the approval's clock interval.
+    if let Some(spent) = &spent {
+        spent.check_expiry(entry.expires_at_unix_ms)?;
+    }
     let now_ms_attest = server.clock.now_unix_ms().map_err(|e| {
         tracing::debug!(error = %e, tool = tool_name, "clock error for expiry check");
         approval_required_indistinguishable(&profile_name)
@@ -3625,12 +4883,29 @@ pub(crate) async fn verify_attestation_subject_gate(
         return Err(approval_required_indistinguishable(&profile_name));
     }
 
+    // 6b. A payment or trustline payload can come from a SEP-43 sign-only
+    //     request whose spent marker is pruned, so its expiry must lie above
+    //     the protected clock floor. The check also refuses an approval that
+    //     was never spent when its expiry lies at or below the floor, and
+    //     refuses when the record cannot be read or parsed.
+    if spent.is_none()
+        && matches!(
+            expected.kind,
+            stellar_agent_core::approval::witness::ApprovedKind::Payment
+                | stellar_agent_core::approval::witness::ApprovedKind::Trustline
+        )
+    {
+        server.check_approval_floor(entry.expires_at_unix_ms)?;
+    }
+
     // 7. Load attestation key from keyring (zeroized via drop).
     let attestation_key = load_attestation_key(&server.profile)?;
 
-    // 8. Verify HMAC (constant-time) under the layout the record names; a
-    // version this build does not read verifies nothing.
-    let Some(scope) = entry.attestation_scope() else {
+    // 8. Standard testnet commits accept only version 4. Retained protected
+    // consent cannot become an HMAC-only approval after a protection switch.
+    let Some(scope @ stellar_agent_core::approval::AttestationScope::V4(..)) =
+        entry.attestation_scope()
+    else {
         tracing::debug!(
             nonce = %approval_nonce_str,
             tool = tool_name,
@@ -3693,9 +4968,6 @@ async fn mainnet_proof_gate(
     operation: Option<stellar_agent_network::policy_state::OperationId>,
     tool_name: &'static str,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, rmcp::model::CallToolResult> {
-    use stellar_agent_network::policy_state::approvals::{
-        ApprovalStatus, VerifiedConsentDelivery, require_consent_evidence_time,
-    };
     let profile_name = server.profile_name_for_approval();
     // Preserve the key-loader's indistinguishable rendering and operator diagnostics.
     let _key = load_attestation_key(server.security_profile())?;
@@ -3744,35 +5016,13 @@ async fn mainnet_proof_gate(
     }
     #[cfg(all(test, feature = "mainnet-write"))]
     tests::mainnet::delivery_fault(&profile_name);
-    let delivery = ApprovalStatus::new(&server.window_store, server.security_profile())
-        .consent_delivery(&witness)
-        .map_err(|_| approval_required_indistinguishable(&profile_name))?;
-    let (identity, reference) = match &delivery {
-        VerifiedConsentDelivery::Unenforced => return Ok(witness),
-        VerifiedConsentDelivery::Queued {
-            identity,
-            reference,
-        } => (identity, Some(reference)),
-        VerifiedConsentDelivery::DirectAnchored { identity }
-        | VerifiedConsentDelivery::Ended { identity } => (identity, None),
-    };
-    let checked = (|| -> Result<(), stellar_agent_core::WalletError> {
-        let (writer, _readiness) = server.write_audit()?;
-        let mut writer = writer.lock().map_err(|_| {
-            stellar_agent_core::WalletError::from(
-                stellar_agent_core::error::ValidationError::AuditWriterOpenFailed {
-                    profile: profile_name.clone(),
-                },
-            )
-        })?;
-        let floor = stellar_agent_core::audit_log::require_consent_delivered(
-            &mut writer,
-            identity,
-            reference,
-            &profile_name,
-        )?;
-        require_consent_evidence_time(&witness, floor)
-    })();
+    let checked = stellar_agent_network::operation_entry::require_consent_delivery(
+        &server.window_store,
+        server.security_profile(),
+        &profile_name,
+        &witness,
+        || server.write_audit(),
+    );
     checked.map_err(|error| {
         if matches!(
             error,
@@ -3824,7 +5074,6 @@ pub(crate) fn durable_proof_witness(
     operation: Option<stellar_agent_network::policy_state::OperationId>,
 ) -> Result<stellar_agent_core::approval::witness::ApprovalWitness, stellar_agent_core::WalletError>
 {
-    use stellar_agent_core::ApprovalFailure;
     use stellar_agent_network::policy_state::approvals::{
         ApprovalStatus, consent_evidence_time_floor, delivery_enforced,
     };
@@ -3833,17 +5082,18 @@ pub(crate) fn durable_proof_witness(
     let facts = ApprovalStatus::new(&server.window_store, profile)
         .facts_by_nonce(nonce)
         .map_err(stellar_agent_network::operation_entry::operation_refusal)?;
-    let wall = stellar_agent_network::mainnet::clock::now_ms()?;
+    let wall = stellar_agent_network::clock::now_ms()?;
     let now = match &facts {
         Some(facts) if delivery_enforced(&profile_name, facts.record().kind) => {
             wall.max(consent_evidence_time_floor(profile, &profile_name)?)
         }
         _ => wall,
     };
-    let witness = match intent {
+    match intent {
         Some((intent, decision)) => {
             stellar_agent_core::approval::witness::verify_durable_intent_approval(
                 facts.as_ref(),
+                operation.as_ref().map(|id| id.as_bytes()),
                 presented,
                 profile,
                 &profile_name,
@@ -3851,31 +5101,18 @@ pub(crate) fn durable_proof_witness(
                 decision,
                 policy,
                 now,
-            )?
+            )
         }
         None => stellar_agent_core::approval::witness::verify_durable_approval(
             facts.as_ref(),
+            operation.as_ref().map(|id| id.as_bytes()),
             presented,
             profile,
             &profile_name,
             expected,
             policy,
             now,
-        )?,
-    };
-    let recorded = facts.as_ref().map(|facts| facts.record().operation_id);
-    match operation {
-        None => Err(stellar_agent_core::WalletError::Approval(
-            ApprovalFailure::BindingMismatch {
-                detail: "the call names no admitted operation".to_owned(),
-            },
-        )),
-        Some(operation) if recorded == Some(*operation.as_bytes()) => Ok(witness),
-        Some(_) => Err(stellar_agent_core::WalletError::Approval(
-            ApprovalFailure::Consumed {
-                detail: "this approval belongs to another operation".to_owned(),
-            },
-        )),
+        ),
     }
 }
 
@@ -3891,7 +5128,7 @@ fn live_rejection(server: &WalletServer, nonce: &str) -> Option<rmcp::model::Cal
         .ok()?
         .join(format!("{}.toml", server.profile_name_for_approval()));
     let store = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF).ok()?;
-    let now = stellar_agent_network::mainnet::clock::now_ms().ok()?;
+    let now = stellar_agent_network::clock::now_ms().ok()?;
     store
         .get(nonce)
         .filter(|entry| {
@@ -3926,15 +5163,25 @@ impl WalletServer {
             }
             _ => invalid(error),
         })?;
-        self.check_write_fee(
-            selection.per_op_stroops,
-            stellar_agent_network::classic_fee_source_for_argument(
-                choice,
-                stellar_agent_core::error::FeeSource::ProfileDefault,
-                "fee",
+        let source = stellar_agent_network::classic_fee_source_for_argument(
+            choice,
+            stellar_agent_core::error::FeeSource::ProfileDefault,
+            "fee",
+        );
+        let cap_check = match self.signed_classic_fee_cap() {
+            Some(signed) => stellar_agent_network::fees::check_classic_fee_cap_signed(
+                selection.per_op_stroops,
+                source,
+                self.security_profile(),
+                Some(signed),
             ),
-        )
-        .map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
+            None => stellar_agent_network::fees::check_classic_fee_cap(
+                selection.per_op_stroops,
+                source,
+                self.security_profile(),
+            ),
+        };
+        cap_check.map_err(|error| ToolError::Business(ledger_err_result(&error)))?;
         Ok(selection)
     }
 
@@ -3951,7 +5198,7 @@ impl WalletServer {
         )
     }
 
-    /// The classic per-operation fee cap of the verified mainnet policy.
+    /// The classic per-operation fee cap of the verified policy's protection metadata.
     pub(crate) fn signed_classic_fee_cap(&self) -> Option<u32> {
         self.verified_policy
             .as_ref()
@@ -4392,7 +5639,8 @@ mod signed_intent_observation_tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn dispatch_observation_is_optional_but_verification_is_required() {
         use stellar_agent_core::policy::v1::criteria::{
@@ -4451,12 +5699,12 @@ mod signed_intent_observation_tests {
             std::fs::write(
                 profiles.join("intent.toml"),
                 format!(
-                    "chain_id = \"stellar:testnet\"\nrpc_url = {:?}\n{stored_secondary}",
+                    "version = 2\nchain_id = \"stellar:testnet\"\nrpc_url = {:?}\n{stored_secondary}",
                     rpc.uri()
                 ),
             )
             .unwrap();
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(1000);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(1000);
             let query_clock =
                 stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test(
                     1000,
@@ -4611,6 +5859,10 @@ mod signed_intent_observation_tests {
 }
 
 #[cfg(test)]
+#[path = "../../../stellar-agent-network/tests/support/classic_floor_cases.rs"]
+mod classic_floor_cases;
+
+#[cfg(test)]
 pub(crate) mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -4683,6 +5935,126 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn protected_w_payee_protocol_uses_profile_requirements() {
+        let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(home.path());
+        let payee = stellar_strkey::MuxedContract {
+            contract_id: [3; 32],
+            id: 7,
+        }
+        .to_string();
+        let protected = Profile::builder_testnet_named("muxed", "s", "a", "n", "a")
+            .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        for version in [29, 30, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(serde_json::json!({"passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE, "protocolVersion": version})))
+                .mount(&rpc).await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&protected)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
+            let result =
+                check_x402_payee_protocol(&payee, &protected, &mut primary, &mut deadline).await;
+            match version {
+                29 => {
+                    assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "x402.muxed_contract_protocol_unsupported"
+                    );
+                }
+                30 => result.unwrap(),
+                _ => {
+                    assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "network.unsupported_protocol_version"
+                    );
+                }
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        let standard = Profile::builder_testnet_named("muxed-std", "s", "a", "n", "a")
+            .rpc_url("https://rpc.example")
+            .with_noop_engine()
+            .build();
+        for version in [29, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&standard)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
+            let result =
+                check_x402_payee_protocol(&payee, &standard, &mut primary, &mut deadline).await;
+            if version == 29 {
+                assert_eq!(
+                    assert_business_envelope(&result.unwrap_err()).0,
+                    "x402.muxed_contract_protocol_unsupported"
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+        }
+
+        let mainnet =
+            Profile::builder_mainnet_named("muxed-main", "https://rpc.example", "s", "a", "n", "a")
+                .with_noop_engine()
+                .build();
+        for version in [29, 30, 31] {
+            let rpc = wiremock::MockServer::start().await;
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(stellar_agent_test_support::EchoIdResponder::new(
+                    serde_json::json!({
+                        "passphrase": stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
+                        "protocolVersion": version,
+                    }),
+                ))
+                .mount(&rpc)
+                .await;
+            let context = stellar_agent_network::NetworkContext::from_profile(&mainnet)
+                .with_test_transport_routes(&[("rpc.example", &rpc.uri())]);
+            let mut primary = LazyPrimaryClient::new(|| context.primary_client());
+            let mut deadline = LazyReadinessDeadline::new();
+            let result =
+                check_x402_payee_protocol(&payee, &mainnet, &mut primary, &mut deadline).await;
+            if !stellar_agent_core::build_info::MAINNET_WRITE {
+                assert_eq!(
+                    assert_business_envelope(&result.unwrap_err()).0,
+                    "network.mainnet_write_forbidden"
+                );
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 0);
+            } else {
+                match version {
+                    29 => assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "x402.muxed_contract_protocol_unsupported"
+                    ),
+                    30 => result.unwrap(),
+                    _ => assert_eq!(
+                        assert_business_envelope(&result.unwrap_err()).0,
+                        "network.unsupported_protocol_version"
+                    ),
+                }
+                assert_eq!(rpc.received_requests().await.unwrap().len(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn g_c_m_payees_do_not_build_an_eligibility_client() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
@@ -4701,11 +6073,13 @@ pub(crate) mod tests {
             .to_string()
             .to_string(),
         ] {
-            let result = check_x402_payee_protocol(&payee, &profile, || {
+            let mut primary = LazyPrimaryClient::new(|| {
                 attempts.set(attempts.get() + 1);
                 Err(stellar_agent_core::error::NetworkError::MainnetWriteForbidden.into())
-            })
-            .await;
+            });
+            let mut deadline = LazyReadinessDeadline::new();
+            let result =
+                check_x402_payee_protocol(&payee, &profile, &mut primary, &mut deadline).await;
             assert_eq!(attempts.get(), 0);
             result.unwrap();
         }
@@ -4744,14 +6118,17 @@ pub(crate) mod tests {
     /// Bytes that do not decode as an envelope, and an envelope that is not a
     /// classic `Tx` one although its time bounds are valid, refuse naming the
     /// envelope's shape, before the clock is read.
+    /// The default guard also excludes clock readers serialized by that key.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_envelope_of_the_wrong_shape_names_the_shape() {
         use stellar_xdr::{
             Limits, Memo, SequenceNumber, TimeBounds, TimePoint, TransactionEnvelope,
             TransactionV0, TransactionV0Envelope, TransactionV0Ext, Uint256, VecM, WriteXdr as _,
         };
-        let _failing = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let _failing = stellar_agent_network::clock::set_clock_error_for_test();
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
         let v0 = TransactionEnvelope::TxV0(TransactionV0Envelope {
             tx: TransactionV0 {
@@ -4781,10 +6158,12 @@ pub(crate) mod tests {
     /// none or a minimum time, an elapsed one, one beyond the ceiling. A
     /// valid one returns its `max_time`.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_refuses_with_its_label() {
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-        let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
         let untimed = stellar_agent_test_support::SignedTestEnvelope::builder([8; 32])
             .unsigned()
@@ -4813,12 +6192,14 @@ pub(crate) mod tests {
     /// A deadline the send margin reaches refuses naming
     /// `deadline_within_margin`; one just outside the margin passes.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_refuses_inside_the_margin() {
         use stellar_agent_network::mainnet::resolve::MAINNET_SEND_MARGIN_SECONDS;
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
         let now = now - now % 1000;
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         let now_s = now / 1000;
         for deadline_s in [now_s + 1, now_s + MAINNET_SEND_MARGIN_SECONDS] {
             let (code, message) = deadline_refusal(&timed_envelope(0, deadline_s));
@@ -4839,10 +6220,12 @@ pub(crate) mod tests {
     /// A mainnet clock that cannot be read refuses with the wallet's clock
     /// error, not a deadline label.
     #[test]
-    #[serial_test::serial(keyring, mainnet_clock)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
     fn a_presented_deadline_keeps_the_clock_error() {
         let now_s = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
-        let _failing = stellar_agent_network::mainnet::clock::set_clock_error_for_test();
+        let _failing = stellar_agent_network::clock::set_clock_error_for_test();
         let (code, message) = deadline_refusal(&timed_envelope(0, now_s + 60));
         assert_eq!(code, "wallet.clock_error", "{message}");
         assert!(!message.contains("deadline"), "{message}");
@@ -5095,6 +6478,966 @@ pub(crate) mod tests {
         server
     }
 
+    /// An observed source account for the strict outer rule.
+    struct ObservedSource {
+        balance: i64,
+        observed_at_ms: u64,
+    }
+
+    impl stellar_agent_core::policy::v1::AccountReservesView for ObservedSource {
+        fn reserves_stroops(&self, base_reserve_stroops: i64) -> i64 {
+            2 * base_reserve_stroops
+        }
+
+        fn balance_stroops(
+            &self,
+        ) -> Result<i64, stellar_agent_core::policy::v1::AccountReserveLookupError> {
+            Ok(self.balance)
+        }
+
+        fn observation(&self) -> Option<stellar_agent_core::policy::v1::AccountObservation> {
+            Some(stellar_agent_core::policy::v1::AccountObservation {
+                ledger_sequence: 9,
+                close_time_floor_ms: self.observed_at_ms,
+                observed_at_ms: self.observed_at_ms,
+            })
+        }
+
+        fn effective_native_reservations_stroops(&self) -> Option<u64> {
+            Some(0)
+        }
+    }
+
+    /// An identity whose account names no home domain.
+    struct NoHomeDomain;
+
+    impl stellar_agent_core::policy::v1::AccountIdentityView for NoHomeDomain {
+        fn home_domain(&self) -> Option<String> {
+            None
+        }
+
+        fn account_id(&self) -> &str {
+            "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN"
+        }
+    }
+
+    /// The governing toolset helper composes a strict outer evaluation with
+    /// the routed outcome before it composes the carried outer outcome.
+    ///
+    /// Each case evaluates real outcomes: the carried outcome through the
+    /// provisional gate of a policy whose outer rule decides it, the routed
+    /// outcome through the commit gate of a second policy, and the strict
+    /// outer evaluation of that second policy in the routed frame against
+    /// an observed account. The payment debits 234 stroops plus a 137-stroop
+    /// fee from a 10 000-stroop balance, so 9 629 stroops remain.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn strict_outer_composition_preserves_carried_authority() {
+        use stellar_agent_core::policy::v1::criteria::Criterion;
+        use stellar_agent_core::policy::v1::criteria::balance_floor::BalanceFloorCriterion;
+        use stellar_agent_core::policy::v1::criteria::home_domain_resolved::HomeDomainResolvedCriterion;
+        use stellar_agent_core::policy::v1::criteria::state_store::set_query_time_for_test;
+        use stellar_agent_core::{PolicyDocument, PolicyEngineV1, PolicyRule, RuleMatch, ScopeId};
+
+        const START: u64 = 1_800_000_000_000;
+        const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+
+        fn approve(reason: &str, ttl_seconds: u32) -> Decision {
+            let mut request =
+                stellar_agent_core::policy::ApprovalRequest::new(String::new(), ttl_seconds);
+            request.reason = Some(reason.to_owned());
+            Decision::RequireApproval(request)
+        }
+        fn rule(tool: &str, criteria: Vec<Box<dyn Criterion>>, decision: Decision) -> PolicyRule {
+            PolicyRule {
+                r#match: RuleMatch {
+                    tool: tool.to_owned(),
+                    chain: "stellar:testnet".to_owned(),
+                },
+                criteria,
+                decision,
+                allow_opaque_signing: false,
+            }
+        }
+        fn engine(rules: Vec<PolicyRule>) -> PolicyEngineV1 {
+            PolicyEngineV1::new(
+                PolicyDocument {
+                    version: 2,
+                    scope: ScopeId::AllProfiles,
+                    signature: None,
+                    rules,
+                },
+                "acct".to_owned(),
+            )
+        }
+
+        /// One case: the carried outer decision and the instant it is
+        /// captured at, the routed decision, the strict outer rule's floor
+        /// and decision, and the expected wire code or approval reason and
+        /// absolute end.
+        struct Case {
+            label: &'static str,
+            carried: Option<(Decision, u64)>,
+            routed: Decision,
+            floor: Option<i128>,
+            strict: Decision,
+            identity: bool,
+            expected: Result<(Option<&'static str>, u64), &'static str>,
+        }
+        let at = |offset: u64| START + offset;
+        let cases = [
+            Case {
+                label: "a floor denial after a carried Allow",
+                carried: Some((Decision::Allow, at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a floor denial after a carried approval",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a floor denial beats an expired carried interval",
+                carried: Some((approve("carried", 1), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_630),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("account.floor_refused"),
+            },
+            Case {
+                label: "a permitting strict outcome refuses an expired carried interval",
+                carried: Some((approve("carried", 1), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Err("policy.unexpected_decision"),
+            },
+            Case {
+                label: "a carried approval governs a routed and strict Allow",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: Decision::Allow,
+                identity: false,
+                expected: Ok((Some("carried"), at(300_000))),
+            },
+            Case {
+                label: "the routed approval wins its tie with the strict one",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: approve("routed", 600),
+                floor: None,
+                strict: approve("strict", 600),
+                identity: false,
+                expected: Ok((Some("routed"), at(300_000))),
+            },
+            Case {
+                label: "the fresh strict request wins over the carried one, bounded by its end",
+                carried: Some((approve("carried", 120), at(0))),
+                routed: Decision::Allow,
+                floor: None,
+                strict: approve("strict", 600),
+                identity: false,
+                expected: Ok((Some("strict"), at(120_000))),
+            },
+            Case {
+                label: "a strict approval governs a carried Allow",
+                carried: Some((Decision::Allow, at(0))),
+                routed: Decision::Allow,
+                floor: Some(9_629),
+                strict: approve("strict", 60),
+                identity: false,
+                expected: Ok((Some("strict"), at(1_000 + 60_000))),
+            },
+            Case {
+                label: "the shorter strict end bounds a carried approval",
+                carried: Some((approve("carried", 300), at(0))),
+                routed: Decision::Allow,
+                floor: None,
+                strict: approve("strict", 30),
+                identity: false,
+                expected: Ok((Some("strict"), at(1_000 + 30_000))),
+            },
+            Case {
+                label: "the identity view reaches the strict outer rule",
+                carried: None,
+                routed: Decision::Allow,
+                floor: None,
+                strict: Decision::Allow,
+                identity: true,
+                expected: Ok((None, 0)),
+            },
+        ];
+
+        let mut failures = Vec::new();
+        for case in cases {
+            let routed_at = at(1_000);
+            let mut outer: Vec<Box<dyn Criterion>> = Vec::new();
+            if let Some(min) = case.floor {
+                outer.push(Box::new(BalanceFloorCriterion::new(min)));
+            }
+            if case.identity {
+                outer.push(Box::new(HomeDomainResolvedCriterion::new()));
+            }
+            let server = make_server_with_engine(engine(vec![
+                rule("stellar_pay_commit", vec![], case.routed.clone()),
+                rule("stellar_toolset_invoke", outer, case.strict.clone()),
+            ]));
+            let envelope = crate::tools::pay::tests::prepare_commit_test(
+                &server,
+                DEST,
+                &stellar_agent_network::Asset::Native,
+                &stellar_xdr::Memo::None,
+            );
+            let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+                &envelope,
+                "stellar_pay_commit",
+            )
+            .unwrap();
+            args["chain_id"] = Value::String("stellar:testnet".to_owned());
+            let raw =
+                serde_json::json!({ "toolset": "pay-toolset", "action": "stellar_pay_commit" });
+            let carried = match &case.carried {
+                Some((decision, captured_at)) => {
+                    let carrier = make_server_with_engine(engine(vec![rule(
+                        "stellar_toolset_invoke",
+                        vec![],
+                        decision.clone(),
+                    )]));
+                    let _instant = set_query_time_for_test(*captured_at);
+                    Some(
+                        carrier
+                            .dispatch_gate_provisional(
+                                "stellar_toolset_invoke",
+                                &raw,
+                                "stellar:testnet",
+                                stellar_agent_core::policy::v1::value::derive_value_class(
+                                    "stellar_pay_commit",
+                                    &args,
+                                ),
+                            )
+                            .await
+                            .unwrap(),
+                    )
+                }
+                None => None,
+            };
+            let _instant = set_query_time_for_test(routed_at);
+            let routed = server
+                .dispatch_gate("stellar_pay_commit", &args, "stellar:testnet")
+                .await
+                .unwrap();
+            let routed_effects = match &routed {
+                DispatchOutcome::Allow(allowed) => allowed.value_effects.clone(),
+                DispatchOutcome::RequireApproval(approval) => approval.value_effects.clone(),
+            };
+            let frame = Arc::clone(routed.snapshot().unwrap());
+            let source = ObservedSource {
+                balance: 10_000,
+                observed_at_ms: routed_at,
+            };
+            let composed = server
+                .toolset_governing_outcome(
+                    routed,
+                    carried,
+                    "pay-toolset",
+                    "stellar_pay_commit",
+                    &args,
+                    "stellar:testnet",
+                    Some(&source as &dyn stellar_agent_core::policy::v1::AccountReservesView),
+                    case.identity.then_some(
+                        &NoHomeDomain as &dyn stellar_agent_core::policy::v1::AccountIdentityView,
+                    ),
+                )
+                .await;
+            let label = case.label;
+            match (composed, case.expected) {
+                (Err(ToolError::Business(result)), Err(code)) => {
+                    let actual = assert_business_envelope(&result).0;
+                    if actual != code {
+                        failures.push(format!("{label}: refuses {actual}, not {code}"));
+                    }
+                }
+                (Ok(composed), Ok((reason, end))) => {
+                    if !Arc::ptr_eq(composed.snapshot().unwrap(), &frame) {
+                        failures.push(format!("{label}: the routed frame governs"));
+                    }
+                    let (request, effects) = match &composed {
+                        DispatchOutcome::Allow(allowed) => (None, &allowed.value_effects),
+                        DispatchOutcome::RequireApproval(approval) => {
+                            (approval.request.reason.as_deref(), &approval.value_effects)
+                        }
+                    };
+                    if request != reason {
+                        failures.push(format!("{label}: request {request:?}, not {reason:?}"));
+                    }
+                    if format!("{effects:?}") != format!("{routed_effects:?}") {
+                        failures.push(format!("{label}: the routed effects stay"));
+                    }
+                    let interval = composed.captured_interval().unwrap();
+                    if interval.0 != routed_at || (end != 0 && interval.1 != end) {
+                        failures.push(format!(
+                            "{label}: interval {interval:?}, not ({routed_at}, {end})"
+                        ));
+                    }
+                }
+                (composed, expected) => failures.push(format!(
+                    "{label}: expected {expected:?}, got {:?}",
+                    composed.map(|outcome| outcome.captured_interval())
+                )),
+            }
+        }
+
+        // Without the identity view the strict outer identity criterion
+        // fails closed.
+        let server = make_server_with_engine(engine(vec![
+            rule("stellar_pay_commit", vec![], Decision::Allow),
+            rule(
+                "stellar_toolset_invoke",
+                vec![Box::new(HomeDomainResolvedCriterion::new())],
+                Decision::Allow,
+            ),
+        ]));
+        let envelope = crate::tools::pay::tests::prepare_commit_test(
+            &server,
+            DEST,
+            &stellar_agent_network::Asset::Native,
+            &stellar_xdr::Memo::None,
+        );
+        let mut args = stellar_agent_core::envelope_decode::decode_authoritative_args(
+            &envelope,
+            "stellar_pay_commit",
+        )
+        .unwrap();
+        args["chain_id"] = Value::String("stellar:testnet".to_owned());
+        let routed = server
+            .dispatch_gate("stellar_pay_commit", &args, "stellar:testnet")
+            .await
+            .unwrap();
+        let composed = server
+            .toolset_governing_outcome(
+                routed,
+                None,
+                "pay-toolset",
+                "stellar_pay_commit",
+                &args,
+                "stellar:testnet",
+                None,
+                None,
+            )
+            .await;
+        match composed {
+            Err(ToolError::Business(result))
+                if assert_business_envelope(&result).0 == "policy.engine_required" => {}
+            other => failures.push(format!(
+                "an absent identity view fails closed: {:?}",
+                other.map(|outcome| outcome.captured_interval())
+            )),
+        }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn shared_classic_floor_delegate_preserves_observed_source() {
+        use super::classic_floor_cases::{Fixture, SOURCE};
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let f = Fixture::new("covered").await;
+        let server = floor_delegate_server(&f);
+        let floor = server
+            .classic_floor_source_requesting(&f.client, SOURCE, &f.assets(), &["stellar_pay"])
+            .await
+            .unwrap()
+            .unwrap();
+        f.assert_source(&floor).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn shared_classic_floor_delegate_refusal_codes() {
+        use super::classic_floor_cases::{Fixture, SOURCE};
+        for (case, expected) in [
+            ("readiness", "network.endpoint_not_ready"),
+            ("deadline", "network.endpoint_not_ready"),
+            ("read", "network.account_not_found"),
+            ("missing-coverage", "account.unread"),
+            ("old-coverage", "account.unread"),
+            ("unknown-amounts", "account.unread"),
+            ("covered", ""),
+        ] {
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            let f = Fixture::new(case).await;
+            let server = floor_delegate_server(&f);
+            let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+                std::time::Duration::from_millis(if case == "deadline" { 100 } else { 5000 }),
+            );
+            for (prepare, commit) in [
+                ("stellar_pay", "stellar_pay_commit"),
+                ("stellar_claim", "stellar_claim_commit"),
+                ("stellar_create_account", "stellar_create_account_commit"),
+                ("stellar_trustline", "stellar_trustline_commit"),
+            ] {
+                for tool_name in [prepare, commit] {
+                    let result = if tool_name == commit {
+                        server
+                            .classic_commit_floor_source_requesting(
+                                &f.client,
+                                SOURCE,
+                                &f.assets(),
+                                commit,
+                                prepare,
+                            )
+                            .await
+                    } else {
+                        server
+                            .classic_floor_source_requesting(
+                                &f.client,
+                                SOURCE,
+                                &f.assets(),
+                                &[prepare, commit],
+                            )
+                            .await
+                    };
+                    if case == "covered" {
+                        f.assert_floor_boundaries(&result.unwrap().unwrap());
+                    } else {
+                        let Err(ToolError::Business(error)) = result else {
+                            panic!(
+                                "a failed floor read must stop the delegate: {case} {tool_name}"
+                            );
+                        };
+                        let wire: serde_json::Value =
+                            serde_json::from_str(&error.content[0].as_text().unwrap().text)
+                                .unwrap();
+                        assert_eq!(
+                            wire["error"]["code"], expected,
+                            "{case} {tool_name}: {wire}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn floor_delegate_server(f: &super::classic_floor_cases::Fixture) -> WalletServer {
+        WalletServer::new(f.profile.clone()).unwrap()
+    }
+
+    /// Shared end-to-end fixture for MCP classic balance-floor refusal tests.
+    pub(crate) mod classic_floor_fixture {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        };
+
+        use base64::Engine as _;
+        use rmcp::model::CallToolResult;
+        use serde_json::{Value, json};
+        use stellar_agent_core::{
+            policy::v1::{
+                PolicyStateStore,
+                verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+            },
+            profile::{
+                caip2::TESTNET_PASSPHRASE,
+                schema::{
+                    PolicyEngineKind, Profile, WalletConfig, default_approval_dir,
+                    default_policy_dir,
+                },
+            },
+            wallet::{DEFAULT_TTL_SECONDS, MlockRequired},
+        };
+        use stellar_agent_network::policy_state::PersistedWindowStore;
+        use stellar_agent_test_support::{
+            StellarAgentHomeGuard, keyring_mock,
+            sandbox::StateSandbox,
+            signed_envelope::{account_id_for_seed, get_network_result, send_transaction_hash_hex},
+            xdr_fixtures::{account_entry_xdr_with_seq, account_ledger_key_xdr},
+        };
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
+
+        use crate::server::WalletServer;
+
+        /// Which classic floor refusal an MCP tool test exercises.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum FloorCase {
+            /// The endpoint reports unhealthy once the handler's account read has
+            /// run, failing `classic_floor_source` / `classic_commit_floor_source`
+            /// with `network.endpoint_not_ready`.
+            ReadUnhealthy,
+            /// The endpoint stays healthy and covered, and the source balance
+            /// (`40_000_000`) sits below the signed floor (`50_000_000`),
+            /// refusing with `account.floor_refused`.
+            FloorRefused,
+        }
+
+        impl FloorCase {
+            pub(crate) const ALL: [Self; 2] = [Self::ReadUnhealthy, Self::FloorRefused];
+
+            pub(crate) const fn label(self) -> &'static str {
+                match self {
+                    Self::ReadUnhealthy => "read-unhealthy",
+                    Self::FloorRefused => "floor-refused",
+                }
+            }
+
+            pub(crate) const fn expected_code(self) -> &'static str {
+                match self {
+                    Self::ReadUnhealthy => "network.endpoint_not_ready",
+                    Self::FloorRefused => "account.floor_refused",
+                }
+            }
+        }
+
+        pub(crate) const ACCOUNT_SEQUENCE: i64 = 100;
+        const FLOOR_MIN_STROOPS: i64 = 50_000_000;
+        const HEALTHY_BALANCE_STROOPS: i64 = 100_000_000;
+        const BELOW_FLOOR_BALANCE_STROOPS: i64 = 40_000_000;
+
+        #[derive(Clone)]
+        struct FloorRpc {
+            source: String,
+            source_key: String,
+            source_balance: Arc<AtomicI64>,
+            static_entries: Arc<Vec<(String, String)>>,
+            unhealthy_after_reads: Arc<AtomicBool>,
+            ledger_reads: Arc<AtomicUsize>,
+        }
+
+        impl Respond for FloorRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let method_name = body["method"].as_str().unwrap_or_default();
+                let now_s = stellar_agent_network::clock::now_ms().unwrap() / 1_000;
+                let fees = json!({
+                    "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
+                    "p30": "100", "p40": "100", "p50": "100", "p60": "100", "p70": "100",
+                    "p80": "100", "p90": "100", "p95": "100", "p99": "100",
+                    "transactionCount": "10", "ledgerCount": 5
+                });
+                let result = match method_name {
+                    "getNetwork" => get_network_result(TESTNET_PASSPHRASE),
+                    "getHealth" => {
+                        let status = if self.unhealthy_after_reads.load(Ordering::SeqCst)
+                            && self.ledger_reads.load(Ordering::SeqCst) >= 1
+                        {
+                            "unhealthy"
+                        } else {
+                            "healthy"
+                        };
+                        json!({
+                            "status": status,
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "ledgerRetentionWindow": 1999,
+                            "oldestLedgerCloseTime": 1,
+                            "latestLedgerCloseTime": now_s
+                        })
+                    }
+                    "getLedgers" => json!({
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "latestLedgerCloseTime": now_s.to_string(),
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": "2000",
+                        "ledgers": []
+                    }),
+                    "getFeeStats" => json!({
+                        "sorobanInclusionFee": fees,
+                        "inclusionFee": fees,
+                        "latestLedger": 2000
+                    }),
+                    "getLedgerEntries" => {
+                        self.ledger_reads.fetch_add(1, Ordering::SeqCst);
+                        let requested: Vec<&str> = body["params"]["keys"]
+                            .as_array()
+                            .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                            .unwrap_or_default();
+                        let mut entries = Vec::new();
+                        if requested.contains(&self.source_key.as_str()) {
+                            let balance = self.source_balance.load(Ordering::SeqCst);
+                            entries.push(json!({
+                                "key": self.source_key,
+                                "xdr": account_entry_xdr_with_seq(
+                                    &self.source,
+                                    balance,
+                                    0,
+                                    ACCOUNT_SEQUENCE,
+                                ),
+                                "lastModifiedLedgerSeq": 1999
+                            }));
+                        }
+                        for (key, entry) in self.static_entries.iter() {
+                            if requested.contains(&key.as_str()) {
+                                entries.push(json!({
+                                    "key": key,
+                                    "xdr": entry,
+                                    "lastModifiedLedgerSeq": 1999
+                                }));
+                            }
+                        }
+                        json!({ "entries": entries, "latestLedger": 2000 })
+                    }
+                    "sendTransaction" => json!({
+                        "hash": send_transaction_hash_hex(&body, TESTNET_PASSPHRASE),
+                        "status": "PENDING",
+                        "latestLedger": 2000,
+                        "latestLedgerCloseTime": now_s.to_string()
+                    }),
+                    "getTransaction" => json!({
+                        "status": "SUCCESS",
+                        "txHash": body["params"]["hash"],
+                        "ledger": 2001,
+                        "createdAt": now_s.to_string(),
+                        "latestLedger": 2002,
+                        "oldestLedger": 1
+                    }),
+                    other => panic!("unexpected RPC method {other}"),
+                };
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "jsonrpc": "2.0",
+                    "id": body["id"],
+                    "result": result,
+                }))
+            }
+        }
+
+        /// Snapshot of every effect surface a refused MCP tool call must leave untouched.
+        pub(crate) struct EffectSnapshot {
+            signing_reads: usize,
+            audit: Option<Vec<u8>>,
+            window: Option<Vec<u8>>,
+            receipts: Option<Vec<u8>>,
+            approvals: Option<Vec<u8>>,
+            keyring: Vec<keyring_mock::KeyringMutation>,
+            replay_empty: bool,
+            rpc_requests: usize,
+        }
+
+        /// Prepared `(nonce, expires_at_unix_ms, envelope_xdr)` triple returned
+        /// by a successful MCP prepare call.
+        pub(crate) struct PreparedTriple {
+            pub(crate) nonce: String,
+            pub(crate) expires_at_unix_ms: u64,
+            pub(crate) envelope_xdr: String,
+        }
+
+        pub(crate) fn extract_prepared(result: &CallToolResult) -> PreparedTriple {
+            let text = result.content[0].as_text().unwrap().text.as_str();
+            assert!(
+                !result.is_error.unwrap_or(false),
+                "prepare must succeed before commit refusal test: {text}"
+            );
+            let value: Value = serde_json::from_str(text).unwrap();
+            assert_eq!(value["ok"], true, "{value}");
+            PreparedTriple {
+                nonce: value["data"]["nonce"].as_str().unwrap().to_owned(),
+                expires_at_unix_ms: value["data"]["expires_at_unix_ms"].as_u64().unwrap(),
+                envelope_xdr: value["data"]["envelope_xdr"].as_str().unwrap().to_owned(),
+            }
+        }
+
+        /// Isolated Testnet `WalletServer`, signed V2 floor policy, covered window
+        /// store, signing/nonce/audit keys, and recording mock RPC.
+        pub(crate) struct McpFloorFixture {
+            sandbox: StateSandbox,
+            _home: StellarAgentHomeGuard,
+            pub(crate) name: String,
+            pub(crate) source: String,
+            pub(crate) profile: Profile,
+            pub(crate) server: WalletServer,
+            pub(crate) rpc: MockServer,
+            source_balance: Arc<AtomicI64>,
+            unhealthy_after_reads: Arc<AtomicBool>,
+            ledger_reads: Arc<AtomicUsize>,
+            signing_reads: Arc<AtomicUsize>,
+            mutations: keyring_mock::MutationLog,
+        }
+
+        impl McpFloorFixture {
+            pub(crate) async fn new(
+                name: String,
+                source_seed: [u8; 32],
+                other_accounts: &[&str],
+                extra_entries: Vec<(String, String)>,
+            ) -> Self {
+                let sandbox = StateSandbox::new().unwrap();
+                let home = StellarAgentHomeGuard::new(sandbox.path());
+                let source = account_id_for_seed(source_seed);
+
+                let signer_service = format!("mcp-floor-signer-{name}");
+                let signer_account = name.clone();
+                let signing_reads = Arc::new(AtomicUsize::new(0));
+                let reads = Arc::clone(&signing_reads);
+                keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                    &signer_service,
+                    &signer_account,
+                    Arc::new(move || {
+                        reads.fetch_add(1, Ordering::SeqCst);
+                    }),
+                )])
+                .unwrap();
+
+                let mut static_entries = Vec::new();
+                for account in other_accounts {
+                    static_entries.push((
+                        account_ledger_key_xdr(account),
+                        account_entry_xdr_with_seq(account, 100_000_000_000, 0, ACCOUNT_SEQUENCE),
+                    ));
+                }
+                static_entries.extend(extra_entries);
+
+                let source_balance = Arc::new(AtomicI64::new(HEALTHY_BALANCE_STROOPS));
+                let unhealthy_after_reads = Arc::new(AtomicBool::new(false));
+                let ledger_reads = Arc::new(AtomicUsize::new(0));
+                let rpc = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(FloorRpc {
+                        source: source.clone(),
+                        source_key: account_ledger_key_xdr(&source),
+                        source_balance: Arc::clone(&source_balance),
+                        static_entries: Arc::new(static_entries),
+                        unhealthy_after_reads: Arc::clone(&unhealthy_after_reads),
+                        ledger_reads: Arc::clone(&ledger_reads),
+                    })
+                    .mount(&rpc)
+                    .await;
+
+                let mut wallet = WalletConfig::default();
+                wallet.mlock_required = MlockRequired::Warn;
+                wallet.unlock_ttl_seconds = DEFAULT_TTL_SECONDS;
+                let profile = Profile::builder_testnet_named(
+                    &name,
+                    &signer_service,
+                    &signer_account,
+                    &format!("mcp-floor-nonce-{name}"),
+                    &name,
+                )
+                .policy_engine(PolicyEngineKind::V1)
+                .wallet(wallet)
+                .rpc_url(rpc.uri())
+                .audit_log_path(sandbox.path().join("audit.jsonl"))
+                .build();
+
+                // Seed working signer, nonce HMAC, and audit chain keys so bypassing
+                // a floor refusal reaches real signing, audit, and RPC send effects.
+                keyring_core::Entry::new(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                )
+                .unwrap()
+                .set_password(
+                    stellar_strkey::ed25519::PrivateKey(source_seed)
+                        .as_unredacted()
+                        .to_string()
+                        .as_str(),
+                )
+                .unwrap();
+                keyring_core::Entry::new(
+                    &profile.mcp_nonce_key_alias.service,
+                    &profile.mcp_nonce_key_alias.account,
+                )
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0xbb; 32]))
+                .unwrap();
+                keyring_core::Entry::new(
+                    &profile.audit_log_hash_chain_key_id.service,
+                    &profile.audit_log_hash_chain_key_id.account,
+                )
+                .unwrap()
+                .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x3a; 32]))
+                .unwrap();
+
+                // Enroll owner public key and write signed V2 policy with balance_floor.
+                let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
+                let owner_key = owner.verifying_key().to_bytes();
+                let owner_entry = &profile.policy_owner_key_id;
+                keyring_core::Entry::new(&owner_entry.service, &owner_entry.account)
+                    .unwrap()
+                    .set_password(
+                        &stellar_agent_core::profile::owner_key::encode_owner_public_key(
+                            &owner_key,
+                        ),
+                    )
+                    .unwrap();
+                let policy_body = format!(
+                    "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n\n\
+                     [[rules]]\nmatch = {{ tool = \"*\", chain = \"stellar:testnet\" }}\n\
+                     criteria = [{{ kind = \"balance_floor\", min_stroops = \"{FLOOR_MIN_STROOPS}\" }}]\n\
+                     decision = \"allow\"\n"
+                );
+                let canonical =
+                    stellar_agent_core::policy::v1::canonical::canonical_bytes(&policy_body)
+                        .unwrap();
+                let digest = stellar_agent_core::policy::v1::signature::digest(&canonical);
+                let signature = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+                let owner_g = stellar_strkey::ed25519::PublicKey(owner_key).to_string();
+                let signed = format!(
+                    "{policy_body}\n[signature]\nowner_id = {:?}\nsig = {:?}\n",
+                    owner_g.as_str(),
+                    hex::encode(signature),
+                );
+                let policy_dir = default_policy_dir().unwrap();
+                std::fs::create_dir_all(&policy_dir).unwrap();
+                let policy_path = policy_dir.join(format!("{name}.toml"));
+                std::fs::write(&policy_path, signed).unwrap();
+
+                let store = PersistedWindowStore::for_profile(&name);
+                if let Some(parent) = store.path().parent() {
+                    std::fs::create_dir_all(parent).unwrap();
+                }
+                load_verified_policy(
+                    &PolicyLoad {
+                        path: &policy_path,
+                        profile: &profile,
+                        profile_name: &name,
+                        owner_pubkey: &owner_key,
+                        owner_source: OwnerKeySource::Keyring,
+                        window_path: store.path(),
+                    },
+                    PolicyStateStore::new(),
+                    PinMode::Advance,
+                )
+                .unwrap();
+                let now = stellar_agent_network::clock::now_ms().unwrap();
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(now - 600_000);
+                store.record_and_persist(&profile, &[]).unwrap();
+                drop(_clock);
+
+                let server = WalletServer::new(profile.clone()).unwrap();
+                let mutations = keyring_mock::record_mutations().unwrap();
+                Self {
+                    sandbox,
+                    _home: home,
+                    name,
+                    source,
+                    profile,
+                    server,
+                    rpc,
+                    source_balance,
+                    unhealthy_after_reads,
+                    ledger_reads,
+                    signing_reads,
+                    mutations,
+                }
+            }
+
+            pub(crate) fn arm_refusal(&self, case: FloorCase) {
+                self.ledger_reads.store(0, Ordering::SeqCst);
+                match case {
+                    FloorCase::ReadUnhealthy => {
+                        self.source_balance
+                            .store(HEALTHY_BALANCE_STROOPS, Ordering::SeqCst);
+                        self.unhealthy_after_reads.store(true, Ordering::SeqCst);
+                    }
+                    FloorCase::FloorRefused => {
+                        self.source_balance
+                            .store(BELOW_FLOOR_BALANCE_STROOPS, Ordering::SeqCst);
+                        self.unhealthy_after_reads.store(false, Ordering::SeqCst);
+                    }
+                }
+            }
+
+            pub(crate) async fn snapshot(&self) -> EffectSnapshot {
+                let store = PersistedWindowStore::for_profile(&self.name);
+                EffectSnapshot {
+                    signing_reads: self.signing_reads.load(Ordering::SeqCst),
+                    audit: std::fs::read(&self.profile.audit_log_path).ok(),
+                    window: std::fs::read(store.path()).ok(),
+                    receipts: std::fs::read(
+                        self.sandbox
+                            .path()
+                            .join("receipts")
+                            .join(format!("{}.json", self.name)),
+                    )
+                    .ok(),
+                    approvals: std::fs::read(
+                        default_approval_dir()
+                            .unwrap()
+                            .join(format!("{}.toml", self.name)),
+                    )
+                    .ok(),
+                    keyring: self.mutations.mutations(),
+                    replay_empty: self.server.replay_window.lock().await.is_empty(),
+                    rpc_requests: self.rpc.received_requests().await.unwrap().len(),
+                }
+            }
+
+            pub(crate) async fn assert_zero_effects(&self, before: &EffectSnapshot) {
+                let after = self.snapshot().await;
+                assert_eq!(
+                    after.signing_reads, before.signing_reads,
+                    "floor refusal must not read any keyring signing key"
+                );
+                assert_eq!(
+                    after.audit, before.audit,
+                    "floor refusal must not append to the audit log"
+                );
+                assert_eq!(
+                    after.window, before.window,
+                    "floor refusal must leave window and ledger state bytes unchanged"
+                );
+                assert_eq!(
+                    after.receipts, before.receipts,
+                    "floor refusal must leave receipt state bytes unchanged"
+                );
+                assert_eq!(
+                    after.approvals, before.approvals,
+                    "floor refusal must leave approval state bytes unchanged"
+                );
+                assert_eq!(
+                    after.keyring, before.keyring,
+                    "floor refusal must not write to the keyring"
+                );
+                assert_eq!(
+                    after.replay_empty, before.replay_empty,
+                    "floor refusal must not mutate the commit replay window"
+                );
+                let requests = self.rpc.received_requests().await.unwrap();
+                let mut saw_health = false;
+                for request in &requests[before.rpc_requests..] {
+                    let body: Value = serde_json::from_slice(&request.body).unwrap();
+                    let rpc_method = body["method"].as_str().unwrap_or_default();
+                    if rpc_method == "getHealth" {
+                        saw_health = true;
+                    }
+                    assert!(
+                        matches!(
+                            rpc_method,
+                            "getNetwork"
+                                | "getHealth"
+                                | "getLedgers"
+                                | "getFeeStats"
+                                | "getLedgerEntries"
+                        ),
+                        "floor refusal must perform RPC reads only, saw {rpc_method}: {body}"
+                    );
+                }
+                assert!(
+                    saw_health,
+                    "floor refusal must have reached the classic floor readiness check"
+                );
+            }
+        }
+    }
+
     struct RecordingPolicyEngine {
         inner: stellar_agent_core::PolicyEngineV1,
         evaluations: Arc<AtomicU32>,
@@ -5167,6 +7510,78 @@ pub(crate) mod tests {
             },
             "default".into(),
         )
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn protected_unlisted_decision_reaches_cli_and_mcp_policy_adapters() {
+        use stellar_agent_core::policy::v1::criteria::{
+            counterparty_allowlist::{
+                CounterpartyAllowlistCriterion, CounterpartyKind, UnlistedBudget, UnlistedMode,
+            },
+            per_period_cap::Window,
+        };
+        use stellar_agent_core::policy::v1::{PolicyDocument, PolicyRule, RuleMatch, ScopeId};
+        use stellar_agent_core::profile::protections::ProtectionSetting;
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        for setting in [
+            ProtectionSetting::Standard,
+            ProtectionSetting::MainnetEquivalent,
+        ] {
+            let engine = stellar_agent_core::PolicyEngineV1::new(
+                PolicyDocument {
+                    version: 2,
+                    scope: ScopeId::AllProfiles,
+                    signature: None,
+                    rules: vec![PolicyRule {
+                        r#match: RuleMatch {
+                            tool: "stellar_pay".to_owned(),
+                            chain: "stellar:testnet".to_owned(),
+                        },
+                        criteria: vec![Box::new(
+                            CounterpartyAllowlistCriterion::new(
+                                vec![CounterpartyKind::GAccount],
+                                vec![],
+                            )
+                            .with_unlisted(UnlistedMode::Budget(
+                                UnlistedBudget::new(
+                                    "native".to_owned(),
+                                    100,
+                                    250,
+                                    Window::parse("1d").unwrap(),
+                                ),
+                            )),
+                        )],
+                        decision: Decision::Allow,
+                        allow_opaque_signing: false,
+                    }],
+                },
+                "default".to_owned(),
+            );
+            let mut server = make_server_with_engine(engine);
+            server.profile = Arc::new(
+                Profile::builder_testnet("svc", "acct", "n-svc", "n-acct")
+                    .protections(setting)
+                    .build(),
+            );
+            assert!(server.mainnet_context.is_none());
+            let snapshot = server
+                .capture_gate_snapshot("stellar_pay", 1000)
+                .await
+                .unwrap();
+            let evaluation = server.evaluate_policy_in_snapshot("stellar_pay", &serde_json::json!({"chain_id":"stellar:testnet", "destination":"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF", "asset":"native", "amount_stroops":"101", "total_fee_stroops":0}), "stellar:testnet", None, None, None, &snapshot).await.unwrap();
+            if setting == ProtectionSetting::Standard {
+                assert!(matches!(
+                    evaluation.decision,
+                    Decision::Deny(DenyReason::UnlistedBudgetExceeded { .. })
+                ));
+            } else {
+                assert!(matches!(evaluation.decision, Decision::RequireApproval(_)));
+                assert!(evaluation.value_effects.is_some());
+            }
+        }
     }
 
     #[tokio::test]
@@ -6000,6 +8415,7 @@ pub(crate) mod tests {
     /// commit refuses it terminally off mainnet, where an undecodable
     /// envelope would keep the Allow.
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial]
     async fn paired_commit_outcome_refuses_a_contract_transfer() {
         use stellar_xdr::WriteXdr as _;
@@ -6652,6 +9068,73 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
+    async fn standard_testnet_refuses_retained_protected_attestation() {
+        use stellar_agent_core::approval::mainnet_fixtures::MainnetConsentFixture;
+        use stellar_agent_core::profile::{caip2::Caip2, protections::ProtectionSetting};
+
+        let fixture = MainnetConsentFixture::on_chain("retained-consent", Caip2::Testnet);
+        let entry = fixture.payment(120_000);
+        let (store, blob) = fixture.consent(&entry);
+        assert_eq!(
+            store
+                .get(&entry.approval_nonce)
+                .unwrap()
+                .attestation_version,
+            5
+        );
+        drop(store);
+        let mut raw = serde_json::to_value(fixture.profile()).unwrap();
+        raw["protections"] = serde_json::to_value(ProtectionSetting::Standard).unwrap();
+        raw["version"] = serde_json::json!(2);
+        let standard: Profile = serde_json::from_value(raw).unwrap();
+        stellar_agent_core::profile::loader::save_to_dir(
+            fixture.name(),
+            &standard,
+            &fixture.home().join("profiles"),
+        )
+        .unwrap();
+        let mut policy: toml_edit::DocumentMut = fixture
+            .policy_body(
+                2,
+                &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+            )
+            .parse()
+            .unwrap();
+        policy.remove("mainnet");
+        fixture.write_signed(&policy.to_string());
+        let server = WalletServer::new(standard).unwrap();
+        assert!(server.mainnet_context.is_none());
+        assert!(
+            !server
+                .security_profile()
+                .protection_requirements()
+                .is_protected()
+        );
+        let stellar_agent_core::approval::ApprovalKind::PaymentSimulated {
+            envelope_xdr_b64, ..
+        } = &entry.kind
+        else {
+            panic!("payment fixture");
+        };
+        let refusal = verify_attestation_gate(
+            &server,
+            &DispatchOutcome::RequireApproval(
+                ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+            ),
+            GatedApprovalKind::Payment,
+            envelope_xdr_b64,
+            Some(&entry.approval_nonce),
+            blob.as_deref(),
+            "stellar_pay_commit",
+        )
+        .await
+        .expect_err("retained protected consent must not pass the HMAC-only gate");
+        assert_eq!(error_envelope_parts(&refusal).1, "policy.approval_required");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
     async fn attestation_gate_rejects_cross_profile_and_both_cross_chain_bindings() {
         let home = stellar_agent_test_support::sandbox::StateSandbox::new().expect("home");
         assert!(
@@ -7021,23 +9504,6 @@ pub(crate) mod tests {
         assert!(wire.contains("network.account_not_found"));
     }
 
-    #[test]
-    fn redacts_short_account_id_value_to_fallback() {
-        assert_eq!(redact_account_id_value("GABC"), "G...?");
-        assert_eq!(redact_account_id_value(""), "G...?");
-    }
-
-    #[test]
-    fn redacts_long_account_id_value_to_first5_last5() {
-        let id = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
-        let r = redact_account_id_value(id);
-        assert!(r.starts_with("GAQAA"), "must start with first 5");
-        assert!(r.ends_with("STVY"), "must end with last 4 of last 5");
-        assert!(r.contains("..."), "must contain ellipsis");
-        // Must not be longer than first5 + "..." + last5 = 13 chars.
-        assert_eq!(r.len(), 13, "redacted form must be exactly 13 chars");
-    }
-
     /// Wire-redaction regression: `LedgerError::TrustlineMissing` must never
     /// emit a full G-strkey over the MCP wire.
     ///
@@ -7295,6 +9761,7 @@ pub(crate) mod tests {
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",
@@ -7374,6 +9841,7 @@ pub(crate) mod tests {
         let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
         receipts
             .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                 "hash",
                 &"ab".repeat(32),
                 "source",
@@ -7400,6 +9868,12 @@ pub(crate) mod tests {
                     .unwrap()
             );
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            inbox.allow_collection_with(|entry| {
+                receipts
+                    .find_by_approval_nonce(&entry.approval_nonce)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.submitted && receipt.approval_consumed)
+            });
             assert_eq!(inbox.gc_expired_and_consumed(now).unwrap(), 1);
             assert!(inbox.get(&entry.approval_nonce).is_none());
         }
@@ -7455,6 +9929,407 @@ pub(crate) mod tests {
                 gate_code(&server, &dispatch, nonce, attestation).await,
                 "policy.approval_required"
             );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn nonce_floor_preserves_expiry_and_rejection_order_and_classic_independence() {
+        use stellar_agent_core::approval::{
+            DEFAULT_TTL_MS, InMemoryRuleApprovalSpentStore, PendingApprovalStore,
+            RuleApprovalSpentStore, SpentSet,
+        };
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let record = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        PendingApprovalStore::open(path)
+            .unwrap()
+            .reject(
+                &entry.approval_nonce,
+                entry.created_at_unix_ms,
+                DEFAULT_TTL_MS,
+            )
+            .unwrap();
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let mut spent = SpentSet::default();
+        spent
+            .insert([1; 32], u64::MAX, entry.expires_at_unix_ms)
+            .unwrap();
+        record.store(&spent.encode()).unwrap();
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+        record.store(&SpentSet::default().encode()).unwrap();
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_rejected"
+        );
+        record
+            .fail_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for tool in [
+            "stellar_pay_commit",
+            "stellar_create_account_commit",
+            "stellar_claim_commit",
+            "stellar_trustline_commit",
+            "stellar_sep43_sign_and_submit_transaction",
+        ] {
+            let result = verify_attestation_gate(
+                &server,
+                &dispatch,
+                GatedApprovalKind::Payment,
+                "AAAA",
+                Some(&entry.approval_nonce),
+                Some(&blob),
+                tool,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                assert_business_envelope(&result).0,
+                "policy.approval_rejected",
+                "{tool}"
+            );
+        }
+    }
+
+    /// Receipt evidence survives collection and restoration for every classic kind.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn receipt_guards_refuse_every_classic_kind_after_collection_and_restore() {
+        use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
+        use stellar_agent_core::profile::receipt::ReceiptStore;
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let receipts = ReceiptStore::open(&server.profile_name_for_approval()).unwrap();
+        for (index, kind) in [
+            GatedApprovalKind::Payment,
+            GatedApprovalKind::Claim,
+            GatedApprovalKind::Trustline,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let entry = envelope_gate_entry(kind);
+            let blob = park_gate_entry(&server, dir.path(), &entry);
+            let snapshot = std::fs::read(&path).unwrap();
+            let hash = format!("hash{index}");
+            receipts
+                .begin_submission_with_approval(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    &hash,
+                    &"ab".repeat(32),
+                    "source",
+                    index as i64 + 1,
+                    0,
+                    100,
+                    Some(&entry.approval_nonce),
+                )
+                .unwrap();
+            receipts.mark_submitted(&hash).unwrap();
+            receipts.mark_approval_consumed(&hash).unwrap();
+            let mut store = PendingApprovalStore::open(path.clone()).unwrap();
+            store
+                .consume(
+                    &entry.approval_nonce,
+                    &"ab".repeat(32),
+                    ConsumedOutcome::Unknown,
+                )
+                .unwrap();
+            store.allow_collection_with(|entry| {
+                receipts
+                    .find_by_approval_nonce(&entry.approval_nonce)
+                    .unwrap()
+                    .is_some_and(|receipt| receipt.submitted && receipt.approval_consumed)
+            });
+            assert_eq!(
+                store
+                    .gc_expired_and_consumed(entry.created_at_unix_ms)
+                    .unwrap(),
+                1
+            );
+            drop(store);
+            let receipt_path = receipts.file_path().unwrap();
+            let before = std::fs::read(&receipt_path).unwrap();
+            for state in ["collected", "deleted", "restored"] {
+                if state == "deleted" {
+                    std::fs::remove_file(&path).unwrap();
+                } else if state == "restored" {
+                    std::fs::write(&path, &snapshot).unwrap();
+                }
+                let dispatch = DispatchOutcome::RequireApproval(
+                    ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+                );
+                let refusal = verify_attestation_gate(
+                    &server,
+                    &dispatch,
+                    kind,
+                    "AAAA",
+                    Some(&entry.approval_nonce),
+                    Some(&blob),
+                    "stellar_pay_commit",
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_consumed"
+                );
+                assert_eq!(std::fs::read(&receipt_path).unwrap(), before);
+            }
+        }
+    }
+
+    /// Protected consumption is checked even when the payload was collected.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_nonce_guard_precedes_payload_lookup() {
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        server
+            .record_approval_spent(
+                &entry.approval_nonce,
+                entry.expires_at_unix_ms,
+                entry.created_at_unix_ms,
+            )
+            .unwrap();
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let mut store = stellar_agent_core::approval::PendingApprovalStore::open(path).unwrap();
+        store.allow_collection_with(|_| true);
+        assert_eq!(store.gc_expired(u64::MAX).unwrap(), 1);
+        drop(store);
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        let (code, message, _) = assert_business_envelope(&result);
+        assert_eq!(code, "policy.approval_consumed");
+        assert_eq!(
+            message,
+            assert_business_envelope(&approval_consumed_error()).1
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_floor_refuses_a_restored_payload_after_marker_pruning() {
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let server = envelope_gate_server(dir.path());
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let path = dir
+            .path()
+            .join(format!("{}.toml", server.profile_name_for_approval()));
+        let snapshot = std::fs::read(&path).unwrap();
+        server
+            .record_approval_spent(
+                &entry.approval_nonce,
+                entry.expires_at_unix_ms,
+                entry.created_at_unix_ms,
+            )
+            .unwrap();
+        server
+            .record_approval_spent(
+                "later",
+                entry.expires_at_unix_ms + 100_000,
+                entry.expires_at_unix_ms + 1,
+            )
+            .unwrap();
+        std::fs::write(path, snapshot).unwrap();
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        let result = verify_attestation_gate(
+            &server,
+            &dispatch,
+            GatedApprovalKind::Payment,
+            "AAAA",
+            Some(&entry.approval_nonce),
+            Some(&blob),
+            "stellar_sep43_sign_transaction",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            assert_business_envelope(&result).0,
+            "policy.approval_required"
+        );
+    }
+
+    /// The classic consumers of the kinds a SEP-43 sign-only spend shares
+    /// refuse a restored payload whose expiry lies at the protected floor, and
+    /// refuse when the protected record cannot be read or parsed.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn classic_consumers_refuse_a_restored_payload_at_the_floor() {
+        use std::sync::atomic::Ordering;
+        use stellar_agent_core::approval::{
+            InMemoryRuleApprovalSpentStore, RuleApprovalSpentStore, SpentSet,
+        };
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let record = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        server.rule_approval_spent_store_override = Some(record.clone());
+        let sep43 = "stellar_sep43_sign_and_submit_transaction";
+        for (kind, tools) in [
+            (
+                GatedApprovalKind::Payment,
+                &["stellar_pay_commit", "stellar_create_account_commit", sep43][..],
+            ),
+            (
+                GatedApprovalKind::Trustline,
+                &["stellar_trustline_commit", sep43][..],
+            ),
+        ] {
+            let entry = envelope_gate_entry(kind);
+            let blob = park_gate_entry(&server, dir.path(), &entry);
+            let dispatch = DispatchOutcome::RequireApproval(
+                ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+            );
+            let mut at_floor = SpentSet::default();
+            at_floor
+                .insert([1; 32], u64::MAX, entry.expires_at_unix_ms)
+                .unwrap();
+            let mut below = SpentSet::default();
+            below
+                .insert([1; 32], u64::MAX, entry.expires_at_unix_ms - 1)
+                .unwrap();
+            for tool in tools {
+                let gate = || {
+                    verify_attestation_gate(
+                        &server,
+                        &dispatch,
+                        kind,
+                        "AAAA",
+                        Some(&entry.approval_nonce),
+                        Some(&blob),
+                        tool,
+                    )
+                };
+                record.store(&below.encode()).unwrap();
+                assert!(gate().await.is_ok(), "{tool}");
+                record.store(&at_floor.encode()).unwrap();
+                let refusal = gate().await.unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+                record.store("v1.malformed").unwrap();
+                let refusal = gate().await.unwrap_err();
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+                record.store(&below.encode()).unwrap();
+                record.fail_read.store(true, Ordering::SeqCst);
+                let refusal = gate().await.unwrap_err();
+                record.fail_read.store(false, Ordering::SeqCst);
+                assert_eq!(
+                    assert_business_envelope(&refusal).0,
+                    "policy.approval_required",
+                    "{tool}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial]
+    async fn protected_nonce_guard_propagates_spent_record_unavailable() {
+        use stellar_agent_core::approval::InMemoryRuleApprovalSpentStore;
+        let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(dir.path());
+        let mut server = envelope_gate_server(dir.path());
+        let backend = std::sync::Arc::new(InMemoryRuleApprovalSpentStore::default());
+        backend
+            .fail_read
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        server.rule_approval_spent_store_override = Some(backend);
+        let entry = envelope_gate_entry(GatedApprovalKind::Payment);
+        let blob = park_gate_entry(&server, dir.path(), &entry);
+        let dispatch = DispatchOutcome::RequireApproval(
+            ApprovalRequest::new(entry.approval_nonce.clone(), 120).into(),
+        );
+        for tool in [
+            "stellar_sep43_sign_transaction",
+            "stellar_x402_create_payment",
+            "stellar_x402_authenticated_payment",
+        ] {
+            let result = verify_attestation_gate(
+                &server,
+                &dispatch,
+                GatedApprovalKind::Payment,
+                "AAAA",
+                Some(&entry.approval_nonce),
+                Some(&blob),
+                tool,
+            )
+            .await
+            .unwrap_err();
+            let (code, message, _) = assert_business_envelope(&result);
+            assert_eq!(code, "approval.spent_record_unavailable", "{tool}");
+            assert!(message.contains("it cannot be read"), "{tool}: {message}");
         }
     }
 
@@ -7603,6 +10478,7 @@ pub(crate) mod tests {
                     assert!(matches!(
                         receipts
                             .begin_submission_with_approval(
+                                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
                                 "hash",
                                 &"ab".repeat(32),
                                 "source",
@@ -7678,10 +10554,9 @@ pub(crate) mod tests {
             pub(crate) key_changes: Option<stellar_agent_test_support::keyring_mock::MutationLog>,
             pub seed_reads: Arc<AtomicU32>,
             pub nonce_reads: Arc<AtomicU32>,
+            pub freshness_reads: Arc<AtomicU32>,
             clock_after_seed: Arc<std::sync::atomic::AtomicU64>,
-            _clock: Arc<
-                std::sync::Mutex<Option<stellar_agent_network::mainnet::clock::TestClockGuard>>,
-            >,
+            _clock: Arc<std::sync::Mutex<Option<stellar_agent_network::clock::TestClockGuard>>>,
             /// Runs before every read of the signing seed.
             pub on_seed_read: Observer,
             /// Runs before every read of the enrolled signer identity record.
@@ -7737,7 +10612,7 @@ pub(crate) mod tests {
                     .network_passphrase(stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE)
                     .time_bounds(
                         0,
-                        stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000 + 120,
+                        stellar_agent_network::clock::now_ms().unwrap() / 1000 + 120,
                     )
                     .amount_stroops(10)
                     .sequence(2)
@@ -7765,6 +10640,14 @@ pub(crate) mod tests {
                 let reads = Arc::clone(&seed_reads);
                 let nonce_reads = Arc::new(AtomicU32::new(0));
                 let nonce_observer = Arc::clone(&nonce_reads);
+                let freshness_reads = Arc::new(AtomicU32::new(0));
+                let owner_reads = Arc::clone(&freshness_reads);
+                let enablement_reads = Arc::clone(&freshness_reads);
+                let owner_ref = KeyringEntryRef::default_owner_key("operator");
+                let enablement_ref =
+                    stellar_agent_core::profile::schema::mainnet_enablement_entry_ref(
+                        &profile.policy_window_state_key_id,
+                    );
                 let clock_after_seed = Arc::new(std::sync::atomic::AtomicU64::new(0));
                 let advance = Arc::clone(&clock_after_seed);
                 let clock = Arc::new(std::sync::Mutex::new(None));
@@ -7782,6 +10665,20 @@ pub(crate) mod tests {
                 let identity_ref = signer_identity_entry_ref(&profile.mcp_signer_default);
                 keyring_mock::install_with_read_hooks(vec![
                     keyring_mock::ReadHook::new(
+                        &owner_ref.service,
+                        &owner_ref.account,
+                        Arc::new(move || {
+                            owner_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                    keyring_mock::ReadHook::new(
+                        &enablement_ref.service,
+                        &enablement_ref.account,
+                        Arc::new(move || {
+                            enablement_reads.fetch_add(1, Ordering::SeqCst);
+                        }),
+                    ),
+                    keyring_mock::ReadHook::new(
                         &profile.mcp_nonce_key_alias.service,
                         &profile.mcp_nonce_key_alias.account,
                         Arc::new(move || {
@@ -7798,9 +10695,8 @@ pub(crate) mod tests {
                             if now != 0
                                 && let Some(clock) = clock_hook.upgrade()
                             {
-                                *clock.lock().unwrap() = Some(
-                                    stellar_agent_network::mainnet::clock::set_now_ms_for_test(now),
-                                );
+                                *clock.lock().unwrap() =
+                                    Some(stellar_agent_network::clock::set_now_ms_for_test(now));
                             }
                             notify(&seed);
                         }),
@@ -7903,6 +10799,7 @@ pub(crate) mod tests {
                     key_changes,
                     seed_reads,
                     nonce_reads,
+                    freshness_reads,
                     clock_after_seed,
                     _clock: clock,
                     on_seed_read,
@@ -8030,19 +10927,29 @@ pub(crate) mod tests {
                 self.server
                     .x402_pending_approval(
                         Some(&handle),
+                        stellar_agent_core::approval::mainnet_consent_subject(
+                            entry,
+                            &stellar_agent_core::approval::AttestationBinding::new(
+                                "operator",
+                                "stellar:mainnet",
+                            ),
+                        )
+                        .unwrap(),
                         stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-                        crate::tools::business_entry::Staged {
+                        |_now| crate::tools::business_entry::Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                                 Ok(entry.clone())
                             },
                             insert: |entry: stellar_agent_core::approval::PendingApproval| {
-                                stellar_agent_core::approval::PendingApprovalStore::open(path)
-                                    .unwrap()
-                                    .insert(
-                                        entry.clone(),
-                                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                                    )
-                                    .unwrap();
+                                stellar_agent_core::approval::PendingApprovalStore::open(
+                                    path.clone(),
+                                )
+                                .unwrap()
+                                .insert(
+                                    entry.clone(),
+                                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                                )
+                                .unwrap();
                                 Ok(entry)
                             },
                         },
@@ -8325,6 +11232,202 @@ pub(crate) mod tests {
             }
         }
 
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn halt_after_guard_precedes_freshness_owner_read() {
+            use stellar_agent_core::profile::halt;
+            let f = Fixture::new(|raw| {
+                raw + "\n[[rules]]\nmatch = { tool = \"stellar_transaction_status\", chain = \"stellar:mainnet\" }\ncriteria = []\ndecision = \"allow\"\n"
+            });
+            let receipts =
+                stellar_agent_core::profile::receipt::ReceiptStore::open("operator").unwrap();
+            let hash = "ab".repeat(32);
+            receipts
+                .begin_submission(
+                    stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                    &"cd".repeat(32),
+                    &hash,
+                    f.envelope.source(),
+                    2,
+                    0,
+                    1,
+                )
+                .unwrap();
+            let guard = f
+                .server
+                .mainnet_write_admission(stellar_agent_network::mainnet::MainnetConsumer::McpPay)
+                .unwrap();
+            assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+            assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
+            halt::write_halt(
+                f._dir.path(),
+                "operator",
+                &halt::HaltMarker::now(None).unwrap(),
+            )
+            .unwrap();
+            f.freshness_reads.store(0, Ordering::SeqCst);
+            let (capture, _capture_guard) =
+                stellar_agent_test_support::log_capture::WarningCapture::capture(None);
+            let result = f.server.verify_mainnet_freshness(&guard).unwrap_err();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            let events = capture.seen();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["tool"], "verify_mainnet_freshness");
+            let result = f.server.settlement_allowed().unwrap_err();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            assert!(f.server.current_mainnet_policy().is_none());
+            let clients = stellar_agent_network::client::constructions_on_this_thread();
+            let result = f
+                .server
+                .call_stellar_transaction_status(crate::server::StellarTransactionStatusArgs {
+                    chain_id: "stellar:mainnet".into(),
+                    tx_hash: Some(hash),
+                    business_id: None,
+                    retry_recovery: false,
+                })
+                .await
+                .unwrap();
+            assert_eq!(assert_business_envelope(&result).0, "profile.halted");
+            assert_eq!(
+                stellar_agent_network::client::constructions_on_this_thread(),
+                clients
+            );
+            assert_eq!(f.freshness_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+            assert_eq!(f.nonce_reads.load(Ordering::SeqCst), 0);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn stale_facts_refuse_each_public_write_before_mutation() {
+            stale_entry_cases(None).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn x402_create_stale_entry_precedes_operation_write() {
+            stale_entry_cases(Some("stellar_x402_create_payment")).await;
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial]
+        async fn x402_authenticated_stale_entry_precedes_operation_write() {
+            stale_entry_cases(Some("stellar_x402_authenticated_payment")).await;
+        }
+
+        async fn stale_entry_cases(only: Option<&str>) {
+            use crate::tools::mainnet_entry_refusal_tests::{call_direct, startup_write_cases};
+            for change in ["policy", "nonce", "owner"] {
+                for halted in [false, true] {
+                    let f = Fixture::new(|raw| {
+                        crate::tools::x402_authenticated_mainnet_tests::authenticated_policy(&raw)
+                    });
+                    let guard = f
+                        .server
+                        .mainnet_write_admission(
+                            stellar_agent_network::mainnet::MainnetConsumer::McpPay,
+                        )
+                        .unwrap();
+                    assert!(f.server.verify_mainnet_freshness(&guard).is_ok());
+                    match change {
+                        "policy" => {
+                            Fixture::write_policy(&f.raw.replace("sequence = 7", "sequence = 8"))
+                        }
+                        "nonce" => put(
+                            &mainnet_enablement_entry_ref(
+                                &f.server.profile.policy_window_state_key_id,
+                            ),
+                            "rotated-installation",
+                        ),
+                        "owner" => put(
+                            &KeyringEntryRef::default_owner_key("operator"),
+                            &stellar_strkey::ed25519::PublicKey([13; 32]).to_string(),
+                        ),
+                        _ => unreachable!(),
+                    }
+                    if halted {
+                        stellar_agent_core::profile::halt::write_halt(
+                            f._dir.path(),
+                            "operator",
+                            &stellar_agent_core::profile::halt::HaltMarker::now(None).unwrap(),
+                        )
+                        .unwrap();
+                    }
+                    let window = std::fs::read(f.server.window_store.path()).ok();
+                    let pin_ref = stellar_agent_core::policy::pin::PinScope::new(
+                        f.server.window_store.path(),
+                        &f.server.profile.policy_window_state_key_id,
+                    )
+                    .pin_entry_ref();
+                    let pin = keyring_core::Entry::new(&pin_ref.service, &pin_ref.account).unwrap();
+                    let pin_before = pin.get_password().unwrap();
+                    let clients = stellar_agent_network::client::constructions_on_this_thread();
+                    f.freshness_reads.store(0, Ordering::SeqCst);
+                    for (tool, mut args) in startup_write_cases("stellar:mainnet") {
+                        if only.is_some_and(|only| only != tool) {
+                            continue;
+                        }
+                        if !(tool.ends_with("_commit")
+                            || tool.starts_with("stellar_x402_")
+                            || tool == "stellar_toolset_invoke")
+                            || tool == "stellar_rule_create_commit"
+                        {
+                            continue;
+                        }
+                        if tool.starts_with("stellar_x402_") {
+                            args["payment_required"] = serde_json::json!(
+                                serde_json::to_string(&f.requirements()).unwrap()
+                            );
+                        }
+                        let result = call_direct(&f.server, tool, args).await;
+                        let (code, message, _) = assert_business_envelope(&result);
+                        assert_eq!(
+                            code,
+                            if halted {
+                                "profile.halted"
+                            } else {
+                                "network.mainnet_write_forbidden"
+                            },
+                            "{tool}, {change}, halt={halted}"
+                        );
+                        if !halted {
+                            assert_eq!(
+                                message, "enablement or policy changed, restart the server",
+                                "{tool}, {change}"
+                            );
+                        }
+                        assert_eq!(
+                            std::fs::read(f.server.window_store.path()).ok(),
+                            window,
+                            "{tool}: window changed"
+                        );
+                        assert!(
+                            pin.get_password().unwrap() == pin_before,
+                            "{tool}: pin changed"
+                        );
+                        assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(f.nonce_reads.load(Ordering::SeqCst), 0);
+                        assert_eq!(
+                            stellar_agent_network::client::constructions_on_this_thread(),
+                            clients
+                        );
+                        for path in ["approvals", "operations", "toolsets", "spent"] {
+                            assert!(!f._dir.path().join(path).exists(), "{tool} created {path}");
+                        }
+                    }
+                    if halted {
+                        assert_eq!(f.freshness_reads.load(Ordering::SeqCst), 0);
+                    } else {
+                        assert!(f.freshness_reads.load(Ordering::SeqCst) > 0);
+                    }
+                }
+            }
+        }
+
         #[test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
@@ -8531,6 +11634,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn dispatch_carries_evaluation_ttls_and_exact_confirmation_scope() {
             /// Asserts that `outcome` of `tool` is `Allow` with 600,000 ms
@@ -8853,7 +11957,8 @@ pub(crate) mod tests {
         /// `Allow` keeps the routed decision. Mainnet loading refuses a
         /// toolset rule, so the rules are substituted below the validator.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn toolset_outer_rule_evaluates_in_the_routed_frame() {
             use ed25519_dalek::Signer as _;
@@ -8972,6 +12077,7 @@ pub(crate) mod tests {
         /// Every public classic pair acquires its frame once.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn classic_public_pairs_acquire_one_frame_per_handler() {
             async fn account_reads(rpc: &wiremock::MockServer, account: &str) -> usize {
@@ -9063,12 +12169,13 @@ pub(crate) mod tests {
                 if matches!(tool, Tool::Pay) {
                     // Each handler reads its gate observations once. The
                     // canonical commit first waits on the sequence floor with
-                    // one source read; final resolution and signer-binding
+                    // one source read, which its rebuild reuses without
+                    // another fetch; final resolution and signer-binding
                     // verification each add one more. Other RPC methods and
                     // the oracle are separate.
                     assert_eq!(
                         account_reads(&run._primary, run.f.envelope.source()).await,
-                        5
+                        4
                     );
                     assert_eq!(
                         account_reads(&run._primary, run.f.envelope.destination()).await,
@@ -9252,6 +12359,7 @@ pub(crate) mod tests {
         /// or refusal.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_authority_maps_every_case() {
             let cases = authority_cases().await;
@@ -9286,6 +12394,7 @@ pub(crate) mod tests {
         /// consent and no tombstone.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_authority_never_writes_the_approval_store() {
             // Each case compares the store bytes before and after its call.
@@ -9337,6 +12446,7 @@ pub(crate) mod tests {
         /// of the two rules and the reason of the governing rule.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn paired_preparation_persists_the_minimum_lifetime_and_reason() {
             for (prepare, commit, ttl_ms, reason) in [
@@ -9404,6 +12514,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn resumed_payment_retains_envelope_facts_and_waiting_end() {
             use stellar_xdr::{
@@ -9541,6 +12652,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_returns_a_real_classic_witness_and_checks_subject() {
             use stellar_agent_core::approval::subject::approval_subject_classic;
@@ -9633,6 +12745,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_checks_kind_age_terminal_states_and_keys() {
             use stellar_agent_core::approval::{ConsumedOutcome, PendingApprovalStore};
@@ -9676,7 +12789,7 @@ pub(crate) mod tests {
                         Some("policy.approval_required")
                     }
                     "age" => {
-                        clock = Some(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+                        clock = Some(stellar_agent_network::clock::set_now_ms_for_test(
                             entry.expires_at_unix_ms,
                         ));
                         Some("policy.approval_required")
@@ -9951,6 +13064,10 @@ pub(crate) mod tests {
             pub transaction_failed: AtomicBool,
             /// The transaction remains unknown after exposure.
             pub transaction_unknown: AtomicBool,
+            /// `getTransaction` omits the `ledger` field on `SUCCESS`.
+            pub transaction_absent_ledger: AtomicBool,
+            /// Custom `getTransaction` JSON response override when set.
+            pub transaction_override: std::sync::Mutex<Option<serde_json::Value>>,
             /// `sendTransaction` answers a hash other than the envelope's.
             pub send_hash_mismatch: AtomicBool,
             /// How long the `sendTransaction` answer is held back, in
@@ -9964,27 +13081,121 @@ pub(crate) mod tests {
             pub resimulation_mux_id: AtomicBool,
             /// The signed `simulateTransaction` answers an error.
             pub resimulation_error: AtomicBool,
+            /// Number of signed `simulateTransaction` calls that answer JSON-RPC busy (-32004).
+            pub resimulation_busy_remaining: std::sync::atomic::AtomicUsize,
             /// The signed `simulateTransaction` answers another authorization.
             pub resimulation_other_auth: AtomicBool,
             /// How many ledgers the `getLatestLedger` answer trails ledger
             /// 100, the ledger of the double's other answers.
             pub latest_ledger_behind: AtomicU32,
-            /// How many seconds after the request the latest ledger closed in
-            /// the `getHealth` answers, for a test clock ahead of the system
-            /// clock; `getLedgers` keeps the system clock.
+            /// Fixed Unix timestamp in seconds used as the base wall clock for
+            /// readiness and transaction answers when nonzero; zero falls back
+            /// to `wall_clock` when installed, or the responder thread's wall
+            /// clock otherwise.
+            pub clock_secs: std::sync::atomic::AtomicU64,
+            /// Seconds added to the configured base clock (`clock_secs` when
+            /// nonzero, otherwise `wall_clock` when installed, otherwise the
+            /// responder thread's wall clock) in `getHealth` close times, and
+            /// in `getLedgers` entry and `getTransaction` `NOT_FOUND` close
+            /// times when `ledger_history` is set. `getLedgers` keeps the
+            /// configured base clock for `latestLedgerCloseTime`.
             pub health_lead_secs: std::sync::atomic::AtomicU64,
+            /// `getHealth` reports `"unhealthy"` instead of `"healthy"`.
+            pub unhealthy: AtomicBool,
+            /// Delay in milliseconds added to `getHealth` answers.
+            pub health_delay_ms: std::sync::atomic::AtomicU64,
+            /// How many seconds before the request `getLedgers` reports the latest
+            /// ledger closed (0 means now).
+            pub stale_close_age_secs: std::sync::atomic::AtomicU64,
+            /// How many seconds after the request `getLedgers` reports the latest
+            /// ledger closed (0 means now).
+            pub future_close_secs: std::sync::atomic::AtomicU64,
+            /// `getLedgers` reports an unparseable `latestLedgerCloseTime`.
+            pub invalid_close_time: AtomicBool,
+            /// `sendTransaction` answers `TRY_AGAIN_LATER`.
+            pub send_try_again_later: AtomicBool,
+            /// Delay in milliseconds added to `getNetwork` answers.
+            pub network_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `getLedgers` answers.
+            pub ledger_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `getLedgerEntries` answers.
+            pub ledger_entries_delay_ms: std::sync::atomic::AtomicU64,
+            /// Override for latest ledger sequence when nonzero.
+            pub latest_ledger_override: AtomicU32,
+            /// `getLatestLedger` answers a JSON-RPC error.
+            pub latest_ledger_error: AtomicBool,
+            /// Delay in milliseconds added to `getLatestLedger` answers.
+            pub latest_ledger_delay_ms: std::sync::atomic::AtomicU64,
+            /// Delay in milliseconds added to `simulateTransaction` answers.
+            pub simulate_delay_ms: std::sync::atomic::AtomicU64,
+            /// Holds the next answer for the named method until this wall-clock instant.
+            pub hold_until: std::sync::Mutex<Option<(&'static str, std::time::Instant)>>,
             /// Ledger entries that replace the fixture's.
             pub entries: std::sync::Mutex<Option<Vec<serde_json::Value>>>,
+            /// Keyed balance answers consumed only by matching ledger reads.
+            pub claim_answers: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+            /// Balance answers returned by the keyed script.
+            pub claim_trace: std::sync::Mutex<Vec<serde_json::Value>>,
+            /// Keys requested through the ledger reader, including refused reads.
+            pub ledger_keys: std::sync::Mutex<Vec<String>>,
             /// `getLedgers` answers the requested ledger, closed at the moved
             /// clock, and an unknown transaction's `NOT_FOUND` carries its
             /// close times, so recovery can prove a non-inclusion.
             pub ledger_history: AtomicBool,
+            /// Shared wall-clock slot for close times; `None` inside reads the
+            /// host clock.
+            pub wall_clock: WallClockSlot,
             /// Runs before each answer with the request method.
             pub on_request: std::sync::Mutex<Option<RequestHook>>,
+            /// Runs before each answer with the request method and full JSON body.
+            pub on_request_body: std::sync::Mutex<Option<RequestBodyHook>>,
+        }
+
+        /// Shared wall-clock cell read by [`MainnetRpc`] responders mounted on
+        /// the owning thread; `None` inside reads the host clock.
+        pub(crate) type WallClockSlot =
+            Arc<std::sync::Mutex<Option<Arc<dyn stellar_agent_core::timefmt::Clock>>>>;
+
+        thread_local! {
+            static FIXTURE_WALL_CLOCK: WallClockSlot = Arc::new(std::sync::Mutex::new(None));
+        }
+
+        /// Restores the thread-local wall clock and the wall clock of every
+        /// `MainnetRpc` responder mounted through `mount_rpc` from this thread on drop.
+        #[must_use = "the override lasts only while the guard lives"]
+        pub(crate) struct WallClockGuard {
+            _core: stellar_agent_core::timefmt::test_clock::Guard,
+            previous: Option<Arc<dyn stellar_agent_core::timefmt::Clock>>,
+        }
+
+        impl Drop for WallClockGuard {
+            fn drop(&mut self) {
+                FIXTURE_WALL_CLOCK.with(|slot| {
+                    *slot.lock().unwrap() = self.previous.take();
+                });
+            }
+        }
+
+        /// Installs `clock` on this thread and on every `MainnetRpc` mounted through `mount_rpc`
+        /// from this thread, whether mounted before or after this call, until
+        /// the guard drops. Dropping the guard restores the previous clock on
+        /// this thread and on every still-mounted responder.
+        pub(crate) fn install_wall_clock(
+            clock: Arc<dyn stellar_agent_core::timefmt::Clock>,
+        ) -> WallClockGuard {
+            let previous =
+                FIXTURE_WALL_CLOCK.with(|slot| slot.lock().unwrap().replace(Arc::clone(&clock)));
+            let core = stellar_agent_core::timefmt::test_clock::install(clock);
+            WallClockGuard {
+                _core: core,
+                previous,
+            }
         }
 
         /// A callback the RPC double runs before it answers a request.
         pub(crate) type RequestHook = Arc<dyn Fn(&str) + Send + Sync>;
+        /// A callback the RPC double runs with the request method and JSON body.
+        pub(crate) type RequestBodyHook = Arc<dyn Fn(&str, &serde_json::Value) + Send + Sync>;
 
         impl RpcControl {
             pub(crate) fn methods(&self) -> Vec<String> {
@@ -10063,6 +13274,27 @@ pub(crate) mod tests {
         }
 
         impl MainnetRpc {
+            fn host_secs(&self) -> u64 {
+                let fixed = self.control.clock_secs.load(Ordering::SeqCst);
+                if fixed != 0 {
+                    return fixed;
+                }
+                let clock = self.control.wall_clock.lock().unwrap().clone();
+                let now_ms = match clock {
+                    Some(clock) => clock.now_unix_ms(),
+                    None => stellar_agent_core::timefmt::now_unix_ms(),
+                };
+                now_ms.map_or_else(
+                    |_| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs()
+                    },
+                    |ms| ms / 1_000,
+                )
+            }
+
             fn state(&self) -> serde_json::Value {
                 std::fs::read(&self.state_path)
                     .ok()
@@ -10122,6 +13354,14 @@ pub(crate) mod tests {
                         .lock()
                         .unwrap()
                         .push(row);
+                    if self
+                        .control
+                        .resimulation_busy_remaining
+                        .try_update(Ordering::SeqCst, Ordering::SeqCst, |rem| rem.checked_sub(1))
+                        .is_ok()
+                    {
+                        return serde_json::json!({"__rpc_busy": true});
+                    }
                 }
                 if refused {
                     return serde_json::json!({"error":"simulation refused", "latestLedger":100});
@@ -10215,6 +13455,9 @@ pub(crate) mod tests {
                         stellar_agent_core::profile::caip2::MAINNET_PASSPHRASE,
                     )
                 };
+                if self.control.send_try_again_later.load(Ordering::SeqCst) {
+                    return serde_json::json!({"hash":hash, "status":"TRY_AGAIN_LATER", "latestLedger":100, "latestLedgerCloseTime":"1234567890"});
+                }
                 if self.control.send_rejected.load(Ordering::SeqCst) {
                     let result = TransactionResult {
                         fee_charged: 100,
@@ -10233,17 +13476,34 @@ pub(crate) mod tests {
             fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
                 let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
                 let method = body["method"].as_str().unwrap();
+                if method == "getLedgerEntries" {
+                    self.control.ledger_keys.lock().unwrap().extend(
+                        body["params"]["keys"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|key| key.as_str().unwrap().to_owned()),
+                    );
+                }
                 self.control.methods.lock().unwrap().push(method.to_owned());
                 let hook = self.control.on_request.lock().unwrap().clone();
                 if let Some(hook) = hook {
                     hook(method);
                 }
+                let body_hook = self.control.on_request_body.lock().unwrap().clone();
+                if let Some(body_hook) = body_hook {
+                    body_hook(method, &body);
+                }
+                let latest_ledger = {
+                    let overridden = self.control.latest_ledger_override.load(Ordering::SeqCst);
+                    if overridden != 0 { overridden } else { 100 }
+                };
                 let answer = |result: serde_json::Value| {
                     wiremock::ResponseTemplate::new(200).set_body_json(
                         serde_json::json!({"jsonrpc":"2.0", "id":body["id"], "result":result}),
                     )
                 };
-                match method {
+                let response = match method {
                     "getNetwork" => {
                         let mut result =
                             stellar_agent_test_support::signed_envelope::get_network_result(
@@ -10260,7 +13520,13 @@ pub(crate) mod tests {
                         if protocol != 0 {
                             result["protocolVersion"] = protocol.into();
                         }
-                        answer(result)
+                        let mut response = answer(result);
+                        let delay_ms = self.control.network_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
                     }
                     "getLedgerEntries" => {
                         if let Some((key, status)) =
@@ -10284,80 +13550,202 @@ pub(crate) mod tests {
                         let replaced = self.control.entries.lock().unwrap().clone();
                         let entries = replaced.as_ref().unwrap_or(&self.entries);
                         let keys = body["params"]["keys"].as_array().unwrap();
-                        answer(
-                            serde_json::json!({"entries": entries.iter().filter(|entry| keys.contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":100}),
-                        )
+                        let scripted_entry = {
+                            let mut scripted = self.control.claim_answers.lock().unwrap();
+                            if scripted
+                                .front()
+                                .is_some_and(|entry| keys.contains(&entry["key"]))
+                            {
+                                let entry = scripted.pop_front().unwrap();
+                                self.control.claim_trace.lock().unwrap().push(entry.clone());
+                                Some(entry)
+                            } else {
+                                None
+                            }
+                        };
+                        let mut response = if let Some(entry) = scripted_entry {
+                            answer(serde_json::json!({
+                                "entries": [entry],
+                                "latestLedger": latest_ledger
+                            }))
+                        } else {
+                            answer(
+                                serde_json::json!({"entries": entries.iter().filter(|entry| keys.contains(&entry["key"])).collect::<Vec<_>>(), "latestLedger":latest_ledger}),
+                            )
+                        };
+                        let delay_ms = self.control.ledger_entries_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
                     }
-                    "getHealth" => answer(
-                        serde_json::json!({"status":"healthy", "latestLedger":100, "oldestLedger":1,
-                            "ledgerRetentionWindow":100, "oldestLedgerCloseTime":1,
-                            "latestLedgerCloseTime":stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000
-                                + self.control.health_lead_secs.load(Ordering::SeqCst)}),
-                    ),
+                    "getHealth" => {
+                        let host_secs = self.host_secs();
+                        let mut response = answer(serde_json::json!({
+                            "status": if self.control.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                            "latestLedger": latest_ledger,
+                            "oldestLedger": 1,
+                            "ledgerRetentionWindow": 100,
+                            "oldestLedgerCloseTime": 1,
+                            "latestLedgerCloseTime": host_secs
+                                + self.control.health_lead_secs.load(Ordering::SeqCst)
+                        }));
+                        let delay_ms = self.control.health_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
+                    }
                     "getLedgers" => {
-                        let host_secs = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000;
+                        let host_secs = self.host_secs();
+                        let stale_age = self.control.stale_close_age_secs.load(Ordering::SeqCst);
+                        let future_lead = self.control.future_close_secs.load(Ordering::SeqCst);
+                        let close_secs = host_secs
+                            .saturating_sub(stale_age)
+                            .saturating_add(future_lead);
+                        let close_str = if self.control.invalid_close_time.load(Ordering::SeqCst) {
+                            "not-a-unix-timestamp".to_owned()
+                        } else {
+                            close_secs.to_string()
+                        };
                         // With `ledger_history`, the page holds the requested
                         // ledger, closed at the moved clock.
                         let ledgers = if self.control.ledger_history.load(Ordering::SeqCst) {
                             let start = body["params"]["startLedger"].as_u64().unwrap();
                             let close =
-                                host_secs + self.control.health_lead_secs.load(Ordering::SeqCst);
+                                close_secs + self.control.health_lead_secs.load(Ordering::SeqCst);
                             serde_json::json!([{"sequence":start, "ledgerCloseTime":close.to_string(),
                                 "hash":"00".repeat(32), "headerXdr":"", "metadataXdr":""}])
                         } else {
                             serde_json::json!([])
                         };
-                        answer(serde_json::json!({
-                            "latestLedger":100, "oldestLedger":1,
-                            "latestLedgerCloseTime":host_secs.to_string(),
-                            "oldestLedgerCloseTime":1, "cursor":"100", "ledgers":ledgers
-                        }))
+                        let mut response = answer(serde_json::json!({
+                            "latestLedger": latest_ledger,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close_str,
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": latest_ledger.to_string(),
+                            "ledgers": ledgers
+                        }));
+                        let delay_ms = self.control.ledger_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
                     }
                     "sendTransaction" => {
                         answer(self.send(&body)).set_delay(std::time::Duration::from_millis(
                             self.control.send_delay_ms.load(Ordering::SeqCst),
                         ))
                     }
-                    "getTransaction" if self.control.transaction_failed.load(Ordering::SeqCst) => {
-                        use stellar_xdr::*;
-                        let result = TransactionResult {
-                            fee_charged: 100,
-                            result: TransactionResultResult::TxBadSeq,
-                            ext: TransactionResultExt::V0,
+                    "getTransaction" => {
+                        if let Some(custom) =
+                            self.control.transaction_override.lock().unwrap().clone()
+                        {
+                            answer(custom)
+                        } else if self.control.transaction_failed.load(Ordering::SeqCst) {
+                            use stellar_xdr::*;
+                            let result = TransactionResult {
+                                fee_charged: 100,
+                                result: TransactionResultResult::TxBadSeq,
+                                ext: TransactionResultExt::V0,
+                            }
+                            .to_xdr_base64(Limits::none())
+                            .unwrap();
+                            answer(serde_json::json!({
+                                "status":"FAILED", "latestLedger":latest_ledger, "oldestLedger":1,
+                                "txHash":body["params"]["hash"], "resultXdr":result
+                            }))
+                        } else if self.control.transaction_unknown.load(Ordering::SeqCst) {
+                            let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":latest_ledger, "oldestLedger":1});
+                            if self.control.ledger_history.load(Ordering::SeqCst) {
+                                absent["oldestLedgerCloseTime"] = serde_json::json!("1");
+                                absent["latestLedgerCloseTime"] = serde_json::json!(
+                                    (self.host_secs()
+                                        + self.control.health_lead_secs.load(Ordering::SeqCst))
+                                    .to_string()
+                                );
+                            }
+                            answer(absent)
+                        } else if self
+                            .control
+                            .transaction_absent_ledger
+                            .load(Ordering::SeqCst)
+                        {
+                            answer(serde_json::json!({
+                                "status":"SUCCESS", "txHash":body["params"]["hash"],
+                                "createdAt": self.host_secs().to_string()
+                            }))
+                        } else {
+                            answer(serde_json::json!({
+                                "status":"SUCCESS", "ledger":latest_ledger + 1, "txHash":body["params"]["hash"],
+                                "createdAt": self.host_secs().to_string()
+                            }))
                         }
-                        .to_xdr_base64(Limits::none())
-                        .unwrap();
-                        answer(serde_json::json!({
-                            "status":"FAILED", "latestLedger":100, "oldestLedger":1,
-                            "txHash":body["params"]["hash"], "resultXdr":result
-                        }))
                     }
-                    "getTransaction" if self.control.transaction_unknown.load(Ordering::SeqCst) => {
-                        let mut absent = serde_json::json!({"status":"NOT_FOUND", "latestLedger":100, "oldestLedger":1});
-                        if self.control.ledger_history.load(Ordering::SeqCst) {
-                            absent["oldestLedgerCloseTime"] = serde_json::json!("1");
-                            absent["latestLedgerCloseTime"] = serde_json::json!(
-                                (stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000
-                                    + self.control.health_lead_secs.load(Ordering::SeqCst))
-                                .to_string()
-                            );
+                    "simulateTransaction" => {
+                        let simulated = self.simulate(&body);
+                        let mut response = if simulated.get("__rpc_busy").is_some() {
+                            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": { "code": -32004, "message": "server busy" }
+                            }))
+                        } else {
+                            answer(simulated)
+                        };
+                        let delay_ms = self.control.simulate_delay_ms.load(Ordering::SeqCst);
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
                         }
-                        answer(absent)
+                        response
                     }
-                    "getTransaction" => answer(serde_json::json!({
-                        "status":"SUCCESS", "ledger":101, "txHash":body["params"]["hash"],
-                        "createdAt":(stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1000)
-                            .to_string()
-                    })),
-                    "simulateTransaction" => answer(self.simulate(&body)),
-                    "getLatestLedger" => answer(serde_json::json!({
-                        "id": "0".repeat(64),
-                        "protocolVersion": 23,
-                        "sequence": 100_u32
-                            .saturating_sub(self.control.latest_ledger_behind.load(Ordering::SeqCst)),
-                    })),
+                    "getLatestLedger" => {
+                        let delay_ms = self.control.latest_ledger_delay_ms.load(Ordering::SeqCst);
+                        let mut response = if self
+                            .control
+                            .latest_ledger_error
+                            .load(Ordering::SeqCst)
+                        {
+                            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": body["id"],
+                                "error": { "code": -32603, "message": "latest ledger unavailable" }
+                            }))
+                        } else {
+                            answer(serde_json::json!({
+                                "id": "0".repeat(64),
+                                "protocolVersion": 23,
+                                "sequence": latest_ledger
+                                    .saturating_sub(self.control.latest_ledger_behind.load(Ordering::SeqCst)),
+                            }))
+                        };
+                        if delay_ms > 0 {
+                            response =
+                                response.set_delay(std::time::Duration::from_millis(delay_ms));
+                        }
+                        response
+                    }
                     other => panic!("unexpected method {other}"),
+                };
+                let hold_until = self
+                    .control
+                    .hold_until
+                    .lock()
+                    .unwrap()
+                    .take_if(|(held, _)| *held == method)
+                    .map(|(_, until)| until);
+                if let Some(until) = hold_until {
+                    let delay = until.saturating_duration_since(std::time::Instant::now());
+                    if !delay.is_zero() {
+                        return response.set_delay(delay);
+                    }
                 }
+                response
             }
         }
 
@@ -10407,7 +13795,10 @@ pub(crate) mod tests {
         }
 
         pub(crate) async fn mount_rpc(f: &Fixture, rpc: &wiremock::MockServer) -> Arc<RpcControl> {
-            let control = Arc::new(RpcControl::default());
+            let control = Arc::new(RpcControl {
+                wall_clock: FIXTURE_WALL_CLOCK.with(Arc::clone),
+                ..RpcControl::default()
+            });
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(MainnetRpc {
                     entries: fixture_entries(f),
@@ -10835,6 +14226,24 @@ pub(crate) mod tests {
                 queued: bool,
                 dropped: bool,
             ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
+                Self::deliver_canonical_consent(
+                    &self.f,
+                    &self.entry.approval_nonce,
+                    self.tool.commit_name(),
+                    queued,
+                    dropped,
+                )
+            }
+
+            /// Shared canonical consent-delivery fixture helper for both direct
+            /// canonical runs and toolset runs.
+            pub(crate) fn deliver_canonical_consent(
+                f: &Fixture,
+                nonce: &str,
+                tool: &str,
+                queued: bool,
+                dropped: bool,
+            ) -> Option<stellar_agent_core::audit_log::OutboxRowRef> {
                 use base64::Engine as _;
                 use stellar_agent_core::audit_log::{
                     AuditEntry, AuditOutbox, BindingCheck, EvidenceReservation,
@@ -10844,11 +14253,11 @@ pub(crate) mod tests {
                     record_consent_with_row_for_test,
                 };
                 use stellar_agent_network::policy_state::{ApprovalStatus, ConsentRow};
-                let server = &self.f.server;
+                let server = &f.server;
                 let profile = server.security_profile();
                 let name = server.profile_name_for_approval();
                 let record = ApprovalStatus::new(&server.window_store, profile)
-                    .find_by_nonce(&self.entry.approval_nonce)
+                    .find_by_nonce(nonce)
                     .unwrap()
                     .expect("the preparation opens the durable record")
                     .record;
@@ -10870,13 +14279,13 @@ pub(crate) mod tests {
                         .join(format!("{name}.toml")),
                 )
                 .unwrap();
-                let entry = inbox.get(&self.entry.approval_nonce).unwrap().clone();
+                let entry = inbox.get(nonce).unwrap().clone();
                 let witness = stellar_agent_network::operation_entry::consent_completion(
                     &inbox,
                     &server.window_store,
                     profile,
                     &name,
-                    &self.entry.approval_nonce,
+                    nonce,
                     &policy,
                     ConsentRow::Written,
                     &admission,
@@ -10938,9 +14347,9 @@ pub(crate) mod tests {
                         .with_evidence_reservation(token)
                         .append_queued(&AuditEntry::new_approval_attested(
                             record.kind.kind_name(),
-                            self.tool.commit_name(),
+                            tool,
                             None,
-                            &self.entry.approval_nonce,
+                            nonce,
                             "mcp",
                             "delivery-fixture",
                         ))
@@ -10952,9 +14361,9 @@ pub(crate) mod tests {
                         .unwrap()
                         .write_anchored(AuditEntry::new_approval_attested(
                             record.kind.kind_name(),
-                            self.tool.commit_name(),
+                            tool,
                             None,
-                            &self.entry.approval_nonce,
+                            nonce,
                             "mcp",
                             "strict-direct",
                         ))
@@ -11036,6 +14445,28 @@ pub(crate) mod tests {
                 Self::build(tool, None, |raw| raw, |_| {}, |_| {}).await
             }
 
+            /// [`Self::with`] whose primary and oracle RPC responders answer
+            /// readiness and transaction timestamps from the fixed `clock_secs`
+            /// instead of the responder thread's wall clock.
+            pub(crate) async fn with_readiness_clock(
+                tool: Tool,
+                clock_secs: u64,
+                policy: impl FnOnce(String) -> String,
+                profile: impl FnOnce(&mut Profile),
+                prepare: impl FnOnce(&mut serde_json::Value),
+            ) -> Self {
+                Self::build_scoped(
+                    tool,
+                    Some(true),
+                    policy,
+                    profile,
+                    prepare,
+                    true,
+                    Some(clock_secs),
+                )
+                .await
+            }
+
             /// `consent` is `None` under `Allow`; otherwise it says whether
             /// the attestation completes the durable record. The run opts
             /// out of consent delivery for every kind.
@@ -11046,14 +14477,49 @@ pub(crate) mod tests {
                 profile: impl FnOnce(&mut Profile),
                 prepare: impl FnOnce(&mut serde_json::Value),
             ) -> Self {
-                Self::build_scoped(tool, consent, policy, profile, prepare, true).await
+                Self::build_scoped(tool, consent, policy, profile, prepare, true, None).await
             }
 
             /// A run under the compiled kind capabilities, which installs no
             /// opt-out. `complete` says whether the legacy attestation
             /// completes the durable record.
             pub(crate) async fn production(tool: Tool, complete: bool) -> Self {
-                Self::build_scoped(tool, Some(complete), |raw| raw, |_| {}, |_| {}, false).await
+                Self::build_scoped(tool, Some(complete), |raw| raw, |_| {}, |_| {}, false, None)
+                    .await
+            }
+
+            /// An enforced `Allow` run with no consent-evidence disable guard.
+            pub(crate) async fn enforced_allowed(tool: Tool) -> Self {
+                Self::build_scoped(tool, None, |raw| raw, |_| {}, |_| {}, false, None).await
+            }
+
+            /// [`Self::enforced_allowed`] with `policy` editing the signed rules.
+            pub(crate) async fn enforced_allowed_with(
+                tool: Tool,
+                policy: impl FnOnce(String) -> String,
+            ) -> Self {
+                Self::build_scoped(tool, None, policy, |_| {}, |_| {}, false, None).await
+            }
+
+            /// An enforced canonical approval run with retained consent and
+            /// direct-anchored delivery evidence (no consent-evidence opt-out).
+            pub(crate) async fn enforced_approved(tool: Tool) -> Self {
+                let run =
+                    Self::build_scoped(tool, Some(false), |raw| raw, |_| {}, |_| {}, false, None)
+                        .await;
+                run.canonical_delivery_fixture(false, false);
+                run
+            }
+
+            /// An enforced envelope-route approval run with retained consent
+            /// and direct-anchored delivery evidence (no consent-evidence opt-out).
+            pub(crate) async fn enforced_approved_envelope(tool: Tool) -> Self {
+                let run =
+                    Self::build_scoped(tool, Some(false), |raw| raw, |_| {}, |_| {}, false, None)
+                        .await
+                        .envelope_route_unconsented();
+                run.delivery_fixture(false, false);
+                run
             }
 
             async fn build_scoped(
@@ -11063,6 +14529,7 @@ pub(crate) mod tests {
                 profile: impl FnOnce(&mut Profile),
                 prepare: impl FnOnce(&mut serde_json::Value),
                 unenforced: bool,
+                readiness_clock_secs: Option<u64>,
             ) -> Self {
                 use stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard;
                 let require_approval = consent.is_some();
@@ -11087,6 +14554,10 @@ pub(crate) mod tests {
                 );
                 let control = mount_rpc(&f, &primary).await;
                 let oracle_control = mount_rpc(&f, &oracle).await;
+                if let Some(secs) = readiness_clock_secs {
+                    control.clock_secs.store(secs, Ordering::SeqCst);
+                    oracle_control.clock_secs.store(secs, Ordering::SeqCst);
+                }
                 let unenforced = if unenforced {
                     ConsentEvidenceDisableGuard::every_kind(&f.server.profile_name_for_approval())
                 } else {
@@ -11211,7 +14682,7 @@ pub(crate) mod tests {
                     _ => view.intent_digest,
                 };
                 let request = OpenRequest {
-                    business_id: BusinessId::parse(&fresh).unwrap(),
+                    business_id: Some(BusinessId::parse(&fresh).unwrap()),
                     tool: view.tool.unwrap(),
                     kind: view.kind.unwrap(),
                     intent: operation_entry::envelope_slot(
@@ -11422,18 +14893,20 @@ pub(crate) mod tests {
                         Some(&handle),
                         kind,
                         stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-                        crate::tools::business_entry::Staged {
+                        |_now| crate::tools::business_entry::Staged {
                             build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                                 Ok(entry.clone())
                             },
                             insert: |entry: stellar_agent_core::approval::PendingApproval| {
-                                stellar_agent_core::approval::PendingApprovalStore::open(path)
-                                    .unwrap()
-                                    .insert(
-                                        entry.clone(),
-                                        stellar_agent_core::timefmt::now_unix_ms().unwrap(),
-                                    )
-                                    .unwrap();
+                                stellar_agent_core::approval::PendingApprovalStore::open(
+                                    path.clone(),
+                                )
+                                .unwrap()
+                                .insert(
+                                    entry.clone(),
+                                    stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+                                )
+                                .unwrap();
                                 Ok(entry)
                             },
                         },
@@ -11606,7 +15079,7 @@ pub(crate) mod tests {
             /// seconds after its preparation, which a canonical preparation
             /// caps at its authority's end.
             pub(crate) async fn pay_envelope_record(mut self) -> Self {
-                let deadline = stellar_agent_network::mainnet::clock::now_ms().unwrap() / 1000
+                let deadline = stellar_agent_network::clock::now_ms().unwrap() / 1000
                     + stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
                 let xdr = self.crafted_xdr(|tx| {
                     if let stellar_xdr::Preconditions::Time(bounds) = &mut tx.cond {
@@ -11717,6 +15190,44 @@ pub(crate) mod tests {
         }
 
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_shared_delivery_refusal_precedes_seed() {
+            use stellar_agent_core::approval::witness::ApprovedKind;
+            use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+            use stellar_agent_network::policy_state::approvals::ConsentEvidenceEnforcementGuard;
+            let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+            for tool in Tool::ALL {
+                let run = ClassicRun::unconsented(tool).await;
+                run.canonical_delivery_fixture(true, false).unwrap();
+                let name = run.f.server.profile_name_for_approval();
+                let kind = match tool {
+                    Tool::Pay | Tool::CreateAccount => ApprovedKind::Payment,
+                    Tool::Claim => ApprovedKind::Claim,
+                    Tool::Trustline => ApprovedKind::Trustline,
+                };
+                let _enabled = ConsentEvidenceEnforcementGuard::new(&name, kind);
+                let fault = refuse_once(&name, Stage::Delivery);
+                let mut args = run.args.clone();
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    args.as_object_mut().unwrap().remove(field);
+                }
+                let result = run.commit_with(args).await;
+                assert!(fault.was_used(), "the shared delivery boundary ran");
+                assert_eq!(
+                    result["error"]["code"], "policy.approval_required",
+                    "{result}"
+                );
+                assert_eq!(run.seed_reads(), 0);
+                assert!(run.control.sent().is_empty());
+            }
+        }
+
+        #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_delivery_gate_precedes_seed() {
             use base64::Engine as _;
@@ -11971,7 +15482,7 @@ pub(crate) mod tests {
                 .dispatch_gate("stellar_pay_commit", &run.f.args(), "stellar:mainnet")
                 .await
                 .unwrap();
-            let reversed = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let reversed = stellar_agent_network::clock::set_now_ms_for_test(
                 run.entry.created_at_unix_ms - 60_000,
             );
             let witness = verify_attestation_subject_gate(
@@ -12088,6 +15599,8 @@ pub(crate) mod tests {
         /// delivered, and refuses `approval.consent_undelivered`, naming the
         /// row, before the seed read when the row is dropped.
         #[tokio::test(flavor = "current_thread")]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_canonical_delivery_gate_precedes_seed() {
             use stellar_agent_core::approval::witness::ApprovedKind;
@@ -12183,9 +15696,9 @@ pub(crate) mod tests {
             .unwrap()
         }
 
-        /// The witness the producer's verifier gives an attested approval of
-        /// the fixture's payment envelope. The approval has no durable
-        /// record; callers that need one use a [`ClassicRun`].
+        /// Returns the verifier's witness for an attested approval of the
+        /// fixture's payment envelope. Attestation persists the approval and
+        /// its consent in the operator's approval store.
         pub(crate) async fn payment_witness(
             f: &Fixture,
         ) -> stellar_agent_core::approval::witness::ApprovalWitness {
@@ -12389,6 +15902,13 @@ pub(crate) mod tests {
         /// whether its record holds a stored intent.
         async fn accept_run(run: ClassicRun, canonical: bool) {
             let tool = run.tool;
+            let approval_path = run
+                .f
+                .server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("operator.toml");
+            let snapshot = std::fs::read(&approval_path).unwrap();
             let result = run.commit().await;
             assert_eq!(result["ok"], true, "{tool:?}: {result}");
             assert_eq!(
@@ -12466,14 +15986,71 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(run.seed_reads(), 1, "{tool:?}");
+            for deleted in [false, true] {
+                if deleted {
+                    std::fs::remove_file(&approval_path).unwrap();
+                    assert!(!approval_path.exists());
+                } else {
+                    std::fs::write(&approval_path, &snapshot).unwrap();
+                }
+                let mut fresh = run.args.clone();
+                fresh["business_id"] = serde_json::json!(run.bind_new_business_id());
+                let refusal = run.commit_with(fresh).await;
+                assert_eq!(
+                    refusal["error"]["code"], "policy.approval_consumed",
+                    "{tool:?}, deleted={deleted}: {refusal}"
+                );
+                assert_eq!(run.control.count("sendTransaction"), 0);
+                assert_eq!(run.seed_reads(), 1);
+                assert_eq!(authorizations(&run.f), records);
+            }
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn pay_preparation_caps_the_deadline_to_its_governing_interval() {
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let _wall_clock = install_wall_clock(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+            ));
+            let run = ClassicRun::with(
+                Tool::Pay,
+                |raw| {
+                    let mut doc: toml_edit::DocumentMut = raw.parse().unwrap();
+                    for rule in doc["rules"].as_array_of_tables_mut().unwrap().iter_mut() {
+                        if matches!(
+                            rule["match"]["tool"].as_str(),
+                            Some("stellar_pay" | "stellar_pay_commit")
+                        ) {
+                            rule["decision"] = toml_edit::value("require_approval");
+                            rule["ttl_secs"] = toml_edit::value(60_i64);
+                        }
+                    }
+                    doc.to_string()
+                },
+                |_| {},
+                |_| {},
+            )
+            .await;
+            let xdr = run.args["envelope_xdr"].as_str().unwrap();
+            assert_eq!(
+                presented_classic_deadline(xdr).unwrap(),
+                (now + 60_000 - 1) / 1000
+            );
+            assert_eq!(run.seed_reads(), 0);
+            assert!(run.control.sent().is_empty());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_previews_carry_the_deadline() {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             for tool in Tool::ALL {
                 let run = ClassicRun::new(tool).await;
                 let max_time =
@@ -12484,20 +16061,31 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_prepare_and_commit_preserve_the_deadline() {
-            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let held = Arc::new(std::sync::atomic::AtomicU64::new(now));
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let wall = Arc::clone(&held);
+            let _wall_clock =
+                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                    move || Ok(wall.load(Ordering::SeqCst)),
+                )));
+            let set_now = |ms: u64| {
+                held.store(ms, Ordering::SeqCst);
+                clock.set(ms);
+            };
             for tool in Tool::ALL {
-                clock.set(now);
+                set_now(now);
                 let run = ClassicRun::new(tool).await.envelope_route();
                 let approved = run.args["envelope_xdr"].as_str().unwrap();
                 assert_eq!(
                     presented_classic_deadline(approved).unwrap(),
                     now / 1000 + 120
                 );
-                clock.set(now + 10_000);
+                set_now(now + 10_000);
                 let result = run.commit().await;
                 assert_eq!(result["ok"], true, "{tool:?}: {result}");
                 let sent = run.control.sent();
@@ -12516,12 +16104,13 @@ pub(crate) mod tests {
         /// `simulation.deadline_invalid` naming `deadline_elapsed`; a proven
         /// commit refuses at the approval gate.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_time_bounds_commit_after_the_deadline_signs_nothing() {
             use stellar_agent_network::mainnet::resolve::MAINNET_CLASSIC_DEADLINE_SECONDS;
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
             // An envelope record's operation ends at the envelope deadline,
             // which ends the payment approval's signed interval, so a proven
             // commit refuses at the approval gate. A commit under policy
@@ -12561,15 +16150,16 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn commit_refuses_an_untimed_envelope() {
-            let now = || stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now());
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            let _wall_clock = install_wall_clock(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+            ));
             for tool in Tool::ALL {
-                // Each run's approvals are created on the system clock, so
-                // the mainnet clock leads it from the run's start.
-                clock.set(now());
                 let run = ClassicRun::new(tool).await;
                 let args = run.crafted_bound(|tx| tx.cond = stellar_xdr::Preconditions::None);
                 let result = run.commit_with(args).await;
@@ -12586,13 +16176,114 @@ pub(crate) mod tests {
         #[tokio::test]
         #[serial_test::serial(keyring)]
         #[serial_test::serial]
+        async fn fixture_wall_clock_drives_mounted_responders_and_restores_real_time() {
+            let real_before = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let frozen_ms = real_before - 90_000;
+            let frozen_secs = frozen_ms / 1_000;
+
+            let rpc_before = wiremock::MockServer::start().await;
+            let f = Fixture::new(|raw| raw);
+            let _control_before = mount_rpc(&f, &rpc_before).await;
+            let client_before =
+                stellar_agent_network::StellarRpcClient::new(&rpc_before.uri()).unwrap();
+
+            let guard = install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                move || Ok(frozen_ms),
+            )));
+
+            // A responder mounted before the guard follows the installed clock.
+            let report_before = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_before.close_time_unix, frozen_secs);
+
+            // A responder mounted while the guard lives follows the same clock.
+            let rpc_during = wiremock::MockServer::start().await;
+            let _control_during = mount_rpc(&f, &rpc_during).await;
+            let client_during =
+                stellar_agent_network::StellarRpcClient::new(&rpc_during.uri()).unwrap();
+            let report_during = stellar_agent_network::operational::operational_check(
+                &client_during,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_during.close_time_unix, frozen_secs);
+
+            // A nested guard overrides mounted responders and restores the
+            // outer clock on drop.
+            let nested_ms = real_before - 180_000;
+            let nested_guard = install_wall_clock(Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(nested_ms)),
+            ));
+            let report_nested = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_nested.close_time_unix, nested_ms / 1_000);
+            drop(nested_guard);
+            let report_restored = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report_restored.close_time_unix, frozen_secs);
+
+            drop(guard);
+
+            // After the guard drops, both the existing responder and a newly
+            // mounted responder serve real time again.
+            let real_existing_start = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            let report_existing_after = stellar_agent_network::operational::operational_check(
+                &client_before,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            let real_existing_end = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            assert!(
+                (real_existing_start..=real_existing_end)
+                    .contains(&report_existing_after.close_time_unix),
+                "existing responder must serve real time: {report_existing_after:?}"
+            );
+
+            let rpc_after = wiremock::MockServer::start().await;
+            let _control_after = mount_rpc(&f, &rpc_after).await;
+            let client_after =
+                stellar_agent_network::StellarRpcClient::new(&rpc_after.uri()).unwrap();
+            let real_new_start = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            let report_after = stellar_agent_network::operational::operational_check(
+                &client_after,
+                stellar_agent_network::operational::readiness_deadline(),
+            )
+            .await
+            .unwrap();
+            let real_new_end = stellar_agent_core::timefmt::now_unix_ms().unwrap() / 1_000;
+            assert!(
+                (real_new_start..=real_new_end).contains(&report_after.close_time_unix),
+                "new responder must serve real time: {report_after:?}"
+            );
+            assert!(report_after.close_time_unix >= frozen_secs + 80);
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
         async fn mainnet_pay_accepts_and_consumes_once() {
             accept(Tool::Pay).await;
             accept_run(ClassicRun::new(Tool::Pay).await.envelope_route(), false).await;
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_process_recovery_and_replay() {
             use stellar_agent_core::approval::fixtures::{
@@ -12682,7 +16373,10 @@ pub(crate) mod tests {
                     .unwrap()
                     .parse()
                     .unwrap();
-                let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+                let _wall_clock = install_wall_clock(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now)),
+                ));
                 // Each process legacy-attests, so it runs unenforced for every kind.
                 let _unenforced =
                     stellar_agent_network::policy_state::approvals::ConsentEvidenceDisableGuard::every_kind(
@@ -12870,18 +16564,23 @@ pub(crate) mod tests {
                 save_process_keyring(&root.join("keys.json"), f.key_changes.as_ref().unwrap());
                 drop(f.server);
                 stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("operator");
-                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+                let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let child_clock = Arc::new(std::sync::atomic::AtomicU64::new(now));
+                let wall = Arc::clone(&child_clock);
+                let _wall_clock =
+                    install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                        move || Ok(wall.load(Ordering::SeqCst)),
+                    )));
                 let run_child = |mode: &str| {
+                    let child_time = if mode == "settle" { now + 180_000 } else { now };
+                    child_clock.store(child_time, Ordering::SeqCst);
                     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
                     cmd.arg("--exact")
                         .arg("tools::common::tests::mainnet::payment_process_recovery_and_replay")
                         .env("MAINNET_PAYMENT_PROCESS_ROOT", &root)
                         .env("MAINNET_PAYMENT_PRIMARY", primary.uri())
                         .env("MAINNET_PAYMENT_ORACLE", oracle.uri())
-                        .env(
-                            "MAINNET_PAYMENT_TIME",
-                            (if mode == "settle" { now + 180_000 } else { now }).to_string(),
-                        )
+                        .env("MAINNET_PAYMENT_TIME", child_time.to_string())
                         .env("MAINNET_PAYMENT_FIRST_TOOLSET", first_toolset.to_string())
                         .env("MAINNET_PAYMENT_UNKNOWN", unknown.to_string())
                         .env("MAINNET_PAYMENT_MODE", mode);
@@ -13016,18 +16715,11 @@ pub(crate) mod tests {
                 let mut inbox =
                     stellar_agent_core::approval::PendingApprovalStore::open(approval_path.clone())
                         .unwrap();
-                // A canonical attempt's receipt owes its inbox tombstone while
-                // the operation is neither terminal nor past its execution end
-                // (approval_kept_for_retry, operations.rs:6300-6319, read at
-                // submission_record.rs:1038-1045), so a direct-first payment of
-                // unknown outcome keeps its entry. An envelope record's
-                // tombstone is written at the send.
-                let owed = unknown && !first_toolset;
                 assert_eq!(
                     inbox.gc_expired_and_consumed(now).unwrap(),
-                    usize::from(!owed)
+                    usize::from(!unknown)
                 );
-                if owed {
+                if unknown {
                     assert_eq!(inbox.len(), 1, "the owed tombstone keeps the entry");
                 } else {
                     assert!(
@@ -13089,7 +16781,7 @@ pub(crate) mod tests {
                     answer["data"]["destination"], DESTINATION,
                     "retained replay carries the literal stored destination"
                 );
-                if owed {
+                if unknown {
                     // The settled outcome ends the operation, so the status
                     // call completes the owed tombstone and the entry is
                     // collected.
@@ -13116,7 +16808,8 @@ pub(crate) mod tests {
         }
 
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn preparation_refusal_preserves_prior_settlement() {
             use stellar_agent_network::policy_state::{
@@ -13132,14 +16825,14 @@ pub(crate) mod tests {
                 let f = routed_fixture_with(|raw| raw, |_| {}, &primary, &oracle);
                 let control = mount_rpc(&f, &primary).await;
                 let _oracle_control = mount_rpc(&f, &oracle).await;
-                let now = stellar_agent_network::mainnet::clock::now_ms().unwrap();
-                let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+                let now = stellar_agent_network::clock::now_ms().unwrap();
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
                 let old_id = BusinessId::parse("settlement-before-refusal").unwrap();
                 f.server
                     .operation_step(|recorder| {
                         recorder
                             .open(&OpenRequest {
-                                business_id: old_id.clone(),
+                                business_id: Some(old_id.clone()),
                                 tool: OperationTool::StellarPay,
                                 kind: OperationKind::Pay,
                                 intent: stellar_agent_network::operation_entry::envelope_slot(
@@ -13154,7 +16847,7 @@ pub(crate) mod tests {
                             .map_err(stellar_agent_network::operation_entry::operation_refusal)
                     })
                     .unwrap();
-                let _later = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now + 2);
+                let _later = stellar_agent_network::clock::set_now_ms_for_test(now + 2);
                 let args = Tool::Pay.prepare_args(&f);
                 *control.refused_key.lock().unwrap() = Some((
                     stellar_agent_test_support::xdr_fixtures::account_ledger_key_xdr(
@@ -13222,6 +16915,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_recovery_concurrent_retries_after_commit_replay_with_one_effect() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -13266,6 +16960,142 @@ pub(crate) mod tests {
             );
         }
 
+        /// A delayed MCP commit replay whose `business_id` is already stored
+        /// hands that id through `dispatch_gate` to `reconcile_dispatch`,
+        /// skipping the recovery stage even while an unrelated mainnet attempt
+        /// is due for recovery: zero oracle requests and the unrelated
+        /// attempt's recovery run stays unchanged. A fresh (unstored)
+        /// `business_id` at the same clock runs the recovery stage and
+        /// consults the oracle.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn delayed_replay_skips_unrelated_due_recovery() {
+            use stellar_xdr::{
+                AccountId, LedgerEntryData, LedgerKey, LedgerKeyAccount, Limits, PublicKey,
+                Uint256, WriteXdr as _,
+            };
+
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+            let wall = Arc::new(std::sync::atomic::AtomicU64::new(now));
+            let wall_read = Arc::clone(&wall);
+            let _wall_clock =
+                install_wall_clock(Arc::new(stellar_agent_core::timefmt::MockClock::new(
+                    move || Ok(wall_read.load(Ordering::SeqCst)),
+                )));
+            let mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+
+            let run = ClassicRun::allowed(Tool::Pay).await;
+            let sent_a = run.commit().await;
+            assert_eq!(sent_a["ok"], true, "{sent_a}");
+
+            // Advance the source account's sequence so a second unrelated
+            // payment commits cleanly under checked pair exclusion.
+            let source_key = LedgerKey::Account(LedgerKeyAccount {
+                account_id: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    stellar_strkey::ed25519::PublicKey::from_string(run.f.envelope.source())
+                        .unwrap()
+                        .0,
+                ))),
+            })
+            .to_xdr_base64(Limits::none())
+            .unwrap();
+            let next_entries = entries_changing(&run, &source_key, |data| {
+                let LedgerEntryData::Account(account) = data else {
+                    panic!("source account entry expected");
+                };
+                account.seq_num.0 += 1;
+            });
+            *run.control.entries.lock().unwrap() = Some(next_entries.clone());
+            *run.oracle_control.entries.lock().unwrap() = Some(next_entries);
+
+            let mut args_b = Tool::Pay.prepare_args(&run.f);
+            let prepared_b = wire(&Tool::Pay.prepare(&run.f.server, &args_b).await);
+            assert_eq!(prepared_b["ok"], true, "{prepared_b}");
+            for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                args_b[field] = prepared_b["data"][field].clone();
+            }
+            let sent_b = run.commit_with(args_b.clone()).await;
+            assert_eq!(sent_b["ok"], true, "{sent_b}");
+            assert_ne!(sent_b["data"]["tx_hash"], sent_a["data"]["tx_hash"]);
+
+            // Advance past Operation A's on-chain deadline so its recovery is due.
+            let later = now + 180_000;
+            wall.store(later, Ordering::SeqCst);
+            mainnet_clock.set(later);
+            run.control.clear();
+            run.oracle_control.clear();
+
+            let window_before = std::fs::read(run.f.server.window_store.path()).unwrap();
+
+            // 1. Public delayed commit replay of stored `args_b` skips
+            // recovery even though Operation A is due.
+            let replay = wire(
+                &Tool::Pay
+                    .commit(&run.f.server, args_b.clone())
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(replay["ok"], true, "{replay}");
+            assert_eq!(replay["data"]["status"], "replayed", "{replay}");
+            assert_eq!(
+                replay["data"]["operation"]["tx_hash"], sent_b["data"]["tx_hash"],
+                "{replay}"
+            );
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "stored-id replay must not run recovery on the oracle: {:?}",
+                run.oracle_control.methods()
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before,
+                "unrelated due attempt's recovery state stays untouched on stored-id replay"
+            );
+
+            // 2. Direct `dispatch_gate` hand-off with stored `business_id`
+            // forwards that id to `reconcile_open_reservations` ->
+            // `reconcile_dispatch`, skipping recovery while Operation A is due.
+            let _ = run
+                .f
+                .server
+                .dispatch_gate("stellar_pay", &args_b, "stellar:mainnet")
+                .await;
+            assert!(
+                run.oracle_control.methods().is_empty(),
+                "dispatch_gate must forward stored business_id so recovery is skipped: {:?}",
+                run.oracle_control.methods()
+            );
+            assert_eq!(
+                std::fs::read(run.f.server.window_store.path()).unwrap(),
+                window_before,
+                "unrelated due attempt's recovery state stays untouched across stored-id dispatch_gate"
+            );
+
+            // 3. Control: at the same clock, a fresh (unstored) business_id
+            // through `dispatch_gate` runs the recovery stage and consults the
+            // oracle for due Operation A.
+            let mut fresh_args = args_b;
+            fresh_args["business_id"] =
+                serde_json::json!(crate::tools::common::tests::fresh_business_id());
+            let _ = run
+                .f
+                .server
+                .dispatch_gate("stellar_pay", &fresh_args, "stellar:mainnet")
+                .await;
+            assert!(
+                run.oracle_control.count("getNetwork") > 0,
+                "unstored business_id control must run recovery and query the oracle: {:?}",
+                run.oracle_control.methods()
+            );
+            assert!(
+                run.oracle_control.count("getTransaction") > 0,
+                "unstored business_id control must inspect the due attempt on the oracle: {:?}",
+                run.oracle_control.methods()
+            );
+        }
+
         /// At `end`, the payment approval's signed expiry, the preparation
         /// refuses with `policy.approval_required` and the exported witness
         /// refuses with `approval.expired`: the clock comparison at the signed
@@ -13275,6 +17105,7 @@ pub(crate) mod tests {
         /// nothing.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_recovery_mainnet_witness_refuses_at_the_signed_expiry() {
             use base64::Engine as _;
@@ -13343,8 +17174,7 @@ pub(crate) mod tests {
             // The commit decides on the mainnet authorization clock just past
             // the signed expiry, where the consent's execution window is
             // still open: the durable proof refuses with the uniform envelope.
-            let _mainnet_clock =
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(end + 1);
+            let _mainnet_clock = stellar_agent_network::clock::set_now_ms_for_test(end + 1);
             let result = run.commit().await;
             assert_eq!(
                 result["error"],
@@ -13356,18 +17186,21 @@ pub(crate) mod tests {
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_claim_accepts_and_consumes_once() {
             accept(Tool::Claim).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_create_account_accepts_and_consumes_once() {
             accept(Tool::CreateAccount).await;
         }
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_trustline_accepts_and_consumes_once() {
             accept(Tool::Trustline).await;
@@ -13415,6 +17248,7 @@ pub(crate) mod tests {
         /// unattested and writes no audit row.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_remote_listener_records_no_mainnet_consent() {
             use base64::Engine as _;
@@ -13508,6 +17342,7 @@ pub(crate) mod tests {
         /// commits on the same server state once that writer drops.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn a_held_listener_writer_refuses_a_mainnet_commit_until_it_drops() {
             let run = ClassicRun::with(Tool::Pay, |raw| raw, |_| {}, |_| {}).await;
@@ -13606,6 +17441,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_enablement_or_policy() {
             for tool in Tool::ALL {
@@ -13634,6 +17470,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_malformed_envelopes_and_mismatched_arguments() {
             for tool in Tool::ALL {
@@ -13700,6 +17537,7 @@ pub(crate) mod tests {
         /// shows that it does.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pay_commit_refuses_a_mismatched_unit_before_the_freshness_check() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -13736,6 +17574,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_probe_the_endpoint_before_reading() {
             for tool in Tool::ALL {
@@ -13754,25 +17593,815 @@ pub(crate) mod tests {
                 assert_eq!(result["ok"], false, "{tool:?}: {result}");
                 assert!(authorizations(&run.f).is_empty(), "{tool:?}");
                 assert_eq!(run.seed_reads(), 0, "{tool:?}");
-                // A canonical commit's rebuild checks the endpoint's
-                // readiness between the probe and its account read.
+                // Every commit checks endpoint identity and operational
+                // readiness (`getHealth` + `getLedgers`) before its first
+                // account read.
                 let methods = run.control.methods();
                 let first_read = methods
                     .iter()
                     .position(|method| method == "getLedgerEntries")
                     .expect("the commit reads the ledger");
                 assert_eq!(methods[0], "getNetwork", "{tool:?}: {methods:?}");
+                let pre_read = &methods[1..first_read];
                 assert!(
-                    methods[1..first_read].iter().all(|method| tool != Tool::Pay
-                        && ["getHealth", "getLedgers"].contains(&method.as_str())),
-                    "{tool:?}: the probe precedes the first read: {methods:?}"
+                    !pre_read.is_empty()
+                        && pre_read.iter().any(|method| method == "getHealth")
+                        && pre_read.iter().any(|method| method == "getLedgers")
+                        && pre_read
+                            .iter()
+                            .all(|method| ["getHealth", "getLedgers"].contains(&method.as_str())),
+                    "{tool:?}: nonempty readiness evidence must precede the first read: {methods:?}"
                 );
                 assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
             }
         }
 
+        /// Counterexample E1-E5: every classic MCP envelope commit under a
+        /// no-floor rule must refuse an unhealthy or stale primary before any
+        /// account read, attempt, reservation, receipt, signature or send.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_envelope_unready_primary_counterexample() {
+            use stellar_agent_network::policy_state::{BusinessId, OperationStatus};
+            for tool in Tool::ALL {
+                for mode in ["unhealthy", "stale", "ready_control"] {
+                    let run = ClassicRun::new(tool).await.envelope_route();
+                    let bid = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+                    let before_ledger = ledger(&run.f);
+                    let before_receipts = receipts().len();
+                    let before_audit =
+                        std::fs::read(&run.f.server.security_profile().audit_log_path)
+                            .unwrap_or_default();
+                    run.control.clear();
+                    run.oracle_control.clear();
+                    match mode {
+                        "unhealthy" => run.control.unhealthy.store(true, Ordering::SeqCst),
+                        "stale" => run
+                            .control
+                            .stale_close_age_secs
+                            .store(120, Ordering::SeqCst),
+                        _ => {}
+                    }
+                    let result = run.commit().await;
+                    if mode == "ready_control" {
+                        assert_eq!(result["ok"], true, "{tool:?} ready control: {result}");
+                        assert_eq!(run.control.count("sendTransaction"), 1, "{tool:?}");
+                        continue;
+                    }
+                    assert_eq!(result["ok"], false, "{tool:?} {mode}: {result}");
+                    assert_eq!(
+                        result["error"]["code"], "network.endpoint_not_ready",
+                        "{tool:?} {mode}: {result}"
+                    );
+                    let methods = run.control.methods();
+                    assert!(
+                        methods.iter().any(|m| m == "getHealth"),
+                        "{tool:?} {mode}: readiness check must run: {methods:?}"
+                    );
+                    if mode == "stale" {
+                        assert!(
+                            methods.iter().any(|m| m == "getLedgers"),
+                            "{tool:?} {mode}: ledger freshness check must run: {methods:?}"
+                        );
+                    }
+                    assert_eq!(
+                        run.control.count("getLedgerEntries"),
+                        0,
+                        "{tool:?} {mode}: no account read after unready refusal: {methods:?}"
+                    );
+                    assert_eq!(run.seed_reads(), 0, "{tool:?} {mode}: zero signer calls");
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        0,
+                        "{tool:?} {mode}: zero sends"
+                    );
+                    assert!(
+                        authorizations(&run.f).is_empty(),
+                        "{tool:?} {mode}: no authorization minted"
+                    );
+                    assert!(
+                        window_records(&run.f).is_empty(),
+                        "{tool:?} {mode}: no reservation added"
+                    );
+                    assert_eq!(
+                        receipts().len(),
+                        before_receipts,
+                        "{tool:?} {mode}: no receipt"
+                    );
+                    let view = OperationStatus::new(
+                        &run.f.server.window_store,
+                        run.f.server.security_profile(),
+                    )
+                    .view(&bid)
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(view.attempts, 0, "{tool:?} {mode}: no attempt opened");
+                    assert_eq!(
+                        ledger(&run.f),
+                        before_ledger,
+                        "{tool:?} {mode}: persisted state unchanged"
+                    );
+                    assert_eq!(
+                        std::fs::read(&run.f.server.security_profile().audit_log_path)
+                            .unwrap_or_default(),
+                        before_audit,
+                        "{tool:?} {mode}: audit log unchanged"
+                    );
+                }
+            }
+        }
+
+        async fn routed_prepare_fixture(
+            edit: impl FnOnce(String) -> String,
+        ) -> (Fixture, Arc<RpcControl>, wiremock::MockServer) {
+            let rpc = wiremock::MockServer::start().await;
+            let f = routed_fixture(|raw| edit(classic_policy(&raw)), &rpc);
+            let control = mount_rpc(&f, &rpc).await;
+            (f, control, rpc)
+        }
+
+        /// Rule 1 MCP classic matrix: all four prepares and all eight commit
+        /// route cells (4 envelope + 4 canonical) enforce shared operational
+        /// readiness (unhealthy, stale, future close, invalid close) before any
+        /// account read, signing, or send, and succeed against ready controls.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_classic_entry_readiness_matrix() {
+            let apply_mode = |control: &RpcControl, mode: &str| {
+                control
+                    .unhealthy
+                    .store(mode == "unhealthy", Ordering::SeqCst);
+                control
+                    .stale_close_age_secs
+                    .store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+                control
+                    .future_close_secs
+                    .store(if mode == "future" { 120 } else { 0 }, Ordering::SeqCst);
+                control
+                    .invalid_close_time
+                    .store(mode == "invalid", Ordering::SeqCst);
+            };
+            let modes = ["unhealthy", "stale", "future", "invalid", "ready"];
+
+            // 1. All four classic prepares.
+            for tool in Tool::ALL {
+                for mode in modes {
+                    let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                    apply_mode(&control, mode);
+                    let args = tool.prepare_args(&f);
+                    let res = wire(&tool.prepare(&f.server, &args).await);
+                    if mode == "ready" {
+                        assert_eq!(res["ok"], true, "prepare {tool:?} ready: {res}");
+                        continue;
+                    }
+                    assert_eq!(res["ok"], false, "prepare {tool:?} {mode}: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "network.endpoint_not_ready",
+                        "prepare {tool:?} {mode}: {res}"
+                    );
+                    let methods = control.methods();
+                    assert!(
+                        methods.iter().any(|m| m == "getHealth"),
+                        "prepare {tool:?} {mode}: {methods:?}"
+                    );
+                    if mode != "unhealthy" {
+                        assert!(
+                            methods.iter().any(|m| m == "getLedgers"),
+                            "prepare {tool:?} {mode}: {methods:?}"
+                        );
+                    }
+                    assert_eq!(
+                        control.count("getLedgerEntries"),
+                        0,
+                        "prepare {tool:?} {mode} must make zero account reads: {methods:?}"
+                    );
+                    assert_eq!(f.seed_reads.load(Ordering::SeqCst), 0);
+                    assert!(authorizations(&f).is_empty());
+                }
+            }
+
+            // 2. All eight commit route cells (4 envelope + 4 canonical).
+            for tool in Tool::ALL {
+                for route in ["envelope", "canonical"] {
+                    for mode in modes {
+                        let run = if route == "envelope" {
+                            ClassicRun::new(tool).await.envelope_route()
+                        } else {
+                            ClassicRun::new(tool).await
+                        };
+                        let before_ledger = ledger(&run.f);
+                        run.control.clear();
+                        run.oracle_control.clear();
+                        apply_mode(&run.control, mode);
+                        let res = if route == "envelope" {
+                            run.commit().await
+                        } else {
+                            let mut args = run.args.clone();
+                            for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                                args.as_object_mut().unwrap().remove(field);
+                            }
+                            run.commit_with(args).await
+                        };
+                        if mode == "ready" {
+                            assert_eq!(res["ok"], true, "commit {tool:?} {route} ready: {res}");
+                            assert_eq!(run.control.count("sendTransaction"), 1);
+                            continue;
+                        }
+                        assert_eq!(res["ok"], false, "commit {tool:?} {route} {mode}: {res}");
+                        assert_eq!(
+                            res["error"]["code"], "network.endpoint_not_ready",
+                            "commit {tool:?} {route} {mode}: {res}"
+                        );
+                        let methods = run.control.methods();
+                        assert!(
+                            methods.iter().any(|m| m == "getHealth"),
+                            "commit {tool:?} {route} {mode}: {methods:?}"
+                        );
+                        // Canonical initial-unhealthy must also pin zero early account reads.
+                        assert_eq!(
+                            run.control.count("getLedgerEntries"),
+                            0,
+                            "commit {tool:?} {route} {mode} must make zero account reads: {methods:?}"
+                        );
+                        assert_eq!(run.seed_reads(), 0);
+                        assert_eq!(run.control.count("sendTransaction"), 0);
+                        assert!(authorizations(&run.f).is_empty());
+                        assert_eq!(ledger(&run.f), before_ledger);
+                    }
+                }
+            }
+        }
+
+        /// Rule 3 MCP classic matrix: all four prepares and both commit routes
+        /// run readiness under the fixed 30-second budget independent of a
+        /// 1-second `submit_timeout_seconds`.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_classic_budget_is_independent_of_submit_timeout() {
+            // 1. All four prepares with 1s submit timeout and 1.2s health probe succeed.
+            for tool in Tool::ALL {
+                let (mut f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                let mut profile = f.server.security_profile().clone();
+                profile.submit_timeout_seconds = Some(1);
+                f.server.profile = Arc::new(profile);
+                control.health_delay_ms.store(1_200, Ordering::SeqCst);
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(
+                    res["ok"], true,
+                    "prepare {tool:?} slow health with 1s submit timeout must pass: {res}"
+                );
+            }
+            // 2. Both commit routes (envelope & canonical) with 1s submit timeout and 1.2s health probe succeed.
+            for route in ["envelope", "canonical"] {
+                let run = ClassicRun::with(
+                    Tool::Pay,
+                    |raw| raw,
+                    |profile| {
+                        profile.submit_timeout_seconds = Some(1);
+                    },
+                    |_| {},
+                )
+                .await;
+                let run = if route == "envelope" {
+                    run.envelope_route()
+                } else {
+                    run
+                };
+                run.control.clear();
+                run.control.health_delay_ms.store(1_200, Ordering::SeqCst);
+                let res = if route == "envelope" {
+                    run.commit().await
+                } else {
+                    let mut args = run.args.clone();
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args.as_object_mut().unwrap().remove(field);
+                    }
+                    run.commit_with(args).await
+                };
+                assert_eq!(
+                    res["ok"], true,
+                    "commit {route} slow health with 1s submit timeout must pass: {res}"
+                );
+                assert_eq!(run.control.count("sendTransaction"), 1);
+            }
+        }
+
+        /// Rule 4 MCP classic matrix: inspects each prepare's presented bounds,
+        /// probes outside/at/inside the 30-second classic send margin across all
+        /// four envelope commits, and verifies canonical authority shortening on
+        /// all four canonical commits.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_public_send_margin_matrix() {
+            use stellar_agent_test_support::timing::ClockHold;
+            use stellar_xdr::{Limits, Preconditions, ReadXdr as _, TransactionEnvelope};
+
+            let _hold = ClockHold::new();
+            let pin_wall_clock = |now_ms: u64| {
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
+                ))
+            };
+
+            // 1. All four prepares present bounded `max_time` within 120s of now.
+            for tool in Tool::ALL {
+                let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let _wall = pin_wall_clock(wall_now_ms);
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(wall_now_ms);
+                let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                control
+                    .clock_secs
+                    .store(wall_now_ms / 1_000, Ordering::SeqCst);
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(res["ok"], true, "prepare {tool:?}: {res}");
+                let xdr = res["data"]["envelope_xdr"].as_str().unwrap();
+                let TransactionEnvelope::Tx(env) =
+                    TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+                else {
+                    panic!("v1 envelope");
+                };
+                let Preconditions::Time(bounds) = env.tx.cond else {
+                    panic!("bounded mainnet prepare");
+                };
+                assert_eq!(
+                    bounds.max_time.0,
+                    wall_now_ms / 1_000 + 120,
+                    "prepare {tool:?} presented max_time"
+                );
+            }
+
+            // 2. Envelope commits: outside (89s), exactly at (90s), and inside (91s) the 30s margin.
+            for tool in Tool::ALL {
+                for (delay_ms, should_pass) in
+                    [(89_000_u64, true), (90_000_u64, false), (91_000_u64, false)]
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| raw,
+                        |_| {},
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    run.control.clear();
+                    // Read the exact envelope max_time to test outside/at/inside the 30s margin.
+                    let TransactionEnvelope::Tx(env) = TransactionEnvelope::from_xdr_base64(
+                        run.args["envelope_xdr"].as_str().unwrap(),
+                        Limits::none(),
+                    )
+                    .unwrap() else {
+                        panic!("v1 envelope");
+                    };
+                    let Preconditions::Time(bounds) = env.tx.cond else {
+                        panic!("bounded");
+                    };
+                    let send_by_ms = bounds.max_time.0 * 1_000 - 30_000;
+                    let target_ms = match delay_ms {
+                        89_000 => send_by_ms - 1_000,
+                        90_000 => send_by_ms,
+                        _ => send_by_ms + 1_000,
+                    };
+                    clock.set(target_ms);
+                    let res = run.commit().await;
+                    if should_pass {
+                        assert_eq!(res["ok"], true, "{tool:?} delay={delay_ms}ms: {res}");
+                        assert_eq!(run.control.count("sendTransaction"), 1);
+                    } else {
+                        assert_eq!(res["ok"], false, "{tool:?} delay={delay_ms}ms: {res}");
+                        assert_eq!(
+                            res["error"]["code"], "simulation.deadline_invalid",
+                            "{tool:?} delay={delay_ms}ms: {res}"
+                        );
+                        assert_eq!(run.seed_reads(), 0);
+                        assert_eq!(run.control.count("sendTransaction"), 0);
+                        assert!(authorizations(&run.f).is_empty());
+                    }
+                }
+            }
+
+            // 3. Canonical commits: authority shortening caps persisted attempt send_by_ms
+            // strictly below `max_time - 30s`.
+            for tool in Tool::ALL {
+                let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                let _wall = pin_wall_clock(wall_now_ms);
+                let base_ms = wall_now_ms + 5_000;
+                let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                let run = ClassicRun::with_readiness_clock(
+                    tool,
+                    wall_now_ms / 1_000,
+                    |raw| {
+                        raw.replace(
+                            "authorization_ttl_seconds = 60",
+                            "authorization_ttl_seconds = 45",
+                        )
+                    },
+                    |_| {},
+                    |_| {},
+                )
+                .await;
+                let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                let mut args = run.args.clone();
+                for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                    args.as_object_mut().unwrap().remove(field);
+                }
+                let res = run.commit_with(args).await;
+                assert_eq!(res["ok"], true, "canonical shorten {tool:?}: {res}");
+                let state = ledger(&run.f).unwrap();
+                let rec = state["operations"]["records"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["business_id"] == bid)
+                    .unwrap();
+                let send_by_ms = rec["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                let max_time_s = rec["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                    .as_u64()
+                    .unwrap();
+                assert_eq!(
+                    send_by_ms,
+                    base_ms + 45_000,
+                    "canonical {tool:?} authority TTL must shorten send_by_ms"
+                );
+                assert!(
+                    send_by_ms < max_time_s * 1_000 - 30_000,
+                    "canonical {tool:?} send_by_ms={send_by_ms} < max_time-30s={}",
+                    max_time_s * 1_000 - 30_000
+                );
+            }
+        }
+
+        /// Rule 5 MCP classic matrix: across all four tool pairs and both routes,
+        /// verifies persisted attempt `send_by_ms`, restart persistence, delayed
+        /// recording refusal before first send, and `TRY_AGAIN_LATER` retry cutoff
+        /// without extending `send_by_ms`.
+        #[tokio::test(flavor = "current_thread", start_paused = true)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn classic_public_attempt_send_by_matrix() {
+            use std::sync::{Mutex, mpsc};
+            use std::time::Duration;
+            use stellar_agent_network::policy_state::{
+                BusinessId, OperationStatus, PersistedWindowStore,
+            };
+            use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+
+            let _hold = ClockHold::new();
+            let pin_wall_clock = |now_ms: u64| {
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || Ok(now_ms)),
+                ))
+            };
+
+            for tool in Tool::ALL {
+                let find_rec = |f: &Fixture, id: &str| {
+                    ledger(f).unwrap()["operations"]["records"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["business_id"] == id)
+                        .unwrap()
+                        .clone()
+                };
+
+                // 1. Successful canonical commit: inspect persisted send_by_ms + restart invariance.
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let _clock = stellar_agent_network::clock::set_now_ms_for_test(base_ms);
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| raw,
+                        |_| {},
+                        |_| {},
+                    )
+                    .await;
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    let mut args = run.args.clone();
+                    for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                        args.as_object_mut().unwrap().remove(field);
+                    }
+                    let res = run.commit_with(args).await;
+                    assert_eq!(res["ok"], true, "{tool:?} ok: {res}");
+                    let rec = find_rec(&run.f, &bid);
+                    let send_by_ms = rec["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                    let max_time_s =
+                        rec["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                            .as_u64()
+                            .unwrap();
+                    assert!(
+                        send_by_ms > base_ms && send_by_ms <= max_time_s * 1_000 - 30_000,
+                        "{tool:?}: send_by_ms={send_by_ms} max_time_s={max_time_s}"
+                    );
+                    let reopened = PersistedWindowStore::for_profile("operator");
+                    let view = OperationStatus::new(&reopened, run.f.server.security_profile())
+                        .view(&BusinessId::parse(&bid).unwrap())
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(view.attempts, 1);
+                    assert_eq!(
+                        find_rec(&run.f, &bid)["attempts"][0]["send_by_ms"].as_u64(),
+                        Some(send_by_ms)
+                    );
+                }
+
+                // 2. Delayed recording crossing send_by_ms before first send (envelope route).
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let clock = Arc::new(stellar_agent_network::clock::set_now_ms_for_test(
+                        wall_now_ms,
+                    ));
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| {
+                            raw.replace(
+                                "authorization_ttl_seconds = 60",
+                                "authorization_ttl_seconds = 120",
+                            )
+                        },
+                        |_| {},
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    let base_ms = wall_now_ms + 5_000;
+                    clock.set(base_ms);
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    // Keep only a weak handle inside the wiremock responder so
+                    // the guard drops synchronously when this block exits.
+                    let clock_hook = Arc::downgrade(&clock);
+                    run.oracle_control.on_request(move |method| {
+                        if method == "getLatestLedger"
+                            && let Some(clock) = clock_hook.upgrade()
+                        {
+                            clock.set(base_ms + 95_000);
+                        }
+                    });
+                    let res = run.commit().await;
+                    assert_eq!(res["ok"], false, "{tool:?} delayed first send: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "network.mainnet_authorization_refused",
+                        "{tool:?} delayed first send: {res}"
+                    );
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        0,
+                        "{tool:?}: crossing send_by_ms before first send must send zero transactions"
+                    );
+                    let rec_delay = find_rec(&run.f, &bid);
+                    assert_eq!(rec_delay["state"], "not_sent", "{tool:?}: {rec_delay}");
+                    assert!(rec_delay["attempts"][0]["exposure"].is_null());
+                }
+
+                // 3. TRY_AGAIN_LATER retry cutoff when send_by_ms expires during first send.
+                {
+                    let wall_now_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                    let _wall = pin_wall_clock(wall_now_ms);
+                    let base_ms = wall_now_ms + 5_000;
+                    let clock =
+                        Arc::new(stellar_agent_network::clock::set_now_ms_for_test(base_ms));
+                    let run = ClassicRun::with_readiness_clock(
+                        tool,
+                        wall_now_ms / 1_000,
+                        |raw| {
+                            raw.replace(
+                                "authorization_ttl_seconds = 60",
+                                "authorization_ttl_seconds = 120",
+                            )
+                        },
+                        |profile| {
+                            profile.submit_timeout_seconds = Some(60);
+                        },
+                        |_| {},
+                    )
+                    .await
+                    .envelope_route();
+                    let env_max_time_s = {
+                        use stellar_xdr::{
+                            Limits, Preconditions, ReadXdr as _, TransactionEnvelope,
+                        };
+                        let TransactionEnvelope::Tx(env) = TransactionEnvelope::from_xdr_base64(
+                            run.args["envelope_xdr"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap() else {
+                            panic!("v1");
+                        };
+                        let Preconditions::Time(bounds) = env.tx.cond else {
+                            panic!("bounded");
+                        };
+                        bounds.max_time.0
+                    };
+                    let bid = run.args["business_id"].as_str().unwrap().to_owned();
+                    run.control.clear();
+                    run.control
+                        .send_try_again_later
+                        .store(true, Ordering::SeqCst);
+                    let send_started = Arc::new(AtomicBool::new(false));
+                    let send_started_hook = Arc::clone(&send_started);
+                    let (release_tx, release_rx) = mpsc::channel::<()>();
+                    let release_rx = Arc::new(Mutex::new(release_rx));
+                    run.control.on_request(move |method| {
+                        if method == "sendTransaction" {
+                            send_started_hook.store(true, Ordering::SeqCst);
+                            let _ = release_rx.lock().unwrap().recv();
+                        }
+                    });
+                    let clock_hook = Arc::downgrade(&clock);
+                    run.oracle_control.on_request(move |method| {
+                        if method == "getLatestLedger"
+                            && let Some(clock) = clock_hook.upgrade()
+                        {
+                            clock.set(env_max_time_s * 1_000 - 30_000 - 1_200);
+                        }
+                    });
+                    let res = drive_call(run.commit(), |probe| async move {
+                        wait_until("first sendTransaction arrives", || {
+                            send_started.load(Ordering::SeqCst) || probe.finished()
+                        })
+                        .await;
+                        if send_started.load(Ordering::SeqCst) {
+                            tokio::time::advance(Duration::from_millis(1_500)).await;
+                            let _ = release_tx.send(());
+                        }
+                    })
+                    .await;
+                    assert_eq!(res["ok"], false, "{tool:?} retry cutoff: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "submission.tx_timeout",
+                        "{tool:?} retry cutoff: {res}"
+                    );
+                    assert_eq!(
+                        run.control.count("sendTransaction"),
+                        1,
+                        "{tool:?}: crossing send_by_ms after TRY_AGAIN_LATER must not resend"
+                    );
+                    let rec_retry = find_rec(&run.f, &bid);
+                    assert_eq!(rec_retry["state"], "sent_outcome_unknown");
+                    let retry_send_by = rec_retry["attempts"][0]["send_by_ms"].as_u64().unwrap();
+                    let retry_max =
+                        rec_retry["attempts"][0]["exposure"]["identity"]["classic"]["max_time"]
+                            .as_u64()
+                            .unwrap();
+                    assert_eq!(retry_send_by, retry_max * 1_000 - 30_000);
+                }
+            }
+        }
+
+        /// Rule 7 MCP matrix: a wall-clock failure during operational readiness
+        /// surfaces `wallet.clock_error` across all four MCP classic prepares,
+        /// all four MCP classic commits (both routes), and both MCP x402 tools,
+        /// without collapsing to `endpoint_not_ready` or `payment_build_failed`.
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn public_readiness_clock_failure_matrix() {
+            let install_armed_clock = |flag: Arc<AtomicBool>| {
+                let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+                stellar_agent_core::timefmt::test_clock::install(Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(move || {
+                        if flag.load(Ordering::SeqCst) {
+                            Err(
+                                stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                                    detail: "clock unavailable".into(),
+                                    source: None,
+                                },
+                            )
+                        } else {
+                            Ok(base_ms)
+                        }
+                    }),
+                ))
+            };
+
+            // 1. All four classic prepares.
+            for tool in Tool::ALL {
+                let (f, control, _primary) = routed_prepare_fixture(|raw| raw).await;
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let args = tool.prepare_args(&f);
+                let res = wire(&tool.prepare(&f.server, &args).await);
+                assert_eq!(res["ok"], false, "prepare {tool:?} clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "prepare {tool:?} clock: {res}"
+                );
+                assert_eq!(control.count("getLedgerEntries"), 0);
+            }
+
+            // 2. All four classic commits (envelope & canonical).
+            for tool in Tool::ALL {
+                for route in ["envelope", "canonical"] {
+                    let run = if route == "envelope" {
+                        ClassicRun::new(tool).await.envelope_route()
+                    } else {
+                        ClassicRun::new(tool).await
+                    };
+                    run.control.clear();
+                    let flag = Arc::new(AtomicBool::new(false));
+                    let arm = Arc::clone(&flag);
+                    run.control.on_request(move |method| {
+                        if method == "getLedgers" {
+                            arm.store(true, Ordering::SeqCst);
+                        }
+                    });
+                    let _clock = install_armed_clock(Arc::clone(&flag));
+                    let res = if route == "envelope" {
+                        run.commit().await
+                    } else {
+                        let mut args = run.args.clone();
+                        for field in ["envelope_xdr", "nonce", "expires_at_unix_ms"] {
+                            args.as_object_mut().unwrap().remove(field);
+                        }
+                        run.commit_with(args).await
+                    };
+                    assert_eq!(res["ok"], false, "commit {tool:?} {route} clock: {res}");
+                    assert_eq!(
+                        res["error"]["code"], "wallet.clock_error",
+                        "commit {tool:?} {route} clock: {res}"
+                    );
+                    assert_eq!(run.seed_reads(), 0);
+                    assert_eq!(run.control.count("sendTransaction"), 0);
+                }
+            }
+
+            // 3. Both x402 tools (`stellar_x402_create_payment` and `stellar_x402_authenticated_payment`).
+            {
+                let run = X402Run::new().await;
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                run.control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let res = run.pay().await;
+                assert_eq!(res["ok"], false, "x402 create clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "x402 create clock: {res}"
+                );
+                assert_eq!(run.control.count("simulateTransaction"), 0);
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            }
+            {
+                let run = crate::tools::x402_authenticated_mainnet_tests::Run::new().await;
+                let approval = run.prepare().await;
+                run.control.clear();
+                let flag = Arc::new(AtomicBool::new(false));
+                let arm = Arc::clone(&flag);
+                run.control.on_request(move |method| {
+                    if method == "getLedgers" {
+                        arm.store(true, Ordering::SeqCst);
+                    }
+                });
+                let _clock = install_armed_clock(Arc::clone(&flag));
+                let res = run
+                    .pay(
+                        crate::tools::x402_authenticated_mainnet_tests::HOME,
+                        &approval,
+                    )
+                    .await;
+                assert_eq!(res["ok"], false, "x402 auth clock: {res}");
+                assert_eq!(
+                    res["error"]["code"], "wallet.clock_error",
+                    "x402 auth clock: {res}"
+                );
+                assert_eq!(run.control.count("simulateTransaction"), 0);
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0);
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_require_their_approval_before_the_protocol_nonce() {
             for tool in Tool::ALL {
@@ -13919,7 +18548,7 @@ pub(crate) mod tests {
         /// that the endpoint reports closed now.
         pub(crate) fn cover_native_history(f: &Fixture) {
             let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-            let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now - 310_000);
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now - 310_000);
             f.server
                 .window_store
                 .record_and_persist(f.server.security_profile(), &[])
@@ -13933,6 +18562,7 @@ pub(crate) mod tests {
         /// prepares. A preparation neither mints nor sends.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_preparations_read_the_floor_source() {
             preparation_floor_matrix(&[Tool::Claim, Tool::CreateAccount, Tool::Trustline]).await;
@@ -13991,6 +18621,7 @@ pub(crate) mod tests {
         /// prepares, commits and sends once.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_floored_removal_of_a_held_trustline_adds_no_reserve() {
             use stellar_agent_test_support::xdr_fixtures::{
@@ -14198,6 +18829,7 @@ pub(crate) mod tests {
         /// `account.floor_refused`, and a funded one prepares.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_preparation_reads_the_floor_source() {
             // The floor reads the source, not the payee: the payee holds
@@ -14315,6 +18947,7 @@ pub(crate) mod tests {
         /// before signing.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mcp_pay_commit_reads_its_own_floor_source() {
             // Balance, minus payments of 10 and 9 and their 100 fees, falls
@@ -14443,6 +19076,24 @@ pub(crate) mod tests {
             }
         }
 
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn mcp_pay_commit_reads_prepare_floor_source_on_mainnet() {
+            // Mainnet keeps reading floor facts when only the prepare rule carries balance_floor.
+            let run =
+                ClassicRun::covered(Tool::Pay, |raw| with_floor(&raw, "stellar_pay", 1)).await;
+            let result = run.commit().await;
+            assert_eq!(result["error"]["code"], "account.unread", "{result}");
+            assert_eq!(
+                run.control.count("getHealth"),
+                3,
+                "mainnet commit runs entry readiness, canonical rebuild readiness, and the prepare rule's floor source read"
+            );
+            assert_eq!(run.control.count("sendTransaction"), 0);
+        }
+
         async fn preparation_floor_matrix(tools: &[Tool]) {
             const BALANCE: i64 = 100_000_000_000;
             for &tool in tools {
@@ -14478,6 +19129,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_commit_time_denial_or_evaluation_failure() {
             for tool in Tool::ALL {
@@ -14525,23 +19177,115 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
+        #[serial_test::serial]
+        async fn deadline_refusals_keep_handler_nonce() {
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+            for tool in Tool::ALL {
+                for (deadline, label) in [
+                    (None, "deadline_missing"),
+                    (Some(now / 1000), "deadline_elapsed"),
+                    (Some(now / 1000 + 30), "deadline_within_margin"),
+                    (Some(now / 1000 + 121), "deadline_too_far"),
+                ] {
+                    let run = ClassicRun::allowed(tool).await.envelope_route_of(|tx| {
+                        tx.cond = deadline.map_or(stellar_xdr::Preconditions::None, |end| {
+                            stellar_xdr::Preconditions::Time(stellar_xdr::TimeBounds {
+                                min_time: stellar_xdr::TimePoint(0),
+                                max_time: stellar_xdr::TimePoint(end),
+                            })
+                        });
+                    });
+                    assert!(run.f.server.replay_window.lock().await.is_empty());
+                    let result = run.commit().await;
+                    assert!(
+                        run.f.server.replay_window.lock().await.is_empty(),
+                        "{tool:?}: {label} must precede the protocol nonce commit: {result}"
+                    );
+                    assert_eq!(result["ok"], false, "{tool:?}: {result}");
+                    assert_eq!(
+                        result["error"]["code"], "simulation.deadline_invalid",
+                        "{tool:?}: {result}"
+                    );
+                    assert!(
+                        result["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&format!("({label})")),
+                        "{tool:?}: {result}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_signed_fee_and_rebuild_changes() {
             for tool in Tool::ALL {
-                let run = ClassicRun::new(tool).await;
-                let fee = run
-                    .crafted_bound(|tx| tx.fee = 600 * u32::try_from(tx.operations.len()).unwrap());
-                assert_refused_before_mint(
-                    &run,
-                    &run.commit_with(fee).await,
-                    "fees.percentile_exceeds_cap",
-                );
-                let rebuild = run.crafted_bound(|tx| tx.seq_num.0 += 1);
-                assert_refused_before_mint(
-                    &run,
-                    &run.commit_with(rebuild).await,
-                    "simulation.divergence",
-                );
+                for allow in [false, true] {
+                    for conflict in [
+                        "fee",
+                        "sequence",
+                        "fee_missing",
+                        "fee_sequence",
+                        "fee_nonce",
+                        "fee_approval",
+                    ] {
+                        if (conflict == "fee_nonce" && tool != Tool::Trustline)
+                            || (conflict == "fee_approval" && allow)
+                        {
+                            continue;
+                        }
+                        let mut run = if allow {
+                            ClassicRun::allowed(tool).await
+                        } else {
+                            ClassicRun::new(tool).await
+                        }
+                        .envelope_route_of(|tx| {
+                            if conflict != "sequence" {
+                                tx.fee = 600 * u32::try_from(tx.operations.len()).unwrap();
+                            }
+                            if conflict == "fee_missing" {
+                                tx.cond = stellar_xdr::Preconditions::None;
+                            }
+                            if matches!(conflict, "sequence" | "fee_sequence") {
+                                tx.seq_num.0 += 1;
+                            }
+                        });
+                        if conflict == "fee_nonce" {
+                            run.args["nonce"] = serde_json::json!("not-a-valid-nonce");
+                        }
+                        if conflict == "fee_approval" {
+                            run.args["approval_nonce"] = serde_json::Value::Null;
+                            run.args["approval_attestation"] = serde_json::Value::Null;
+                        }
+                        let expected = match (tool, conflict) {
+                            (_, "fee_approval") => "policy.approval_required",
+                            (_, "sequence") | (Tool::Claim, "fee_sequence") => {
+                                "simulation.divergence"
+                            }
+                            (Tool::Claim, "fee_missing") => "simulation.deadline_invalid",
+                            _ => "fees.percentile_exceeds_cap",
+                        };
+                        let result = run.commit().await;
+                        assert_eq!(result["ok"], false, "{tool:?}: {result}");
+                        assert_eq!(result["error"]["code"], expected, "{tool:?}: {result}");
+                        assert!(authorizations(&run.f).is_empty(), "{tool:?}: {result}");
+                        assert_eq!(run.seed_reads(), 0, "{tool:?}");
+                        assert_eq!(run.control.count("sendTransaction"), 0, "{tool:?}");
+                        if !allow {
+                            assert!(
+                                !is_consumed(
+                                    &stored_approval(&run.f, &run.entry.approval_nonce).unwrap()
+                                ),
+                                "{tool:?}: the approval stays unspent"
+                            );
+                        }
+                    }
+                }
             }
         }
 
@@ -14624,6 +19368,7 @@ pub(crate) mod tests {
         /// issuer that enabled clawback.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_ledger_state() {
             use stellar_xdr::*;
@@ -14713,6 +19458,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_disagreeing_witness() {
             for tool in [Tool::Pay, Tool::Claim, Tool::Trustline] {
@@ -14739,6 +19485,7 @@ pub(crate) mod tests {
         /// carries a memo and pays exactly the floor.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_pay_requires_a_bound_oracle_witness() {
             let floor = stellar_agent_core::profile::schema::MINIMUM_FLOOR;
@@ -14768,6 +19515,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_without_audit_readiness() {
             // The canonical lookup runs under the operation recorder, whose
@@ -14800,6 +19548,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_changed_protocol_nonces() {
             for tool in Tool::ALL {
@@ -14880,6 +19629,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_commits_refuse_a_changed_enrollment() {
             use stellar_agent_core::profile::signer_identity::SignerIdentityRecord;
@@ -14927,6 +19677,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_recorder_preparation_refuses_before_mint() {
             for tool in Tool::ALL {
@@ -14969,6 +19720,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_refusals_keep_their_codes() {
             for tool in Tool::ALL {
@@ -15008,6 +19760,7 @@ pub(crate) mod tests {
         /// the source balance dropped, before anything is authorized.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_resolver_reevaluates_the_policy_atomically() {
             use stellar_xdr::*;
@@ -15061,6 +19814,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_lazy_signer_failure_keeps_the_claimed_spend() {
             for tool in Tool::ALL {
@@ -15094,6 +19848,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_pre_send_failure_keeps_the_primary_error_and_the_claim() {
             for tool in Tool::ALL {
@@ -15115,7 +19870,8 @@ pub(crate) mod tests {
         /// at signing; its claimed holds become confirmed spend dated at the
         /// claim.
         #[tokio::test]
-        #[serial_test::serial(keyring, mainnet_clock)]
+        #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_submit_expiry_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -15167,6 +19923,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_submit_passphrase_change_refuses_before_pre_send() {
             for tool in Tool::ALL {
@@ -15185,6 +19942,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_refused_send_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -15224,6 +19982,7 @@ pub(crate) mod tests {
         /// pending: a reported failure does not release possible spending.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_failure_the_oracle_confirms_keeps_the_converted_rows() {
             for tool in Tool::ALL {
@@ -15244,6 +20003,9 @@ pub(crate) mod tests {
                     1,
                     "{tool:?}: the oracle was asked"
                 );
+                let records = authorizations(&run.f);
+                assert_eq!(records.len(), 1, "{tool:?}: one authorization");
+                assert_eq!(records[0]["state"], "used", "{tool:?}: consumed once");
                 let rows = window_records(&run.f);
                 assert!(!rows.is_empty(), "{tool:?}: the rows stand");
                 assert!(
@@ -15255,6 +20017,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_consumption_without_send_keeps_the_primary_error_and_spends_the_approval_nonce()
          {
@@ -15350,6 +20113,7 @@ pub(crate) mod tests {
         /// keeps its holds.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_cleanup_failure_keeps_the_primary_error() {
             for tool in Tool::ALL {
@@ -15412,6 +20176,7 @@ pub(crate) mod tests {
         #[cfg(unix)]
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_classic_receipt_held_approval_refuses_a_replay() {
             for tool in Tool::ALL {
@@ -15642,7 +20407,8 @@ pub(crate) mod tests {
                 }
             }
 
-            /// Runs the preparation call and attests its pending approval.
+            /// Prepares the payment without RPC requests, then attests its
+            /// stored pending approval and returns the nonce and attestation.
             pub(crate) async fn approve(f: &Fixture, control: &RpcControl) -> (String, String) {
                 let prepared = wire(
                     &f.server
@@ -15764,6 +20530,13 @@ pub(crate) mod tests {
         #[serial_test::serial]
         async fn mainnet_x402_consumes_intent_and_child_before_release() {
             let run = X402Run::new().await;
+            let approval_path = run
+                .f
+                .server
+                .resolve_approval_dir()
+                .unwrap()
+                .join("operator.toml");
+            let snapshot = std::fs::read(&approval_path).unwrap();
             let at_signing = Arc::new(std::sync::Mutex::new(Vec::new()));
             let seen = Arc::clone(&at_signing);
             let window = run.f.server.window_store.path().to_path_buf();
@@ -15868,6 +20641,24 @@ pub(crate) mod tests {
             assert_eq!(replay["error"]["code"], "policy.approval_required");
             assert!(run.control.methods().is_empty());
             assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+            let mut inbox =
+                stellar_agent_core::approval::PendingApprovalStore::open(approval_path.clone())
+                    .unwrap();
+            inbox.allow_collection_with(|entry| entry.approval_nonce == run.nonce);
+            assert_eq!(inbox.gc_expired_and_consumed(1).unwrap(), 1);
+            drop(inbox);
+            for state in ["collected", "deleted", "restored"] {
+                if state == "deleted" {
+                    std::fs::remove_file(&approval_path).unwrap();
+                } else if state == "restored" {
+                    std::fs::write(&approval_path, &snapshot).unwrap();
+                }
+                let replay = run.pay().await;
+                assert_eq!(replay["error"]["code"], "policy.approval_required");
+                assert!(run.control.methods().is_empty());
+                assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 1);
+                assert_eq!(authorizations(&run.f), records);
+            }
         }
 
         /// Asserts that the one `x402_payment_authorized` row of `f` records
@@ -16415,7 +21206,9 @@ pub(crate) mod tests {
                 result["data"]["cross_check"]["status"], "not_required",
                 "{result}"
             );
-            assert_eq!(run.control.count("getLatestLedger"), 1);
+            // One oracle getLatestLedger below threshold plus two primary
+            // headroom checks (pre-mint and post-sign) on the shared mock.
+            assert_eq!(run.control.count("getLatestLedger"), 3);
             let transmitted = run.control.signed_expiration_ledgers();
             let [ledger] = transmitted.as_slice() else {
                 panic!("one signed simulation: {transmitted:?}")
@@ -17549,6 +22342,7 @@ pub(crate) mod tests {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn mainnet_gate_preserves_overlong_approval_for_resolver_refusal() {
             use stellar_agent_network::mainnet::resolve::{TxSignRequest, resolve_tx_sign};
@@ -18131,7 +22925,7 @@ pub(crate) mod tests {
 }
 
 #[cfg(test)]
-mod restricted_nonce_tests {
+pub(super) mod restricted_nonce_tests {
     #![allow(clippy::unwrap_used, clippy::panic, reason = "test fixtures")]
 
     use super::*;
@@ -18139,6 +22933,9 @@ mod restricted_nonce_tests {
 
     thread_local! {
         static REPLAY_WAIT: std::cell::RefCell<Option<Arc<tokio::sync::Notify>>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(in crate::tools) fn observe_replay_wait(waiting: Option<Arc<tokio::sync::Notify>>) {
+        REPLAY_WAIT.with_borrow_mut(|slot| *slot = waiting);
     }
     pub(super) fn replay_waiting() {
         REPLAY_WAIT.with_borrow(|slot| {
@@ -18148,7 +22945,7 @@ mod restricted_nonce_tests {
         });
     }
 
-    fn lease(root: &std::path::Path) -> (ToolsetRestriction, std::path::PathBuf, u64) {
+    pub(super) fn lease(root: &std::path::Path) -> (ToolsetRestriction, std::path::PathBuf, u64) {
         use stellar_agent_core::approval::{AttestationBinding, process_uid_for_attestation};
         use stellar_agent_toolsets_runtime::{
             GatedInvokeParams, GatedResolveOutcome, GrantRecheckParams, PinKey,
@@ -18169,6 +22966,11 @@ mod restricted_nonce_tests {
         let grants = root.join("grants.toml");
         let destination = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
         let binding = AttestationBinding::new("restricted", "stellar:testnet");
+        let requirements = stellar_agent_core::profile::ProtectionRequirements::derive(
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+            None,
+        )
+        .unwrap();
         let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
         let grant = record_first_invoke_grant(
             "restricted",
@@ -18196,6 +22998,7 @@ mod restricted_nonce_tests {
                 profile_name: "restricted",
                 attestation_key: &[0xdd; 32],
                 attestation_binding: &binding,
+                requirements,
                 authoritative_destination: destination,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: 1,
@@ -18218,6 +23021,7 @@ mod restricted_nonce_tests {
                 profile_name: "restricted",
                 attestation_key: &[0xdd; 32],
                 attestation_binding: &binding,
+                requirements,
                 authoritative_destination: destination,
                 authoritative_asset: "XLM",
                 authoritative_amount_stroops: 1,
@@ -18310,6 +23114,7 @@ mod restricted_nonce_tests {
     /// fresh clock: the refusal records nothing and repeats, and a live grant
     /// records the nonce once.
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_does_not_consume_replay_state() {
@@ -18317,10 +23122,250 @@ mod restricted_nonce_tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(keyring)]
     #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn restricted_nonce_expiry_during_hmac_does_not_consume_replay_state() {
         nonce_wait_case(true).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_candidate_wait_preserves_grant_and_nonce_order() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let (live, grants, end) = lease(&sandbox.path().join("toolsets"));
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let max_time_s = (now + 90_000) / 1000;
+        let verify_candidate = || {
+            commit_envelope_and_verify_nonce_with_candidate(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                Some(&live),
+                Some((max_time_s, end)),
+            )
+        };
+        let code = |result: Result<(), ToolError>| match result.unwrap_err() {
+            ToolError::Business(result) => assert_business_envelope(&result).0,
+            ToolError::Protocol(error) => panic!("unexpected protocol error: {error:?}"),
+        };
+        for (after_wait, expected) in [
+            (end, "toolset.grant_expired"),
+            (
+                max_time_s * 1000 - 30_000,
+                "network.mainnet_authorization_refused",
+            ),
+        ] {
+            clock.set(now);
+            let held = window.lock().await;
+            let waiting = Arc::new(tokio::sync::Notify::new());
+            observe_replay_wait(Some(Arc::clone(&waiting)));
+            let (result, ()) = tokio::join!(verify_candidate(), async {
+                waiting.notified().await;
+                clock.set(after_wait);
+                drop(held);
+            });
+            observe_replay_wait(None);
+            assert_eq!(code(result), expected);
+            assert!(window.lock().await.is_empty());
+            assert!(matches!(
+                stellar_agent_core::approval::ToolsetGrantStore::open(grants.clone(), now),
+                Err(stellar_agent_core::approval::ApprovalError::WriterLocked)
+            ));
+        }
+        {
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(code(verify_candidate().await), "wallet.clock_error");
+            assert!(window.lock().await.is_empty());
+        }
+        clock.set(now);
+        verify_candidate().await.unwrap();
+        assert_eq!(window.lock().await.len(), 1);
+        assert_eq!(code(verify_candidate().await), "nonce.replayed");
+        drop(live);
+        assert_eq!(
+            stellar_agent_core::approval::ToolsetGrantStore::open(grants, now)
+                .unwrap()
+                .revoke_toolset("pay-toolset")
+                .unwrap(),
+            1
+        );
+    }
+
+    /// The canonical nonce clock keeps the wallet envelope and records nothing.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn canonical_nonce_clock_error_keeps_wallet_envelope() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let root = sandbox.path().join("toolsets");
+        let (live, grants, end) = lease(&root);
+        let before = std::fs::read(&grants).unwrap();
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| {
+                Err(
+                    stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                        detail: "scripted clock failure".to_owned(),
+                        source: None,
+                    },
+                )
+            }),
+        ));
+        let error = commit_envelope_and_verify_nonce_with_candidate(
+            &mint,
+            &window,
+            &nonce,
+            "envelope",
+            now + 300_000,
+            "stellar:testnet",
+            "stellar_pay_commit",
+            now,
+            Some(&live),
+            Some(((now + 90_000) / 1000, end)),
+        )
+        .await
+        .unwrap_err();
+        drop(clock);
+        let ToolError::Business(result) = error else {
+            panic!("the nonce clock must return a business error")
+        };
+        let (code, message, _) = assert_business_envelope(&result);
+        assert_eq!(code, "wallet.clock_error");
+        assert_eq!(
+            message,
+            "system clock error: wallet clock error: scripted clock failure"
+        );
+        assert_eq!(result.content.len(), 1);
+        assert_eq!(result.structured_content, None);
+        assert_eq!(result.meta, None);
+        assert!(window.lock().await.is_empty());
+        assert_eq!(std::fs::read(&grants).unwrap(), before);
+        drop(live);
+        drop(stellar_agent_core::approval::ToolsetGrantStore::open(grants, now).unwrap());
+        drop(stellar_agent_toolsets_install::lock_toolsets(&root).unwrap());
+    }
+
+    /// A rebuilt candidate without a restriction is still timed on the clock
+    /// read after the replay lock: a deadline inside the send margin and an
+    /// unreadable clock each refuse and record nothing, and a timely candidate
+    /// records the nonce once.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn unrestricted_candidate_is_timed_after_the_replay_lock() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let max_time_s = (now + 90_000) / 1000;
+        let verify_candidate = || {
+            commit_envelope_and_verify_nonce_with_candidate(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                None,
+                Some((max_time_s, now + 300_000)),
+            )
+        };
+        let code = |result: Result<(), ToolError>| match result {
+            Ok(()) => panic!("the candidate must refuse"),
+            Err(ToolError::Business(result)) => assert_business_envelope(&result).0,
+            Err(ToolError::Protocol(error)) => panic!("unexpected protocol error: {error:?}"),
+        };
+        clock.set(max_time_s * 1000 - 30_000);
+        assert_eq!(
+            code(verify_candidate().await),
+            "network.mainnet_authorization_refused"
+        );
+        assert!(window.lock().await.is_empty());
+        {
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(code(verify_candidate().await), "wallet.clock_error");
+            assert!(window.lock().await.is_empty());
+        }
+        clock.set(now);
+        verify_candidate().await.unwrap();
+        assert_eq!(window.lock().await.len(), 1);
+    }
+
+    /// A rebuilt candidate under a live toolset restriction is timed on the
+    /// same clock read after the replay lock: a deadline inside the send
+    /// margin and an unreadable clock each refuse and record nothing, and a
+    /// timely candidate records the nonce once.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn restricted_candidate_is_timed_after_the_replay_lock() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let root = sandbox.path().join("toolsets");
+        let (live, grants, end) = lease(&root);
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let max_time_s = (now + 90_000) / 1000;
+        let verify_candidate = || {
+            commit_envelope_and_verify_nonce_with_candidate(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                Some(&live),
+                Some((max_time_s, end)),
+            )
+        };
+        let code = |result: Result<(), ToolError>| match result {
+            Ok(()) => panic!("the candidate must refuse"),
+            Err(ToolError::Business(result)) => assert_business_envelope(&result).0,
+            Err(ToolError::Protocol(error)) => panic!("unexpected protocol error: {error:?}"),
+        };
+        clock.set(max_time_s * 1000 - 30_000);
+        assert_eq!(
+            code(verify_candidate().await),
+            "network.mainnet_authorization_refused"
+        );
+        assert!(window.lock().await.is_empty());
+        {
+            let _failure = stellar_agent_network::clock::set_clock_error_for_test();
+            assert_eq!(code(verify_candidate().await), "wallet.clock_error");
+            assert!(window.lock().await.is_empty());
+        }
+        clock.set(now);
+        verify_candidate().await.unwrap();
+        assert_eq!(window.lock().await.len(), 1);
+        drop(live);
+        drop(stellar_agent_core::approval::ToolsetGrantStore::open(grants, now).unwrap());
+        drop(stellar_agent_toolsets_install::lock_toolsets(&root).unwrap());
     }
 
     async fn nonce_wait_case(during_hmac: bool) {
@@ -18344,7 +23389,7 @@ mod restricted_nonce_tests {
         });
         let (live, grants, end) = lease(&sandbox.path().join("toolsets"));
         let window = TokioMutex::new(ReplayWindow::new());
-        let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
         if during_hmac {
             armed.store(true, Ordering::SeqCst);
             let (result, ()) =
@@ -18373,14 +23418,14 @@ mod restricted_nonce_tests {
             clock.set(now);
             let held = window.lock().await;
             let replay_waiting = Arc::new(tokio::sync::Notify::new());
-            REPLAY_WAIT.with_borrow_mut(|slot| *slot = Some(Arc::clone(&replay_waiting)));
+            observe_replay_wait(Some(Arc::clone(&replay_waiting)));
             let (result, ()) =
                 tokio::join!(verify(&mint, &window, &nonce, Some(&live), now), async {
                     replay_waiting.notified().await;
                     clock.set(end);
                     drop(held);
                 });
-            REPLAY_WAIT.with_borrow_mut(|slot| *slot = None);
+            observe_replay_wait(None);
             assert_eq!(result, Err("toolset.grant_expired".to_owned()));
             assert!(window.lock().await.is_empty());
         }
@@ -18417,5 +23462,1586 @@ mod restricted_nonce_tests {
                 .unwrap(),
             1
         );
+    }
+
+    /// The restriction clock, read under the replay lock after a live lease,
+    /// fails as the typed `wallet.clock_error` business result and records
+    /// nothing; the same nonce then records once on a readable clock.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn restriction_clock_failure_is_business_before_replay() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let (mint, nonce) = mint(now, now + 300_000, || {});
+        let (live, _grants, _end) = lease(&sandbox.path().join("toolsets"));
+        let window = TokioMutex::new(ReplayWindow::new());
+        let clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        let held = window.lock().await;
+        let replay_waiting = Arc::new(tokio::sync::Notify::new());
+        REPLAY_WAIT.with_borrow_mut(|slot| *slot = Some(Arc::clone(&replay_waiting)));
+        let (result, failure) = tokio::join!(
+            commit_envelope_and_verify_nonce(
+                &mint,
+                &window,
+                &nonce,
+                "envelope",
+                now + 300_000,
+                "stellar:testnet",
+                "stellar_pay_commit",
+                now,
+                Some(&live),
+            ),
+            async {
+                replay_waiting.notified().await;
+                // The clock fails only once the call waits for the lock.
+                let failure = stellar_agent_network::clock::set_clock_error_for_test();
+                drop(held);
+                failure
+            }
+        );
+        REPLAY_WAIT.with_borrow_mut(|slot| *slot = None);
+        assert!(
+            matches!(result, Err(ToolError::Business(_))),
+            "the restriction clock refuses as a business result: {result:?}"
+        );
+        assert_eq!(result.unwrap_err().code(), "wallet.clock_error");
+        assert!(
+            window.lock().await.is_empty(),
+            "a failed clock records nothing"
+        );
+        drop(failure);
+        drop(clock);
+        let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
+        verify(&mint, &window, &nonce, Some(&live), now)
+            .await
+            .unwrap();
+        assert_eq!(window.lock().await.len(), 1, "the nonce records once");
+    }
+
+    /// Calls all eight classic MCP tools (four prepares plus four commits in
+    /// both envelope and canonical argument forms) and both x402 tools against
+    /// `server`, asserting every call refuses with `expected_code` before any
+    /// RPC request, signing, or audit/state mutation.
+    async fn assert_all_mcp_value_tools_refuse_before_effects(
+        server: &WalletServer,
+        rpc: &wiremock::MockServer,
+        chain_id: &str,
+        expected_code: &str,
+    ) {
+        let store_path = server.resolve_policy_window_state_path();
+        let store_before = std::fs::read(&store_path).ok();
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x72; 32]);
+        let balance_id = "ab".repeat(32);
+        let xdr = stellar_agent_test_support::SignedTestEnvelope::builder([0x71; 32])
+            .unsigned()
+            .build()
+            .envelope_xdr()
+            .to_owned();
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": chain_id,
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": dest,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        let results: Vec<(&str, rmcp::model::CallToolResult)> = vec![
+            (
+                "stellar_pay",
+                server
+                    .call_stellar_pay(crate::server::StellarPayArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        classic_base: None,
+                        business_id: Some("refusal-pay".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim",
+                server
+                    .call_stellar_claim(crate::server::StellarClaimArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        business_id: Some("refusal-claim".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline",
+                server
+                    .call_stellar_trustline(crate::server::StellarTrustlineArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        asset: "USDC".to_owned(),
+                        limit_stroops: Some("1000000".to_owned()),
+                        classic_base: None,
+                        business_id: Some("refusal-trustline".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account",
+                server
+                    .call_stellar_create_account(crate::server::StellarCreateAccountArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                        classic_base: None,
+                        business_id: Some("refusal-create".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_pay_commit_envelope",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-pay-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_pay_commit_canonical",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-pay-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim_commit_envelope",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-claim-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_claim_commit_canonical",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-claim-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline_commit_envelope",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        nonce: Some("nonce".to_owned()),
+                        expires_at_unix_ms: Some(u64::MAX),
+                        envelope_xdr: Some(xdr.clone()),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-trust-env".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_trustline_commit_canonical",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: chain_id.to_owned(),
+                        from: source.clone(),
+                        nonce: None,
+                        expires_at_unix_ms: None,
+                        envelope_xdr: None,
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: Some("refusal-trust-can".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account_commit_envelope",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: chain_id.to_owned(),
+                            source: source.clone(),
+                            destination: dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: Some("nonce".to_owned()),
+                            expires_at_unix_ms: Some(u64::MAX),
+                            envelope_xdr: Some(xdr),
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: Some("refusal-create-env".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_create_account_commit_canonical",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: chain_id.to_owned(),
+                            source: source.clone(),
+                            destination: dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: None,
+                            expires_at_unix_ms: None,
+                            envelope_xdr: None,
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: Some("refusal-create-can".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_x402_create_payment",
+                server
+                    .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        chain_id: chain_id.to_owned(),
+                        address: None,
+                        payment_required: x402_req.clone(),
+                        business_id: Some("refusal-x402-create".to_owned()),
+                    })
+                    .await
+                    .unwrap(),
+            ),
+            (
+                "stellar_x402_authenticated_payment",
+                server
+                    .call_stellar_x402_authenticated_payment(
+                        crate::server::X402AuthenticatedPaymentArgs {
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            chain_id: chain_id.to_owned(),
+                            address: None,
+                            home_domain: "merchant.example.com".to_owned(),
+                            payment_required: x402_req,
+                            business_id: Some("refusal-x402-auth".to_owned()),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            ),
+        ];
+
+        for (label, res) in results {
+            let (code, _, text) = assert_business_envelope(&res);
+            assert_eq!(code, expected_code, "{label}: {text}");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "refusal ({expected_code}) must make zero RPC requests"
+        );
+        assert!(
+            !server.security_profile().audit_log_path.exists(),
+            "refusal ({expected_code}) must write no audit log"
+        );
+        assert_eq!(
+            std::fs::read(&store_path).ok(),
+            store_before,
+            "refusal ({expected_code}) must create no message record or other authority"
+        );
+    }
+
+    /// Rules 6 & 8 MCP matrix (both builds): in a feature-off build, all eight
+    /// classic MCP tools (both envelope and canonical commit argument forms) and
+    /// both x402 tools refuse a mainnet profile with
+    /// `network.mainnet_write_forbidden` before any RPC, signing, or state effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_readiness_deadline_refusal_matrix() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            return;
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "mcp-feat-off-mainnet",
+            "https://mainnet.example.invalid",
+            "svc-mcp-feat-off",
+            &source,
+            "nonce-svc",
+            "mcp-feat-off-mainnet",
+        )
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("feat-off.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:mainnet",
+            "network.mainnet_write_forbidden",
+        )
+        .await;
+    }
+
+    /// Feature-off mainnet receipt and sequence safety matrix (both builds):
+    /// in a feature-off build, all eight direct classic MCP tools (both
+    /// envelope and canonical commit argument forms), both x402 tools, and
+    /// `stellar_toolset_invoke` for `stellar_pay` and `stellar_pay_commit`
+    /// refuse a mainnet profile with `network.mainnet_write_forbidden` before
+    /// any RPC, signing, receipt, window, or audit effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn feature_off_mainnet_receipt_safety_refusal_matrix() {
+        if stellar_agent_core::build_info::MAINNET_WRITE {
+            return;
+        }
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_mainnet_named(
+            "mcp-feat-off-receipt-safety",
+            "https://mainnet.example.invalid",
+            "svc-mcp-feat-off-rs",
+            &source,
+            "nonce-svc",
+            "mcp-feat-off-receipt-safety",
+        )
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("feat-off-rs.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:mainnet",
+            "network.mainnet_write_forbidden",
+        )
+        .await;
+        for action in ["stellar_pay", "stellar_pay_commit"] {
+            let res = server
+                .call_stellar_toolset_invoke(crate::tools::toolsets::StellarToolsetInvokeArgs {
+                    toolset: "unattended-payments".to_owned(),
+                    action: action.to_owned(),
+                    chain_id: Some("stellar:mainnet".to_owned()),
+                    args: serde_json::json!({}),
+                })
+                .await
+                .unwrap();
+            let (code, _, text) = assert_business_envelope(&res);
+            assert_eq!(code, "network.mainnet_write_forbidden", "{action}: {text}");
+        }
+        assert!(
+            rpc.received_requests().await.unwrap().is_empty(),
+            "feature-off toolset refusal must make zero RPC requests"
+        );
+        assert!(
+            !server.security_profile().audit_log_path.exists(),
+            "feature-off refusal must write no audit log"
+        );
+        assert!(
+            !server.window_store.path().exists(),
+            "feature-off refusal must write no window store"
+        );
+        assert!(
+            stellar_agent_core::profile::receipt::ReceiptStore::open(
+                &server.profile_name_for_approval()
+            )
+            .unwrap()
+            .all()
+            .unwrap()
+            .is_empty(),
+            "feature-off refusal must write no receipt"
+        );
+    }
+
+    /// Rules 6 & 8 MCP matrix (both builds): all eight classic MCP tools (both
+    /// commit argument forms) and both x402 tools refuse a
+    /// `ProtectionSetting::MainnetEquivalent` testnet profile with
+    /// `profile.protected_writes_unavailable` before any RPC, signing, or state effect.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn protected_testnet_public_write_latch_matrix() {
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let rpc = wiremock::MockServer::start().await;
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x71; 32]);
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            "mcp-prot-testnet-latch",
+            "svc-mcp-prot-latch",
+            &source,
+            "nonce-svc",
+            "mcp-prot-testnet-latch",
+        )
+        .rpc_url("https://protected.example.invalid")
+        .protections(stellar_agent_core::profile::ProtectionSetting::MainnetEquivalent)
+        .with_noop_engine()
+        .build();
+        profile.audit_log_path = sandbox.path().join("prot-latch.audit.jsonl");
+        let server = WalletServer::new(profile).unwrap();
+        assert_all_mcp_value_tools_refuse_before_effects(
+            &server,
+            &rpc,
+            "stellar:testnet",
+            "profile.protected_writes_unavailable",
+        )
+        .await;
+    }
+
+    /// Rules 1, 3, 6, 7, 8 MCP matrix (both builds): standard-testnet classic
+    /// prepares and commits plus both x402 tools share the operational readiness
+    /// gate and fixed 30s readiness budget — refusing unhealthy, stale, and
+    /// clock-error primaries before account reads/simulations/signing/sending,
+    /// and succeeding when a health probe is slower than a 1s submit timeout.
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn public_entries_share_readiness_and_deadline_contract() {
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use stellar_agent_test_support::xdr_fixtures::{
+            account_entry_xdr_with_seq, account_ledger_key_xdr,
+        };
+        use stellar_xdr::{
+            AccountId, Asset, ClaimPredicate, ClaimableBalanceEntry, ClaimableBalanceEntryExt,
+            ClaimableBalanceId, Claimant, ClaimantV0, Hash, HostFunction, LedgerEntryData,
+            LedgerFootprint, LedgerKey, LedgerKeyClaimableBalance, Limits, OperationBody,
+            PublicKey, ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials,
+            SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+            SorobanCredentials, SorobanResources, SorobanTransactionData,
+            SorobanTransactionDataExt, TransactionEnvelope, Uint256, VecM, WriteXdr as _,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        struct StdRpc {
+            entries: Vec<(String, String)>,
+            payer: ScAddress,
+            unhealthy: Arc<AtomicBool>,
+            stale_age: Arc<AtomicU64>,
+            health_delay_ms: Arc<AtomicU64>,
+            arm_clock_fail_on_ledgers: Arc<AtomicBool>,
+            clock_failed: Arc<AtomicBool>,
+        }
+
+        impl Respond for StdRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let id = body["id"].clone();
+                let m = body["method"].as_str().unwrap_or("");
+                let now_s = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs();
+                let answer = |result: serde_json::Value| {
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": result,
+                        }))
+                        .insert_header("content-type", "application/json")
+                };
+                match m {
+                    "getNetwork" => answer(serde_json::json!({
+                        "friendbotUrl": "https://friendbot.stellar.org",
+                        "passphrase": stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        "protocolVersion": 29,
+                    })),
+                    "getHealth" => {
+                        let delay = self.health_delay_ms.load(Ordering::SeqCst);
+                        let mut resp = answer(serde_json::json!({
+                            "status": if self.unhealthy.load(Ordering::SeqCst) { "unhealthy" } else { "healthy" },
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "ledgerRetentionWindow": 17_280,
+                        }));
+                        if delay > 0 {
+                            resp = resp.set_delay(std::time::Duration::from_millis(delay));
+                        }
+                        resp
+                    }
+                    "getLedgers" => {
+                        if self.arm_clock_fail_on_ledgers.load(Ordering::SeqCst) {
+                            self.clock_failed.store(true, Ordering::SeqCst);
+                        }
+                        let close = now_s.saturating_sub(self.stale_age.load(Ordering::SeqCst));
+                        answer(serde_json::json!({
+                            "latestLedger": 2000,
+                            "oldestLedger": 1,
+                            "latestLedgerCloseTime": close.to_string(),
+                            "oldestLedgerCloseTime": 1,
+                            "cursor": "2000",
+                            "ledgers": [],
+                        }))
+                    }
+                    "getFeeStats" => answer(serde_json::json!({
+                        "sorobanInclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "inclusionFee": { "max":"100","min":"100","mode":"100","p10":"100","p20":"100","p30":"100","p40":"100","p50":"100","p60":"100","p70":"100","p80":"100","p90":"100","p95":"100","p99":"100","transactionCount":"1","ledgerCount":1 },
+                        "latestLedger": 2000,
+                    })),
+                    "getLedgerEntries" => {
+                        let keys = body["params"]["keys"].as_array().unwrap();
+                        let matched: Vec<_> = self
+                            .entries
+                            .iter()
+                            .filter(|(k, _)| {
+                                keys.iter().any(|req| req.as_str() == Some(k.as_str()))
+                            })
+                            .map(|(k, xdr)| {
+                                serde_json::json!({
+                                    "key": k,
+                                    "xdr": xdr,
+                                    "lastModifiedLedgerSeq": 2000,
+                                })
+                            })
+                            .collect();
+                        answer(serde_json::json!({ "entries": matched, "latestLedger": 2000 }))
+                    }
+                    "simulateTransaction" => {
+                        let env = TransactionEnvelope::from_xdr_base64(
+                            body["params"]["transaction"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap();
+                        let TransactionEnvelope::Tx(tx) = env else {
+                            panic!("tx");
+                        };
+                        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body
+                        else {
+                            panic!("host fn");
+                        };
+                        let HostFunction::InvokeContract(invoke) = op.host_function.clone() else {
+                            panic!("contract");
+                        };
+                        let auth = if op.auth.is_empty() {
+                            vec![
+                                SorobanAuthorizationEntry {
+                                    credentials: SorobanCredentials::Address(
+                                        SorobanAddressCredentials {
+                                            address: self.payer.clone(),
+                                            nonce: 7,
+                                            signature_expiration_ledger: 0,
+                                            signature: ScVal::Void,
+                                        },
+                                    ),
+                                    root_invocation: SorobanAuthorizedInvocation {
+                                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                                        sub_invocations: VecM::default(),
+                                    },
+                                }
+                                .to_xdr_base64(Limits::none())
+                                .unwrap(),
+                            ]
+                        } else {
+                            Vec::new()
+                        };
+                        let data = SorobanTransactionData {
+                            ext: SorobanTransactionDataExt::V0,
+                            resources: SorobanResources {
+                                footprint: LedgerFootprint {
+                                    read_only: VecM::default(),
+                                    read_write: VecM::default(),
+                                },
+                                instructions: 1000,
+                                disk_read_bytes: 0,
+                                write_bytes: 0,
+                            },
+                            resource_fee: 1000,
+                        };
+                        answer(serde_json::json!({
+                            "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
+                            "minResourceFee": "1000",
+                            "results": [{
+                                "auth": auth,
+                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                            }],
+                            "latestLedger": 2000,
+                        }))
+                    }
+                    "sendTransaction" => {
+                        let hash = stellar_agent_test_support::send_transaction_hash_hex(
+                            &body,
+                            stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                        );
+                        answer(serde_json::json!({
+                            "status": "PENDING",
+                            "hash": hash,
+                            "latestLedger": 2000,
+                            "latestLedgerCloseTime": now_s.to_string(),
+                        }))
+                    }
+                    "getTransaction" => answer(serde_json::json!({
+                        "status": "SUCCESS",
+                        "ledger": 2001,
+                        "txHash": body["params"]["hash"],
+                        "createdAt": now_s.to_string(),
+                    })),
+                    other => panic!("unexpected RPC method: {other}"),
+                }
+            }
+        }
+
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let seed = [0x81; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let dest = stellar_agent_test_support::signed_envelope::account_id_for_seed([0x82; 32]);
+        let fresh_dest =
+            stellar_agent_test_support::signed_envelope::account_id_for_seed([0x83; 32]);
+        let usdc_issuer = "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5";
+        let balance_bytes = [0xef; 32];
+        let balance_id = stellar_agent_core::hex::encode(&balance_bytes);
+        let cb_id = ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash(balance_bytes));
+        let cb_key = LedgerKey::ClaimableBalance(LedgerKeyClaimableBalance {
+            balance_id: cb_id.clone(),
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(&source).unwrap();
+        let cb_entry = LedgerEntryData::ClaimableBalance(ClaimableBalanceEntry {
+            balance_id: cb_id,
+            claimants: vec![Claimant::ClaimantTypeV0(ClaimantV0 {
+                destination: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(pk.0))),
+                predicate: ClaimPredicate::Unconditional,
+            })]
+            .try_into()
+            .unwrap(),
+            asset: Asset::Native,
+            amount: 50_000_000,
+            ext: ClaimableBalanceEntryExt::V0,
+        })
+        .to_xdr_base64(Limits::none())
+        .unwrap();
+
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let stale_age = Arc::new(AtomicU64::new(0));
+        let health_delay_ms = Arc::new(AtomicU64::new(0));
+        let arm_clock = Arc::new(AtomicBool::new(false));
+        let clock_failed = Arc::new(AtomicBool::new(false));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(StdRpc {
+                entries: vec![
+                    (
+                        account_ledger_key_xdr(&source),
+                        account_entry_xdr_with_seq(&source, 100_000_000_000, 0, 100),
+                    ),
+                    (
+                        account_ledger_key_xdr(&dest),
+                        account_entry_xdr_with_seq(&dest, 100_000_000_000, 0, 50),
+                    ),
+                    (
+                        account_ledger_key_xdr(usdc_issuer),
+                        account_entry_xdr_with_seq(usdc_issuer, 100_000_000_000, 0, 10),
+                    ),
+                    (cb_key, cb_entry),
+                ],
+                payer: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    pk.0,
+                )))),
+                unhealthy: Arc::clone(&unhealthy),
+                stale_age: Arc::clone(&stale_age),
+                health_delay_ms: Arc::clone(&health_delay_ms),
+                arm_clock_fail_on_ledgers: Arc::clone(&arm_clock),
+                clock_failed: Arc::clone(&clock_failed),
+            })
+            .mount(&rpc)
+            .await;
+
+        let name = "mcp-std-shared-contract";
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            name,
+            "svc-std-contract",
+            &source,
+            "nonce-std-contract",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.submit_timeout_seconds = Some(1);
+        profile.audit_log_path = sandbox.path().join("std-contract.audit.jsonl");
+
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let identity = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &identity.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("nonce-std-contract", name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x51; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x52; 32]))
+        .unwrap();
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_x402_identity_session_for_test(
+            "header.payload.signature".to_owned(),
+            dest.clone(),
+            Vec::new(),
+        );
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": "stellar:testnet",
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": dest,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        // Prepare valid classic envelopes while ready so commits can be exercised under unready/clock-error/slow-health.
+        let prep_pay = server
+            .call_stellar_pay(crate::server::StellarPayArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: dest.clone(),
+                amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_pay_json: serde_json::Value =
+            serde_json::from_str(&prep_pay.content[0].as_text().unwrap().text).unwrap();
+        let prep_claim = server
+            .call_stellar_claim(crate::server::StellarClaimArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                balance_id: balance_id.clone(),
+                source_account: Some(source.clone()),
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_claim_json: serde_json::Value =
+            serde_json::from_str(&prep_claim.content[0].as_text().unwrap().text).unwrap();
+        let prep_trust = server
+            .call_stellar_trustline(crate::server::StellarTrustlineArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                from: source.clone(),
+                asset: "USDC".to_owned(),
+                limit_stroops: Some("1000000".to_owned()),
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_trust_json: serde_json::Value =
+            serde_json::from_str(&prep_trust.content[0].as_text().unwrap().text).unwrap();
+        let prep_create = server
+            .call_stellar_create_account(crate::server::StellarCreateAccountArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: fresh_dest.clone(),
+                starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                classic_base: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        let prep_create_json: serde_json::Value =
+            serde_json::from_str(&prep_create.content[0].as_text().unwrap().text).unwrap();
+
+        let base_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+        let read_fail = Arc::clone(&clock_failed);
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(move || {
+                if read_fail.load(Ordering::SeqCst) {
+                    Err(
+                        stellar_agent_core::wallet::WalletLifecycleError::ClockError {
+                            detail: "clock unavailable".into(),
+                            source: None,
+                        },
+                    )
+                } else {
+                    Ok(base_ms)
+                }
+            }),
+        ));
+
+        for (mode, expected) in [
+            ("unhealthy", "network.endpoint_not_ready"),
+            ("stale", "network.endpoint_not_ready"),
+            ("clock", "wallet.clock_error"),
+        ] {
+            unhealthy.store(mode == "unhealthy", Ordering::SeqCst);
+            stale_age.store(if mode == "stale" { 120 } else { 0 }, Ordering::SeqCst);
+            arm_clock.store(mode == "clock", Ordering::SeqCst);
+            clock_failed.store(false, Ordering::SeqCst);
+
+            let check_refusal = |label: &str, res: rmcp::model::CallToolResult| {
+                let (code, _, text) = assert_business_envelope(&res);
+                assert_eq!(code, expected, "{mode} {label}: {text}");
+                clock_failed.store(false, Ordering::SeqCst);
+            };
+            check_refusal(
+                "pay_prepare",
+                server
+                    .call_stellar_pay(crate::server::StellarPayArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some(serde_json::from_str(r#""1 XLM""#).unwrap()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        classic_base: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "pay_commit",
+                server
+                    .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        source: source.clone(),
+                        destination: dest.clone(),
+                        amount: Some("1 XLM".to_owned()),
+                        amount_in_stroops: None,
+                        asset: "native".to_owned(),
+                        memo_text: None,
+                        memo_id: None,
+                        memo_hash_hex: None,
+                        memo_return_hex: None,
+                        nonce: Some(prep_pay_json["data"]["nonce"].as_str().unwrap().to_owned()),
+                        expires_at_unix_ms: Some(
+                            prep_pay_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_pay_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "claim_commit",
+                server
+                    .call_stellar_claim_commit(crate::server::StellarClaimCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        balance_id: balance_id.clone(),
+                        source_account: Some(source.clone()),
+                        nonce: Some(
+                            prep_claim_json["data"]["nonce"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        expires_at_unix_ms: Some(
+                            prep_claim_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_claim_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "trustline_commit",
+                server
+                    .call_stellar_trustline_commit(crate::server::StellarTrustlineCommitArgs {
+                        chain_id: "stellar:testnet".to_owned(),
+                        from: source.clone(),
+                        nonce: Some(
+                            prep_trust_json["data"]["nonce"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        expires_at_unix_ms: Some(
+                            prep_trust_json["data"]["expires_at_unix_ms"]
+                                .as_u64()
+                                .unwrap(),
+                        ),
+                        envelope_xdr: Some(
+                            prep_trust_json["data"]["envelope_xdr"]
+                                .as_str()
+                                .unwrap()
+                                .to_owned(),
+                        ),
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "create_account_commit",
+                server
+                    .call_stellar_create_account_commit(
+                        crate::server::StellarCreateAccountCommitArgs {
+                            chain_id: "stellar:testnet".to_owned(),
+                            source: source.clone(),
+                            destination: fresh_dest.clone(),
+                            starting_balance: serde_json::from_str(r#""2 XLM""#).unwrap(),
+                            nonce: Some(
+                                prep_create_json["data"]["nonce"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned(),
+                            ),
+                            expires_at_unix_ms: Some(
+                                prep_create_json["data"]["expires_at_unix_ms"]
+                                    .as_u64()
+                                    .unwrap(),
+                            ),
+                            envelope_xdr: Some(
+                                prep_create_json["data"]["envelope_xdr"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned(),
+                            ),
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            business_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "x402_create_payment",
+                server
+                    .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                        approval_nonce: None,
+                        approval_attestation: None,
+                        chain_id: "stellar:testnet".to_owned(),
+                        address: None,
+                        payment_required: x402_req.clone(),
+                        business_id: None,
+                    })
+                    .await
+                    .unwrap(),
+            );
+            check_refusal(
+                "x402_authenticated_payment",
+                server
+                    .call_stellar_x402_authenticated_payment(
+                        crate::server::X402AuthenticatedPaymentArgs {
+                            approval_nonce: None,
+                            approval_attestation: None,
+                            chain_id: "stellar:testnet".to_owned(),
+                            address: None,
+                            home_domain: "merchant.example.com".to_owned(),
+                            payment_required: x402_req.clone(),
+                            business_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        // Ready control with 1s submit timeout and 1.2s health probe succeeds across both classic commit and x402.
+        unhealthy.store(false, Ordering::SeqCst);
+        stale_age.store(0, Ordering::SeqCst);
+        arm_clock.store(false, Ordering::SeqCst);
+        clock_failed.store(false, Ordering::SeqCst);
+        health_delay_ms.store(1_200, Ordering::SeqCst);
+        let ok_pay = server
+            .call_stellar_pay_commit(crate::server::StellarPayCommitArgs {
+                chain_id: "stellar:testnet".to_owned(),
+                source: source.clone(),
+                destination: dest.clone(),
+                amount: Some("1 XLM".to_owned()),
+                amount_in_stroops: None,
+                asset: "native".to_owned(),
+                memo_text: None,
+                memo_id: None,
+                memo_hash_hex: None,
+                memo_return_hex: None,
+                nonce: Some(prep_pay_json["data"]["nonce"].as_str().unwrap().to_owned()),
+                expires_at_unix_ms: Some(
+                    prep_pay_json["data"]["expires_at_unix_ms"]
+                        .as_u64()
+                        .unwrap(),
+                ),
+                envelope_xdr: Some(
+                    prep_pay_json["data"]["envelope_xdr"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                ),
+                approval_nonce: None,
+                approval_attestation: None,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok_pay.is_error, Some(true), "{ok_pay:?}");
+        let ok_x402 = server
+            .call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req,
+                business_id: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(ok_x402.is_error, Some(true), "{ok_x402:?}");
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
+    }
+
+    /// Standard-testnet x402 create and authenticated payment share one lazily
+    /// started early deadline across W-payee eligibility and execution entry:
+    /// delays that each fit under the budget individually refuse with
+    /// `network.endpoint_not_ready` when their sum exceeds the shared budget,
+    /// while a faster control succeeds on both tools.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn x402_early_deadline_accumulates_across_w_and_entry() {
+        use base64::Engine as _;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use stellar_agent_test_support::timing::{ClockHold, drive_call, wait_until};
+        use stellar_xdr::{
+            AccountId, HostFunction, LedgerFootprint, Limits, OperationBody, PublicKey,
+            ReadXdr as _, ScAddress, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
+            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials,
+            SorobanResources, SorobanTransactionData, SorobanTransactionDataExt,
+            TransactionEnvelope, Uint256, VecM, WriteXdr as _,
+        };
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+        const FIXED_NOW_SECS: u64 = 1_750_000_000;
+
+        struct RpcGate {
+            expected_method: &'static str,
+            arrived: Arc<AtomicBool>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        struct EarlyDelayRpc {
+            payer: ScAddress,
+            now_s: u64,
+            gates: Arc<Mutex<VecDeque<RpcGate>>>,
+            sim_count: Arc<AtomicUsize>,
+        }
+
+        impl Respond for EarlyDelayRpc {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let rpc_method = body["method"].as_str().unwrap();
+                let gate = {
+                    let mut queue = self.gates.lock().unwrap();
+                    if queue
+                        .front()
+                        .is_some_and(|next| next.expected_method == rpc_method)
+                    {
+                        queue.pop_front()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(gate) = gate {
+                    gate.arrived.store(true, Ordering::SeqCst);
+                    let rx = gate.release.lock().unwrap().take();
+                    if let Some(rx) = rx {
+                        let _ = rx.recv();
+                    }
+                }
+                let now_s = self.now_s;
+                let answer = |result: serde_json::Value| {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": body["id"],
+                        "result": result,
+                    }))
+                };
+                match rpc_method {
+                    "getNetwork" => {
+                        let mut res =
+                            stellar_agent_test_support::signed_envelope::get_network_result(
+                                stellar_agent_core::profile::caip2::TESTNET_PASSPHRASE,
+                            );
+                        res["protocolVersion"] = serde_json::json!(30);
+                        answer(res)
+                    }
+                    "getHealth" => answer(serde_json::json!({
+                        "status": "healthy",
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "ledgerRetentionWindow": 100,
+                        "oldestLedgerCloseTime": 1,
+                        "latestLedgerCloseTime": now_s,
+                    })),
+                    "getLedgers" => answer(serde_json::json!({
+                        "latestLedger": 2000,
+                        "oldestLedger": 1,
+                        "latestLedgerCloseTime": now_s.to_string(),
+                        "oldestLedgerCloseTime": 1,
+                        "cursor": "2000",
+                        "ledgers": [],
+                    })),
+                    "simulateTransaction" => {
+                        self.sim_count.fetch_add(1, Ordering::SeqCst);
+                        let env = TransactionEnvelope::from_xdr_base64(
+                            body["params"]["transaction"].as_str().unwrap(),
+                            Limits::none(),
+                        )
+                        .unwrap();
+                        let TransactionEnvelope::Tx(tx) = env else {
+                            panic!("tx");
+                        };
+                        let OperationBody::InvokeHostFunction(op) = &tx.tx.operations[0].body
+                        else {
+                            panic!("host fn");
+                        };
+                        let HostFunction::InvokeContract(invoke) = op.host_function.clone() else {
+                            panic!("contract");
+                        };
+                        let auth = if op.auth.is_empty() {
+                            vec![
+                                SorobanAuthorizationEntry {
+                                    credentials: SorobanCredentials::Address(
+                                        SorobanAddressCredentials {
+                                            address: self.payer.clone(),
+                                            nonce: 7,
+                                            signature_expiration_ledger: 0,
+                                            signature: ScVal::Void,
+                                        },
+                                    ),
+                                    root_invocation: SorobanAuthorizedInvocation {
+                                        function: SorobanAuthorizedFunction::ContractFn(invoke),
+                                        sub_invocations: VecM::default(),
+                                    },
+                                }
+                                .to_xdr_base64(Limits::none())
+                                .unwrap(),
+                            ]
+                        } else {
+                            Vec::new()
+                        };
+                        let data = SorobanTransactionData {
+                            ext: SorobanTransactionDataExt::V0,
+                            resources: SorobanResources {
+                                footprint: LedgerFootprint {
+                                    read_only: VecM::default(),
+                                    read_write: VecM::default(),
+                                },
+                                instructions: 1000,
+                                disk_read_bytes: 0,
+                                write_bytes: 0,
+                            },
+                            resource_fee: 1000,
+                        };
+                        answer(serde_json::json!({
+                            "transactionData": data.to_xdr_base64(Limits::none()).unwrap(),
+                            "minResourceFee": "1000",
+                            "results": [{
+                                "auth": auth,
+                                "xdr": ScVal::Void.to_xdr_base64(Limits::none()).unwrap(),
+                            }],
+                            "latestLedger": 2000,
+                        }))
+                    }
+                    other => panic!("unexpected RPC method: {other}"),
+                }
+            }
+        }
+
+        async fn drive_early_steps<F>(
+            label: &str,
+            gates: &Mutex<VecDeque<RpcGate>>,
+            steps: &[(&'static str, Duration)],
+            call: F,
+        ) -> rmcp::model::CallToolResult
+        where
+            F: std::future::Future<Output = Result<rmcp::model::CallToolResult, rmcp::ErrorData>>,
+        {
+            let mut planned = Vec::with_capacity(steps.len());
+            {
+                let mut queue = gates.lock().unwrap();
+                queue.clear();
+                for &(rpc_method, advance) in steps {
+                    let arrived = Arc::new(AtomicBool::new(false));
+                    let (tx, rx) = mpsc::channel();
+                    queue.push_back(RpcGate {
+                        expected_method: rpc_method,
+                        arrived: Arc::clone(&arrived),
+                        release: Mutex::new(Some(rx)),
+                    });
+                    planned.push((rpc_method, advance, arrived, tx));
+                }
+            }
+            let start = tokio::time::Instant::now();
+            let mut expected_elapsed = Duration::ZERO;
+            let result = drive_call(call, |probe| async move {
+                for (idx, (rpc_method, advance, arrived, release)) in
+                    planned.into_iter().enumerate()
+                {
+                    let step_name = format!("{label} step {} ({rpc_method})", idx + 1);
+                    wait_until(&step_name, || {
+                        arrived.load(Ordering::SeqCst) || probe.finished()
+                    })
+                    .await;
+                    assert!(
+                        !probe.finished(),
+                        "{label}: finished before step {} ({rpc_method}) arrived",
+                        idx + 1
+                    );
+                    assert_eq!(
+                        tokio::time::Instant::now(),
+                        start + expected_elapsed,
+                        "{label}: clock drifted before step {} ({rpc_method})",
+                        idx + 1
+                    );
+                    tokio::time::advance(advance).await;
+                    expected_elapsed += advance;
+                    let _ = release.send(());
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                gates.lock().unwrap().is_empty(),
+                "{label}: all gated early-phase RPCs must have been reached"
+            );
+            result
+        }
+
+        let _hold = ClockHold::new();
+        let _clock = stellar_agent_core::timefmt::test_clock::install(Arc::new(
+            stellar_agent_core::timefmt::MockClock::new(|| Ok(FIXED_NOW_SECS * 1_000)),
+        ));
+        let sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(sandbox.path());
+        stellar_agent_test_support::keyring_mock::install().unwrap();
+        let seed = [0x87; 32];
+        let source = stellar_agent_test_support::signed_envelope::account_id_for_seed(seed);
+        let pk = stellar_strkey::ed25519::PublicKey::from_string(&source).unwrap();
+        let w_payee = stellar_strkey::MuxedContract {
+            contract_id: [6; 32],
+            id: 42,
+        }
+        .to_string()
+        .to_string();
+
+        let gates = Arc::new(Mutex::new(VecDeque::new()));
+        let sim_count = Arc::new(AtomicUsize::new(0));
+        let rpc = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(EarlyDelayRpc {
+                payer: ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+                    pk.0,
+                )))),
+                now_s: FIXED_NOW_SECS,
+                gates: Arc::clone(&gates),
+                sim_count: Arc::clone(&sim_count),
+            })
+            .mount(&rpc)
+            .await;
+
+        let name = "mcp-std-x402-early-deadline";
+        let mut profile = stellar_agent_core::profile::schema::Profile::builder_testnet_named(
+            name,
+            "svc-std-early",
+            &source,
+            "nonce-std-early",
+            name,
+        )
+        .with_noop_engine()
+        .build();
+        profile.rpc_url = rpc.uri();
+        profile.audit_log_path = sandbox.path().join("std-early.audit.jsonl");
+
+        let secret = stellar_strkey::ed25519::PrivateKey(seed)
+            .as_unredacted()
+            .to_string()
+            .to_string();
+        keyring_core::Entry::new(
+            &profile.mcp_signer_default.service,
+            &profile.mcp_signer_default.account,
+        )
+        .unwrap()
+        .set_password(&secret)
+        .unwrap();
+        let identity = stellar_agent_core::profile::signer_identity::SignerIdentityRecord::agent(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .to_bytes(),
+            name,
+            stellar_agent_core::profile::caip2::Caip2::Testnet,
+        );
+        stellar_agent_network::keyring::write_keyring_string(
+            &stellar_agent_core::profile::schema::signer_identity_entry_ref(
+                &profile.mcp_signer_default,
+            ),
+            &identity.render().unwrap(),
+        )
+        .unwrap();
+        keyring_core::Entry::new("nonce-std-early", name)
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x61; 32]))
+            .unwrap();
+        keyring_core::Entry::new(
+            &profile.audit_log_hash_chain_key_id.service,
+            &profile.audit_log_hash_chain_key_id.account,
+        )
+        .unwrap()
+        .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x62; 32]))
+        .unwrap();
+
+        let mut server = WalletServer::new(profile).unwrap();
+        server.set_x402_identity_session_for_test(
+            "header.payload.signature".to_owned(),
+            source.clone(),
+            Vec::new(),
+        );
+        let x402_req = serde_json::json!({
+            "scheme": "exact",
+            "network": "stellar:testnet",
+            "asset": "CBIELTK6YBZJU5UP2WWQEUCYKLPU6AUNZ2BQ4WWFEIE3USCIHMXQDAMA",
+            "amount": "10000000",
+            "payTo": w_payee,
+            "maxTimeoutSeconds": 60,
+            "extra": { "areFeesSponsored": true }
+        })
+        .to_string();
+
+        // Shared 700 ms budget: W probe (250 ms) + entry getNetwork (250 ms) +
+        // entry getHealth (250 ms) = 750 ms > 700 ms, while W alone (250 ms) and
+        // entry alone (500 ms) each fit under 700 ms.
+        let _budget = stellar_agent_network::operational::set_readiness_budget_for_test(
+            Duration::from_millis(700),
+        );
+        let over_steps = [
+            ("getNetwork", Duration::from_millis(250)),
+            ("getNetwork", Duration::from_millis(250)),
+            ("getHealth", Duration::from_millis(250)),
+        ];
+
+        let create_over = drive_early_steps(
+            "create_over",
+            &gates,
+            &over_steps,
+            server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req.clone(),
+                business_id: None,
+            }),
+        )
+        .await;
+        let (code, _, text) = assert_business_envelope(&create_over);
+        assert_eq!(
+            code, "network.endpoint_not_ready",
+            "create_payment cumulative W+entry overrun must refuse: {text}"
+        );
+        assert_eq!(sim_count.load(Ordering::SeqCst), 0);
+
+        let auth_over = drive_early_steps(
+            "auth_over",
+            &gates,
+            &over_steps,
+            server.call_stellar_x402_authenticated_payment(
+                crate::server::X402AuthenticatedPaymentArgs {
+                    approval_nonce: None,
+                    approval_attestation: None,
+                    chain_id: "stellar:testnet".to_owned(),
+                    address: None,
+                    home_domain: "merchant.example.com".to_owned(),
+                    payment_required: x402_req.clone(),
+                    business_id: None,
+                },
+            ),
+        )
+        .await;
+        let (code, _, text) = assert_business_envelope(&auth_over);
+        assert_eq!(
+            code, "network.endpoint_not_ready",
+            "authenticated_payment cumulative W+entry overrun must refuse: {text}"
+        );
+        assert_eq!(sim_count.load(Ordering::SeqCst), 0);
+
+        // Control: fast delays (50 ms each, 150 ms total < 700 ms) succeed on both tools.
+        let control_steps = [
+            ("getNetwork", Duration::from_millis(50)),
+            ("getNetwork", Duration::from_millis(50)),
+            ("getHealth", Duration::from_millis(50)),
+        ];
+        let create_ok = drive_early_steps(
+            "create_ok",
+            &gates,
+            &control_steps,
+            server.call_stellar_x402_create_payment(crate::server::X402CreatePaymentArgs {
+                approval_nonce: None,
+                approval_attestation: None,
+                chain_id: "stellar:testnet".to_owned(),
+                address: None,
+                payment_required: x402_req.clone(),
+                business_id: None,
+            }),
+        )
+        .await;
+        assert_ne!(create_ok.is_error, Some(true), "{create_ok:?}");
+
+        let auth_ok = drive_early_steps(
+            "auth_ok",
+            &gates,
+            &control_steps,
+            server.call_stellar_x402_authenticated_payment(
+                crate::server::X402AuthenticatedPaymentArgs {
+                    approval_nonce: None,
+                    approval_attestation: None,
+                    chain_id: "stellar:testnet".to_owned(),
+                    address: None,
+                    home_domain: "merchant.example.com".to_owned(),
+                    payment_required: x402_req,
+                    business_id: None,
+                },
+            ),
+        )
+        .await;
+        assert_ne!(auth_ok.is_error, Some(true), "{auth_ok:?}");
+
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test(name);
     }
 }

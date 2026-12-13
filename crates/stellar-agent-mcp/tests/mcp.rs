@@ -66,6 +66,8 @@ mod policy_v1_integration;
 mod preflight_integration;
 #[path = "mcp/profile_selection_integration.rs"]
 mod profile_selection_integration;
+#[path = "mcp/protections_integration.rs"]
+mod protections_integration;
 #[path = "mcp/registry_walk.rs"]
 mod registry_walk;
 #[path = "mcp/rejected_client_input.rs"]

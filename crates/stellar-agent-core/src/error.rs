@@ -1420,6 +1420,7 @@ pub enum ValidationError {
     /// Distinct from [`ValidationError::AddressInvalid`]: this covers
     /// construction-time configuration errors (manager init, URL parse, profile
     /// resolution) that are not address-parsing failures.
+    /// It also covers a caller-supplied limit, such as a submit timeout, that cannot be represented.
     ///
     /// # Wire code
     ///
@@ -1587,13 +1588,29 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A mainnet profile was selected without an explicit profile flag.
-    #[error("profile `{name}` is a mainnet profile and loads only with `--profile {name}`; {}", named_by.mainnet_selection_description())]
+    /// A protected profile was selected without an explicit `--profile` flag.
+    #[error(
+        "profile `{name}` carries mainnet protections and loads only with `--profile {name}`; {}",
+        named_by.mainnet_selection_description()
+    )]
     MainnetRequiresExplicitProfile {
         /// The selected profile name.
         name: String,
         /// The input that supplied the profile name.
         named_by: crate::profile::ProfileNameSource,
+    },
+
+    /// A protected testnet profile cannot run actions that sign or submit on this build.
+    ///
+    /// # Wire code
+    ///
+    /// `"profile.protected_writes_unavailable"`.
+    #[error(
+        "profile `{profile}` selects mainnet-equivalent protections on testnet; this build refuses every action that signs or submits on it"
+    )]
+    ProtectedWritesUnavailable {
+        /// The protected testnet profile.
+        profile: String,
     },
 
     /// The selected profile's `policy_owner_key_id.service` names a different
@@ -2067,36 +2084,34 @@ pub enum ValidationError {
         detail: String,
     },
 
-    /// A mainnet signing verb was given `--secret-env`.
+    /// A runtime signing verb for a protected profile was given an
+    /// environment-variable seed source without a hardware override.
     ///
-    /// Mainnet signing never reads a seed from the process environment: an
-    /// exported seed stays readable in the environment of the process and of
-    /// every process the shell starts for their whole life. The verb refuses
-    /// before the write context, any keyring read or any request. The message
-    /// names no variable.
+    /// Runtime signing on a profile with mainnet protections never reads a seed
+    /// from the process environment: an exported seed stays readable in the
+    /// environment of the process and of every child process for its whole life.
+    /// The verb refuses before identity preflight, the write context, any keyring
+    /// read, or any request. The message names no variable or verb-specific flag.
     ///
     /// # Wire code
     ///
     /// `"validation.mainnet_secret_env_refused"`.
     #[error(
-        "mainnet signing does not read a seed from the environment; omit --secret-env to \
-         sign with the enrolled seed in the keyring, or pass --sign-with-ledger"
+        "runtime signing for a profile with mainnet protections does not read a seed from the environment"
     )]
     MainnetSecretEnvRefused,
 
-    /// A mainnet profile sets no per-operation classic fee cap.
+    /// A protected profile lacks the required per-operation classic fee cap.
     ///
-    /// A classic stage on a mainnet profile checks its per-operation fee
-    /// against `classic_max_fee_per_op_stroops` before it signs or sends, and
-    /// refuses when the profile sets no cap, so no fee reaches the network
-    /// unbounded.
+    /// Protected classic preparation checks `classic_max_fee_per_op_stroops`,
+    /// and signed protected classic writes require a signed policy fee cap.
     ///
     /// # Wire code
     ///
     /// `"validation.mainnet_fee_cap_required"`.
     #[error(
-        "the mainnet profile sets no classic_max_fee_per_op_stroops; set the per-operation fee \
-         cap in the profile file"
+        "the protected profile lacks a required classic per-operation fee cap; set \
+         classic_max_fee_per_op_stroops in the profile file and in the signed policy"
     )]
     MainnetFeeCapRequired,
 
@@ -2137,7 +2152,7 @@ pub enum ValidationError {
         op_count: u32,
     },
 
-    /// The persisted policy window-state of a mainnet profile cannot be
+    /// The persisted policy window-state of a protected profile cannot be
     /// verified, so neither its spend history nor its authorizations are
     /// known.
     ///
@@ -2146,9 +2161,8 @@ pub enum ValidationError {
     /// # Wire code
     ///
     /// `"policy.window_state_unverifiable"`.
-    #[cfg(feature = "mainnet-write")]
     #[error(
-        "policy.window_state_unverifiable: the policy window-state of mainnet profile \
+        "policy.window_state_unverifiable: the policy window-state of protected profile \
          '{profile}' cannot be verified ({defect}). No verb recovers such state; create a profile under a new name."
     )]
     WindowStateUnverifiable {
@@ -2201,15 +2215,13 @@ pub enum ValidationError {
         profile: String,
     },
 
-    /// The window-state reset of a mainnet profile refused because a mainnet
-    /// authorization is still open.
+    /// The window-state reset refused because an authorization is still open.
     ///
     /// # Wire code
     ///
     /// `"profile.reset_window_state_open_authorizations"`.
-    #[cfg(feature = "mainnet-write")]
     #[error(
-        "profile '{profile}' holds {open} open mainnet authorization(s); reset-window-state \
+        "profile '{profile}' holds {open} open authorization(s); reset-window-state \
          refuses until each is used or expires"
     )]
     ResetWindowStateOpenAuthorizations {
@@ -2602,6 +2614,9 @@ impl ValidationError {
             Self::MainnetRequiresExplicitProfile { .. } => {
                 "profile.mainnet_requires_explicit_profile"
             }
+            Self::ProtectedWritesUnavailable { .. } => {
+                crate::profile::protections::PROTECTED_WRITES_UNAVAILABLE_CODE
+            }
             Self::ProfileHalted { .. } => crate::profile::halt::HALTED_CODE,
             Self::ProfileHaltUnreadable { .. } => crate::profile::halt::HALT_UNREADABLE_CODE,
             // Audit taxonomy code on a validation-class variant: see
@@ -2667,9 +2682,7 @@ impl ValidationError {
                 "profile.reset_window_state_signature_invalid"
             }
             Self::ResetWindowStateNewerVersion { .. } => "profile.reset_window_state_newer_version",
-            #[cfg(feature = "mainnet-write")]
             Self::WindowStateUnverifiable { .. } => "policy.window_state_unverifiable",
-            #[cfg(feature = "mainnet-write")]
             Self::ResetWindowStateOpenAuthorizations { .. } => {
                 "profile.reset_window_state_open_authorizations"
             }
@@ -2813,19 +2826,18 @@ pub enum NetworkError {
     #[error("the mainnet write was refused before submission; nothing was sent")]
     MainnetAuthorizationRefused,
 
-    /// The process uses a headless keyring backend, and mainnet needs a
-    /// platform keyring.
+    /// The process uses a headless keyring backend, and a profile with mainnet
+    /// protections needs a platform keyring.
     ///
     /// A headless backend keeps every keyring entry, the audit tip anchor
     /// among them, in one file on the same host with no generation or
     /// freshness witness. Restoring an older copy of that file together with a
     /// truncated audit log makes the two agree again, so the anchor cannot
-    /// prove the log was not rolled back. Mainnet readiness and
-    /// `profile enable-mainnet` refuse such a process. Testnet use of the
-    /// headless backends is unaffected.
+    /// prove the log was not rolled back. Audit readiness for a profile with
+    /// mainnet protections and `profile enable-mainnet` refuse such a process.
     #[error(
-        "mainnet needs a platform keyring; this process uses the {backend} keyring backend \
-         (STELLAR_AGENT_KEYRING_BACKEND), which serves testnet only. Unset \
+        "a profile with mainnet protections needs a platform keyring; this process uses the \
+         {backend} keyring backend (STELLAR_AGENT_KEYRING_BACKEND). Unset \
          STELLAR_AGENT_KEYRING_BACKEND and run with the platform keyring"
     )]
     MainnetKeyringBackendUnsupported {
@@ -2890,17 +2902,17 @@ pub enum NetworkError {
         waited_secs: u64,
     },
 
-    /// Friendbot refuses to fund an account at or above the Friendbot starting balance.
+    /// Friendbot reports that the account is already funded or already exists.
     ///
-    /// Friendbot creates a missing account and pays an existing account whose
-    /// balance is below the starting balance. At or above that balance, it
-    /// answers HTTP 400 with an "account already funded" detail.
-    /// The account is usable as it is; no funding transaction is sent.
+    /// HTTP 400 carries `already funded` for an account at or above the
+    /// starting balance, or `createAccountAlreadyExist` for an account created
+    /// by an earlier attempt. Both tokens match without regard to ASCII case.
+    /// The account is usable; check its balance before continuing.
     ///
     /// `account_id` holds the public account ID (`G…`), shown in full for
     /// operator auditability, matching [`NetworkError::AccountNotFound`].
     #[error(
-        "account '{account_id}' already holds the Friendbot starting balance; Friendbot funds only an account below it"
+        "account '{account_id}' is already funded or was created by an earlier Friendbot attempt; check its balance before continuing"
     )]
     FriendbotAccountAlreadyFunded {
         /// The public account ID (`G…`) Friendbot refused to fund.
@@ -2983,13 +2995,13 @@ pub enum NetworkError {
         reason: String,
     },
 
-    /// A mainnet RPC endpoint reports a protocol version outside the range
+    /// A protected profile probe reports a protocol version outside the range
     /// this release supports.
     ///
     /// A release adds a protocol version to its supported range only after
-    /// its testnet acceptance tests ran against that version. On testnet and
-    /// on any other network, a version outside the range is logged as a
-    /// warning instead. Ordinary submission refuses an endpoint reporting
+    /// its testnet acceptance tests ran against that version. Standard testnet
+    /// and matching custom-passphrase probes log a warning outside the range.
+    /// Ordinary submission refuses an endpoint reporting
     /// mainnet with [`NetworkError::MainnetWriteForbidden`] before this check
     /// runs; authorized mainnet submission refuses a version outside the
     /// range.
@@ -3113,8 +3125,8 @@ pub enum WitnessUnavailableReason {
     OracleNotConfigured,
     /// The asset has no threshold.
     ///
-    /// On mainnet a token threshold applies only from the signed policy, so
-    /// the remedy names both tables.
+    /// Protected profiles require a signed token threshold; standard profiles
+    /// may use the profile threshold table.
     #[error(
         "cross-check unavailable: no cross-check threshold applies to asset '{asset}'; on \
          mainnet add it to [mainnet.cross_check_thresholds] of the signed policy, on other \
@@ -3445,7 +3457,7 @@ pub enum AuthError {
     #[error("the user refused the signing request on the hardware device")]
     HardwareUserRefused,
 
-    /// The mainnet profile has no valid enrolled signer pin.
+    /// The protected profile has no valid enrolled signer pin.
     #[error("{}", if *reason == "malformed" {
         format!("profile `{profile}` has a malformed `mcp_signer_default.account`; correct the profile file, then run `stellar-agent profile enroll-signer --profile {profile}`")
     } else {
@@ -3458,7 +3470,7 @@ pub enum AuthError {
         reason: &'static str,
     },
 
-    /// The enrolled signer identity cannot serve as a mainnet signer: the
+    /// The enrolled signer identity cannot serve as a protected signer: the
     /// stored profile disagrees with the loaded one, or the identity record
     /// is absent, unreadable, or names another key, role, profile, chain or owner.
     ///
@@ -3494,7 +3506,7 @@ pub enum AuthError {
         source_flag: Option<&'static str>,
     },
 
-    /// The resolved signer differs from the mainnet profile's enrolled key.
+    /// The resolved signer differs from the protected profile's enrolled key.
     #[error("signer `{derived}` is not the enrolled signer `{enrolled}` of profile `{profile}`")]
     EnrolledSignerMismatch {
         /// The selected profile name.
@@ -4179,22 +4191,25 @@ pub enum SubmissionError {
         reason: AuthMismatchReason,
     },
 
-    /// A transaction that previously failed on-chain, surfaced again from a
-    /// durable submission receipt.
+    /// A durable submission receipt for the same envelope records the
+    /// attempt as `Failed`, and the idempotent submit helper returns that
+    /// recorded outcome without sending.
     ///
-    /// This is a deterministic, non-retryable outcome: the transaction reached
-    /// the ledger and was rejected. It is categorised under
+    /// The receipt status alone does not establish that the envelope was
+    /// transmitted: a `Failed` receipt records a `FAILED` answer of
+    /// `getTransaction`, a checked recovery decision, or an attempt that was
+    /// never sent. The outcome is non-retryable and is categorized under
     /// [`ErrorCategory::Submission`] — never [`ErrorCategory::Network`] — so a
     /// cached replay is not mistaken for a transient connectivity failure.
     ///
     /// # Field semantics
     ///
-    /// `code` carries the original wire `code()` of the failure as recorded at
-    /// submission time (for example `ledger.insufficient_balance`), preserved
-    /// for diagnostics. It is a non-secret stable error code.
-    #[error("transaction previously failed on-chain (code={code})")]
+    /// `code` carries the wire code the receipt recorded (for example
+    /// `ledger.insufficient_balance` or `submission.not_transmitted`),
+    /// preserved for diagnostics. It is a non-secret stable error code.
+    #[error("transaction recorded as failed (code={code})")]
     OnChainFailed {
-        /// The original wire error code recorded when the transaction failed.
+        /// The wire error code the `Failed` receipt recorded.
         code: String,
     },
 
@@ -4741,6 +4756,12 @@ mod tests {
                 "profile.mainnet_requires_explicit_profile",
             ),
             (
+                ValidationError::ProtectedWritesUnavailable {
+                    profile: "staging".to_owned(),
+                },
+                "profile.protected_writes_unavailable",
+            ),
+            (
                 ValidationError::ProfileHalted {
                     profile: "alice".to_owned(),
                     halted_at: "2026-10-31T12:00:00Z".to_owned(),
@@ -4973,6 +4994,20 @@ mod tests {
                 "profile.reset_window_state_newer_version",
             ),
             (
+                ValidationError::WindowStateUnverifiable {
+                    profile: "default".to_owned(),
+                    defect: "hmac_invalid",
+                },
+                "policy.window_state_unverifiable",
+            ),
+            (
+                ValidationError::ResetWindowStateOpenAuthorizations {
+                    profile: "default".to_owned(),
+                    open: 2,
+                },
+                "profile.reset_window_state_open_authorizations",
+            ),
+            (
                 ValidationError::WindowChainMismatch,
                 "policy.window_chain_mismatch",
             ),
@@ -5177,6 +5212,11 @@ mod tests {
                         named_by: *named_by,
                     }
                 }
+                ValidationError::ProtectedWritesUnavailable { profile } => {
+                    ValidationError::ProtectedWritesUnavailable {
+                        profile: profile.clone(),
+                    }
+                }
                 ValidationError::ProfileNameMismatch { detail } => {
                     ValidationError::ProfileNameMismatch {
                         detail: detail.clone(),
@@ -5366,14 +5406,12 @@ mod tests {
                         profile: profile.clone(),
                     }
                 }
-                #[cfg(feature = "mainnet-write")]
                 ValidationError::WindowStateUnverifiable { profile, defect } => {
                     ValidationError::WindowStateUnverifiable {
                         profile: profile.clone(),
                         defect,
                     }
                 }
-                #[cfg(feature = "mainnet-write")]
                 ValidationError::ResetWindowStateOpenAuthorizations { profile, open } => {
                     ValidationError::ResetWindowStateOpenAuthorizations {
                         profile: profile.clone(),
@@ -5423,6 +5461,7 @@ mod tests {
                 wallet_err
             );
             assert_eq!(wallet_err.category(), ErrorCategory::Validation);
+            assert_eq!(wallet_err.to_string(), variant.to_string());
         }
     }
 
@@ -5499,8 +5538,8 @@ mod tests {
         );
         assert_eq!(
             ValidationError::MainnetFeeCapRequired.to_string(),
-            "the mainnet profile sets no classic_max_fee_per_op_stroops; set the per-operation \
-             fee cap in the profile file"
+            "the protected profile lacks a required classic per-operation fee cap; set \
+             classic_max_fee_per_op_stroops in the profile file and in the signed policy"
         );
         assert_eq!(
             ValidationError::FeeTotalOverflow { op_count: 57 }.to_string(),
@@ -5938,6 +5977,8 @@ mod tests {
             };
             let msg = err.to_string();
             assert!(msg.contains(reason), "{msg}");
+            assert!(!msg.contains("on mainnet"), "{msg}");
+            assert!(!msg.contains("unavailable"), "{msg}");
             assert!(
                 msg.contains(
                     "stellar-agent profile bind-signer --profile ops --owner-secret-env <VAR>"
@@ -5946,6 +5987,16 @@ mod tests {
             );
             assert!(!msg.contains("--repair-identity"), "{msg}");
         }
+    }
+
+    #[test]
+    fn mainnet_secret_env_refused_is_chain_and_flag_neutral() {
+        let err = WalletError::Validation(ValidationError::MainnetSecretEnvRefused);
+        assert_eq!(err.code(), "validation.mainnet_secret_env_refused");
+        assert_eq!(
+            err.to_string(),
+            "runtime signing for a profile with mainnet protections does not read a seed from the environment"
+        );
     }
 
     #[test]
@@ -6284,8 +6335,8 @@ mod tests {
         let wallet_err = WalletError::Submission(SubmissionError::SequenceNumberStale);
         assert_eq!(wallet_err.category(), ErrorCategory::Submission);
 
-        // A cached on-chain failure is categorised as Submission (non-network),
-        // never Network, and preserves the original wire code in its field.
+        // A cached failed receipt is categorized as Submission (non-network),
+        // never Network, and preserves the recorded wire code in its field.
         let on_chain = WalletError::Submission(SubmissionError::OnChainFailed {
             code: "ledger.insufficient_balance".to_owned(),
         });
@@ -6817,7 +6868,7 @@ mod tests {
         assert_eq!(err.code(), "network.friendbot_account_already_funded");
         assert_eq!(
             err.message(),
-            "account 'GABCDEFGHIJKLMNOPQR' already holds the Friendbot starting balance; Friendbot funds only an account below it"
+            "account 'GABCDEFGHIJKLMNOPQR' is already funded or was created by an earlier Friendbot attempt; check its balance before continuing"
         );
     }
 
@@ -7561,9 +7612,9 @@ mod tests {
         }
     }
 
-    /// The mainnet window-state refusals name their codes, the defect or the
-    /// open count, and the available remedy.
-    #[cfg(feature = "mainnet-write")]
+    /// The window-state refusals name their codes, the defect or the open
+    /// count, the available remedy, serialize to an error envelope, and do not
+    /// claim mainnet in their display wording.
     #[test]
     fn mainnet_window_state_refusals_carry_codes_and_remedy() {
         let unverifiable = WalletError::Validation(ValidationError::WindowStateUnverifiable {
@@ -7573,11 +7624,38 @@ mod tests {
         assert_eq!(unverifiable.code(), "policy.window_state_unverifiable");
         assert_eq!(unverifiable.category(), ErrorCategory::Validation);
         let text = unverifiable.to_string();
+        assert!(text.contains("main"), "{text}");
         assert!(text.contains("hmac_invalid"), "{text}");
         assert!(
             text.contains("No verb recovers such state; create a profile under a new name."),
             "{text}"
         );
+        assert!(
+            !text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {text}"
+        );
+        let unverifiable_env = crate::envelope::Envelope::err(&unverifiable);
+        assert_eq!(
+            unverifiable_env
+                .error
+                .as_ref()
+                .map(|e| (e.code.as_str(), e.message.as_str())),
+            Some(("policy.window_state_unverifiable", text.as_str()))
+        );
+        let unverifiable_json = serde_json::to_value(&unverifiable_env).ok();
+        assert_eq!(
+            unverifiable_json.as_ref().map(|v| (
+                &v["ok"],
+                &v["error"]["code"],
+                &v["error"]["message"]
+            )),
+            Some((
+                &serde_json::json!(false),
+                &serde_json::json!("policy.window_state_unverifiable"),
+                &serde_json::json!(text),
+            ))
+        );
+
         let open = WalletError::Validation(ValidationError::ResetWindowStateOpenAuthorizations {
             profile: "main".to_owned(),
             open: 2,
@@ -7586,7 +7664,36 @@ mod tests {
             open.code(),
             "profile.reset_window_state_open_authorizations"
         );
-        assert!(open.to_string().contains("2 open mainnet"), "{open}");
+        assert_eq!(open.category(), ErrorCategory::Validation);
+        let open_text = open.to_string();
+        assert!(open_text.contains("main"), "{open_text}");
+        assert!(open_text.contains("2 open authorization"), "{open_text}");
+        assert!(
+            !open_text.to_ascii_lowercase().contains("mainnet"),
+            "display must be chain-neutral: {open_text}"
+        );
+        let open_env = crate::envelope::Envelope::err(&open);
+        assert_eq!(
+            open_env
+                .error
+                .as_ref()
+                .map(|e| (e.code.as_str(), e.message.as_str())),
+            Some((
+                "profile.reset_window_state_open_authorizations",
+                open_text.as_str()
+            ))
+        );
+        let open_json = serde_json::to_value(&open_env).ok();
+        assert_eq!(
+            open_json
+                .as_ref()
+                .map(|v| (&v["ok"], &v["error"]["code"], &v["error"]["message"])),
+            Some((
+                &serde_json::json!(false),
+                &serde_json::json!("profile.reset_window_state_open_authorizations"),
+                &serde_json::json!(open_text),
+            ))
+        );
     }
 
     use stellar_agent_test_support::rejected_value::{

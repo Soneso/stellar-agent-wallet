@@ -171,10 +171,9 @@ pub enum ApprovalError {
 
     /// The pending approval store has reached its maximum capacity.
     ///
-    /// Expired entries are pruned on `insert`, so this error is returned only
-    /// when the store already holds `max` non-expired entries.  The caller
-    /// should surface this as a transient resource-limit condition; no auth
-    /// bypass is implied.
+    /// After eligible expiry pruning, retained payloads and recovery bindings
+    /// occupy `max` distinct nonces. Consumed tombstones without durable
+    /// evidence remain counted even after expiry.
     #[error("pending approval store full: maximum {max} entries reached")]
     PendingStoreFull {
         /// The hard cap enforced by the store.

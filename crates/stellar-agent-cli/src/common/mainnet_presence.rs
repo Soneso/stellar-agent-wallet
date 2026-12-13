@@ -1,7 +1,7 @@
-//! The presence adapter of the CLI mainnet consent paths.
+//! The presence adapter of the CLI protected consent paths.
 //!
 //! [`acquire_mainnet_presence`] obtains the verified WebAuthn presence that a
-//! mainnet consent records: a fresh assertion with user presence and user
+//! protected consent records: a fresh assertion with user presence and user
 //! verification from an approval credential in the owner-signed policy,
 //! over a challenge the core issues for one pending entry. Bare `approve`
 //! and the direct confirmation of a classic mainnet write call it after
@@ -142,6 +142,7 @@ pub(crate) async fn acquire_mainnet_presence_with_mode(
     mode: OpenMode,
 ) -> Result<VerifiedMainnetPresence, WalletError> {
     let current = authority.load_current()?;
+    context.check_policy(&current)?;
     let config = stellar_agent_approval_ui::MainnetPresenceConfig {
         entry: entry.clone(),
         intent: stored_intent(entry, &context.profile_name, &current)?,
@@ -440,10 +441,7 @@ pub(crate) mod listener_driver {
         if mode == OpenMode::Operator {
             let url = handle.bootstrap_url().to_owned();
             let unavailable = || WalletError::Approval(ApprovalFailure::PresenceUnavailable);
-            let port = url::Url::parse(&url)
-                .map_err(|_| unavailable())?
-                .port()
-                .ok_or_else(unavailable)?;
+            let listener_tasks = handle.listener_tasks().ok_or_else(unavailable)?;
             let ceremony = presence_until_done(
                 handle,
                 mode,
@@ -454,7 +452,7 @@ pub(crate) mod listener_driver {
             let browser = submit(&url, nonce, flags);
             let (presence, sent) = tokio::join!(ceremony, browser);
             sent?;
-            if std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).is_ok() {
+            if listener_tasks.iter().any(|task| !task.is_finished()) {
                 return Err(unavailable());
             }
             return presence;
@@ -883,6 +881,7 @@ mod tests {
             } else {
                 entry.expires_at_unix_ms
             };
+            let listener_tasks = handle.listener_tasks();
             let (result, ()) = tokio::join!(
                 signed_presence_until_done(handle, &entry.approval_nonce, expires, interrupt),
                 drive
@@ -899,8 +898,7 @@ mod tests {
                     }
                 );
             }
-            std::net::TcpListener::bind(address)
-                .expect("shutdown releases the socket before the adapter returns");
+            crate::common::test_support::assert_listeners_stopped(&listener_tasks, 1);
         }
     }
 
@@ -1109,11 +1107,7 @@ mod tests {
             let fixture = MainnetConsentFixture::new("main");
             let entry = fixture.payment(600_000);
             let handle = presence_handle(&fixture, &entry).await;
-            let url = handle.bootstrap_url().to_owned();
-            let addr = url::Url::parse(&url)
-                .unwrap()
-                .socket_addrs(|| None)
-                .unwrap()[0];
+            let listener_tasks = handle.listener_tasks().unwrap();
             let ceremony = presence_until_done(
                 handle,
                 OpenMode::Operator,
@@ -1141,7 +1135,7 @@ mod tests {
                     "approval.presence_expired"
                 }
             );
-            assert!(std::net::TcpStream::connect(addr).is_err());
+            crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
             let store =
                 stellar_agent_core::approval::PendingApprovalStore::open(fixture.store_path())
                     .unwrap();
@@ -1157,6 +1151,7 @@ mod tests {
         let fixture = MainnetConsentFixture::new("main");
         let entry = fixture.payment(60_000);
         let handle = presence_handle(&fixture, &entry).await;
+        let listener_tasks = handle.listener_tasks().unwrap();
         let url = handle.bootstrap_url().to_owned();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let browser = async {
@@ -1178,6 +1173,7 @@ mod tests {
         );
         let result = drive_call(ceremony, |_| browser).await;
         assert_eq!(result.unwrap_err().code(), "approval.presence_canceled");
+        crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
         crate::commands::approve::credential::tests::operator_mismatch_and_cancellation().await;
         // The expiry case runs last: advancing Tokio time leaves its clock
         // ahead of later wall-clock deadlines.
@@ -1243,6 +1239,7 @@ mod tests {
         let handle = stellar_agent_approval_ui::start_mainnet_presence(config)
             .await
             .unwrap();
+        let listener_tasks = handle.listener_tasks().unwrap();
         let error = presence_until_done(
             handle,
             OpenMode::Private,
@@ -1263,6 +1260,7 @@ mod tests {
                 .is_none()
         );
         assert!(!fixture.audit_path().exists());
+        crate::common::test_support::assert_listeners_stopped(&listener_tasks, 2);
         drop(store);
         let handle = stellar_agent_approval_ui::start_mainnet_presence(
             stellar_agent_approval_ui::MainnetPresenceConfig {

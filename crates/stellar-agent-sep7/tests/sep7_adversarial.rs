@@ -48,6 +48,7 @@ use stellar_agent_sep7::{
     preview::{build_preview, inspect_callback},
     verify::SignatureStatus,
 };
+use stellar_agent_test_support::rejected_value::{CREDENTIAL_MARKER, assert_no_marker};
 
 #[cfg(feature = "test-helpers")]
 use ed25519_dalek::{Signer, SigningKey};
@@ -64,7 +65,11 @@ use stellar_agent_sep7::verify::build_signature_payload;
 /// Never commits a literal `S...` seed.
 #[cfg(feature = "test-helpers")]
 fn make_ephemeral_keypair() -> SigningKey {
-    SigningKey::generate(&mut OsRng)
+    SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    })
 }
 
 /// Returns the G-strkey for an ephemeral signing key.
@@ -223,13 +228,36 @@ fn a6_missing_xdr_for_tx_fails() {
 /// return `InvalidParamValue { param: "replace" }`.
 #[test]
 fn a7_unbalanced_replace_identifiers_in_tx_uri_rejected() {
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "sourceAccount:X;Y:The account",
+        &format!("sourceAccount:X;Y:{CREDENTIAL_MARKER}"),
+    ];
+
+    for raw in cases {
+        let replace = encode_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "unbalanced replace in tx URI must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert_no_marker(&err, CREDENTIAL_MARKER);
+    }
+}
+
+fn minimal_tx_xdr_urlenc() -> String {
     use stellar_xdr::{
         Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
         TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
     };
 
-    // Build a minimal valid TransactionEnvelope at runtime so we do not depend
-    // on a precomputed base64 literal that may not round-trip correctly.
     let tx = Transaction {
         source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
         fee: 100,
@@ -243,27 +271,146 @@ fn a7_unbalanced_replace_identifiers_in_tx_uri_rejected() {
         tx,
         signatures: vec![].try_into().unwrap(),
     });
-    let xdr_b64 = env.to_xdr_base64(Limits::none()).unwrap();
-    // URL-encode the standard-base64 form ('+' → %2B, '/' → %2F, '=' → %3D).
-    let xdr_urlenc = xdr_b64
+    env.to_xdr_base64(Limits::none())
+        .unwrap()
         .replace('+', "%2B")
         .replace('/', "%2F")
-        .replace('=', "%3D");
+        .replace('=', "%3D")
+}
 
-    // Unbalanced replace: left has identifier X, right references Y (not X).
-    let replace = "sourceAccount%3AX%3BY%3AThe%20account";
-    let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
-    let err = parse_sep7_uri(&uri).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            Sep7Error::InvalidParamValue {
-                param: "replace",
-                ..
+/// Percent-encodes a query value, encoding `%` before other substitutions.
+fn encode_query_value(raw: &str) -> String {
+    raw.replace('%', "%25")
+        .replace('&', "%26")
+        .replace('=', "%3D")
+        .replace('+', "%2B")
+        .replace(';', "%3B")
+        .replace(':', "%3A")
+        .replace(',', "%2C")
+        .replace(' ', "%20")
+        .replace('?', "%3F")
+        .replace('/', "%2F")
+}
+
+#[test]
+fn replace_rejects_malformed_pairs() {
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "",
+        ";",
+        "junk;junk",
+        ";junk",
+        "junk;",
+        "sourceAccount:X;",
+        ";X:hint",
+        "sourceAccount:X,junk;X:hint",
+        "junk,sourceAccount:X;X:hint",
+        "sourceAccount:X;X:hint,junk",
+        "sourceAccount:X;junk,X:hint",
+        "sourceAccount:X,;X:hint",
+        ",sourceAccount:X;X:hint",
+        "sourceAccount:X;X:hint,",
+        "sourceAccount:X;,X:hint",
+        ":X;X:hint",
+        "sourceAccount:;:hint",
+        "sourceAccount:;X:hint",
+        "sourceAccount:X;:hint",
+        "sourceAccount:X,,operations[0].destination:Y;X:a,Y:b",
+        // Missing separator and empty sections.
+        CREDENTIAL_MARKER,
+        &format!(";X:{CREDENTIAL_MARKER}"),
+        &format!("sourceAccount:{CREDENTIAL_MARKER};"),
+        // Empty entries in either section.
+        &format!("sourceAccount:{CREDENTIAL_MARKER},;{CREDENTIAL_MARKER}:hint"),
+        &format!("sourceAccount:X;X:{CREDENTIAL_MARKER},"),
+        // Missing colons in either section.
+        &format!("{CREDENTIAL_MARKER};X:hint"),
+        &format!("sourceAccount:X;{CREDENTIAL_MARKER}"),
+        // Empty field reference, field-side identifier, and hint-side identifier.
+        &format!(":{CREDENTIAL_MARKER};{CREDENTIAL_MARKER}:hint"),
+        &format!("{CREDENTIAL_MARKER}:;:hint"),
+        &format!("sourceAccount:X;:{CREDENTIAL_MARKER}"),
+    ];
+
+    for raw in cases {
+        let replace = encode_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "malformed replace '{raw}' must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert_no_marker(&err, "junk");
+        assert_no_marker(&err, CREDENTIAL_MARKER);
+    }
+}
+
+#[test]
+fn replace_rejects_extra_separator() {
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let cases = [
+        "sourceAccount:X;X:hint;tail",
+        "sourceAccount:X;X:hint;",
+        ";;",
+        &format!("sourceAccount:X;X:hint;{CREDENTIAL_MARKER}"),
+    ];
+
+    for raw in cases {
+        let replace = encode_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Sep7Error::InvalidParamValue {
+                    param: "replace",
+                    ..
+                }
+            ),
+            "extra separator in replace '{raw}' must return InvalidParamValue{{replace}}, got: {err:?}"
+        );
+        assert!(
+            !err.to_string().contains("tail"),
+            "diagnostic must not echo rejected replace text for '{raw}': {err}"
+        );
+        assert_no_marker(&err, CREDENTIAL_MARKER);
+    }
+}
+
+#[test]
+fn replace_preserves_balanced_pairs() {
+    use stellar_agent_sep7::Sep7Request;
+
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
+    let valid_cases = [
+        "sourceAccount:X;X:The account",
+        "sourceAccount:X,operations[0].destination:Y;X:Source account,Y:Destination account",
+        "sourceAccount:X;X:Account: primary",
+        "sourceAccount:X,operations[0].sourceAccount:X;X:The account",
+    ];
+
+    for raw in valid_cases {
+        let replace = encode_query_value(raw);
+        let uri = format!("web+stellar:tx?xdr={xdr_urlenc}&replace={replace}");
+        let req = parse_sep7_uri(&uri)
+            .unwrap_or_else(|e| panic!("valid replace '{raw}' must parse, got: {e:?}"));
+        match req {
+            Sep7Request::Tx(tx) => {
+                assert_eq!(
+                    tx.replace.as_deref(),
+                    Some(raw),
+                    "accepted replace must preserve original string"
+                );
             }
-        ),
-        "unbalanced replace in tx URI must return InvalidParamValue{{replace}}, got: {err:?}"
-    );
+            other => panic!("expected Sep7Request::Tx, got: {other:?}"),
+        }
+    }
 }
 
 #[test]
@@ -344,30 +491,7 @@ fn a11_single_label_origin_domain_rejected_before_fetch() {
 ///
 /// Used by `a12_chain_nesting_boundary_and_overflow`.
 fn build_chained_tx_uri(depth: usize) -> String {
-    use stellar_xdr::{
-        Limits, Memo, MuxedAccount, Preconditions, SequenceNumber, Transaction,
-        TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, WriteXdr,
-    };
-
-    // Build a minimal valid TransactionEnvelope for the outermost (only `tx`) level.
-    let tx = Transaction {
-        source_account: MuxedAccount::Ed25519(Uint256([0u8; 32])),
-        fee: 100,
-        seq_num: SequenceNumber(1),
-        cond: Preconditions::None,
-        memo: Memo::None,
-        operations: vec![].try_into().unwrap(),
-        ext: TransactionExt::V0,
-    };
-    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
-        tx,
-        signatures: vec![].try_into().unwrap(),
-    });
-    let xdr_b64 = env.to_xdr_base64(Limits::none()).unwrap();
-    let xdr_urlenc = xdr_b64
-        .replace('+', "%2B")
-        .replace('/', "%2F")
-        .replace('=', "%3D");
+    let xdr_urlenc = minimal_tx_xdr_urlenc();
 
     // Innermost level (depth 0): simple pay URI — no percent-encoded chars.
     const INNER: &str =
@@ -384,7 +508,7 @@ fn build_chained_tx_uri(depth: usize) -> String {
         // Encode the current URI as the chain= value.
         // Since pay URIs contain only LDH chars + colon/question/equals/ampersand,
         // there are no pre-existing `%` chars to double-encode.
-        let encoded = percent_encode_uri(current.as_str());
+        let encoded = encode_query_value(current.as_str());
         current = format!(
             "web+stellar:pay?\
              destination=GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO\
@@ -394,23 +518,8 @@ fn build_chained_tx_uri(depth: usize) -> String {
     }
 
     // Outermost: a tx URI wrapping the deepest pay URI as its chain= value.
-    let encoded = percent_encode_uri(current.as_str());
+    let encoded = encode_query_value(current.as_str());
     format!("web+stellar:tx?xdr={xdr_urlenc}&chain={encoded}")
-}
-
-/// Percent-encodes a URI string for embedding as a query parameter value.
-///
-/// Encodes `:`, `?`, `=`, `&`, `+`, `/` and `%` (the last one first to avoid
-/// double-encoding).  Does NOT encode alphanumeric chars or `-`, `_`, `.`.
-fn percent_encode_uri(uri: &str) -> String {
-    // Order matters: `%` must be encoded before any other substitution.
-    uri.replace('%', "%25")
-        .replace(':', "%3A")
-        .replace('?', "%3F")
-        .replace('=', "%3D")
-        .replace('&', "%26")
-        .replace('+', "%2B")
-        .replace('/', "%2F")
 }
 
 /// Chain nesting at depth 7 (the maximum) must be accepted; depth 8 must be
@@ -967,5 +1076,177 @@ fn invariant_parse_verify_only_no_auto_actions() {
             preview["will_auto_post_callback"], false,
             "will_auto_post_callback must always be false; uri={uri}"
         );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Memo value validation boundaries
+// ─────────────────────────────────────────────────────────────────────────────
+
+const VALID_DEST: &str = "GCALNQQBXAPZ2WIRSDDBMSTAKCUH5SG6U76YBFLQLIXJTF7FE5AX7AOO";
+
+fn pay_memo(req: stellar_agent_sep7::Sep7Request) -> Option<String> {
+    match req {
+        stellar_agent_sep7::Sep7Request::Pay(p) => p.memo,
+        stellar_agent_sep7::Sep7Request::Tx(_) => panic!("expected Sep7Request::Pay"),
+    }
+}
+
+#[test]
+fn memo_text_byte_boundaries() {
+    // 28 ASCII bytes: accepted and preserved.
+    let ok_ascii = "a".repeat(28);
+    let uri =
+        format!("web+stellar:pay?destination={VALID_DEST}&memo={ok_ascii}&memo_type=MEMO_TEXT");
+    let req = parse_sep7_uri(&uri).expect("28 ASCII bytes must be accepted");
+    assert_eq!(pay_memo(req).as_deref(), Some(ok_ascii.as_str()));
+
+    // 29 ASCII bytes: rejected.
+    let bad_ascii = "a".repeat(29);
+    let uri =
+        format!("web+stellar:pay?destination={VALID_DEST}&memo={bad_ascii}&memo_type=MEMO_TEXT");
+    let err = parse_sep7_uri(&uri).unwrap_err();
+    assert!(
+        matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
+        "expected InvalidParamValue for memo, got: {err:?}"
+    );
+    assert_no_marker(&err, &bad_ascii);
+
+    // 28 UTF-8 bytes of 2-byte characters (14 x "é" = 28 bytes): accepted.
+    let ok_utf8_encoded = "%C3%A9".repeat(14);
+    let ok_utf8_decoded = "é".repeat(14);
+    let uri = format!(
+        "web+stellar:pay?destination={VALID_DEST}&memo={ok_utf8_encoded}&memo_type=MEMO_TEXT"
+    );
+    let req = parse_sep7_uri(&uri).expect("28 UTF-8 bytes of multibyte text must be accepted");
+    assert_eq!(pay_memo(req).as_deref(), Some(ok_utf8_decoded.as_str()));
+
+    // 29 UTF-8 bytes (14 x "é" + "a" = 29 bytes, 15 chars): rejected.
+    let bad_utf8_encoded = format!("{}a", "%C3%A9".repeat(14));
+    let bad_utf8_decoded = format!("{}a", "é".repeat(14));
+    let uri = format!(
+        "web+stellar:pay?destination={VALID_DEST}&memo={bad_utf8_encoded}&memo_type=MEMO_TEXT"
+    );
+    let err = parse_sep7_uri(&uri).unwrap_err();
+    assert!(
+        matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
+        "29 UTF-8 bytes of multibyte text must be rejected, got: {err:?}"
+    );
+    assert_no_marker(&err, &bad_utf8_decoded);
+}
+
+#[test]
+fn memo_id_numeric_boundaries() {
+    const SYNTAX_DETAIL: &str = "MEMO_ID must be a non-empty unsigned ASCII decimal integer";
+    const OVERFLOW_DETAIL: &str = "MEMO_ID exceeds maximum u64 value (18446744073709551615)";
+
+    for valid in ["0", "18446744073709551615"] {
+        let uri =
+            format!("web+stellar:pay?destination={VALID_DEST}&memo={valid}&memo_type=MEMO_ID");
+        let req = parse_sep7_uri(&uri)
+            .unwrap_or_else(|e| panic!("MEMO_ID={valid} must be accepted, got: {e:?}"));
+        assert_eq!(pay_memo(req).as_deref(), Some(valid));
+    }
+
+    let invalid_cases = [
+        (
+            "18446744073709551616",
+            "18446744073709551616",
+            "u64::MAX + 1",
+            OVERFLOW_DETAIL,
+        ),
+        ("-1", "-1", "negative integer", SYNTAX_DETAIL),
+        ("%2B1", "+1", "leading plus sign", SYNTAX_DETAIL),
+        ("%20123", " 123", "leading whitespace", SYNTAX_DETAIL),
+        ("123%20", "123 ", "trailing whitespace", SYNTAX_DETAIL),
+        ("1.5", "1.5", "fraction", SYNTAX_DETAIL),
+        ("abc", "abc", "non-numeric", SYNTAX_DETAIL),
+        ("", "", "empty", SYNTAX_DETAIL),
+    ];
+    for (raw, decoded, label, expected_detail) in invalid_cases {
+        let uri = format!("web+stellar:pay?destination={VALID_DEST}&memo={raw}&memo_type=MEMO_ID");
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        match &err {
+            Sep7Error::InvalidParamValue {
+                param: "memo",
+                detail,
+            } => {
+                if decoded.chars().count() >= 2 {
+                    assert_no_marker(&err, decoded);
+                }
+                assert_eq!(detail, expected_detail, "MEMO_ID ({label}) detail mismatch");
+            }
+            other => panic!("MEMO_ID ({label}) must fail with InvalidParamValue, got: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn memo_hash_and_return_lengths() {
+    for memo_type in ["MEMO_HASH", "MEMO_RETURN"] {
+        // Invalid base64.
+        let invalid_b64 = "NOT_VALID_BASE64!!!";
+        let uri = format!(
+            "web+stellar:pay?destination={VALID_DEST}&memo={invalid_b64}&memo_type={memo_type}"
+        );
+        let err = parse_sep7_uri(&uri).unwrap_err();
+        assert!(
+            matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
+            "{memo_type} invalid base64 must fail, got: {err:?}"
+        );
+        assert_no_marker(&err, invalid_b64);
+
+        // Decoded lengths 31 and 33 must fail in both base64url and standard base64.
+        for bad_len in [31usize, 33usize] {
+            let bytes = vec![0xFBu8; bad_len];
+            let url_enc = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&bytes);
+            let std_raw = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            assert!(std_raw.contains('+') && std_raw.contains('/'));
+            assert_ne!(std_raw, url_enc);
+            let std_enc = std_raw
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D");
+            for (kind, encoded, decoded) in [
+                ("base64url", url_enc.clone(), url_enc),
+                ("standard", std_enc, std_raw),
+            ] {
+                let uri = format!(
+                    "web+stellar:pay?destination={VALID_DEST}&memo={encoded}&memo_type={memo_type}"
+                );
+                let err = parse_sep7_uri(&uri).unwrap_err();
+                assert!(
+                    matches!(err, Sep7Error::InvalidParamValue { param: "memo", .. }),
+                    "{memo_type} {kind} {bad_len} bytes must fail, got: {err:?}"
+                );
+                assert_no_marker(&err, &decoded);
+            }
+        }
+
+        // Decoded length 32 must succeed in both base64url and standard base64 (with %2B for '+').
+        // Choose bytes whose standard base64 contains '+' and '/'.
+        let mut bytes32 = [0xFBu8; 32];
+        bytes32[1] = 0xEF;
+        bytes32[2] = 0xBE;
+        let url_ok = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes32);
+        let std_raw = base64::engine::general_purpose::STANDARD.encode(bytes32);
+        assert!(std_raw.contains('+') && std_raw.contains('/'));
+        let std_ok = std_raw
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+
+        for (kind, encoded, expected_decoded) in [
+            ("base64url", url_ok.clone(), url_ok),
+            ("standard", std_ok, std_raw),
+        ] {
+            let uri = format!(
+                "web+stellar:pay?destination={VALID_DEST}&memo={encoded}&memo_type={memo_type}"
+            );
+            let req = parse_sep7_uri(&uri).unwrap_or_else(|e| {
+                panic!("{memo_type} {kind} 32 bytes must be accepted, got: {e:?}")
+            });
+            assert_eq!(pay_memo(req).as_deref(), Some(expected_decoded.as_str()));
+        }
     }
 }

@@ -1,13 +1,12 @@
-//! The authority a mainnet action proceeds under: an operator approval, or
+//! The authority a protected action proceeds under: an operator approval, or
 //! the verified policy's own decision.
 //!
 //! [`MainnetAuthority::from_decision`] is the one way from a
-//! [`MainnetDecision`] to an authority. An `Allow` without an approval
-//! witness becomes [`MainnetAuthority::Policy`]; a decision with a witness
-//! becomes [`MainnetAuthority::Approval`]; an approval requirement without a
-//! witness is [`AuthorityError::ApprovalRequired`] and never policy
-//! authority. The factory reads no clock: each authority governs from
-//! the decision's evaluation instant for the decision's governing lifetime.
+//! [`MainnetDecision`] to an authority; its documentation gives the decision
+//! table. An approval requirement without a witness is
+//! [`AuthorityError::ApprovalRequired`] and never policy authority. The
+//! factory reads no clock: each authority governs from the decision's
+//! evaluation instant for the decision's governing lifetime.
 //!
 //! A [`PolicyAuthority`] has private fields and is neither copied nor
 //! persisted, like the approval witness:
@@ -43,7 +42,7 @@ use stellar_agent_core::policy::Decision;
 
 use crate::policy_state::PolicyAuthorityBinding;
 
-/// The authority one mainnet action proceeds under.
+/// The authority one protected action proceeds under.
 #[derive(Debug)]
 pub enum MainnetAuthority<'w> {
     /// The verified policy allowed the action without an approval.
@@ -61,8 +60,7 @@ pub struct ApprovalAuthority<'w> {
 
 impl ApprovalAuthority<'_> {
     /// The policy decision that bounds the witness.
-    #[cfg(feature = "mainnet-write")]
-    pub(crate) fn bound(&self) -> &PolicyAuthority {
+    pub(in crate::mainnet) fn bound(&self) -> &PolicyAuthority {
         &self.bound
     }
 
@@ -156,7 +154,7 @@ impl PolicyAuthority {
 
     /// The binding an authorization record persists for this authority.
     #[must_use]
-    pub fn binding(&self) -> PolicyAuthorityBinding {
+    pub(in crate::mainnet) fn binding(&self) -> PolicyAuthorityBinding {
         PolicyAuthorityBinding {
             policy_digest: self.policy_digest,
             policy_sequence: self.policy_sequence,
@@ -183,7 +181,7 @@ pub enum AuthorityError {
     },
 }
 
-/// Why an action that needs mainnet authority does not have it.
+/// Why an action that needs protected authority does not have it.
 ///
 /// `E` is the refusal of the caller's own gate.
 #[derive(Debug)]

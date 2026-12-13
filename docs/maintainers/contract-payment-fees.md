@@ -16,11 +16,13 @@ The loader refuses `soroban_resource_fee_cap` as an unknown criterion kind.
 
 ## Lookup and arithmetic API
 
-`sep43_fee_check` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs` is
-the single production caller of both functions. It applies them to every SEP-43
-transaction whose fee effect carries a resource fee.
+`sep43_fee_check` in `crates/stellar-agent-mcp/src/tools/sep43_effects.rs` applies
+`select_signed_classic_fee_cap` first to wallet-paid classic fees, including fees above `u32::MAX`.
+When a transaction carries a resource fee, it applies `contract_transfer_fee_cap_for_requirements`
+and `check_contract_transfer_fee_cap` to the full total.
+The network SAC builder uses `contract_transfer_fee_cap_for_requirements` and the core validator's full-total check.
 
-The network crate exports both functions from `fees` and its crate root:
+The network crate exports these functions from `fees` and its crate root:
 
 ```rust
 pub fn contract_transfer_fee_cap(
@@ -28,17 +30,31 @@ pub fn contract_transfer_fee_cap(
     policy: Option<&VerifiedPolicy>,
 ) -> Result<ContractTransferFeeCap, WalletError>;
 
+pub fn contract_transfer_fee_cap_for_requirements(
+    requirements: ProtectionRequirements,
+    policy: Option<&VerifiedPolicy>,
+) -> Result<ContractTransferFeeCap, WalletError>;
+
 pub fn check_contract_transfer_fee_cap(
     total_stroops: u64,
     cap: ContractTransferFeeCap,
 ) -> Result<(), WalletError>;
+
+pub fn select_signed_classic_fee_cap(
+    profile: &Profile,
+    signed: Option<u32>,
+) -> Result<Option<u32>, WalletError>;
 ```
 
-`Caip2`, `VerifiedPolicy`, `WalletError`, and `ContractTransferFeeCap` are core
-types. The cap has `stroops: u32` and `signed: bool`. Lookup selects verified
-metadata, or the 1,000,000 testnet default when that metadata is absent.
-Mainnet absence returns `validation.contract_transfer_fee_cap_required`.
-A profile's classic fee cap cannot supply this consent.
+`Caip2`, `ProtectionRequirements`, `Profile`, `VerifiedPolicy`, `WalletError`, and `ContractTransferFeeCap`
+are core types. The cap has `stroops: u32` and `signed: bool`.
+`contract_transfer_fee_cap_for_requirements` selects verified metadata when present.
+Absence returns `validation.contract_transfer_fee_cap_required` on protected profiles,
+and the 1,000,000 stroop default on standard testnet.
+`contract_transfer_fee_cap` delegates using default protections for `chain`.
+`select_signed_classic_fee_cap` requires a signed classic cap on protected profiles even when the profile sets one,
+returning `validation.mainnet_fee_cap_required` when absent.
+A profile's classic fee cap cannot supply contract transfer fee consent.
 
 The checker widens the cap to u64. Equality passes; any greater total returns
 `validation.contract_transfer_fee_exceeded`. It never narrows the candidate.
@@ -50,6 +66,79 @@ The policy metadata and arithmetic APIs do not enable contract-call execution.
 G/M payments retain their classic fee rules and do not require the new field.
 Verified classic-asset SAC transfers describe payment value; their full fee
 bound is separate from per-operation classic limits.
+
+## Network SAC construction
+
+Support APIs preserve the ordinary payment producers' C and W refusals.
+Exact C sign-payment grants can be attested, reopened, and leased offline.
+G grants never cover C. M and C grants match only their complete address.
+Contextual approval recovery uses the existing route-free key and captured
+absolute interval. Repeated requests retain the original nonce and expiry.
+
+`PendingApprovalView::sac_payment` builds consent and response display from
+the retained envelope, contextual entry, canonical intent, and verified policy.
+It checks their bindings and shows the full C, total, inclusion, resources,
+effective total cap, and cap origin. Reopened entries require those bindings
+afresh; stored display metadata supplies no fee authority.
+Payment audit legs use `ValueLegRecord::from_payment_leg`, retaining a redacted
+C and SHA-256 of the full destination. Generic conversion supplies no hash.
+
+`WalletSubmissionRecorder::with_sac_payment` binds verified facts to the
+submission's network, source, sequence, and hash before projecting C provenance.
+Each callback receiving a transaction checks that binding, including
+`pre_send_authorized`. `pre_send_bound` binds once before recording the send.
+In each pre-send callback, a contract-fact mismatch ends an attached operation
+attempt as `NotSent` with `validation.contract_payment_invalid` through the existing
+attempt recorder. Its audit-writer requirement and failure recovery remain unchanged.
+The existing recorder keeps uncertain sends reserved and refuses duplicate sends.
+Authenticated recovery projects the same full C into receipts.
+Window files carrying C provenance require version 19 and retain that floor.
+Files with neither C provenance nor a committed C floor follow the existing
+version selection and serialization.
+Receipt JSON keeps its tolerant, unversioned format. C preservation applies to
+the new receipt reader. Older receipt readers drop C display provenance to
+`None` when reading or rewriting.
+
+`sac_payment::prepare_sac_payment` builds one intent-derived SAC transfer from
+an unmuxed payer to a C recipient. `SacPaymentBuildRequest` takes `requirements: ProtectionRequirements`
+and refuses when `requirements.chain()` differs from `context.chain()`. It uses the supplied final sequence once
+and constructs SourceAccount authorization locally for assembled envelopes.
+The simulation envelope has no authorization entries, selecting recording mode.
+The simulation authorization must independently match that exact entry.
+The decoded allocation object contains no authorization to copy.
+The validator checks its footprint and restoration indices. Preparation also
+checks the absent instance's index in the read-write footprint.
+
+An explicit fee is the inclusion bid. Automatic selection uses the Soroban
+distribution; ProfileDefault uses the supplied default inclusion bid.
+The resource allocation is the greater of the encoded resource fee and the
+reported minimum. Both must fit u32. Checked addition forms the total.
+The current policy cap and the intent's total bound both apply.
+Preparation and rebuild check footprint and restoration before the total cap
+through the same core validator.
+
+Preparation requires the Stellar Asset executable in a live derived SAC instance.
+An empty read does not identify its deployment history.
+Successful simulation must index an absent instance
+for restoration in the same transaction. No separate restore or deployment runs.
+A failed simulation after an empty read returns the combined unavailable-instance
+reason and validated asset text. Transport errors retain their network code.
+
+The checker requires one void result and refuses every restore preamble.
+Each encoded XDR value has a 64 KiB bound and depth limit of 64.
+The retained-data adapter runs the core footprint, restoration and fee validator
+without sorting or repairing keys or indices.
+Restoration indices must be strictly increasing and in bounds before an
+unsupported archived key can be reported.
+Identified unsupported archived keys carry their canonical XDR SHA-256 digest.
+
+The C nonce subject binds canonical intent bytes and envelope text under
+`stellar-agent:sac-payment:nonce:v1`, with a NUL terminator and big-endian u64 lengths.
+Absent and explicit zero inclusion bids remain distinct.
+Rebuild checks independent caller terms, uses the presented envelope's fee and
+data, and requires canonical envelope equality. It performs no simulation.
+Classic subjects, durable subjects and mainnet canonical commits retain their
+existing formats. Ordinary MCP, CLI and toolset pay routes still refuse C and W.
 
 ## Reporting
 
@@ -65,6 +154,8 @@ Unsigned policy-check input reports a declared cap as `requires_signature`,
 even when it contains a signature table. Mainnet inspection derives authority
 from a verified load. An invalid signature produces no spending summary.
 A failed freshness check labels the readable signed body's report `unavailable`.
+An uncapped body reports `required` with no effective cap on protected profiles on either chain.
+Unprotected testnet reports `testnet_default` with 1,000,000 stroops.
 
 ## Supplied fee measurements
 

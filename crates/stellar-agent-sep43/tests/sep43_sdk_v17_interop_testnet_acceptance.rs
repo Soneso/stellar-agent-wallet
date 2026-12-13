@@ -272,8 +272,16 @@ async fn sdk_v17_address_v2_entry_signed_through_sep43_settles_on_testnet() {
     let harness = harness_dir();
     prepare_harness(&harness);
 
-    let payer_key = SigningKey::generate(&mut OsRng);
-    let source_key = SigningKey::generate(&mut OsRng);
+    let payer_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
+    let source_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let payer = account_strkey(&payer_key);
     let source = account_strkey(&source_key);
     for account in [&payer, &source] {
@@ -347,7 +355,15 @@ async fn sdk_v17_address_v2_entry_signed_through_sep43_settles_on_testnet() {
     else {
         panic!("the SDK must hand the wallet an envelope type 10 preimage");
     };
-    rebound.address = account_address(SigningKey::generate(&mut OsRng).verifying_key().to_bytes());
+    rebound.address = account_address(
+        SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        })
+        .verifying_key()
+        .to_bytes(),
+    );
     let rebound_b64 = HashIdPreimage::SorobanAuthorizationWithAddress(rebound)
         .to_xdr_base64(Limits::none())
         .expect("rebound preimage encodes");

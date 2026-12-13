@@ -1298,7 +1298,11 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
 
         use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
 
         // Tarball top-level == "my-toolset" (matches package arg), but TOOLSET.md says a different name.
@@ -1340,7 +1344,11 @@ mod tests {
         let toolset_content = toolset_md_no_caps("my-toolset");
         let package_bytes = make_toolset_tar_gz("my-toolset", &toolset_content);
         use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         let (sig, shasum) = sign_package("my-toolset", "1.0.0", &package_bytes, &sk);
         let trust_path = write_publisher_trust(dir.path(), pk);
@@ -1393,7 +1401,11 @@ mod tests {
         let toolset_content = toolset_md_no_caps("my-toolset");
         let package_bytes = make_toolset_tar_gz("my-toolset", &toolset_content);
         use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         let (sig, shasum) = sign_package("my-toolset", "1.0.0", &package_bytes, &sk);
         let trust_path = write_publisher_trust(dir.path(), pk);
@@ -1454,7 +1466,11 @@ mod tests {
         content: &str,
     ) -> (Vec<u8>, [u8; 64], [u8; 32], String, SigningKey) {
         use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         let package_bytes = make_toolset_tar_gz(name, content);
         let (sig, shasum) = sign_package(name, version, &package_bytes, &sk);
@@ -1477,7 +1493,11 @@ mod tests {
         let auditor_trust_path = dir.path().join("auditor-trust.txt");
         {
             use rand_core::OsRng;
-            let auditor_sk = SigningKey::generate(&mut OsRng);
+            let auditor_sk = SigningKey::from_bytes(&{
+                let mut bytes = [0u8; 32];
+                rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+                bytes
+            });
             let auditor_pk = auditor_sk.verifying_key().to_bytes();
             let auditor_strkey = StrPublicKey(auditor_pk).to_string();
             std::fs::write(
@@ -1526,7 +1546,11 @@ mod tests {
         // the trust set load will fail first).
         let auditor_sk = {
             use rand_core::OsRng;
-            SigningKey::generate(&mut OsRng)
+            SigningKey::from_bytes(&{
+                let mut bytes = [0u8; 32];
+                rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+                bytes
+            })
         };
         let auditor_pk = auditor_sk.verifying_key().to_bytes();
         let caps = parse_capability_value_pub("sign-payment").unwrap();
@@ -1578,7 +1602,11 @@ mod tests {
         let toolsets_root = dir.path().join("toolsets");
 
         // Use a single shared key for both publisher and auditor (self-attestation).
-        let shared_sk = SigningKey::generate(&mut OsRng);
+        let shared_sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let shared_pk = shared_sk.verifying_key().to_bytes();
 
         // Build and sign the package with shared_sk (publisher = shared_pk).
@@ -1720,7 +1748,11 @@ mod tests {
         std::fs::write(&pkg_path, &pkg).unwrap();
 
         use rand_core::OsRng;
-        let sk = SigningKey::generate(&mut OsRng);
+        let sk = SigningKey::from_bytes(&{
+            let mut bytes = [0u8; 32];
+            rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+            bytes
+        });
         let pk = sk.verifying_key().to_bytes();
         let trust_path = write_publisher_trust(dir.path(), pk);
         let auditor_trust_path = write_empty_auditor_trust(dir.path());

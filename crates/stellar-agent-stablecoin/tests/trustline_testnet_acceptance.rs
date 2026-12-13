@@ -101,7 +101,11 @@ fn testnet_rpc() -> StellarRpcClient {
 /// Panics if Friendbot fails (hard failure — testnet acceptance requires
 /// live connectivity).
 async fn fund_fresh_keypair() -> (String, SoftwareSigningKey) {
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let signing_key = SigningKey::from_bytes(&{
+        let mut bytes = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut OsRng, &mut bytes);
+        bytes
+    });
     let verifying_key = signing_key.verifying_key();
     let key_bytes = verifying_key.to_bytes();
     // stellar_strkey::ed25519::PublicKey::to_string() returns heapless::String<56>;

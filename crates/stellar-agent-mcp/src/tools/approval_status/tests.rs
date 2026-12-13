@@ -88,6 +88,7 @@ fn value(result: &CallToolResult) -> Value {
 
 #[tokio::test]
 #[serial(keyring)]
+#[serial(mainnet_clock)]
 #[serial]
 async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -256,7 +257,8 @@ async fn approval_status_dispatch_uses_one_snapshot_and_preserves_refusals() {
 /// inside the hour at that instant denies, and one millisecond later the same
 /// call is outside the hour and the status answers.
 #[tokio::test]
-#[serial(keyring, mainnet_clock)]
+#[serial(keyring)]
+#[serial(mainnet_clock)]
 #[serial]
 async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     use stellar_agent_core::policy::v1::PolicyEngineV1;
@@ -269,7 +271,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
     let _home = stellar_agent_test_support::StellarAgentHomeGuard::new(root.path());
     stellar_agent_test_support::keyring_mock::install().unwrap();
     let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
-    let _store_clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _store_clock = stellar_agent_network::clock::set_now_ms_for_test(now);
     let profile =
         Profile::builder_testnet_named("rated", "rated-sign", "key", "rated-nonce", "key")
             .with_noop_engine()
@@ -343,6 +345,7 @@ async fn approval_status_frame_feeds_a_real_policy_at_the_read_instant() {
 
 #[tokio::test]
 #[serial(keyring)]
+#[serial(mainnet_clock)]
 #[serial]
 async fn approval_status_retires_an_earlier_build_window_in_memory() {
     let root = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();

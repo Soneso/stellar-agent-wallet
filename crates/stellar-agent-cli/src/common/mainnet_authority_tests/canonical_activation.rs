@@ -42,8 +42,18 @@ fn fee_stats(fee: u32) -> Value {
 /// The ledger the oracle reports its entries at from the move on.
 const MOVED_ORACLE_LEDGER: u32 = 1500;
 
-/// The endpoints of a run that moves on while it waits: from the primary's
-/// second readiness check on, the rebuild's, the agent's sequence is
+/// The primary's `getHealth` index of the rebuild's readiness check. Pay and
+/// claim check readiness before reconciliation and again before the build;
+/// account creation and trustline check once before the build.
+fn rebuild_health_index(verb: Verb) -> usize {
+    match verb {
+        Verb::Pay | Verb::Claim => 2,
+        Verb::Create | Verb::Trustline => 1,
+    }
+}
+
+/// The endpoints of a run that moves on while it waits: from the rebuild's
+/// readiness check on ([`rebuild_health_index`]), the agent's sequence is
 /// [`OTHER_SENDS`] higher on both endpoints, the fees are `fee` (first
 /// [`MOVED_FEE`]) and the oracle reports its entries at
 /// [`MOVED_ORACLE_LEDGER`].
@@ -77,8 +87,9 @@ impl Moves {
         let (primary, oracle) = (verb.ledger(), verb.ledger());
         let (advance_primary, advance_oracle) = (primary.clone(), oracle.clone());
         let moves = self.clone();
+        let rebuild = rebuild_health_index(verb);
         let primary = primary.with_script(move |method, index, _| {
-            if method == "getHealth" && index == 1 {
+            if method == "getHealth" && index == rebuild {
                 advance_primary.advance_sequence(&agent(), OTHER_SENDS);
                 advance_oracle.advance_sequence(&agent(), OTHER_SENDS);
                 advance_oracle.report_entries_ledger(MOVED_ORACLE_LEDGER);
@@ -630,25 +641,32 @@ async fn a_rebuilt_profile_fee_above_the_cap_names_the_profile() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn a_record_refused_before_the_confirmation_keeps_its_decision() {
-    for (approval, name, decision, waiting_ms) in [
-        (false, "canonical-decision-allow", "allow", 600_000),
+    for (approval, name, claim_name, decision, waiting_ms) in [
+        (
+            false,
+            "canonical-decision-allow",
+            "canonical-decision-claim-allow",
+            "allow",
+            600_000,
+        ),
         (
             true,
             "canonical-decision-approval",
+            "canonical-decision-claim-approval",
             "require_approval",
             300_000,
         ),
     ] {
         // The oracle reports another balance, so the verb's own oracle
         // check after the bind refuses.
-        let fixture = Verb::Claim
+        let fixture = Verb::Pay
             .spec(name)
-            .oracle(claim::ledger(true, 100_000_001))
-            .rules(rules(Verb::Claim, approval))
+            .oracle(Verb::Pay.ledger().with_account(&agent(), 100_000_001, 0))
+            .rules(rules(Verb::Pay, approval))
             .build()
             .await;
         let id = crate::common::business_entry::fresh_business_id();
-        let (code, result) = run(Verb::Claim, &fixture, &id).await;
+        let (code, result) = run(Verb::Pay, &fixture, &id).await;
         assert_eq!(code, 1, "{name}: {result}");
         assert_eq!(result["error"]["code"], "simulation.divergence", "{name}");
         fixture.assert_no_consent_ceremony();
@@ -668,6 +686,33 @@ async fn a_record_refused_before_the_confirmation_keeps_its_decision() {
             .cloned()
             .unwrap();
         assert_eq!(record["prepared_decision"], decision, "{name}");
+
+        // Claim witnesses before staging, so a diverging oracle opens zero
+        // claim records.
+        let claim_fixture = Verb::Claim
+            .spec(claim_name)
+            .oracle(claim::ledger(true, 200_000_000))
+            .rules(rules(Verb::Claim, approval))
+            .build()
+            .await;
+        let claim_id = crate::common::business_entry::fresh_business_id();
+        let (claim_code, claim_result) = run(Verb::Claim, &claim_fixture, &claim_id).await;
+        assert_eq!(claim_code, 1, "{claim_name}: {claim_result}");
+        assert_eq!(
+            claim_result["error"]["code"], "simulation.divergence",
+            "{claim_name}"
+        );
+        claim_fixture.assert_no_consent_ceremony();
+        let claim_records = OperationStatus::new(
+            &PersistedWindowStore::for_profile(claim_fixture.name),
+            &claim_fixture.profile(),
+        )
+        .list_since(0)
+        .unwrap();
+        assert!(
+            claim_records.is_empty(),
+            "{claim_name}: diverging oracle opens no claim record: {claim_records:?}"
+        );
     }
 }
 
@@ -902,9 +947,7 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
         .build()
         .await;
     let start_ms = stellar_agent_core::timefmt::now_unix_ms().unwrap() + CLOCK_LEAD_MS;
-    let clock = std::rc::Rc::new(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-        start_ms,
-    ));
+    let clock = std::rc::Rc::new(stellar_agent_network::clock::set_now_ms_for_test(start_ms));
     fixture.present_past_the_deadline(std::rc::Rc::clone(&clock));
     let id = crate::common::business_entry::fresh_business_id();
     open_envelope_record(&fixture, &id, start_ms / 1000 + 60);
@@ -932,8 +975,9 @@ async fn an_elapsed_envelope_record_refuses_before_signing() {
 #[tokio::test(flavor = "current_thread")]
 #[serial_test::serial]
 async fn canonical_refusals_cross_the_cli_surface() {
-    // From the rebuild's readiness check on, the primary reports the balance
-    // with another amount; the oracle keeps the one the preparation read.
+    // From the rebuild's readiness check on, the primary's third, the primary
+    // reports the balance with another amount; the oracle keeps the one the
+    // preparation read.
     let changing = || {
         let rebuilding = AtomicBool::new(false);
         let (key, changed) =
@@ -941,7 +985,7 @@ async fn canonical_refusals_cross_the_cli_surface() {
         Verb::Claim
             .ledger()
             .with_script(move |method, index, body| {
-                if method == "getHealth" && index == 1 {
+                if method == "getHealth" && index == rebuild_health_index(Verb::Claim) {
                     rebuilding.store(true, Ordering::SeqCst);
                 }
                 (method == "getLedgerEntries"
@@ -1050,13 +1094,13 @@ async fn rebuilt_deadline_row(
     ));
     DEADLINE_CLOCK_MS.store(start, Ordering::SeqCst);
     let end_ms = start + authority_ms;
-    // The rebuild's readiness check is the primary's second; the clock
+    // The rebuild's readiness check is the primary's third; the clock
     // reaches 60 seconds before the authority's end there.
     let primary = Verb::Pay
         .ledger()
         .with_close_clock(deadline_close_secs)
         .with_script(move |method, index, _| {
-            if method == "getHealth" && index == 1 {
+            if method == "getHealth" && index == rebuild_health_index(Verb::Pay) {
                 DEADLINE_CLOCK_MS.store(end_ms - 60_000, Ordering::SeqCst);
             }
             None
@@ -1275,8 +1319,8 @@ async fn cli_canonical_full_path_matrix() {
             MATRIX_CLOCK_MS.store(start, Ordering::SeqCst);
             let unready = |rpc: ClassicRpc| {
                 rpc.with_close_clock(matrix_close_secs)
-                    .with_script(|method, index, _| {
-                        (method == "getHealth" && index == 1).then(|| {
+                    .with_script(move |method, index, _| {
+                        (method == "getHealth" && index == rebuild_health_index(verb)).then(|| {
                             json!({
                                 "status": "unhealthy",
                                 "latestLedger": 2000,

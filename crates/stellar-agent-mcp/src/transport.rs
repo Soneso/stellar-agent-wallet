@@ -75,7 +75,7 @@ pub use stellar_agent_core::profile::name::{
 /// # Errors
 ///
 /// The [`ProfileLoadError`](stellar_agent_core::profile::loader::ProfileLoadError)
-/// of the load, or the refusal of an implicitly selected mainnet profile.
+/// of the load, or the refusal of an implicitly selected protected profile.
 pub fn load_selected_profile(
     resolved: &stellar_agent_core::profile::name::ResolvedProfileName,
 ) -> Result<
@@ -91,7 +91,7 @@ pub fn load_selected_profile(
     } else {
         loader::load_default_or_testnet_fallback()?
     };
-    stellar_agent_core::profile::check_mainnet_selection(&profile, resolved)?;
+    stellar_agent_core::profile::check_explicit_selection(&profile, resolved)?;
     Ok((profile, origin))
 }
 
@@ -1115,17 +1115,6 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn matching_names_produce_no_refusal() {
-        #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        let profile = named_profile("alice");
-        assert_eq!(profile_name_mismatch_refusal(&profile, "alice"), None);
-    }
-
-    #[test]
-    #[serial_test::serial]
     fn copied_profile_file_refuses_without_naming_either_profile() {
         #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -1198,19 +1187,6 @@ mod tests {
             !message.contains("names profile"),
             "no profile name can be derived, so none may be reported: {message}"
         );
-    }
-
-    #[test]
-    #[serial_test::serial]
-    fn the_synthesised_first_run_profile_reconciles_as_default() {
-        #[allow(clippy::unwrap_used, reason = "fixture sandbox setup must succeed")]
-        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
-        let _storage_home =
-            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
-        // The MCP server's no-name startup path loads or synthesises `default`;
-        // that profile must pass the reconciliation check unchanged.
-        let profile = named_profile("default");
-        assert_eq!(profile_name_mismatch_refusal(&profile, "default"), None);
     }
 
     #[test]

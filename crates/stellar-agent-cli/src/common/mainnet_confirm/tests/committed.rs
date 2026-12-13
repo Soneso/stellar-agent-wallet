@@ -29,6 +29,7 @@ pub(crate) fn hold_receipt(name: &str, nonce: &str) {
     ReceiptStore::open(name)
         .unwrap()
         .begin_submission_with_approval(
+            stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
             &"ab".repeat(32),
             &"cd".repeat(32),
             "GSOURCE",
@@ -429,9 +430,7 @@ async fn committed_check_refuses_a_released_payload() {
             .consent
             .unwrap()
             .execution_expires_at_ms;
-        *held.borrow_mut() = Some(stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-            end,
-        ));
+        *held.borrow_mut() = Some(stellar_agent_network::clock::set_now_ms_for_test(end));
         let released = committed_record(&profile, &name, nonce).consent.unwrap();
         assert_eq!(
             released.payload, None,
@@ -510,9 +509,9 @@ mod intent {
     async fn committed_intent_refuses_another_policy_decision() {
         use super::super::canonical_consent_tests::staged;
         use stellar_agent_core::approval::MemoFact;
-        let (fixture, context, _) = confirmation_fixture("committed-intent");
+        let (fixture, context, envelope) = confirmation_fixture("committed-intent");
         let _presence = driver::install(driver::fixture_credential());
-        let (_, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
+        let (intent, summary, handle) = staged(&fixture, &context, 0, MemoFact::None, 0);
         let policy = fixture.current_policy();
         let mut digest = policy.digest();
         digest[0] ^= 1;
@@ -549,6 +548,45 @@ mod intent {
             "the decision does not govern this approval"
         );
         assert!(durable_record(&context, &handle).unwrap().consent.is_some());
+        let record = durable_record(&context, &handle).unwrap();
+        let presented = persisted_attestation(&pending_store(&fixture), &record.nonce).unwrap();
+        let decision = fixture.decision(120_000);
+        let expected = ApprovalExpectation {
+            kind: intent.approved_kind(),
+            subject: *intent.digest().as_bytes(),
+        };
+        assert!(
+            verify_committed(
+                &context,
+                &policy,
+                &record.nonce,
+                &presented,
+                &CommitCheck {
+                    operation: &handle,
+                    expected,
+                    intent: Some((&intent, &decision)),
+                }
+            )
+            .is_ok()
+        );
+        let different = prepared_operation(&context, "committed-intent-other", &envelope);
+        let error = verify_committed(
+            &context,
+            &policy,
+            &record.nonce,
+            &presented,
+            &CommitCheck {
+                operation: &different,
+                expected,
+                intent: Some((&intent, &decision)),
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.code(),
+            "approval.consumed",
+            "the intent adapter supplies the admitted operation"
+        );
     }
 }
 

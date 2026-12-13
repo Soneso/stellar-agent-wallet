@@ -6,13 +6,20 @@ name: Release
 # SHA256SUMS, cosign keyless signatures, SLSA provenance, and a GitHub
 # Release. The release restores and saves no cache, so every build compiles
 # from the locked sources. The vendored-wasm job rebuilds the vendored
-# contract Wasm files of the tagged commit; the hashes job needs it, so the
-# cosign signatures, the provenance, and the publication wait for that
-# rebuild to pass.
+# contract Wasm files of the tagged commit. It also runs the rebuild script's
+# self-test with Bash 3.2 and BSD tools on macOS.
+# sign-macos, hashes, and publish need it, so Apple signing and notarization, hashing, cosign signatures,
+# provenance, and publication wait for both checks to pass.
+# Signing requires five manifest-listed archives and SHA256SUMS. Before
+# publication, verify-provenance verifies all six bundles without signing
+# credentials.
 #
 # The per-push CI workflow gates fmt, clippy, tests, and licenses/advisories
 # on every commit that reaches main. The preflight refuses a tag whose commit
 # is not an ancestor of origin/main, so a release builds only such a commit.
+# It refuses the tag unless that exact commit has a successful push run on
+# main of ci.yml, coverage.yml, install-surface.yml, vendored-wasm.yml, and
+# changelog.yml; a dispatched ci.yml run can stand in for the ci.yml one.
 # It also checks that the tag matches the workspace version and runs the
 # install-surface check. It runs cargo-deny again because the dependency graph
 # and the advisory database can shift between the last CI run on main and the
@@ -43,15 +50,22 @@ permissions:
 env:
   EXPECTED_MAINNET_WRITE: "on"
   # The toolchain publish.yml packages with; every build leg compiles with it.
-  RELEASE_TOOLCHAIN: "1.99.0"
+  RELEASE_TOOLCHAIN: "1.100.0"
 
 jobs:
   preflight:
     name: preflight
     runs-on: ubuntu-24.04
+    # The run evidence check waits up to 80 min for a pending required run.
     # The crates.io check paces one request per publishable member, up to 30 s
-    # each, so a hanging crates.io needs more than 15 min with the other steps.
-    timeout-minutes: 30
+    # each, and cargo-deny follows, so the other steps need up to 30 min.
+    timeout-minutes: 120
+    # actions: read lets the run evidence check list the workflow runs of
+    # the tag commit. The provenance job also holds it for the SLSA
+    # generator; no other release job does.
+    permissions:
+      contents: read
+      actions: read
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
@@ -63,7 +77,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: stable
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
 
       - name: Extract version from tag
         id: version
@@ -80,6 +94,14 @@ jobs:
 
       - name: Refuse a tag whose commit is not on main
         run: .github/scripts/check-ref-on-main.sh "$GITHUB_SHA"
+
+      # Each required workflow needs a successful push run on main of the
+      # exact tag commit; a dispatched ci.yml run on main or on the tag stands
+      # in for a missing or failed ci.yml push run.
+      - name: Require the push CI evidence of the tag commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 .github/scripts/check-run-evidence.py --repository "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --tag "$GITHUB_REF_NAME" --wait-minutes 80 --poll-seconds 60
 
       - name: Warn when a workspace member is missing on crates.io
         run: .github/scripts/check-crates-exist.sh --warn
@@ -142,7 +164,7 @@ jobs:
         # Dependency-graph gate specific to a release cut: cargo-deny runs on
         # every push to main too, but the dependency graph (and the RustSec
         # advisory database) can shift between the last CI run and the tag.
-        uses: taiki-e/install-action@893d6ee8d714b6c7dfe2bcd94e5759e9a7958a7e # v2.90.10
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.19.9
       - run: cargo deny check
@@ -162,9 +184,12 @@ jobs:
           fi
 
   # Rebuilds every vendored contract Wasm file of the tagged commit from its
-  # pinned source and compares the bytes. On a tag the called workflow's gate
-  # passes only after that rebuild. hashes and publish need this job, so
-  # signing, provenance, and publication wait for the rebuild.
+  # pinned source and compares the bytes. It also runs the rebuild script's
+  # self-test with Bash 3.2 and BSD tools on macOS.
+  # On a tag the called workflow's gate requires both checks to pass.
+  # sign-macos, hashes, and publish need this job, so Apple signing and
+  # notarization, hashing, cosign signing,
+  # provenance, and publication wait for both checks.
   vendored-wasm:
     name: vendored-wasm
     needs: preflight
@@ -212,7 +237,8 @@ jobs:
       # cross Docker image, which carries its own cross-compiled libudev.
       - name: Install libudev (Linux hidapi)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: sudo apt-get -o Acquire::Retries=3 update && sudo apt-get -o Acquire::Retries=3 install -y libudev-dev pkg-config
+        timeout-minutes: 5
+        run: bash .github/scripts/install-packages.sh libudev-dev pkg-config
 
       - name: Install cross (for aarch64-unknown-linux-gnu)
         if: matrix.target == 'aarch64-unknown-linux-gnu'
@@ -317,7 +343,7 @@ jobs:
   # signs, notarizes, and packs the archive with tools at absolute paths.
   sign-macos:
     name: sign ${{ matrix.target }}
-    needs: [preflight, build]
+    needs: [preflight, vendored-wasm, build]
     runs-on: macos-26
     timeout-minutes: 60
     # The release-signing environment holds the Apple signing and notarization
@@ -521,6 +547,8 @@ jobs:
     steps:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -536,19 +564,51 @@ jobs:
         # `--bundle` writes signature, signing certificate, and the Rekor
         # transparency-log entry into one Sigstore bundle file. Verification
         # (see docs/verifying-releases.md) needs only the bundle plus the
-        # certificate identity and OIDC issuer. It needs no separate
+        # certificate identity, OIDC issuer, and workflow SHA. It needs no separate
         # certificate file.
         run: |
           set -euo pipefail
-          for file in "$RUNNER_TEMP"/artifacts/artifacts-*/*.tar.xz "$RUNNER_TEMP"/artifacts/artifacts-*/*.zip "$RUNNER_TEMP"/release-combined/SHA256SUMS; do
-            [ -f "$file" ] || continue
-            echo "Signing $(basename "$file")"
-            cosign sign-blob --yes --bundle "$file.sigstore.json" "$file"
-          done
+          python3 - <<'PY'
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import sys
+
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          try:
+              sums = root / 'release-combined/SHA256SUMS'
+              if sums.is_symlink() or not sums.is_file():
+                  raise ValueError('SHA256SUMS is not a regular file')
+              expected = []
+              for line in sums.read_text().splitlines():
+                  match = re.fullmatch(r'[0-9a-fA-F]{64} [ *]([^/\\]+\.(?:tar\.xz|zip))', line)
+                  if not match:
+                      raise ValueError('invalid SHA256SUMS entry')
+                  expected.append(match[1])
+              if len(expected) != 5 or len(set(expected)) != 5:
+                  raise ValueError('SHA256SUMS must list five unique archives')
+              files = {}
+              for path in [*(root / 'artifacts').rglob('*'), *(root / 'release-combined').rglob('*')]:
+                  if path.name.endswith(('.tar.xz', '.zip')) or path.name == 'SHA256SUMS':
+                      if path.is_symlink() or not path.is_file():
+                          raise ValueError(f'not a regular file: {path.name}')
+                      if path.name in files:
+                          raise ValueError(f'duplicate file: {path.name}')
+                      files[path.name] = path
+              if files.keys() != {*expected, 'SHA256SUMS'}:
+                  raise ValueError('archive set differs from SHA256SUMS')
+              for path in files.values():
+                  subprocess.run(['cosign', 'sign-blob', '--yes', '--bundle',
+                                  str(path) + '.sigstore.json', str(path)], check=True)
+          except (OSError, UnicodeError, ValueError, subprocess.CalledProcessError) as error:
+              sys.exit(f'sign: {error}')
+          PY
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signatures
+          if-no-files-found: error
           path: |
             ${{ runner.temp }}/artifacts/**/*.sigstore.json
             ${{ runner.temp }}/release-combined/*.sigstore.json
@@ -574,7 +634,7 @@ jobs:
 
   verify-provenance:
     name: verify-provenance
-    needs: [preflight, provenance, hashes]
+    needs: [preflight, provenance, hashes, sign]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -585,7 +645,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
-          toolchain: stable
+          toolchain: ${{ env.RELEASE_TOOLCHAIN }}
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: stellar-agent-${{ needs.preflight.outputs.version }}.intoto.jsonl
@@ -598,6 +658,24 @@ jobs:
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
         run: python3 .github/scripts/check-provenance.py "provenance/stellar-agent-$VERSION.intoto.jsonl" provenance/SHA256SUMS "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_REF"
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: artifacts-*
+          path: ${{ runner.temp }}/verify-release/all-artifacts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signatures
+          path: ${{ runner.temp }}/verify-release/all-signatures
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-hashes
+          path: ${{ runner.temp }}/verify-release/release-combined
+      - name: Verify signatures
+        run: bash .github/scripts/release/verify-signatures.sh "$RUNNER_TEMP/verify-release" "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/.github/workflows/release.yml@${GITHUB_REF}" "https://token.actions.githubusercontent.com" "$GITHUB_SHA"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
@@ -692,7 +770,7 @@ jobs:
       # The release action uploads with its token input, which defaults to the
       # job's GITHUB_TOKEN; the checkout keeps no credential.
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
         with:
           tag_name: v${{ steps.version.outputs.version }}
           body_path: ${{ runner.temp }}/release-notes.txt

@@ -6,8 +6,8 @@
 # Friendbot and RPC load balancer, and back-to-back fund/deploy bursts trip
 # rate limits and eventual-consistency windows that have nothing to do with
 # the code under test. For the same reason a failing suite is retried once
-# after a cooldown; a pass on retry is reported as "pass (retry)" so
-# environmental flakiness stays visible instead of disappearing into green.
+# after a cooldown. The first failure remains a failure; every attempt has
+# a retained log and exit status, including a successful diagnostic retry.
 #
 # A suite that executes zero tests fails the run: several test files are
 # compiled empty when their feature flag is missing, so an empty test binary
@@ -28,7 +28,8 @@
 #                   STELLAR_AGENT_HEADLESS_KEYRING_KEY and skips the headless
 #                   default. Declared native routes use the session keyring;
 #                   fixture routes retain their own stores. Any other value, the empty one included,
-#                   fails the run before the first suite.
+#                   fails the run before the first suite. Unfiltered local headless
+#                   execution refuses the protected provisioning and browser-origin targets.
 #   MAINNET_WRITE   on or off (default off). With on, every suite of a crate
 #                   that declares a mainnet-write feature builds with that
 #                   feature beside the suite's own, which is the build the
@@ -37,9 +38,10 @@
 #                   the first suite.
 #   PACE            seconds to sleep between suites (default 30)
 #   RETRY_COOLDOWN  seconds to sleep before the single retry (default 60)
+#   TESTNET_ATTEMPT_DIR  retained attempt logs and statuses (default $REPO_ROOT/target/tmp/testnet-attempts)
 #
 # Each result line, the summary, and the step summary carry the wall seconds
-# of the attempt that produced the result, and for a retried suite the
+# of the last attempt, and for a retried suite the
 # seconds of all its attempts; the summary closes with the leg's wall time.
 #
 # The WebAuthn suite (smart_account_rules_webauthn_testnet_acceptance), the
@@ -62,11 +64,21 @@
 # Chromium reads, so these suites run on Linux only and need openssl and
 # certutil (libnss3-tools) on PATH. Chromium validates the certificates
 # itself: no certificate error is ignored and no host trust store changes.
+# The protected browser-origin suite (browser_origin_testnet_acceptance) also
+# launches headless Chromium with a fresh CDP virtual authenticator on Linux
+# using certutil (libnss3-tools), the operator-configured origin and per-run TLS
+# material; it requires platform storage and fails when prerequisites are absent.
 #
 # Every suite that signs a smart-account authorization needs
-# STELLAR_AGENT_TESTNET_SECONDARY_RPC_URL: a testnet Soroban RPC endpoint on
-# a host other than the primary's, for the ledger witness and the cross-RPC
-# check. Such a suite fails when it is unset or does not parse.
+# secondary.url from the inline TOML in STELLAR_AGENT_ACCEPTANCE_PROVIDERS,
+# on a host other than the primary's, for the ledger witness and cross-RPC
+# check. Such a suite fails when the manifest is unset or invalid.
+#
+# The oracle outcome suite (oracle_outcome_testnet_acceptance) reads the
+# manifest's primary and oracle roles and their credential slots. Under
+# --delegate-provider-preflight both shares delegate it, with the provider,
+# platform and browser targets, to a credentialed execution of the binary
+# that --build-oracle-outcome builds without credentials.
 #
 # The multicall suites deploy the vendored router themselves. The library
 # suite (smart_account_multicall_testnet_acceptance) also reads an optional
@@ -74,6 +86,15 @@
 # router to use instead. An override that does not parse fails the suite.
 
 set -u -o pipefail
+
+TEMP_PATHS=()
+cleanup_temporary_paths() {
+  if [ "${#TEMP_PATHS[@]}" -gt 0 ]; then
+    rm -rf -- "${TEMP_PATHS[@]}"
+  fi
+}
+trap cleanup_temporary_paths EXIT
+trap 'exit 1' HUP INT TERM
 
 PACE="${PACE:-30}"
 RETRY_COOLDOWN="${RETRY_COOLDOWN:-60}"
@@ -84,17 +105,22 @@ SHARE="${SHARE:-}"
 # value that is not on or off.
 MAINNET_WRITE="${MAINNET_WRITE-off}"
 
-# Every suite uses a fresh marked wallet root.
-storage_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/target/tmp/test-sandboxes
-mkdir -p "$storage_root"
-STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
-touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
-export STELLAR_AGENT_HOME
+REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
+storage_root="$REPO_ROOT/target/tmp/test-sandboxes"
 # Each attempt of a trusted browser suite gets a fresh directory below it.
 trust_root=${storage_root%/*}/browser-trust
+# Legacy suites use this marked wallet home. Protected attempts own their home in Rust.
+prepare_legacy_home() {
+  mkdir -p "$storage_root"
+  STELLAR_AGENT_HOME=$(mktemp -d "$storage_root/acceptance.XXXXXX")
+  TEMP_PATHS+=("$STELLAR_AGENT_HOME")
+  touch "$STELLAR_AGENT_HOME/.stellar-agent-test-sandbox"
+  export STELLAR_AGENT_HOME
+}
 
-# Native-capable routes use the selected headless or platform store.
-# Other suites retain their explicit fixture storage.
+# Legacy native-capable routes use the selected headless or platform store.
+# Selected protected provisioning and browser-origin targets require platform
+# and own a fresh session. Other suites retain their explicit fixture storage.
 if [ "${STELLAR_AGENT_TEST_KEYRING-}" = platform ]; then
   unset STELLAR_AGENT_KEYRING_BACKEND STELLAR_AGENT_HEADLESS_KEYRING_KEY
   export STELLAR_AGENT_TEST_LIVE_PLATFORM_KEYRING=real-platform-keyring
@@ -123,6 +149,7 @@ BROWSER_SUITE_TARGETS=(
   "mainnet_presence_browser_acceptance"
   "remote_approval_browser_testnet_acceptance"
   "rule_proposal_remote_browser_testnet_acceptance"
+  "browser_origin_testnet_acceptance"
 )
 
 is_browser_suite() {
@@ -226,17 +253,25 @@ prepare_browser_trust() {
 # *_browser_acceptance file, must be listed in SUITES below. The per-suite
 # zero-tests guard cannot catch a file that is never invoked at all, so an
 # unlisted file would silently not execute while the run reports green.
+# Match repository-relative paths so checkout directory names do not affect discovery.
+# Failed discovery refuses the run; a successful empty listing is valid.
 check_suite_completeness() {
-  local missing=0
-  while IFS= read -r f; do
-    local target
-    target="$(basename "$f" .rs)"
-    if ! printf '%s\n' "${SUITES[@]}" | grep " ${target}$" > /dev/null; then
-      echo "ERROR: ${f} is not listed in SUITES; add it, or rename it away from the *testnet* and *_browser_acceptance patterns if it is not a live suite" >&2
-      missing=1
-    fi
-  done < <(find crates -path '*/tests/*' \( -name '*testnet*.rs' -o -name '*_browser_acceptance.rs' \) \
-    -not -path '*fixtures*' | sort)
+  local missing=0 files
+  if ! files=$(cd "$REPO_ROOT" && find crates -path '*/tests/*' \( -name '*testnet*.rs' -o -name '*_browser_acceptance.rs' \) \
+    -not -path '*fixtures*' | sort); then
+    echo "error: suite discovery failed in $REPO_ROOT" >&2
+    return 1
+  fi
+  if [ -n "$files" ]; then
+    while IFS= read -r f; do
+      local target
+      target="$(basename "$f" .rs)"
+      if ! printf '%s\n' "${SUITES[@]}" | grep " ${target}$" > /dev/null; then
+        echo "ERROR: ${f} is not listed in SUITES; add it, or rename it away from the *testnet* and *_browser_acceptance patterns if it is not a live suite" >&2
+        missing=1
+      fi
+    done <<< "$files"
+  fi
   return "$missing"
 }
 
@@ -264,6 +299,9 @@ check_test_keyring() {
 # Audited storage routes; a crate feature alone does not grant native access.
 suite_storage() {
   case "$1/$2" in
+    stellar-agent-cli/provider_preflight_testnet_acceptance) echo no-keyring ;;
+    stellar-agent-cli/platform_provisioning_testnet_acceptance) echo native-capable ;;
+    stellar-agent-cli/browser_origin_testnet_acceptance) echo native-capable ;;
     stellar-agent-sep10/sep10_round_trip_testnet_acceptance) echo no-keyring ;;
     stellar-agent-sep10/sep10_replay_adversarial) echo no-keyring ;;
     stellar-agent-sep43/sep43_sdk_v17_interop_testnet_acceptance) echo no-keyring ;;
@@ -271,8 +309,7 @@ suite_storage() {
     stellar-agent-sep7/sep7_testnet_acceptance) echo no-keyring ;;
     stellar-agent-anchor/anchor_testnet_acceptance) echo no-keyring ;;
     stellar-agent-x402-identity/sep10_gate_testnet_acceptance) echo no-keyring ;;
-    stellar-agent-network/fee_bump_testnet) echo no-keyring ;;
-    stellar-agent-network/fee_bump_idempotent_testnet) echo no-keyring ;;
+    stellar-agent-network/oracle_outcome_testnet_acceptance) echo no-keyring ;;
     stellar-agent-pool/pool_testnet_init) echo fixture ;;
     stellar-agent-pool/pool_concurrent_testnet) echo fixture ;;
     stellar-agent-pool/load_testnet) echo fixture ;;
@@ -294,6 +331,7 @@ suite_storage() {
     stellar-agent-mcp/claim_commit_testnet_acceptance) echo fixture ;;
     stellar-agent-mcp/approve_serve_testnet_acceptance) echo fixture ;;
     stellar-agent-mcp/dex_quote_wire_testnet_acceptance) echo fixture ;;
+    stellar-agent-mcp/transaction_status_testnet_acceptance) echo fixture ;;
     stellar-agent-cli/claim_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/pay_policy_v1_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/pay_timeout_reconcile_testnet_acceptance) echo native-capable ;;
@@ -302,6 +340,7 @@ suite_storage() {
     stellar-agent-cli/smart_account_execute_testnet_acceptance) echo native-capable ;;
     stellar-agent-cli/smart_account_multicall_cli_testnet_acceptance) echo fixture ;;
     stellar-agent-cli/cap85_external_ref_cli_testnet_acceptance) echo native-capable ;;
+    stellar-agent-cli/status_receipt_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account/deploy_c_testnet_acceptance) echo no-keyring ;;
     stellar-agent-smart-account/quorum_authorization_info_testnet_acceptance) echo fixture ;;
     stellar-agent-smart-account/smart_account_caps_testnet_acceptance) echo fixture ;;
@@ -334,15 +373,15 @@ suite_features() {
   local crate="$1" feature="$2" target="$3" storage
   storage=$(suite_storage "$crate" "$target") || return 1
   if [ "$storage" = native-capable ]; then
-    if ! grep -qE '^live-platform-keyring *=' "crates/$crate/Cargo.toml"; then
+    if ! grep -qE '^live-platform-keyring *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
       echo "error: native suite $crate/$target lacks live-platform-keyring" >&2
       return 1
     fi
-    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ]; then
+    if [ "${STELLAR_AGENT_TEST_KEYRING-headless}" = platform ] && [[ ",$feature," != *,live-platform-keyring,* ]]; then
       feature="$feature,live-platform-keyring"
     fi
   fi
-  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "crates/$crate/Cargo.toml"; then
+  if [ "$MAINNET_WRITE" = "on" ] && grep -qE '^mainnet-write *=' "$REPO_ROOT/crates/$crate/Cargo.toml"; then
     printf 'mainnet-write,%s\n' "$feature"
   else
     printf '%s\n' "$feature"
@@ -362,8 +401,6 @@ SUITES=(
   "stellar-agent-sep7 testnet-acceptance sep7_testnet_acceptance"
   "stellar-agent-anchor testnet-acceptance anchor_testnet_acceptance"
   "stellar-agent-x402-identity testnet-acceptance sep10_gate_testnet_acceptance"
-  "stellar-agent-network testnet-acceptance fee_bump_testnet"
-  "stellar-agent-network testnet-acceptance fee_bump_idempotent_testnet"
   "stellar-agent-pool testnet-acceptance pool_testnet_init"
   "stellar-agent-pool testnet-acceptance pool_concurrent_testnet"
   "stellar-agent-pool testnet-acceptance load_testnet"
@@ -416,6 +453,12 @@ SUITES=(
   "stellar-agent-approval-remote operator-enroll-browser-acceptance mainnet_presence_browser_acceptance"
   "stellar-agent-approval-remote testnet-acceptance remote_approval_browser_testnet_acceptance"
   "stellar-agent-approval-remote testnet-acceptance rule_proposal_remote_browser_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance provider_preflight_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance,live-platform-keyring platform_provisioning_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance,live-platform-keyring browser_origin_testnet_acceptance"
+  "stellar-agent-network testnet-acceptance,test-hooks oracle_outcome_testnet_acceptance"
+  "stellar-agent-cli testnet-acceptance status_receipt_testnet_acceptance"
+  "stellar-agent-mcp testnet-acceptance transaction_status_testnet_acceptance"
 )
 
 # Validate decimal shares before any build. Length comparisons avoid overflow.
@@ -444,6 +487,21 @@ in_share() {
   fi
 }
 
+# Builds the isolated CLI once per share in the selected feature state.
+build_acceptance_binary() {
+  if [ "$MAINNET_WRITE" = on ]; then
+    cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features mainnet-write,test-helpers --features stellar-agent-network/test-helpers
+  else
+    cargo build --locked --release -p stellar-agent-cli --bin stellar-agent --no-default-features --features test-helpers --features stellar-agent-network/test-helpers
+  fi
+}
+
+# Streams and records each attempt without replacing earlier records.
+# Returns 3 with RECORD_ERROR when the directory or record reservation fails.
+# shellcheck source=.github/scripts/run-testnet-attempt.sh
+# shellcheck disable=SC1091 # The single-file gate does not follow sourced helpers.
+. "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh"
+
 # Runs one suite; prints the cargo output as it streams. Returns 0 on a real
 # pass (at least one test executed), 1 on test failure, 2 on a vacuous pass
 # (the binary ran zero tests, which means the feature gating is broken), 3 on
@@ -451,9 +509,9 @@ in_share() {
 # feature) that a retry cannot change.
 #
 # Sets LAST_SKIPS to the number of self-skip markers the suite printed. Tests
-# that need an unavailable precondition print a SKIP line and return without
-# failing; surfacing the count in the summary keeps a green run honest about
-# what did not execute. Sets LAST_SECONDS to the wall seconds of the attempt.
+# in legacy suites may print a SKIP line for unavailable prerequisites. Provider
+# preflight fails instead; the summary keeps a green run honest about
+# what did not execute. Sets LAST_SECONDS to the wall seconds of the last attempt.
 #
 # Every suite builds with --no-default-features and the list suite_features
 # prints, so mainnet-write is on only under MAINNET_WRITE=on and only for a
@@ -464,9 +522,37 @@ in_share() {
 # suite runs. A suite of TRUSTED_BROWSER_SUITES first prepares its trust
 # directory; a failed setup returns 3 before any cargo call.
 run_suite() {
-  local crate="$1" feature="$2" target="$3" features log status summary executed deterministic tmp_root start
+  local crate="$1" feature="$2" target="$3" features log status tmp_root start
   local -a trust_env=()
   features=$(suite_features "$crate" "$feature" "$target") || return 3
+  if [ "$target" = platform_provisioning_testnet_acceptance ]; then
+    [ "${SHARE+x}" = x ] && [ "${FILTER+x}" = x ] || { platform_prerequisite_failure once; return 1; }
+    local platform_start=$SECONDS platform_status
+    (
+      bundle=$(mktemp -d "${TMPDIR:-/tmp}/platform-bundle.XXXXXX") || exit 3
+      trap 'rm -rf -- "$bundle"' EXIT
+      trap 'exit 1' HUP INT TERM
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" build_platform_provisioning || exit 3
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" TESTNET_ATTEMPT_DIR="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}" EXPECTED_REVISION="$EXPECTED_REVISION" MAINNET_WRITE="$MAINNET_WRITE" SHARE="$SHARE" FILTER="$FILTER" bash "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh" --platform-once
+    )
+    platform_status=$?
+    LAST_SECONDS=$((SECONDS - platform_start))
+    return "$platform_status"
+  fi
+  if [ "$target" = browser_origin_testnet_acceptance ]; then
+    [ "${SHARE+x}" = x ] && [ "${FILTER+x}" = x ] || { browser_prerequisite_failure once; return 1; }
+    local browser_start=$SECONDS browser_status
+    (
+      bundle=$(mktemp -d "${TMPDIR:-/tmp}/browser-bundle.XXXXXX") || exit 3
+      trap 'rm -rf -- "$bundle"' EXIT
+      trap 'exit 1' HUP INT TERM
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" build_browser_origin || exit 3
+      STELLAR_AGENT_ACCEPTANCE_BUNDLE="$bundle" TESTNET_ATTEMPT_DIR="${TESTNET_ATTEMPT_DIR:-$REPO_ROOT/target/tmp/testnet-attempts}" EXPECTED_REVISION="$EXPECTED_REVISION" MAINNET_WRITE="$MAINNET_WRITE" SHARE="$SHARE" FILTER="$FILTER" bash "$REPO_ROOT/.github/scripts/run-testnet-attempt.sh" --browser-once
+    )
+    browser_status=$?
+    LAST_SECONDS=$((SECONDS - browser_start))
+    return "$browser_status"
+  fi
   tmp_root=${TMPDIR:-/tmp}
   start=$SECONDS
   LAST_SKIPS=0
@@ -474,6 +560,7 @@ run_suite() {
     local trust_dir
     mkdir -p "$trust_root"
     trust_dir=$(mktemp -d "$trust_root/attempt.XXXXXX")
+    TEMP_PATHS+=("$trust_dir")
     if ! prepare_browser_trust "$trust_dir"; then
       LAST_SECONDS=$((SECONDS - start))
       echo "error: the browser trust setup for $crate/$target failed; the suite does not run" >&2
@@ -482,6 +569,7 @@ run_suite() {
     trust_env=(STELLAR_AGENT_BROWSER_TRUST_DIR="$trust_dir")
   fi
   log=$(mktemp "${tmp_root%/}/run-testnet-acceptance.XXXXXX")
+  TEMP_PATHS+=("$log")
   if needs_server_child "$crate" "$target"; then
     cargo test -p stellar-agent-cli -p "$crate" --no-default-features --features "$features" --no-run 2>&1 | tee "$log"
     status=${PIPESTATUS[0]}
@@ -492,37 +580,19 @@ run_suite() {
       return 3
     fi
   fi
-  env "${trust_env[@]}" cargo test -p "$crate" --no-default-features --features "$features" --test "$target" \
+  env ${trust_env[@]+"${trust_env[@]}"} cargo test -p "$crate" --no-default-features --features "$features" --test "$target" \
     -- --include-ignored --test-threads=1 --nocapture 2>&1 | tee "$log"
   status=${PIPESTATUS[0]}
   LAST_SECONDS=$((SECONDS - start))
-  # Last harness summary line, e.g.:
-  #   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; ...
-  summary=$(grep -E '^test result:' "$log" | tail -1)
-  executed=$(echo "$summary" | sed -nE 's/^test result: [^.]+\. ([0-9]+) passed; ([0-9]+) failed.*/\1 \2/p' \
-    | awk '{ print $1 + $2 }')
-  LAST_SKIPS=$(grep -cE '\bSKIP\b' "$log")
-  deterministic=0
-  if grep -qE '^error(\[E[0-9]+\])?: (could not compile|no test target)|does not contain (this|these) feature' "$log"; then
-    deterministic=1
-  fi
+  assess_attempt "$log" "$status" "$crate" "$target"
+  status=$?
   rm -f "$log"
-  if [ "$status" -ne 0 ]; then
-    if [ "$deterministic" -eq 1 ]; then
-      return 3
-    fi
-    return 1
-  fi
-  if [ -z "${executed:-}" ] || [ "$executed" -eq 0 ]; then
-    echo "error: $crate/$target passed but executed zero tests (broken feature gating?)" >&2
-    return 2
-  fi
-  return 0
+  return "$status"
 }
 
 # Prints a suite result: the outcome, then in parentheses its notes, the wall
-# seconds of the attempt that produced it, and for a retried suite the wall
-# seconds of all attempts, as in "pass (retry, 412 s, 830 s total)".
+# seconds of the last attempt, and for a retried suite the wall
+# seconds of all attempts. A first failure retains every attempt status.
 format_result() {
   local outcome="$1" notes="$2" attempts="$3" last="$4" total="$5" detail
   detail="${notes:+$notes, }${last} s"
@@ -532,8 +602,186 @@ format_result() {
   printf '%s (%s)\n' "$outcome" "$detail"
 }
 
+# Builds the selected provider target without any acceptance credentials.
+build_provider_preflight() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no features
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = provider_preflight_testnet_acceptance ] || continue
+    features=$(suite_features "$crate" "$feature" "$target") || return 3
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = provider_preflight_testnet_acceptance ] || return 3
+  mkdir -p "$PROVIDER_ARTIFACT" || return 3
+  printf '%s\n' "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" "$target" > "$PROVIDER_ARTIFACT/metadata"
+  [ "$selected" = yes ] || return 0
+  cargo test -p stellar-agent-cli --no-default-features --features "$features" --test provider_preflight_testnet_acceptance --no-run --message-format=json > "$PROVIDER_ARTIFACT/build.jsonl" || return 3
+  python3 - "$PROVIDER_ARTIFACT" <<'PYBUILD'
+import json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+rows = [json.loads(line) for line in (root / "build.jsonl").read_text().splitlines()]
+binaries = [row["executable"] for row in rows if row.get("executable") and row.get("target", {}).get("name") == "provider_preflight_testnet_acceptance"]
+if len(binaries) != 1:
+    raise SystemExit("provider executable missing or ambiguous")
+shutil.copy2(binaries[0], root / "provider-preflight")
+PYBUILD
+}
+
+# Builds the selected oracle outcome target without any acceptance credentials.
+build_oracle_outcome() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no features
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = oracle_outcome_testnet_acceptance ] || continue
+    features=$(suite_features "$crate" "$feature" "$target") || return 3
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = oracle_outcome_testnet_acceptance ] || return 3
+  mkdir -p "$ORACLE_ARTIFACT" || return 3
+  printf '%s\n' "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" "$target" > "$ORACLE_ARTIFACT/metadata"
+  [ "$selected" = yes ] || return 0
+  cargo test -p stellar-agent-network --no-default-features --features "$features" --test oracle_outcome_testnet_acceptance --no-run --message-format=json > "$ORACLE_ARTIFACT/build.jsonl" || return 3
+  python3 - "$ORACLE_ARTIFACT" <<'PYBUILD'
+import json, pathlib, shutil, sys
+root = pathlib.Path(sys.argv[1])
+rows = [json.loads(line) for line in (root / "build.jsonl").read_text().splitlines()]
+binaries = [row["executable"] for row in rows if row.get("executable") and row.get("target", {}).get("name") == "oracle_outcome_testnet_acceptance"]
+if len(binaries) != 1:
+    raise SystemExit("oracle outcome executable missing or ambiguous")
+shutil.copy2(binaries[0], root / "oracle-outcome")
+PYBUILD
+}
+
+# One integration-only no-run build yields the matching CLI and harness.
+build_platform_provisioning() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ ]] || return 2
+  [ "$(git -C "$REPO_ROOT" rev-parse HEAD)" = "$EXPECTED_REVISION" ] || return 2
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = platform_provisioning_testnet_acceptance ] || continue
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = platform_provisioning_testnet_acceptance ] || return 3
+  mkdir -p "$bundle" || return 3
+  if [ "$selected" = yes ]; then
+    # The compiler subprocess removes every operator credential/configuration slot.
+    (
+      while IFS= read -r name; do unset "$name"; done < <(compgen -v STELLAR_AGENT_ACCEPTANCE_)
+      if [ "$MAINNET_WRITE" = on ]; then
+        cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      else
+        cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test platform_provisioning_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      fi
+    ) || return 3
+  fi
+  python3 - "$bundle" "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" <<'PYPLATFORM'
+import hashlib, json, pathlib, platform, shutil, sys
+root = pathlib.Path(sys.argv[1])
+revision, state, share, selection_filter, selected = sys.argv[2:]
+test_features = ['live-platform-keyring', 'test-helpers', 'testnet-acceptance']
+manifest = dict(schema=1, revision=revision, mainnet_write=state == 'on', target=platform.machine() + '-unknown-linux-gnu', test_features=test_features, share=share, filter=selection_filter, selected=selected == 'yes')
+if selected == 'yes':
+    rows = [json.loads(line) for line in (root / 'build.jsonl').read_text().splitlines()]
+    features = sorted(test_features + (['mainnet-write'] if state == 'on' else []))
+    for role, name, kind, is_test, filename in [('cli', 'stellar-agent', 'bin', False, 'stellar-agent'), ('harness', 'platform_provisioning_testnet_acceptance', 'test', True, 'platform-provisioning')]:
+        matches = [row for row in rows if row.get('reason') == 'compiler-artifact' and row.get('target', {}).get('name') == name and row['target']['kind'] == [kind] and row.get('profile', {}).get('test') == is_test and row.get('executable')]
+        if len(matches) != 1 or sorted(matches[0]['features']) != features:
+            raise SystemExit('platform artifact missing, ambiguous or feature-mismatched')
+        destination = root / filename
+        shutil.copy2(matches[0]['executable'], destination)
+        manifest[role] = dict(path=filename, sha256=hashlib.sha256(destination.read_bytes()).hexdigest())
+(root / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+PYPLATFORM
+}
+
+# One integration-only no-run build yields the matching CLI and browser harness.
+build_browser_origin() {
+  check_mainnet_write && check_test_keyring && check_share && check_suite_completeness || return 2
+  local index crate feature target selected=no bundle="$STELLAR_AGENT_ACCEPTANCE_BUNDLE"
+  [[ "${EXPECTED_REVISION-}" =~ ^[0-9a-f]{40}$ ]] || return 2
+  [ "$(git -C "$REPO_ROOT" rev-parse HEAD)" = "$EXPECTED_REVISION" ] || return 2
+  for index in "${!SUITES[@]}"; do
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [ "$target" = browser_origin_testnet_acceptance ] || continue
+    if in_share "$index" && [[ "$crate/$target" == *"$FILTER"* ]]; then selected=yes; fi
+    break
+  done
+  [ "$target" = browser_origin_testnet_acceptance ] || return 3
+  mkdir -p "$bundle" || return 3
+  if [ "$selected" = yes ]; then
+    # The compiler subprocess removes every operator credential/configuration slot.
+    (
+      while IFS= read -r name; do unset "$name"; done < <(compgen -v STELLAR_AGENT_ACCEPTANCE_)
+      if [ "$MAINNET_WRITE" = on ]; then
+        cargo test -p stellar-agent-cli --no-default-features --features mainnet-write,testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      else
+        cargo test -p stellar-agent-cli --no-default-features --features testnet-acceptance,live-platform-keyring --test browser_origin_testnet_acceptance --no-run --message-format=json > "$bundle/build.jsonl"
+      fi
+    ) || return 3
+  fi
+  python3 - "$bundle" "$EXPECTED_REVISION" "$MAINNET_WRITE" "$SHARE" "$FILTER" "$selected" <<'PYBROWSER'
+import hashlib, json, pathlib, platform, shutil, sys
+root = pathlib.Path(sys.argv[1])
+revision, state, share, selection_filter, selected = sys.argv[2:]
+test_features = ['live-platform-keyring', 'test-helpers', 'testnet-acceptance']
+manifest = dict(schema=1, revision=revision, mainnet_write=state == 'on', target=platform.machine() + '-unknown-linux-gnu', test_features=test_features, share=share, filter=selection_filter, selected=selected == 'yes')
+if selected == 'yes':
+    rows = [json.loads(line) for line in (root / 'build.jsonl').read_text().splitlines()]
+    features = sorted(test_features + (['mainnet-write'] if state == 'on' else []))
+    for role, name, kind, is_test, filename in [('cli', 'stellar-agent', 'bin', False, 'stellar-agent'), ('harness', 'browser_origin_testnet_acceptance', 'test', True, 'browser-origin')]:
+        matches = [row for row in rows if row.get('reason') == 'compiler-artifact' and row.get('target', {}).get('name') == name and row['target']['kind'] == [kind] and row.get('profile', {}).get('test') == is_test and row.get('executable')]
+        if len(matches) != 1 or sorted(matches[0]['features']) != features:
+            raise SystemExit('browser artifact missing, ambiguous or feature-mismatched')
+        destination = root / filename
+        shutil.copy2(matches[0]['executable'], destination)
+        manifest[role] = dict(path=filename, sha256=hashlib.sha256(destination.read_bytes()).hexdigest())
+(root / 'manifest.json').write_text(json.dumps(manifest, sort_keys=True) + '\n')
+PYBROWSER
+}
+
 main() {
-  local line crate feature target suite rc attempts suite_seconds outcome notes result leg_start leg_seconds i
+  local line crate feature target suite rc first_rc attempts suite_seconds outcome notes result leg_start leg_seconds i
+  local delegated=0
+  if [ -n "${PROVIDER_ARTIFACT-}" ]; then
+    PROVIDER_ARTIFACT=$(absolutize_path "$PROVIDER_ARTIFACT")
+  fi
+  if [ -n "${ORACLE_ARTIFACT-}" ]; then
+    ORACLE_ARTIFACT=$(absolutize_path "$ORACLE_ARTIFACT")
+  fi
+  if [ -n "${STELLAR_AGENT_ACCEPTANCE_BUNDLE-}" ]; then
+    STELLAR_AGENT_ACCEPTANCE_BUNDLE=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_BUNDLE")
+  fi
+  if [ -n "${STELLAR_AGENT_ACCEPTANCE_CLI-}" ]; then
+    STELLAR_AGENT_ACCEPTANCE_CLI=$(absolutize_path "$STELLAR_AGENT_ACCEPTANCE_CLI")
+    export STELLAR_AGENT_ACCEPTANCE_CLI
+  fi
+  if [ -n "${TESTNET_ATTEMPT_DIR-}" ]; then
+    TESTNET_ATTEMPT_DIR=$(absolutize_path "$TESTNET_ATTEMPT_DIR")
+  fi
+  if [ -n "${GITHUB_STEP_SUMMARY-}" ]; then
+    GITHUB_STEP_SUMMARY=$(absolutize_path "$GITHUB_STEP_SUMMARY")
+  fi
+  if [ -n "${STELLAR_AGENT_PAYMENT_EVIDENCE_DIR-}" ]; then
+    STELLAR_AGENT_PAYMENT_EVIDENCE_DIR=$(absolutize_path "$STELLAR_AGENT_PAYMENT_EVIDENCE_DIR")
+    export STELLAR_AGENT_PAYMENT_EVIDENCE_DIR
+  fi
+  cd "$REPO_ROOT" || return 1
+  case "${1-}" in
+    '') ;;
+    --delegate-provider-preflight) delegated=1 ;;
+    --build-provider-preflight) build_provider_preflight; return $? ;;
+    --build-oracle-outcome) build_oracle_outcome; return $? ;;
+    --build-platform-provisioning) build_platform_provisioning; return $? ;;
+    --build-browser-origin) build_browser_origin; return $? ;;
+    *) echo 'error: unknown acceptance execution mode' >&2; return 2 ;;
+  esac
   check_mainnet_write || exit 2
   check_test_keyring || exit 2
   check_share || exit 2
@@ -548,6 +796,23 @@ main() {
   if [ "$matched" -eq 0 ]; then
     echo "error: no suite matched FILTER='$FILTER'" >&2
     exit 2
+  fi
+
+  local legacy=0
+  for index in "${!SUITES[@]}"; do
+    in_share "$index" || continue
+    read -r crate feature target <<< "${SUITES[$index]}"
+    [[ "$crate/$target" == *"$FILTER"* ]] || continue
+    if [ "$target" != platform_provisioning_testnet_acceptance ] && [ "$target" != browser_origin_testnet_acceptance ] && { [[ "$target" != provider_preflight_testnet_acceptance && "$target" != oracle_outcome_testnet_acceptance ]] || [ "$delegated" -eq 0 ]; }; then legacy=1; fi
+    if [[ "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance ]] && [ "$delegated" -eq 0 ] && [ "${STELLAR_AGENT_TEST_KEYRING-headless}" != platform ]; then
+      echo 'error: selected protected acceptance requires platform storage' >&2
+      return 2
+    fi
+  done
+
+  if [ "$legacy" -eq 1 ]; then
+    prepare_legacy_home || exit 3
+  build_acceptance_binary || exit 3
   fi
 
   report_status=()
@@ -566,14 +831,20 @@ main() {
     if [ -n "$FILTER" ] && [[ "$suite" != *"$FILTER"* ]]; then
       continue
     fi
+    if [ "$delegated" -eq 1 ] && [[ "$target" = provider_preflight_testnet_acceptance || "$target" = platform_provisioning_testnet_acceptance || "$target" = browser_origin_testnet_acceptance || "$target" = oracle_outcome_testnet_acceptance ]]; then
+      echo "delegated: $suite (credentialed prebuilt execution required)"
+      continue
+    fi
     if [ "$ran" -gt 0 ]; then
       echo "pacing: sleeping ${PACE}s before the next suite"
       sleep "$PACE"
     fi
     ran=$((ran + 1))
     echo "::group::$suite [storage=$(suite_storage "$crate" "$target")]"
-    run_suite "$crate" "$feature" "$target"
+    ATTEMPT_STATUSES=""
+    record_attempt "$crate" "$feature" "$target"
     rc=$?
+    first_rc=$rc
     attempts=1
     suite_seconds=$LAST_SECONDS
     # A vacuous pass (2) and a compile, unknown-target, or unknown-feature
@@ -582,40 +853,41 @@ main() {
     if [ "$rc" -eq 1 ]; then
       echo "suite $suite failed; retrying once after ${RETRY_COOLDOWN}s cooldown"
       sleep "$RETRY_COOLDOWN"
-      run_suite "$crate" "$feature" "$target"
+      record_attempt "$crate" "$feature" "$target"
       rc=$?
       attempts=2
       suite_seconds=$((suite_seconds + LAST_SECONDS))
-      if [ "$rc" -ne 0 ] && is_browser_suite "$target"; then
+      if [ "$rc" -eq 1 ] && is_browser_suite "$target"; then
         # Headless-Chromium page-load failures are a distinct environmental
         # flake from the rest of this suite's dependencies; browser suites
         # get one additional retry beyond the universal retry-once default.
         echo "browser suite $suite failed twice; retrying once more after \
 ${BROWSER_RETRY_COOLDOWN}s cooldown"
         sleep "$BROWSER_RETRY_COOLDOWN"
-        run_suite "$crate" "$feature" "$target"
+        record_attempt "$crate" "$feature" "$target"
         rc=$?
         attempts=3
         suite_seconds=$((suite_seconds + LAST_SECONDS))
       fi
     fi
     notes=""
-    if [ "$rc" -eq 0 ]; then
+    if [ "$first_rc" -eq 0 ]; then
       outcome="pass"
-      case "$attempts" in
-        2) notes="retry" ;;
-        3) notes="retry 2" ;;
-      esac
       if [ "${LAST_SKIPS:-0}" -gt 0 ]; then
         notes="${notes:+$notes, }${LAST_SKIPS} skip marker(s)"
       fi
     else
       outcome="FAIL"
       failures=$((failures + 1))
-      if [ "$attempts" -eq 1 ] && [ "$rc" -eq 2 ]; then
+      if [ -n "$RECORD_ERROR" ]; then
+        notes="$RECORD_ERROR"
+      elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 2 ]; then
         notes="vacuous: zero tests executed"
       elif [ "$attempts" -eq 1 ] && [ "$rc" -eq 3 ]; then
         notes="build or target error"
+      fi
+      if [ -n "$ATTEMPT_STATUSES" ]; then
+        notes="${notes:+$notes, }$ATTEMPT_STATUSES"
       fi
     fi
     result=$(format_result "$outcome" "$notes" "$attempts" "$LAST_SECONDS" "$suite_seconds")
@@ -655,7 +927,7 @@ ${BROWSER_RETRY_COOLDOWN}s cooldown"
     exit 1
   fi
   echo ""
-  echo "all suites passed"
+  if [ "$delegated" -eq 1 ]; then echo "legacy suites passed; delegated result required"; else echo "all suites passed"; fi
 }
 
 # The run starts only when the script is executed; a test sources it for its

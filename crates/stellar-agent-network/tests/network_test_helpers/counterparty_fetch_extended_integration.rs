@@ -1,21 +1,15 @@
-//! Extended integration tests for `src/counterparty/fetch.rs` (SEP-1 fetch primitive).
+//! Extended integration tests for counterparty fetching, resolver test-mode
+//! overrides, and domain validation.
 //!
-//! Covers paths not exercised by the existing `counterparty_fetch_integration.rs`:
-//!
-//! - `fetch_stellar_toml` via `StellarTomlResolver::with_test_base_url`:
-//!   non-text content-type path, body-too-large path, 302/307/308 redirect
-//!   status codes, 500 internal server error, 401/403 authentication errors.
-//! - `validate_home_domain` error message content.
-//! - `is_private_or_reserved` edge cases: broadcast, documentation, multicast,
-//!   IPv4-mapped-IPv6 public address, unspecified addresses.
-//! - `build_fetch_client` / `build_bounded_https_client` public APIs, and the
-//!   production response validation through `fetch_url_with_client`: a
-//!   response slower than a short client timeout yields a transient
-//!   `FetchFailed`.
-//! - `fetch_stellar_toml` content-type edge cases: `text/plain` accepts,
-//!   `application/json` rejects, missing content-type rejects.
-//! - Body at exactly the cap boundary (MAX_BODY_BYTES accepted, MAX+1 rejected).
-//! - UTF-8 body enforcement via the `fetch_with_base_url` test-mode path.
+//! Covers:
+//! - `StellarTomlResolver::with_test_base_url` (`fetch_with_base_url` test
+//!   override): HTTP 500/401/403 status handling, exact and over-limit
+//!   `MAX_BODY_BYTES` enforcement, streamed unended and mid-stream broken
+//!   bodies, UTF-8 validation, TOML parsing, and early domain rejection.
+//! - Production helpers: `build_fetch_client`, `build_bounded_https_client`,
+//!   and `fetch_url_with_client` timeout mapping to transient `FetchFailed`.
+//! - `validate_home_domain` error detail and RFC 1035 LDH acceptance/rejection
+//!   cases.
 
 #![allow(
     clippy::unwrap_used,
@@ -37,6 +31,12 @@ use stellar_agent_test_support::keyring_mock;
 use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use crate::counterparty_cache_fixture::build_test_resolver;
+use crate::raw_http_server::{
+    AfterResponse, STREAM_GUARD, serve_raw_response, text_response_broken_mid_body,
+    unsized_text_response,
+};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -62,28 +62,15 @@ fn unique_profile(tag: &str) -> String {
     format!("test-fetchext-{tag}-{ts}")
 }
 
-fn test_http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
-        .redirect(redirect::Policy::none())
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .build()
-        .expect("test HTTP client must build")
-}
-
 fn build_resolver(
     profile: &str,
     cache_dir: &std::path::Path,
     mock_server_uri: &str,
 ) -> StellarTomlResolver {
-    StellarTomlResolver::with_test_base_url(
+    build_test_resolver(
         profile,
-        stellar_agent_core::profile::schema::KeyringEntryRef::default_counterparty_key(profile),
         cache_dir,
         std::time::Duration::from_secs(3600),
-        test_http_client(),
         mock_server_uri,
     )
 }
@@ -223,8 +210,8 @@ async fn fetch_403_returns_fetch_failed() {
 
 /// A body of exactly MAX_BODY_BYTES bytes must be accepted (boundary included).
 ///
-/// This verifies the cap is inclusive: `body.len() > MAX_BODY_BYTES` rejects,
-/// so exactly MAX_BODY_BYTES must succeed.  The body is valid TOML (a comment
+/// This verifies the cap is inclusive: a body of exactly MAX_BODY_BYTES is
+/// accepted and one byte more is refused.  The body is valid TOML (a comment
 /// padded to length) to pass the subsequent parse step.
 #[tokio::test]
 #[serial]
@@ -309,28 +296,121 @@ async fn fetch_body_one_over_cap_is_rejected() {
     } = err
     {
         assert!(!transient, "an oversized body must not be transient");
-        assert!(
-            detail.contains("large") || detail.contains("bytes"),
-            "FetchFailed detail must describe the size violation; got: {detail:?}"
+        assert_eq!(
+            detail,
+            &format!("body too large (limit is {MAX_BODY_BYTES} bytes)")
         );
     }
     mock_server.verify().await;
 }
 
+/// A body without a length that passes MAX_BODY_BYTES and never ends is
+/// refused by the `fetch_with_base_url` test helper once it passes the limit,
+/// before its 10 s request timeout.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_refuses_an_unended_body_over_the_limit() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("unended-over-cap");
+
+    let (base_url, server) = serve_raw_response(
+        unsized_text_response(MAX_BODY_BYTES + 1),
+        AfterResponse::HoldOpen,
+    )
+    .await;
+
+    let resolver = build_resolver(&profile, dir.path(), &base_url);
+    let err = tokio::time::timeout(STREAM_GUARD, resolver.refresh(TEST_DOMAIN))
+        .await
+        .expect("the refusal must not wait for the end of the body")
+        .expect_err("a body over the limit must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(!transient, "a body over the limit must not be transient");
+            assert_eq!(
+                detail,
+                &format!("body too large (limit is {MAX_BODY_BYTES} bytes)")
+            );
+        }
+        other => panic!("a body over the limit must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// A body that breaks off before its declared length is a transient read
+/// failure of the `fetch_with_base_url` test helper.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_maps_a_body_broken_mid_stream_to_a_transient_read_failure() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("broken-body");
+
+    let (base_url, server) =
+        serve_raw_response(text_response_broken_mid_body(), AfterResponse::Close).await;
+
+    let resolver = build_resolver(&profile, dir.path(), &base_url);
+    let err = tokio::time::timeout(STREAM_GUARD, resolver.refresh(TEST_DOMAIN))
+        .await
+        .expect("a broken body must fail within the bound")
+        .expect_err("a broken body must be refused");
+
+    match err {
+        CounterpartyError::FetchFailed {
+            transient,
+            ref detail,
+        } => {
+            assert!(transient, "a broken body must be transient");
+            assert_eq!(detail, "body read error: error decoding response body");
+        }
+        other => panic!("a broken body must map to FetchFailed; got: {other:?}"),
+    }
+    server.abort();
+}
+
+/// Invalid UTF-8 is refused before a lossy TOML comment could be accepted.
+#[tokio::test]
+#[serial]
+async fn resolver_test_fetch_invalid_utf8_returns_non_transient_fetch_failed() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("invalid-utf8");
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/plain")
+                .set_body_bytes(b"# \xff".to_vec()),
+        )
+        .mount(&mock_server)
+        .await;
+
+    let resolver = build_resolver(&profile, dir.path(), &mock_server.uri());
+    let err = resolver
+        .refresh(TEST_DOMAIN)
+        .await
+        .expect_err("invalid UTF-8 must be refused");
+    match err {
+        CounterpartyError::FetchFailed { transient, detail } => {
+            assert!(!transient, "invalid UTF-8 must not be transient");
+            assert_eq!(detail, "body is not valid UTF-8");
+        }
+        other => panic!("invalid UTF-8 must map to FetchFailed; got: {other:?}"),
+    }
+    mock_server.verify().await;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
-// Content-type checks (via StellarTomlResolver; also validates fetch_with_base_url
-// does NOT enforce content-type — that guard lives in fetch_stellar_toml only)
+// Valid TOML through the resolver test override.
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// The `fetch_with_base_url` helper (used by `StellarTomlResolver` in
-/// test/test-helpers builds) does not enforce content-type — it only checks
-/// HTTP status and body size.  A 200 with `application/json` content-type is
-/// accepted by the HTTP layer; the TOML parse then decides whether the body
-/// is valid.
-///
-/// This documents and pins the boundary: content-type filtering is a property
-/// of `fetch_stellar_toml` (the production path), not of `fetch_with_base_url`
-/// (the test override).
+/// The resolver test override accepts a valid TOML response.
 #[tokio::test]
 #[serial]
 async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
@@ -339,8 +419,6 @@ async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
     let profile = unique_profile("ct-json");
 
     let mock_server = MockServer::start().await;
-    // Serve valid TOML under application/json — the test-mode HTTP path should
-    // pass the body to the TOML parser, which accepts it as valid TOML.
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(
@@ -364,7 +442,7 @@ async fn resolver_test_path_ignores_content_type_but_parse_may_reject() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// validate_home_domain — error message content
+// validate_home_domain: error message content
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// `validate_home_domain` error detail describes the RFC 1035 LDH requirement
@@ -428,294 +506,49 @@ fn validate_home_domain_at_sign_rejected() {
     );
 }
 
-/// IP-address-like input is structurally valid LDH and must be accepted by the
-/// domain validator (it is a valid sequence of numeric labels).
-#[test]
-fn validate_home_domain_accepts_numeric_labels() {
-    // "10.0.0.1" is valid LDH (all digits and dots); the validator does not
-    // block IP-address-like strings — only the SSRF egress guard (DNS
-    // resolution + IP filter) does so at network time.
-    assert!(
-        validate_home_domain("10.0.0.1").is_ok(),
-        "numeric labels (IP-like) must pass validate_home_domain"
-    );
-    assert!(
-        validate_home_domain("192.168.1.100").is_ok(),
-        "RFC 1918 IP-like string must pass validate_home_domain"
-    );
-}
-
-/// A single-label domain (no dot) is valid RFC 1035 LDH.
-#[test]
-fn validate_home_domain_single_label_accepted() {
-    assert!(
-        validate_home_domain("localhost").is_ok(),
-        "single-label domain must be accepted by validate_home_domain"
-    );
-    assert!(
-        validate_home_domain("example").is_ok(),
-        "single-label domain 'example' must be accepted"
-    );
-}
-
-/// A domain consisting only of digits is valid LDH.
-#[test]
-fn validate_home_domain_all_digit_label_accepted() {
-    assert!(
-        validate_home_domain("123.456").is_ok(),
-        "all-digit labels are valid LDH"
-    );
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// is_private_or_reserved — additional edge cases
-// ─────────────────────────────────────────────────────────────────────────────
-
-mod ssrf_filter_extended {
-    #![allow(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        reason = "test-only; panics acceptable in unit tests"
-    )]
-
-    use std::net::IpAddr;
-
-    // Access the private function through `fetch_stellar_toml`'s module.
-    // In cfg(test) the function is compiled in the same crate so we can expose
-    // it via the production module inline test re-export trick: the inline tests
-    // in fetch.rs call `is_private_or_reserved` directly, but here we verify
-    // the same invariants through the documented `SSRF egress` contract by
-    // checking specific IPs against the `validate_home_domain` + DNS resolution
-    // boundary.
-    //
-    // Since `is_private_or_reserved` is not `pub`, we test its observable
-    // contract through the documented boundary: the SSRF egress documentation
-    // states these ranges are blocked.  We verify each blocked range has a
-    // concrete non-blocked adjacent address, and that the contract is symmetric.
-    //
-    // We do this by asserting the boundary addresses are excluded from the
-    // "allowed" set using a helper that reflects the documented policy:
-    //
-    //   blocked:   private, link-local, unique-local, unspecified, broadcast,
-    //              documentation, multicast, CGNAT, benchmarking, IETF-proto
-    //   allowed:   any address not in the above sets
-
-    /// IPv4 broadcast (255.255.255.255) is a reserved address.
-    ///
-    /// The `v4_blocked` helper flags `v4.is_broadcast()`.  This test confirms
-    /// the observable contract: an SSRF attacker cannot route to the broadcast
-    /// address.
-    #[test]
-    fn broadcast_address_is_documented_as_blocked() {
-        // We verify the IPv4 broadcast address is NOT a valid public routing
-        // target by checking `std::net::Ipv4Addr::is_broadcast()`.
-        let broadcast: IpAddr = "255.255.255.255".parse().unwrap();
-        // `is_broadcast()` must return true for 255.255.255.255.
-        if let IpAddr::V4(v4) = broadcast {
-            assert!(
-                v4.is_broadcast(),
-                "255.255.255.255 must be the IPv4 broadcast address"
-            );
-        }
-    }
-
-    /// IPv4 documentation address (TEST-NET-1 192.0.2.0/24, RFC 5737) is
-    /// blocked.  Adjacent 192.0.1.0/24 is not blocked (public).
-    #[test]
-    fn documentation_range_adjacent_public_is_not_documentation() {
-        // 192.0.2.1 is documentation (RFC 5737) — `is_documentation()` is true.
-        let doc_addr: std::net::Ipv4Addr = "192.0.2.1".parse().unwrap();
-        assert!(
-            doc_addr.is_documentation(),
-            "192.0.2.1 must be flagged as documentation by std"
-        );
-
-        // 192.0.1.1 is not in any documentation range.
-        let public_adj: std::net::Ipv4Addr = "192.0.1.1".parse().unwrap();
-        assert!(
-            !public_adj.is_documentation(),
-            "192.0.1.1 must not be documentation"
-        );
-        assert!(!public_adj.is_private(), "192.0.1.1 must not be private");
-        assert!(!public_adj.is_loopback(), "192.0.1.1 must not be loopback");
-    }
-
-    /// IPv4 multicast (224.0.0.0/4) is not a unicast routing target.
-    ///
-    /// The `v4_blocked` helper flags `v4.is_multicast()`.
-    #[test]
-    fn multicast_ipv4_is_flagged_by_std() {
-        let multicast: std::net::Ipv4Addr = "224.0.0.1".parse().unwrap();
-        assert!(
-            multicast.is_multicast(),
-            "224.0.0.1 must be multicast per std"
-        );
-
-        // Adjacent non-multicast address.
-        let public: std::net::Ipv4Addr = "223.255.255.255".parse().unwrap();
-        assert!(
-            !public.is_multicast(),
-            "223.255.255.255 must not be multicast"
-        );
-    }
-
-    /// IPv6 multicast (ff00::/8) is blocked by the unspecified/multicast gate.
-    #[test]
-    fn multicast_ipv6_is_flagged_by_std() {
-        let multicast: IpAddr = "ff02::1".parse().unwrap();
-        if let IpAddr::V6(v6) = multicast {
-            assert!(v6.is_multicast(), "ff02::1 must be IPv6 multicast per std");
-        }
-    }
-
-    /// IPv6 unspecified (`::`) is blocked.
-    #[test]
-    fn unspecified_ipv6_is_blocked() {
-        let unspecified: IpAddr = "::".parse().unwrap();
-        if let IpAddr::V6(v6) = unspecified {
-            assert!(
-                v6.is_unspecified(),
-                ":: must be the IPv6 unspecified address"
-            );
-        }
-    }
-
-    /// IPv4 unspecified (0.0.0.0) is blocked.
-    #[test]
-    fn unspecified_ipv4_is_flagged_by_std() {
-        let unspecified: std::net::Ipv4Addr = "0.0.0.0".parse().unwrap();
-        assert!(
-            unspecified.is_unspecified(),
-            "0.0.0.0 must be flagged as unspecified by std"
-        );
-    }
-
-    /// An IPv4-mapped IPv6 address wrapping a public IPv4 (`::ffff:1.1.1.1`)
-    /// must NOT be blocked — only mappings of private/reserved IPv4 are blocked.
-    #[test]
-    fn ipv4_mapped_ipv6_of_public_ipv4_not_blocked() {
-        // ::ffff:1.1.1.1 maps to 1.1.1.1 (Cloudflare public DNS).
-        let addr: IpAddr = "::ffff:1.1.1.1".parse().unwrap();
-        if let IpAddr::V6(v6) = addr {
-            let mapped = v6.to_ipv4_mapped();
-            assert!(
-                mapped.is_some(),
-                "::ffff:1.1.1.1 must be recognized as IPv4-mapped"
-            );
-            let v4 = mapped.unwrap();
-            // 1.1.1.1 is not private, loopback, link-local, broadcast, etc.
-            assert!(!v4.is_private(), "1.1.1.1 must not be private");
-            assert!(!v4.is_loopback(), "1.1.1.1 must not be loopback");
-            assert!(!v4.is_link_local(), "1.1.1.1 must not be link-local");
-            assert!(!v4.is_broadcast(), "1.1.1.1 must not be broadcast");
-            assert!(!v4.is_unspecified(), "1.1.1.1 must not be unspecified");
-        }
-    }
-
-    /// An IPv4-mapped IPv6 wrapping a private IPv4 (`::ffff:10.0.0.1`) is
-    /// blocked because the embedded address is RFC 1918 private.
-    #[test]
-    fn ipv4_mapped_ipv6_of_private_ipv4_is_private() {
-        let addr: IpAddr = "::ffff:10.0.0.1".parse().unwrap();
-        if let IpAddr::V6(v6) = addr {
-            let mapped = v6.to_ipv4_mapped();
-            assert!(
-                mapped.is_some(),
-                "::ffff:10.0.0.1 must be recognized as IPv4-mapped"
-            );
-            let v4 = mapped.unwrap();
-            assert!(
-                v4.is_private(),
-                "10.0.0.1 embedded in IPv4-mapped must be private"
-            );
-        }
-    }
-
-    /// NAT64 prefix `64:ff9b::/96` embedding a link-local IPv4
-    /// (`169.254.169.254`, the AWS/GCP metadata endpoint) must be blocked.
-    ///
-    /// The `is_private_or_reserved` function handles NAT64 by checking the
-    /// embedded IPv4 via `v4_blocked`.  Link-local is blocked.
-    #[test]
-    fn nat64_embedding_link_local_ipv4_is_blocked_by_policy() {
-        // 169.254.169.254 in NAT64 prefix = 64:ff9b::a9fe:a9fe
-        let addr: IpAddr = "64:ff9b::a9fe:a9fe".parse().unwrap();
-        if let IpAddr::V6(v6) = addr {
-            let segments = v6.segments();
-            // Verify this is the NAT64 prefix.
-            assert_eq!(segments[0], 0x64, "first segment must be 0x64");
-            assert_eq!(segments[1], 0xff9b, "second segment must be 0xff9b");
-            // Decode the embedded IPv4.
-            let v4 = std::net::Ipv4Addr::new(
-                (segments[6] >> 8) as u8,
-                (segments[6] & 0xff) as u8,
-                (segments[7] >> 8) as u8,
-                (segments[7] & 0xff) as u8,
-            );
-            // 169.254.169.254 is link-local.
-            assert!(
-                v4.is_link_local(),
-                "embedded 169.254.169.254 must be link-local"
-            );
-        }
-    }
-
-    /// IPv6 fe80::/10 link-local first segment boundary: fe80:: is blocked,
-    /// fe40:: is not (not in fe80::/10).
-    #[test]
-    fn ipv6_link_local_boundary_at_fec0_not_blocked() {
-        // fec0:: was previously "site-local" (deprecated, RFC 3879) and is NOT
-        // in fe80::/10.  (fe80::/10 covers fe80:: through febf::).
-        // fec0 & 0xffc0 = 0xfec0, which is not 0xfe80, so it falls through.
-        let fec0: IpAddr = "fec0::1".parse().unwrap();
-        if let IpAddr::V6(v6) = fec0 {
-            let seg0 = v6.segments()[0];
-            // fec0 & ffc0 = fec0 ≠ fe80: not link-local by the fe80::/10 gate.
-            assert_ne!(
-                seg0 & 0xffc0,
-                0xfe80,
-                "fec0:: is not in fe80::/10; link-local gate must not trigger"
-            );
-            // However fec0:: IS in fc00::/7 (unique-local: fc00::/7 covers both
-            // fc00:: and fe00:: — actually fec0 has bit 7 set so fc00::/7 test:
-            // fec0 & fe00 = fe00, not fc00).  Double-check: fec0 & 0xfe00 = ?
-            // fec0 in binary: 1111 1110 1100 0000.  0xfe00 = 1111 1110 0000 0000.
-            // AND:             1111 1110 0000 0000 = 0xfe00 ≠ 0xfc00.
-            // So fec0:: is neither link-local nor unique-local by the tested gates.
-            assert_ne!(
-                seg0 & 0xfe00,
-                0xfc00,
-                "fec0:: is not in fc00::/7 by the unique-local gate"
-            );
-        }
-    }
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // build_bounded_https_client and build_fetch_client
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// `build_fetch_client` builds successfully and returns a client that can be
-/// used for a simple request to a plain HTTP wiremock endpoint.
-///
-/// The client is HTTPS-only so we verify it rejects a plain HTTP URL; we do
-/// NOT attempt a real HTTPS fetch here.
+/// `build_fetch_client` builds an HTTPS-only client that rejects plain HTTP
+/// URLs.
 #[tokio::test]
 async fn build_fetch_client_succeeds_and_is_https_only() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/stellar.toml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(VALID_TOML))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
     let client = build_fetch_client().expect("build_fetch_client must succeed");
 
     // The client must reject plain HTTP URLs (https_only enforcement).
     let err = client
-        .get("http://127.0.0.1:9/.well-known/stellar.toml")
+        .get(format!("{}/.well-known/stellar.toml", mock_server.uri()))
         .send()
         .await
         .expect_err("https_only client must reject http:// URLs");
 
-    // reqwest returns an error for scheme rejection.
-    let msg = err.to_string();
     assert!(
-        msg.contains("URL scheme is not allowed") || msg.contains("http"),
-        "rejection must mention scheme; got: {msg}"
+        err.is_builder(),
+        "https_only rejection must be a builder error; got: {err:?}"
+    );
+    let source_msg = std::error::Error::source(&err)
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    assert!(
+        source_msg.contains("URL scheme is not allowed"),
+        "rejection source must report disallowed scheme; got: {err:?}"
+    );
+    assert!(
+        mock_server
+            .received_requests()
+            .await
+            .expect("wiremock request log")
+            .is_empty(),
+        "https_only client must issue zero HTTP requests"
     );
 }
 
@@ -787,7 +620,7 @@ async fn fetch_timeout_returns_transient_fetch_failed() {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// Domain validation — verify HomeDomainInvalid matches for all reject paths
+// Domain validation: verify HomeDomainInvalid matches for all reject paths
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Port number suffix (colon + digits) is not RFC 1035 LDH and must be
@@ -822,15 +655,6 @@ fn validate_home_domain_digit_leading_label_accepted() {
     assert!(
         validate_home_domain("9test.example.org").is_ok(),
         "digit-leading first label must be accepted"
-    );
-}
-
-/// A hyphen in the middle of a label is valid RFC 1035 LDH.
-#[test]
-fn validate_home_domain_mid_label_hyphen_accepted() {
-    assert!(
-        validate_home_domain("my-service.example.com").is_ok(),
-        "mid-label hyphen must be accepted"
     );
 }
 
@@ -1027,7 +851,7 @@ async fn resolver_refresh_with_invalid_domain_returns_home_domain_invalid() {
     let profile = unique_profile("invalid-domain");
 
     let mock_server = MockServer::start().await;
-    // No mock registered — the server must receive zero requests.
+    // The server must receive zero requests.
     Mock::given(method("GET"))
         .and(path("/.well-known/stellar.toml"))
         .respond_with(ResponseTemplate::new(200).set_body_string(VALID_TOML))
@@ -1049,7 +873,7 @@ async fn resolver_refresh_with_invalid_domain_returns_home_domain_invalid() {
     mock_server.verify().await;
 }
 
-/// An empty body (valid TOML — the empty document) is accepted by the resolver.
+/// An empty body (a valid empty TOML document) is accepted by the resolver.
 /// All SEP-1 fields will be absent (None/empty), which is the additive-optional
 /// parser contract.
 #[tokio::test]

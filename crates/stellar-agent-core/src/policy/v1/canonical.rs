@@ -9,8 +9,11 @@
 //! 1. The `[signature]` table is **excluded** from the output.
 //! 2. Included keys: `version` (top-level integer), `scope` (top-level string),
 //!    `[[rules]]` array (in original declaration order). Version 2 also signs
-//!    `sequence` and the optional mainnet binding before the rules. A present
-//!    `owner_rotation` table is signed in either version.
+//!    `sequence`, optional `engine`, and the optional protections table before
+//!    the rules. The protections table is accepted under `[protections]` or
+//!    `[mainnet]` (holding both together is refused), is always emitted under
+//!    `[mainnet]`, and signs an optional `chain` key first when present. A
+//!    present `owner_rotation` table is signed in either version.
 //!    Both versions include a present root `contract_transfer_max_fee_stroops`
 //!    after `scope`, without inserting a default when it is absent.
 //! 3. Field order within each rule is fixed: `match`, `criteria`, `decision`,
@@ -24,7 +27,7 @@
 //!    policy schema before it verifies the signature (see
 //!    [`crate::policy::v1::schema::validate_policy_keys`]), so every key the
 //!    loader reads, the `[signature]` table excepted, is in the signed bytes.
-//! 5. The mainnet binding's `approval_credentials` array is validated and
+//! 5. The protections table's `approval_credentials` array is validated and
 //!    emitted sorted by raw credential ID, each entry an inline table with
 //!    `credential_id_b64url` then `public_key_sec1_b64url` in canonical
 //!    base64url, so reordering entries or their keys keeps the bytes and
@@ -66,7 +69,9 @@ use crate::policy::PolicyError;
 ///
 /// The `[signature]` table is excluded and a present `[owner_rotation]`
 /// table is included. Version 1 signs `version`, `scope`, and `[[rules]]` in
-/// declaration order. Version 2 also signs `sequence`, optional `engine`, and `[mainnet]`, and
+/// declaration order. Version 2 also signs `sequence`, optional `engine`, and
+/// the optional protections table (`[protections]` or `[mainnet]`, always
+/// emitted under `[mainnet]`, with optional signed `chain` first), and
 /// sorts keys in match and criterion tables.  Each rule
 /// carries `match`, `criteria` and `decision`, then whichever of `reason`,
 /// `ttl_secs` and `allow_opaque_signing` it holds, in that order.  All
@@ -77,7 +82,8 @@ use crate::policy::PolicyError;
 /// # Errors
 ///
 /// Returns [`PolicyError::PolicyFileParseFailed`] when `toml_text` is not valid
-/// TOML or is missing the required `version` or `scope` keys.
+/// TOML, is missing the required `version` or `scope` keys, or holds both
+/// `[protections]` and `[mainnet]`.
 ///
 /// # Examples
 ///
@@ -181,8 +187,8 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
         if let Some(engine) = doc.get("engine") {
             out.insert("engine", Item::Value(canonical_scalar(engine)?));
         }
-        if let Some(mainnet) = doc.get("mainnet") {
-            // The canonical form requires `mainnet` to be a table.
+        if let Some(mainnet) = super::schema::protections_item(doc)? {
+            // The canonical form requires the protections table to be a table.
             let mainnet =
                 mainnet
                     .as_table_like()
@@ -190,7 +196,7 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                         detail: "mainnet must be a table".into(),
                     })?;
             let mut table = Table::new();
-            for key in super::schema::MAINNET_KEYS {
+            for key in super::schema::PROTECTIONS_KEYS {
                 if let Some(item) = mainnet.get(key) {
                     if *key == "cross_check_thresholds" {
                         let values = item.as_table_like().ok_or_else(|| {
@@ -217,7 +223,7 @@ fn build_canonical_document(doc: &DocumentMut) -> Result<String, PolicyError> {
                     }
                 }
             }
-            out.insert("mainnet", Item::Table(table));
+            out.insert(super::schema::LEGACY_PROTECTIONS_TABLE, Item::Table(table));
         }
     }
 

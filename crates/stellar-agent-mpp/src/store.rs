@@ -12,7 +12,7 @@ use hmac::{Hmac, KeyInit as _, Mac as _};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use stellar_agent_core::{
-    audit_log::{AuditEntry, AuditWriterRegistry, BindingCheck},
+    audit_log::{AuditEntry, BindingCheck},
     error::{ValidationError, WalletError},
     file_lock::HeldFileLock,
     profile::owner_key::{self, OwnerKeyContext},
@@ -725,6 +725,27 @@ impl MppAuthorizationStore {
             .into_iter()
             .find(|record| record.authorization_id() == authorization_id)
             .ok_or_else(MppError::authorization_not_found)
+    }
+
+    /// Reads approval states by nonce from one verified snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns a state error if the store cannot be read or verified.
+    pub fn states_by_approval_nonce(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, AuthorizationStatus>, MppError> {
+        let lock = self.acquire_lock()?;
+        let wire = self.read_verified(&lock)?;
+        Ok(wire
+            .records
+            .iter()
+            .filter_map(|record| {
+                record
+                    .approval_nonce()
+                    .map(|nonce| (nonce.to_owned(), record.status()))
+            })
+            .collect())
     }
 
     /// Loads the unique authorization attached to a pending approval nonce.
@@ -1461,15 +1482,7 @@ fn emit_state_audit(
             "MPP authorization state audit is unavailable",
         )
     };
-    let access = stellar_agent_network::keyring::keyed_audit_access(profile, profile_name, binding)
-        .map_err(|_| unavailable())?;
-    let writer =
-        AuditWriterRegistry::get_or_open_keyed(profile_name, &profile.audit_log_path, access)
-            .map_err(|_| unavailable())?;
-    writer
-        .lock()
-        .map_err(|_| unavailable())?
-        .write_entry(entry)
+    stellar_agent_network::audit_acquisition::write_strict(profile, profile_name, binding, entry)
         .map_err(|_| unavailable())
 }
 
@@ -3554,8 +3567,19 @@ pub(crate) mod tests {
                 .code(),
             "mpp.authorization_not_found"
         );
+        assert_eq!(
+            store.states_by_approval_nonce().expect("snapshot"),
+            std::collections::BTreeMap::from([(
+                nonce.clone(),
+                AuthorizationStatus::ApprovalPending
+            )])
+        );
         store.mark_ready(&pending_id, now + 2).expect("approved");
         authorize(&pending_id);
+        assert_eq!(
+            store.states_by_approval_nonce().expect("snapshot"),
+            std::collections::BTreeMap::from([(nonce.clone(), AuthorizationStatus::Authorized)])
+        );
 
         let receipt = |reference: char, challenge_id: Option<&str>| {
             let mut value = serde_json::json!({

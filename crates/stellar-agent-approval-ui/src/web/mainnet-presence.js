@@ -89,8 +89,8 @@
     if (!inbox) { finish(); }
     result.className = 'result refused';
     result.textContent = reason === 'browser_unavailable'
-      ? 'Mainnet consent requires a local browser with WebAuthn user verification; no approval is recorded.'
-      : 'Mainnet consent is canceled; no approval is recorded.';
+      ? 'Protected consent requires a local browser with WebAuthn user verification; no approval is recorded.'
+      : 'Protected consent is canceled; no approval is recorded.';
   }
   // Runs one ceremony: a challenge for the rendered consent view and an
   // assertion with user verification over it. Resolves to the raw response

@@ -90,7 +90,7 @@ fn intent_total_two_process_stale_admission() {
         keyring_core::set_default_store(backend);
         let profile = test_profile(&dir, "intent-process");
         let store = PersistedWindowStore::at_path(dir.join("intent.window"));
-        let _clock = crate::mainnet::clock::set_now_ms_for_test(T);
+        let _clock = crate::clock::set_now_ms_for_test(T);
         let key = StateKey::new("intent-process", 1, "total:native", 0);
         let total = |amount| {
             WindowEntry::new(
@@ -535,7 +535,7 @@ fn closing_total_fixture(schedule: bool) -> (Fx, crate::SignedIntentPlan) {
         name: "intent".into(),
         profile,
         store,
-        clock: crate::mainnet::clock::set_now_ms_for_test(T),
+        clock: crate::clock::set_now_ms_for_test(T),
     };
     if schedule {
         plan.facts.purpose = Some(IntentPurpose::TimelockSchedule {

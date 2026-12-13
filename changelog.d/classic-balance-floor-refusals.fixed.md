@@ -1,0 +1,3 @@
+- Evaluate matched balance floors with observed account facts on testnet CLI pay, claim, trustline, and sponsored account creation, including staged pay and claim routes.
+- Read observed floor facts for testnet MCP pay, claim, trustline, and create-account preparations when either the preparation or paired commit rule carries a floor. Off-mainnet commits read floor facts only for their own rule. Mainnet commits continue to consider both rules.
+- Preserve refusal codes for classic floor reads and gates. Typed policy and floor denials carry the CLI verb's policy-denial message and the MCP policy reason. Mainnet CLI signature-stage refusals also say that the signature was withheld and nothing was sent.

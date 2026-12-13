@@ -15,8 +15,17 @@
 //! - A `NOT_FOUND` from an endpoint whose retention window no longer covers the
 //!   submission proves nothing, so the reservation stands and the receipt is
 //!   marked ambiguous.
-//! - A reservation ends at its accounting horizon, its execution bound plus
-//!   the window's duration, or by an operator's acknowledged clear.
+//! - Timed exposure's accounting-expiry horizon starts with the later of its
+//!   recorded execution bound and first local success observation. Add the longer
+//!   of the admitted and stored windows, retaining any longer recorded horizon.
+//!   A queried window can lengthen counting only while exposure remains open.
+//!   Accounting expiry removes exposure from all windows once every affected
+//!   stored horizon has passed; total-budget debits stay charged.
+//! - Untimed exposure stays counted until checked mainnet recovery proves
+//!   inclusion or an operator clears it with `--acknowledge --acknowledge-unbounded`.
+//!   Checked recovery cannot prove its non-inclusion. After checked inclusion,
+//!   confirmed debit or fee records age out of their recorded windows.
+//!   An operator clear keeps total-budget debits charged.
 //! - A pass is bounded: at most `RECONCILE_BUDGET` reservations, oldest first,
 //!   none younger than `RECONCILE_MIN_AGE_MS`.
 //! - A transport error changes nothing, and the pass reports the first
@@ -59,11 +68,7 @@ use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 /// A submission ledger comfortably inside the mocked retention window.
 const SUBMISSION_LEDGER: u32 = 1_000;
 
-/// The `now_ms` every test passes.
-///
-/// Taken from the real clock because the store prunes records older than its
-/// one-week retention ceiling on every write, against the same clock: a
-/// timestamp far from the present would be pruned before a pass could see it.
+/// Wall-clock time keeps ordinary-history fixtures within the store's retention interval.
 fn now_ms() -> u64 {
     u64::try_from(
         std::time::SystemTime::now()
@@ -964,9 +969,27 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         RECONCILE_BUDGET,
         "one round trip per settled reservation, and no more"
     );
+    let requested_hashes: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("wiremock request log")
+        .into_iter()
+        .filter_map(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+            (body.get("method")?.as_str()? == "getTransaction")
+                .then(|| body.get("params")?.get("hash")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    let expected_oldest_due: Vec<String> = (2..7_u8).rev().map(|i| format!("{i:064}")).collect();
+    assert_eq!(
+        requested_hashes, expected_oldest_due,
+        "pass must request the five oldest due reservations in oldest-first order"
+    );
 
-    // The oldest five were settled; the two younger due ones and the
-    // not-yet-due one still stand.
+    // The pass examines the oldest due reservations up to RECONCILE_BUDGET
+    // while keeping every exposure held, leaving the two youngest due ones
+    // and the not-yet-due one for later passes.
     let open = fx.window.pending_reservations(&fx.profile).unwrap();
     let open_ids: Vec<&str> = open.iter().map(|r| r.id.as_str()).collect();
     assert_eq!(open_ids.len(), 8, "every exposure remains held");
@@ -978,6 +1001,45 @@ async fn a_pass_is_bounded_and_takes_the_oldest_due_reservations() {
         open_ids.contains(&format!("{:064}", 1_u8).as_str())
             && open_ids.contains(&format!("{:064}", 0_u8).as_str()),
         "the two youngest due reservations are left for the next pass: {open_ids:?}"
+    );
+
+    // A second pass examines only the remaining two due reservations (1, 0)
+    // and never touches the young reservation.
+    let second_report = fx
+        .window
+        .reconcile_due(
+            &fx.profile,
+            &client,
+            None,
+            Some(&fx.receipts),
+            now,
+            RECONCILE_BUDGET,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        second_report.examined, 2,
+        "only the remaining two due reservations are examined; young entry stays skipped: {second_report:?}"
+    );
+    let all_requested_hashes: Vec<String> = server
+        .received_requests()
+        .await
+        .expect("wiremock request log")
+        .into_iter()
+        .filter_map(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).ok()?;
+            (body.get("method")?.as_str()? == "getTransaction")
+                .then(|| body.get("params")?.get("hash")?.as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect();
+    assert_eq!(
+        all_requested_hashes,
+        (0..7_u8)
+            .rev()
+            .map(|i| format!("{i:064}"))
+            .collect::<Vec<_>>(),
+        "both passes together examine only the seven due entries oldest-first, never the young entry"
     );
 }
 
@@ -1625,8 +1687,8 @@ async fn a_local_receipt_read_failure_refuses_clear_and_keeps_the_reservation_co
     )
     .await;
     mount(&server, "getHealth", health(1), &counts).await;
-    // The account has reached the sequence the transaction needs, which is the
-    // orphan branch's release condition.
+    // The account has reached the sequence the transaction needs, supplying
+    // the consumed-sequence fixture without releasing the hold.
     mount(
         &server,
         "getLedgerEntries",
@@ -2029,7 +2091,7 @@ async fn time_bound_fresh_answer_records_success_and_retains_failure() {
     }
 }
 
-/// An unavailable chain clock closes the time arm while sequence settlement remains usable.
+/// An unavailable ledger observation still permits the account read without releasing capacity.
 /// The six-second outer deadline bounds the two-second ledger observation.
 #[tokio::test]
 #[serial]
@@ -2748,7 +2810,7 @@ async fn authentic_decision_overrides_forged_release_code() {
     use stellar_agent_core::audit_log::{AuditWriter, EventKind};
 
     let now = now_ms();
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(now);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(now);
     let mut fx = fixture("reconcile-authentic-expiry");
     let audit_path = fx._dir.path().join("audit").join("log.jsonl");
     fx.profile.audit_log_path = audit_path.clone();
@@ -3128,7 +3190,7 @@ impl Respond for IdentityResponder {
 /// debit stays and the receipt stays pending until recovery decides.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_failed_answer_the_oracle_reports_applied_confirms() {
+async fn a_mainnet_success_answer_is_not_read_by_legacy_reconciliation() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3269,7 +3331,7 @@ async fn a_mainnet_failed_answer_without_an_oracle_answer_stands() {
 /// nor retention is read, and the reservation stands.
 #[tokio::test]
 #[serial]
-async fn a_mainnet_sequence_observation_reads_the_oracle() {
+async fn a_mainnet_sequence_fixture_causes_no_legacy_reads() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3382,7 +3444,7 @@ async fn a_mainnet_oracle_time_bound_retains_the_reservation() {
 /// reservation and its pending receipt stand.
 #[tokio::test]
 #[serial]
-async fn a_named_mainnet_reservation_stands_on_the_oracle_sequence() {
+async fn a_named_mainnet_reservation_stands_without_legacy_reads() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3594,7 +3656,7 @@ async fn a_mainnet_oracle_on_an_unsupported_protocol_settles_nothing() {
 /// send no request and count none, and the reservation stands after each.
 #[tokio::test]
 #[serial]
-async fn an_oracle_identity_request_that_fails_is_counted_and_not_retried() {
+async fn repeated_mainnet_passes_send_no_oracle_identity_requests() {
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -3864,7 +3926,7 @@ async fn reported_success_keeps_short_window(delayed: bool) {
     mount(&server, "getTransaction", answer, &counts).await;
     let client = StellarRpcClient::new(&server.uri()).unwrap();
     let observed = if delayed { bound + 30_000 } else { now };
-    let _clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(observed);
+    let _clock = stellar_agent_network::clock::set_now_ms_for_test(observed);
     let report = fx
         .window
         .reconcile_one(

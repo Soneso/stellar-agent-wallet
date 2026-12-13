@@ -1,6 +1,7 @@
 //! A mocked Stellar RPC endpoint for the command tests, answering by JSON-RPC
-//! method, the observations the endpoint tests make, and the zero-config setup
-//! those tests run under.
+//! method. The module also holds the observations the endpoint tests make
+//! and the zero-config setup those tests run under. Its runner gives a test
+//! body the stack the binary gives a command body.
 //!
 //! The endpoint reports one network passphrase, which a test can change
 //! between calls. It answers `getLedgerEntries` for the accounts and the
@@ -22,6 +23,105 @@
 )]
 
 use std::future::Future;
+pub(crate) mod bounds {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        reason = "test assertions"
+    )]
+    use sha2::{Digest as _, Sha256};
+    use stellar_agent_core::profile::caip2::{MAINNET_PASSPHRASE, TESTNET_PASSPHRASE};
+    use stellar_xdr::{
+        Hash, Limits, Preconditions, ReadXdr, TransactionEnvelope, TransactionSignaturePayload,
+        TransactionSignaturePayloadTaggedTransaction, WriteXdr,
+    };
+
+    pub const NOW: u64 = 1_800_000_000_123;
+    pub fn source() -> String {
+        stellar_strkey::ed25519::PublicKey([1; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn destination() -> String {
+        stellar_strkey::ed25519::PublicKey([2; 32])
+            .to_string()
+            .as_str()
+            .to_owned()
+    }
+    pub fn decode(xdr: &str) -> TransactionEnvelope {
+        TransactionEnvelope::from_xdr_base64(xdr, Limits::none()).unwrap()
+    }
+
+    pub fn profile(
+        protected: bool,
+        source: &str,
+        rpc: &str,
+    ) -> stellar_agent_core::profile::Profile {
+        use stellar_agent_core::profile::{Profile, ProtectionSetting};
+        let mut profile = Profile::builder_testnet_named("bounds", "s", source, "n", "a")
+            .with_noop_engine()
+            .rpc_url(rpc)
+            .protections(if protected {
+                ProtectionSetting::MainnetEquivalent
+            } else {
+                ProtectionSetting::Standard
+            })
+            .build();
+        profile.classic_max_fee_per_op_stroops = Some(1000);
+        profile
+    }
+    pub fn bounds(xdr: &str, max: u64) {
+        let TransactionEnvelope::Tx(tx) = decode(xdr) else {
+            panic!("classic")
+        };
+        let Preconditions::Time(bounds) = tx.tx.cond else {
+            panic!("protected bounds required")
+        };
+        assert_eq!((bounds.min_time.0, bounds.max_time.0), (0, max));
+        assert_eq!(tx.tx.operations.len(), 1);
+        assert!(tx.signatures.is_empty());
+    }
+    fn hash(envelope: &TransactionEnvelope) -> [u8; 32] {
+        let TransactionEnvelope::Tx(tx) = envelope else {
+            panic!("classic")
+        };
+        let payload = TransactionSignaturePayload {
+            network_id: Hash(Sha256::digest(TESTNET_PASSPHRASE.as_bytes()).into()),
+            tagged_transaction: TransactionSignaturePayloadTaggedTransaction::Tx(tx.tx.clone()),
+        };
+        Sha256::digest(payload.to_xdr(Limits::none()).unwrap()).into()
+    }
+    pub fn terms(standard: &str, protected: &str) {
+        bounds(protected, NOW / 1000 + 120);
+        let standard = decode(standard);
+        let protected = decode(protected);
+        let actual = stellar_agent_network::submit::compute_local_tx_hash_hex(
+            &protected,
+            TESTNET_PASSPHRASE,
+        )
+        .unwrap();
+        let expected: String = hash(&protected)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(actual, expected);
+        assert_ne!(
+            actual,
+            stellar_agent_network::submit::compute_local_tx_hash_hex(
+                &protected,
+                MAINNET_PASSPHRASE
+            )
+            .unwrap()
+        );
+        let TransactionEnvelope::Tx(mut bounded) = protected else {
+            panic!("classic")
+        };
+        bounded.tx.cond = Preconditions::None;
+        assert_eq!(TransactionEnvelope::Tx(bounded), standard);
+    }
+}
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -71,7 +171,7 @@ pub(crate) struct ClassicRpc {
     stall: Arc<Mutex<Option<(String, usize, std::time::Duration)>>>,
     /// How many seconds before the request the latest ledger closed.
     close_age_secs: Arc<Mutex<u64>>,
-    close_clock: fn() -> u64,
+    close_clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     /// How many seconds after the request the latest ledger closed in the
     /// `getHealth` answers; `getLedgers` keeps the unshifted clock.
     health_lead_secs: Arc<Mutex<u64>>,
@@ -106,7 +206,7 @@ impl ClassicRpc {
             counts: Arc::default(),
             stall: Arc::default(),
             close_age_secs: Arc::default(),
-            close_clock: now_secs,
+            close_clock: Arc::new(now_secs),
             health_lead_secs: Arc::default(),
             health_status: Arc::new(Mutex::new("healthy".to_owned())),
             entries_ledger: Arc::new(std::sync::atomic::AtomicU32::new(1001)),
@@ -246,8 +346,11 @@ impl ClassicRpc {
 
     /// Uses the test's clock for readiness ledger close times.
     #[cfg(feature = "mainnet-write")]
-    pub(crate) fn with_close_clock(mut self, clock: fn() -> u64) -> Self {
-        self.close_clock = clock;
+    pub(crate) fn with_close_clock(
+        mut self,
+        clock: impl Fn() -> u64 + Send + Sync + 'static,
+    ) -> Self {
+        self.close_clock = Arc::new(clock);
         self
     }
 
@@ -649,6 +752,21 @@ pub(crate) fn last_rendered() -> Value {
         .expect("the command printed an envelope")
 }
 
+#[cfg(feature = "mainnet-write")]
+pub(crate) fn last_rendered_raw() -> String {
+    crate::common::render::take_rendered_raw_for_test()
+        .pop()
+        .expect("the command printed an envelope")
+}
+
+#[cfg(feature = "mainnet-write")]
+pub(crate) fn normalize_request_id(text: &str) -> String {
+    let value: Value = serde_json::from_str(text.trim_end()).unwrap();
+    let id = value["request_id"].as_str().unwrap();
+    assert_eq!(uuid::Uuid::parse_str(id).unwrap().get_version_num(), 4);
+    text.replace(id, "REQUEST_ID")
+}
+
 /// Account entry XDR with the fields a witness compares set explicitly.
 pub(crate) fn account_xdr(account: &str, seq: i64, flags: u32, home_domain: &str) -> String {
     use stellar_xdr::{
@@ -843,6 +961,40 @@ pub(crate) async fn fail_read_of_with_text(server: &MockServer, key: &str, text:
         .await;
 }
 
+/// Runs the async test body that `make` returns on a fresh thread.
+///
+/// The thread has the [`crate::BODY_STACK_SIZE`] stack the binary gives a
+/// command body. The body runs to completion on a current-thread Tokio
+/// runtime of its own, with the IO and time drivers enabled. The call returns
+/// once that thread ends.
+///
+/// The test harness gives a test thread the Rust default stack of 2 MiB. A
+/// command body that fits the binary's stack can overflow that thread. The
+/// body thread carries the calling thread's name, so a crash report names the
+/// test. A panic in the body resumes on the calling thread, so the test
+/// reports the original assertion.
+pub(crate) fn on_body_stack<F>(make: impl FnOnce() -> F + Send + 'static)
+where
+    F: Future<Output = ()>,
+{
+    let mut builder = std::thread::Builder::new().stack_size(crate::BODY_STACK_SIZE);
+    if let Some(name) = std::thread::current().name() {
+        builder = builder.name(name.to_owned());
+    }
+    let thread = builder
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("test runtime")
+                .block_on(make());
+        })
+        .expect("test body thread");
+    thread
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+}
+
 /// The profile name a witness test derives from its signer's variable.
 pub(crate) fn profile_name_for(signer: &EnvSigner) -> String {
     signer.var.to_ascii_lowercase().replace('_', "-")
@@ -940,5 +1092,481 @@ pub(crate) fn counting_initializer(
     move || {
         calls.set(calls.get() + 1);
         Ok(())
+    }
+}
+
+/// Shared end-to-end fixture for CLI classic balance-floor refusal tests.
+pub(crate) mod classic_floor_fixture {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use base64::Engine as _;
+    use serde_json::{Value, json};
+    use stellar_agent_core::{
+        policy::v1::{
+            PolicyStateStore,
+            verified::{OwnerKeySource, PinMode, PolicyLoad, load_verified_policy},
+        },
+        profile::{
+            caip2::TESTNET_PASSPHRASE,
+            schema::{
+                PolicyEngineKind, Profile, WalletConfig, default_approval_dir, default_policy_dir,
+            },
+        },
+        wallet::{DEFAULT_TTL_SECONDS, MlockRequired},
+    };
+    use stellar_agent_network::policy_state::PersistedWindowStore;
+    use stellar_agent_test_support::{
+        StellarAgentHomeGuard, keyring_mock,
+        sandbox::StateSandbox,
+        signed_envelope::{get_network_result, send_transaction_hash_hex},
+        xdr_fixtures::{account_entry_xdr_with_seq, account_ledger_key_xdr},
+    };
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate, matchers::method};
+
+    use super::{ACCOUNT_SEQUENCE, health_result, ledger_close_now, ledgers_result, now_secs};
+
+    /// Which classic floor refusal a CLI verb test exercises.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum FloorCase {
+        /// The endpoint reports unhealthy once the verb's account read has run,
+        /// failing `classic_floor_source` with `network.endpoint_not_ready`.
+        ReadUnhealthy,
+        /// The endpoint stays healthy and covered, and the source balance
+        /// (`40_000_000`) sits below the signed floor (`50_000_000`), refusing
+        /// with `account.floor_refused`.
+        FloorRefused,
+    }
+
+    impl FloorCase {
+        pub(crate) const ALL: [Self; 2] = [Self::ReadUnhealthy, Self::FloorRefused];
+
+        pub(crate) const fn label(self) -> &'static str {
+            match self {
+                Self::ReadUnhealthy => "read-unhealthy",
+                Self::FloorRefused => "floor-refused",
+            }
+        }
+
+        pub(crate) const fn expected_code(self) -> &'static str {
+            match self {
+                Self::ReadUnhealthy => "network.endpoint_not_ready",
+                Self::FloorRefused => "account.floor_refused",
+            }
+        }
+    }
+
+    /// Source native balance: above the 1 XLM protocol reserve, below the 5 XLM floor.
+    pub(crate) const SOURCE_BALANCE_STROOPS: i64 = 40_000_000;
+    /// Signed `balance_floor` minimum in stroops (5 XLM).
+    const FLOOR_MIN_STROOPS: i64 = 50_000_000;
+
+    /// Mock RPC responder for classic floor verb tests.
+    #[derive(Clone)]
+    struct FloorRpc {
+        entries: Arc<Vec<(String, String)>>,
+        case: FloorCase,
+        ledger_reads: Arc<AtomicUsize>,
+    }
+
+    impl Respond for FloorRpc {
+        fn respond(&self, request: &Request) -> ResponseTemplate {
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            let method_name = body["method"].as_str().unwrap_or_default();
+            let fees = json!({
+                "max": "100", "min": "100", "mode": "100", "p10": "100", "p20": "100",
+                "p30": "100", "p40": "100", "p50": "100", "p60": "100", "p70": "100",
+                "p80": "100", "p90": "100", "p95": "100", "p99": "100",
+                "transactionCount": "10", "ledgerCount": 5
+            });
+            let result = match method_name {
+                "getNetwork" => get_network_result(TESTNET_PASSPHRASE),
+                "getHealth" => {
+                    let status = if self.case == FloorCase::ReadUnhealthy
+                        && self.ledger_reads.load(Ordering::SeqCst) >= 1
+                    {
+                        "unhealthy"
+                    } else {
+                        "healthy"
+                    };
+                    health_result(status, now_secs())
+                }
+                "getLedgers" => ledgers_result(now_secs()),
+                "getFeeStats" => json!({
+                    "sorobanInclusionFee": fees,
+                    "inclusionFee": fees,
+                    "latestLedger": 2000
+                }),
+                "getLedgerEntries" => {
+                    self.ledger_reads.fetch_add(1, Ordering::SeqCst);
+                    let requested: Vec<&str> = body["params"]["keys"]
+                        .as_array()
+                        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let entries: Vec<Value> = self
+                        .entries
+                        .iter()
+                        .filter(|(key, _)| requested.contains(&key.as_str()))
+                        .map(|(key, entry)| {
+                            json!({
+                                "key": key,
+                                "xdr": entry,
+                                "lastModifiedLedgerSeq": 1999
+                            })
+                        })
+                        .collect();
+                    json!({ "entries": entries, "latestLedger": 2000 })
+                }
+                "sendTransaction" => json!({
+                    "hash": send_transaction_hash_hex(&body, TESTNET_PASSPHRASE),
+                    "status": "PENDING",
+                    "latestLedger": 2000,
+                    "latestLedgerCloseTime": now_secs().to_string()
+                }),
+                "getTransaction" => json!({
+                    "status": "SUCCESS",
+                    "txHash": body["params"]["hash"],
+                    "ledger": 2001,
+                    "createdAt": ledger_close_now(),
+                    "latestLedger": 2002,
+                    "oldestLedger": 1
+                }),
+                other => panic!("unexpected RPC method {other}"),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({
+                "jsonrpc": "2.0",
+                "id": body["id"],
+                "result": result,
+            }))
+        }
+    }
+
+    /// Snapshot of every effect surface a refused verb must leave untouched.
+    pub(crate) struct EffectSnapshot {
+        signer_resolutions: usize,
+        signing_reads: usize,
+        audit: Option<Vec<u8>>,
+        window: Option<Vec<u8>>,
+        receipts: Option<Vec<u8>>,
+        approvals: Option<Vec<u8>>,
+        keyring: Vec<keyring_mock::KeyringMutation>,
+        rpc_requests: usize,
+    }
+
+    /// Isolated Testnet profile, signed V2 floor policy, covered window store,
+    /// audit chain key, signer hook, and recording mock RPC for one CLI verb run.
+    pub(crate) struct CliFloorFixture {
+        sandbox: StateSandbox,
+        _home: StellarAgentHomeGuard,
+        pub(crate) name: String,
+        pub(crate) profile: Profile,
+        pub(crate) rpc: MockServer,
+        signing_reads: Arc<AtomicUsize>,
+        mutations: keyring_mock::MutationLog,
+    }
+
+    impl CliFloorFixture {
+        pub(crate) async fn new(
+            name: String,
+            source: &str,
+            other_accounts: &[&str],
+            extra_entries: Vec<(String, String)>,
+            case: FloorCase,
+            keyring_signer_seed: Option<[u8; 32]>,
+        ) -> Self {
+            let sandbox = StateSandbox::new().unwrap();
+            let home = StellarAgentHomeGuard::new(sandbox.path());
+
+            let signer_service = format!("cli-floor-signer-{name}");
+            let signer_account = name.clone();
+            let signing_reads = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::clone(&signing_reads);
+            keyring_mock::install_with_read_hooks(vec![keyring_mock::ReadHook::new(
+                &signer_service,
+                &signer_account,
+                Arc::new(move || {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                }),
+            )])
+            .unwrap();
+
+            let mut entries = vec![(
+                account_ledger_key_xdr(source),
+                account_entry_xdr_with_seq(source, SOURCE_BALANCE_STROOPS, 0, ACCOUNT_SEQUENCE),
+            )];
+            for account in other_accounts {
+                entries.push((
+                    account_ledger_key_xdr(account),
+                    account_entry_xdr_with_seq(account, 100_000_000_000, 0, ACCOUNT_SEQUENCE),
+                ));
+            }
+            entries.extend(extra_entries);
+
+            let rpc = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(FloorRpc {
+                    entries: Arc::new(entries),
+                    case,
+                    ledger_reads: Arc::new(AtomicUsize::new(0)),
+                })
+                .mount(&rpc)
+                .await;
+
+            let mut wallet = WalletConfig::default();
+            wallet.mlock_required = MlockRequired::Warn;
+            wallet.unlock_ttl_seconds = DEFAULT_TTL_SECONDS;
+            let profile = Profile::builder_testnet_named(
+                &name,
+                &signer_service,
+                &signer_account,
+                "cli-floor-nonce",
+                &name,
+            )
+            .policy_engine(PolicyEngineKind::V1)
+            .wallet(wallet)
+            .rpc_url(rpc.uri())
+            .audit_log_path(sandbox.path().join("audit.jsonl"))
+            .build();
+
+            // Seed a working audit chain key so bypassing a floor refusal reaches
+            // audit + signing + RPC send instead of failing early on audit setup.
+            keyring_core::Entry::new(
+                &profile.audit_log_hash_chain_key_id.service,
+                &profile.audit_log_hash_chain_key_id.account,
+            )
+            .unwrap()
+            .set_password(&base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0x3a; 32]))
+            .unwrap();
+
+            if let Some(seed) = keyring_signer_seed {
+                keyring_core::Entry::new(
+                    &profile.mcp_signer_default.service,
+                    &profile.mcp_signer_default.account,
+                )
+                .unwrap()
+                .set_password(
+                    stellar_strkey::ed25519::PrivateKey(seed)
+                        .as_unredacted()
+                        .to_string()
+                        .as_str(),
+                )
+                .unwrap();
+                crate::common::identity_fixture::store_signer_identity_of_seed(
+                    &name, &profile, seed,
+                );
+            }
+
+            // Enroll owner public key and write a signed V2 policy with a balance floor.
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[0x57; 32]);
+            let owner_key = owner.verifying_key().to_bytes();
+            let owner_entry = &profile.policy_owner_key_id;
+            keyring_core::Entry::new(&owner_entry.service, &owner_entry.account)
+                .unwrap()
+                .set_password(
+                    &stellar_agent_core::profile::owner_key::encode_owner_public_key(&owner_key),
+                )
+                .unwrap();
+            let policy_body = format!(
+                "version = 2\nscope = \"profile:{name}\"\nsequence = 1\n\n\
+                 [[rules]]\nmatch = {{ tool = \"*\", chain = \"stellar:testnet\" }}\n\
+                 criteria = [{{ kind = \"balance_floor\", min_stroops = \"{FLOOR_MIN_STROOPS}\" }}]\n\
+                 decision = \"allow\"\n"
+            );
+            let canonical =
+                stellar_agent_core::policy::v1::canonical::canonical_bytes(&policy_body).unwrap();
+            let digest = stellar_agent_core::policy::v1::signature::digest(&canonical);
+            let signature = stellar_agent_core::policy::v1::signature::sign(&digest, &owner);
+            let owner_g = stellar_strkey::ed25519::PublicKey(owner_key).to_string();
+            let signed = format!(
+                "{policy_body}\n[signature]\nowner_id = {:?}\nsig = {:?}\n",
+                owner_g.as_str(),
+                hex::encode(signature),
+            );
+            let policy_dir = default_policy_dir().unwrap();
+            std::fs::create_dir_all(&policy_dir).unwrap();
+            let policy_path = policy_dir.join(format!("{name}.toml"));
+            std::fs::write(&policy_path, signed).unwrap();
+
+            // Pre-advance the pin and seed covered window/ledger state so the verb
+            // run itself must produce zero keyring or file mutations on refusal.
+            let store = PersistedWindowStore::for_profile(&name);
+            if let Some(parent) = store.path().parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            load_verified_policy(
+                &PolicyLoad {
+                    path: &policy_path,
+                    profile: &profile,
+                    profile_name: &name,
+                    owner_pubkey: &owner_key,
+                    owner_source: OwnerKeySource::Keyring,
+                    window_path: store.path(),
+                },
+                PolicyStateStore::new(),
+                PinMode::Advance,
+            )
+            .unwrap();
+            let now = stellar_agent_network::clock::now_ms().unwrap();
+            let _clock = stellar_agent_network::clock::set_now_ms_for_test(now - 600_000);
+            store.record_and_persist(&profile, &[]).unwrap();
+            drop(_clock);
+
+            let mutations = keyring_mock::record_mutations().unwrap();
+            Self {
+                sandbox,
+                _home: home,
+                name,
+                profile,
+                rpc,
+                signing_reads,
+                mutations,
+            }
+        }
+
+        pub(crate) async fn snapshot(&self) -> EffectSnapshot {
+            let store = PersistedWindowStore::for_profile(&self.name);
+            EffectSnapshot {
+                signer_resolutions:
+                    crate::common::signer_ceremony::signer_resolutions_on_this_thread(),
+                signing_reads: self.signing_reads.load(Ordering::SeqCst),
+                audit: std::fs::read(&self.profile.audit_log_path).ok(),
+                window: std::fs::read(store.path()).ok(),
+                receipts: std::fs::read(
+                    self.sandbox
+                        .path()
+                        .join("receipts")
+                        .join(format!("{}.json", self.name)),
+                )
+                .ok(),
+                approvals: std::fs::read(
+                    default_approval_dir()
+                        .unwrap()
+                        .join(format!("{}.toml", self.name)),
+                )
+                .ok(),
+                keyring: self.mutations.mutations(),
+                rpc_requests: self.rpc.received_requests().await.unwrap().len(),
+            }
+        }
+
+        pub(crate) async fn assert_zero_effects(&self, before: &EffectSnapshot) {
+            let after = self.snapshot().await;
+            assert_eq!(
+                after.signer_resolutions, before.signer_resolutions,
+                "floor refusal must not resolve any signer"
+            );
+            assert_eq!(
+                after.signing_reads, before.signing_reads,
+                "floor refusal must not read any keyring signing key"
+            );
+            assert_eq!(
+                after.audit, before.audit,
+                "floor refusal must not append to the audit log"
+            );
+            assert_eq!(
+                after.window, before.window,
+                "floor refusal must leave window and ledger state bytes unchanged"
+            );
+            assert_eq!(
+                after.receipts, before.receipts,
+                "floor refusal must leave receipt state bytes unchanged"
+            );
+            assert_eq!(
+                after.approvals, before.approvals,
+                "floor refusal must leave approval state bytes unchanged"
+            );
+            assert_eq!(
+                after.keyring, before.keyring,
+                "floor refusal must not write to the keyring"
+            );
+            let requests = self.rpc.received_requests().await.unwrap();
+            let mut saw_health = false;
+            for request in &requests[before.rpc_requests..] {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let rpc_method = body["method"].as_str().unwrap_or_default();
+                if rpc_method == "getHealth" {
+                    saw_health = true;
+                }
+                assert!(
+                    matches!(
+                        rpc_method,
+                        "getNetwork"
+                            | "getHealth"
+                            | "getLedgers"
+                            | "getFeeStats"
+                            | "getLedgerEntries"
+                    ),
+                    "floor refusal must perform RPC reads only, saw {rpc_method}: {body}"
+                );
+            }
+            assert!(
+                saw_health,
+                "floor refusal must have reached the classic floor readiness check"
+            );
+        }
+    }
+}
+
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::on_body_stack;
+
+    /// Fills 4 MiB of the calling thread's stack: more than the 2 MiB a test
+    /// thread has, less than [`crate::BODY_STACK_SIZE`].
+    #[inline(never)]
+    fn fill_stack() {
+        let bytes = [0x5a_u8; 4 * 1024 * 1024];
+        std::hint::black_box(&bytes);
+    }
+
+    #[test]
+    fn on_body_stack_runs_the_body_with_the_binary_stack_and_runtime_drivers() {
+        let ran = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&ran);
+        let caller = std::thread::current().id();
+        on_body_stack(move || async move {
+            assert_ne!(std::thread::current().id(), caller, "a thread of its own");
+            assert_eq!(
+                tokio::runtime::Handle::current().runtime_flavor(),
+                tokio::runtime::RuntimeFlavor::CurrentThread
+            );
+            fill_stack();
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            assert!(listener.local_addr().unwrap().ip().is_loopback());
+            flag.store(true, Ordering::SeqCst);
+        });
+        assert!(ran.load(Ordering::SeqCst), "the body ran to completion");
+    }
+
+    #[test]
+    fn on_body_stack_names_the_body_thread_after_the_calling_thread() {
+        let caller = std::thread::current().name().map(str::to_owned);
+        assert!(caller.is_some(), "the harness names a test thread");
+        on_body_stack(move || async move {
+            assert_eq!(std::thread::current().name(), caller.as_deref());
+        });
+        std::thread::spawn(|| {
+            on_body_stack(|| async {
+                assert_eq!(std::thread::current().name(), None);
+            });
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn on_body_stack_resumes_a_body_panic_on_the_calling_thread() {
+        let payload = std::panic::catch_unwind(|| {
+            on_body_stack(|| async { panic!("the original assertion") });
+        })
+        .expect_err("the body panic reaches the caller");
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"the original assertion")
+        );
     }
 }

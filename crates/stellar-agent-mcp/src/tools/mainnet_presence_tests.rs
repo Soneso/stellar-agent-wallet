@@ -33,8 +33,8 @@ use stellar_agent_test_support::webauthn::{
 
 use super::common::tests::mainnet::{
     ClassicRun, Fixture, REMOTE_CREDENTIAL, Tool, X402Run, approval_for, assert_no_pre_send_entry,
-    assert_x402_refused_before_intent, authorizations, is_consumed, remote_approval, rule_index_of,
-    stored_approval, wire, x402_args,
+    assert_x402_refused_before_intent, authorizations, install_wall_clock, is_consumed,
+    remote_approval, rule_index_of, stored_approval, wire, x402_args,
 };
 use super::common::{
     DispatchOutcome, GatedApprovalKind, approval_required_indistinguishable,
@@ -65,7 +65,13 @@ mod producers {
 
     /// A producer write of an unpublished kind that stores its entry in one
     /// step through `F`; the published route, which builds first, never runs it.
-    pub(super) struct Persist<F>(pub(super) F);
+    pub(super) struct Persist<F>(std::cell::RefCell<Option<F>>);
+
+    impl<F> Persist<F> {
+        pub(super) fn new(write: F) -> Self {
+            Self(std::cell::RefCell::new(Some(write)))
+        }
+    }
 
     impl<F, E> super::super::business_entry::InboxWrite for Persist<F>
     where
@@ -80,15 +86,16 @@ mod producers {
             panic!("an unpublished fixture write is never built alone")
         }
 
-        fn insert(self, _: PendingApproval) -> Result<PendingApproval, E> {
+        fn insert(&self, _: PendingApproval) -> Result<PendingApproval, E> {
             panic!("an unpublished fixture write is never inserted alone")
         }
 
-        fn persist(
-            self,
+        fn persist_candidate(
+            &self,
             _: Option<&stellar_agent_core::approval::ClassicIntent>,
+            _: &mut Option<PendingApproval>,
         ) -> Result<PendingApproval, E> {
-            (self.0)()
+            (self.0.borrow_mut().take().unwrap())()
         }
     }
 
@@ -175,12 +182,12 @@ mod producers {
     }
 
     /// Both x402 producers run under the compiled kind capabilities. A
-    /// commit fault removes the unattested inbox orphan of the intent. A
+    /// commit fault removes the unattested inbox orphan of the exact subject. A
     /// fault before the record commits answers `submission.record_unavailable`
     /// and stores no record. A fault after the counter leaves the committed
     /// record, and admission continues with it: the call answers `ok` with
     /// that record's nonce and keeps its inbox entry. A retry answers with
-    /// the same record and leaves one inbox entry.
+    /// the same record and retains the two foreign-subject entries beside it.
     #[tokio::test]
     #[serial_test::serial(keyring)]
     #[serial_test::serial]
@@ -230,6 +237,26 @@ mod producers {
                     .unwrap()
                     .insert(orphan.clone(), now_ms())
                     .unwrap();
+                let mut foreign = Vec::new();
+                for domain in [
+                    Some("other.example".to_owned()),
+                    (!authenticated).then(|| HOME.to_owned()),
+                ] {
+                    let entry = PendingApproval::new_x402_pending(
+                        &sha2::Sha256::digest(run.f.server.context.network_passphrase().as_bytes())
+                            .into(),
+                        &root,
+                        domain,
+                        stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                        300_000,
+                    )
+                    .unwrap();
+                    PendingApprovalStore::open(store_path(&run.f))
+                        .unwrap()
+                        .insert(entry.clone(), now_ms())
+                        .unwrap();
+                    foreign.push(entry.approval_nonce);
+                }
                 let crash = arm_accounting_fault(fault);
                 let mut first = run.args(HOME, None);
                 first.business_id = args.business_id.clone();
@@ -237,8 +264,14 @@ mod producers {
                 drop(crash);
                 assert!(
                     stored_approval(&run.f, &orphan.approval_nonce).is_none(),
-                    "x402 orphans are removed by intent digest"
+                    "x402 orphans are removed by the exact request subject"
                 );
+                for nonce in foreign {
+                    assert!(
+                        stored_approval(&run.f, &nonce).is_some(),
+                        "other domains and the other x402 protocol survive through the real delegate"
+                    );
+                }
                 let status = ApprovalStatus::new(
                     &run.f.server.window_store,
                     run.f.server.security_profile(),
@@ -286,7 +319,7 @@ mod producers {
                         .unwrap()
                         .snapshot(now_ms())
                         .len(),
-                    1
+                    3
                 );
             }
         }
@@ -294,6 +327,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn preinsert_inbox_failures_use_the_protocol_channel() {
         for tool in Tool::ALL {
@@ -314,6 +348,16 @@ mod producers {
                     None
                 };
                 let result = tool.prepare_result(&run.f.server, &args).await;
+                if directory_failure {
+                    // An invalid data root refuses at admission, before inbox resolution.
+                    let result = result.expect("admission uses the business channel");
+                    assert_eq!(
+                        crate::tools::common::assert_business_envelope(&result).0,
+                        "profile.halt_unreadable",
+                        "{tool:?}"
+                    );
+                    continue;
+                }
                 assert!(
                     result.is_err(),
                     "pre-insert failures use the protocol channel: {tool:?}, directory={directory_failure}"
@@ -362,6 +406,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_simulate_opens_one_durable_record_per_tool() {
         use super::super::common::tests::mainnet::{ledger, require_approval_rules};
@@ -456,6 +501,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn retried_preparation_reuses_the_linked_entry() {
         for tool in TOOLS {
@@ -466,8 +512,20 @@ mod producers {
                 if restart {
                     run.restart().unwrap();
                 }
-                let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-                    run.entry.created_at_unix_ms - 1,
+                run.f.server.set_clock_for_test(std::sync::Arc::new(
+                    stellar_agent_core::timefmt::MockClock::new(|| {
+                        Ok(stellar_agent_network::clock::now_ms().unwrap())
+                    }),
+                ));
+                let clock = stellar_agent_network::clock::set_now_ms_for_test(
+                    status(&run)
+                        .find_by_nonce(&run.entry.approval_nonce)
+                        .unwrap()
+                        .unwrap()
+                        .record
+                        .consent
+                        .unwrap()
+                        .consent_at_ms,
                 );
                 let response = wire(&tool.prepare(&run.f.server, &run.args).await);
                 drop(clock);
@@ -485,6 +543,17 @@ mod producers {
                     "reuse writes no inbox entry"
                 );
             }
+            let clock =
+                stellar_agent_network::clock::set_now_ms_for_test(run.entry.created_at_unix_ms - 1);
+            let early = run.entry.created_at_unix_ms - 1;
+            let core_clock = install_wall_clock(std::sync::Arc::new(
+                stellar_agent_core::timefmt::MockClock::new(move || Ok(early)),
+            ));
+            let refused = wire(&tool.prepare(&run.f.server, &run.args).await);
+            assert_eq!(refused["error"]["code"], "approval.expired");
+            drop(core_clock);
+            assert_eq!(std::fs::read(store_path(&run.f)).unwrap(), before);
+            drop(clock);
             PendingApprovalStore::open(store_path(&run.f))
                 .unwrap()
                 .remove(&run.entry.approval_nonce)
@@ -501,7 +570,7 @@ mod producers {
                     .contains("prepare the operation again under a new business_id"),
                 "the refusal names its remedy: {response}"
             );
-            let clock = stellar_agent_network::mainnet::clock::set_now_ms_for_test(
+            let clock = stellar_agent_network::clock::set_now_ms_for_test(
                 run.entry.expires_at_unix_ms + 86_400_000,
             );
             let expired = wire(&tool.prepare(&run.f.server, &run.args).await);
@@ -521,6 +590,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn rerun_removes_the_orphan_and_keeps_one_nonce() {
         for tool in TOOLS {
@@ -605,6 +675,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn open_error_cleanup_follows_the_read_by_operation() {
         for tool in TOOLS {
@@ -677,6 +748,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn concurrent_preparations_converge_on_the_winner() {
         const CHILD: &str = "MCP_PRODUCER_LOCK_PROBE";
@@ -726,6 +798,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn producer_lock_exhaustion_keeps_its_code() {
         use stellar_agent_core::file_lock::HeldFileLock;
@@ -755,6 +828,7 @@ mod producers {
 
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn producer_preconditions_and_competing_open_keep_their_codes() {
         let run = ClassicRun::new(Tool::Claim).await;
@@ -763,7 +837,7 @@ mod producers {
             None,
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            Persist(|| panic!("missing handle must refuse before insertion")),
+            |_now| Persist::new(|| panic!("missing handle must refuse before insertion")),
         );
         assert_eq!(
             result.unwrap_err().code(),
@@ -775,7 +849,7 @@ mod producers {
             Some(&handle),
             ApprovedKind::Claim,
             PolicyDecision::RequireApproval,
-            Persist(|| Err("fixture insertion failure".to_owned())),
+            |_now| Persist::new(|| Err("fixture insertion failure".to_owned())),
         );
         let super::super::common::ToolError::Protocol(error) = result.unwrap_err() else {
             panic!("insertion keeps its protocol channel")
@@ -791,27 +865,33 @@ mod producers {
                 Some(&handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| {
-                    let mut inbox = PendingApprovalStore::open(store_path(&run.f)).unwrap();
-                    inbox.insert(winner.clone(), now_ms()).unwrap();
-                    inbox.insert(loser.clone(), now_ms()).unwrap();
-                    drop(inbox);
-                    let facts = operation_entry::pending_approval_facts(
-                        &winner,
-                        &handle,
-                        ApprovedKind::Claim,
-                        mainnet_consent_subject(&winner, &binding()).unwrap(),
-                        300_000,
-                    );
-                    server
-                        .approval_step(|recorder| {
-                            recorder
-                                .open_pending(handle.id(), &facts, PolicyDecision::RequireApproval)
-                                .map_err(operation_entry::operation_refusal)
-                        })
-                        .unwrap();
-                    Ok(loser.clone())
-                }),
+                |_now| {
+                    Persist::new(|| {
+                        let mut inbox = PendingApprovalStore::open(store_path(&run.f)).unwrap();
+                        inbox.insert(winner.clone(), now_ms()).unwrap();
+                        inbox.insert(loser.clone(), now_ms()).unwrap();
+                        drop(inbox);
+                        let facts = operation_entry::pending_approval_facts(
+                            &winner,
+                            &handle,
+                            ApprovedKind::Claim,
+                            mainnet_consent_subject(&winner, &binding()).unwrap(),
+                            300_000,
+                        );
+                        server
+                            .approval_step(|recorder| {
+                                recorder
+                                    .open_pending(
+                                        handle.id(),
+                                        &facts,
+                                        PolicyDecision::RequireApproval,
+                                    )
+                                    .map_err(operation_entry::operation_refusal)
+                            })
+                            .unwrap();
+                        Ok(loser.clone())
+                    })
+                },
             )
             .unwrap();
         assert_eq!(
@@ -830,7 +910,7 @@ mod producers {
                 Some(&invalid_handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| Ok(invalid)),
+                |_now| Persist::new(|| Ok(invalid)),
             )
             .unwrap_err();
         let result = wire(&error.into_result().unwrap());
@@ -862,7 +942,7 @@ mod producers {
                 None,
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                Persist(|| Ok(loser.clone())),
+                |_now| Persist::new(|| Ok(loser.clone())),
             )
             .unwrap();
         assert_eq!(
@@ -971,6 +1051,7 @@ mod producers {
     /// so the next operation finds the scope full.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_classic_requests_reserve_before_exposure() {
         for tool in [Tool::CreateAccount, Tool::Pay, Tool::Trustline, Tool::Claim] {
@@ -1074,6 +1155,7 @@ mod producers {
     /// Soroban continuation under the same rules.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn activation_matrix_requires_complete_paths() {
         use stellar_agent_network::policy_state::approvals::{
@@ -1179,6 +1261,7 @@ mod producers {
     /// intent digest, and the entry keeps its recovery binding.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn a_published_canonical_payment_binds_the_intent_digest() {
         use stellar_agent_core::approval::subject::SubjectKind;
@@ -1215,12 +1298,14 @@ mod producers {
     /// A published open keeps the prepared decision. A published retry
     /// reacquires the committed record's slot at capacity and answers with
     /// the same approval block. It refuses before exposure when the scope is
-    /// unproven, answers `approval.not_found` for a missing linked entry, and
-    /// answers `approval.revoked` for a revoked record. A conflicting open reserves and answers with the winner,
+    /// unproven, answers `approval.not_found` for a live record's missing entry
+    /// even with a retained binding, and answers `approval.revoked` for a revoked
+    /// record. A conflicting open reserves and answers with the winner,
     /// never storing the loser. A 300-second payment request whose signed
     /// interval the operation deadline shortens reserves that interval.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn classic_retry_admission_uses_winner_facts() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -1300,7 +1385,7 @@ mod producers {
                 Some(&handle),
                 ApprovedKind::Claim,
                 PolicyDecision::RequireApproval,
-                super::super::business_entry::Staged {
+                |now| super::super::business_entry::Staged {
                     build: |_: Option<&stellar_agent_core::approval::ClassicIntent>| {
                         PendingApprovalStore::open(store_path(&run.f))
                             .unwrap()
@@ -1326,7 +1411,10 @@ mod producers {
                             .unwrap();
                         Ok(loser.clone())
                     },
-                    insert: |entry| server.insert_classic_pending(&name, entry),
+                    insert: {
+                        let name = &name;
+                        move |entry| server.insert_classic_pending(name, entry, now)
+                    },
                 },
             )
             .map_err(|error| wire(&error.into_result().unwrap_or_else(|e| panic!("{e:?}"))));
@@ -1396,6 +1484,7 @@ mod producers {
     /// before exposure. Neither retry writes the inbox.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn a_record_opened_before_publication_admits_on_retry() {
         for tool in Tool::ALL {
@@ -1449,6 +1538,7 @@ mod producers {
     /// consent for its own operation under enforcement.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn x402_requests_keep_scope_and_admission() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -1600,6 +1690,57 @@ mod producers {
                 let _published = publish_scope(&run.f.server, ApprovedKind::X402Payment, true, 0);
                 x402_consent_route(&run, authenticated, case).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn x402_shared_delivery_refusal_precedes_seed() {
+        use super::super::common::tests::mainnet::approval_business_id;
+        use super::super::x402_authenticated_mainnet_tests::{call_muxed, records};
+        use stellar_agent_network::operation_entry::consent_test_seam::{Stage, refuse_once};
+        for authenticated in [false, true] {
+            let run = AuthenticatedRun::build(|raw| x402_approval_policy(&raw)).await;
+            let _published = publish_scope(&run.f.server, ApprovedKind::X402Payment, true, 0);
+            let prepared = call_muxed(&run, authenticated, run.args(HOME, None)).await;
+            let nonce = prepared["data"]["approval"]["approval_nonce"]
+                .as_str()
+                .unwrap();
+            let entry = stored_approval(&run.f, nonce).unwrap();
+            let attestation = run.f.attest_unrecorded(&entry);
+            ClassicRun::deliver_consent(
+                &run.f,
+                &approval_business_id(&run.f, nonce).unwrap(),
+                nonce,
+                ApprovedKind::X402Payment,
+                if authenticated {
+                    "stellar_x402_authenticated_payment"
+                } else {
+                    "stellar_x402_create_payment"
+                },
+                false,
+                false,
+            );
+            let fault = refuse_once(&run.f.server.profile_name_for_approval(), Stage::Delivery);
+            let paid = call_muxed(
+                &run,
+                authenticated,
+                run.args(HOME, Some((nonce, &attestation))),
+            )
+            .await;
+            assert!(fault.was_used(), "{authenticated}: {paid}");
+            assert_eq!(paid["error"]["code"], "policy.approval_required", "{paid}");
+            assert_eq!(
+                run.f.seed_reads.load(std::sync::atomic::Ordering::SeqCst),
+                0
+            );
+            assert!(records(&run.f, "soroban").is_empty());
+            assert!(signings().is_empty());
+            assert!(run.control.sent().is_empty());
+            assert_eq!(run.control.count("simulateTransaction"), 0);
+            assert_eq!(run.double.requests().await, 0);
         }
     }
 
@@ -1778,6 +1919,7 @@ mod producers {
     /// classic repeat with the evidence restored answers `approval.not_found`.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn producer_adapters_preserve_refusal_codes() {
         use super::super::common::tests::mainnet::require_approval_rules;
@@ -1919,7 +2061,7 @@ mod producers {
                 Some(handle),
                 PolicyDecision::RequireApproval,
                 (entry.created_at_unix_ms, entry.expires_at_unix_ms),
-                Persist(persist),
+                |_now| Persist::new(persist),
             )
         }
 
@@ -1956,6 +2098,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_opens_one_record_with_its_signed_interval() {
             use super::super::super::common::tests::mainnet::{ledger, require_approval_rules};
@@ -2034,6 +2177,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_retry_checks_the_linked_entry() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2151,7 +2295,7 @@ mod producers {
                 end < u64::try_from(retained).unwrap(),
                 "the observation stays inside retained history"
             );
-            let window_time = stellar_agent_network::mainnet::clock::set_now_ms_for_test(end);
+            let window_time = stellar_agent_network::clock::set_now_ms_for_test(end);
             set_clocks(&mut run, end);
             // The commit runs before any other call settles the operation at
             // this time. It decides on the mainnet authorization clock: the
@@ -2208,6 +2352,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_linked_entry_matches_its_operation() {
             use stellar_xdr::{Limits, ReadXdr as _, TransactionEnvelope, WriteXdr as _};
@@ -2243,6 +2388,7 @@ mod producers {
         /// a retry recovers the same nonce.
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_open_error_with_an_unreadable_status_keeps_the_pair() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2308,6 +2454,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_retry_keeps_terminal_decisions() {
             for decision in ["rejected", "revoked"] {
@@ -2367,6 +2514,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_open_errors_keep_the_recovered_pair() {
             let mut run = ClassicRun::new(Tool::Pay).await;
@@ -2433,6 +2581,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_adopts_no_unindexed_entry() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -2464,6 +2613,7 @@ mod producers {
 
         #[tokio::test]
         #[serial_test::serial(keyring)]
+        #[serial_test::serial(mainnet_clock)]
         #[serial_test::serial]
         async fn payment_winners_pass_the_linked_check() {
             let run = ClassicRun::new(Tool::Pay).await;
@@ -2871,13 +3021,15 @@ fn recorded_fresh_entry(run: &ClassicRun) -> (serde_json::Value, PendingApproval
             Some(&handle),
             stellar_agent_core::approval::witness::ApprovedKind::Payment,
             stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
-            producers::Persist(|| {
-                PendingApprovalStore::open(store_path(&run.f))
-                    .unwrap()
-                    .insert(entry.clone(), now_ms())
-                    .unwrap();
-                Ok(entry.clone())
-            }),
+            |_now| {
+                producers::Persist::new(|| {
+                    PendingApprovalStore::open(store_path(&run.f))
+                        .unwrap()
+                        .insert(entry.clone(), now_ms())
+                        .unwrap();
+                    Ok(entry.clone())
+                })
+            },
         )
         .unwrap();
     (args["business_id"].clone(), entry)
@@ -2987,6 +3139,7 @@ fn enroll_remote_credential() {
 /// the presence-backed consent of the same run commits.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_commit_rejects_a_genuine_local_v4_attestation() {
     let run = ClassicRun::with(
@@ -3029,6 +3182,7 @@ async fn mainnet_commit_rejects_a_genuine_local_v4_attestation() {
 /// preparation reports what the readiness check observed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_prepare_checks_readiness_before_the_account_read() {
     for tool in Tool::ALL {
@@ -3051,6 +3205,7 @@ async fn mainnet_prepare_checks_readiness_before_the_account_read() {
 /// payment.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_commit_requires_the_pinned_assertion_for_every_kind() {
     let diagnostics = Diagnostics::install();
@@ -3149,6 +3304,7 @@ async fn gate_of_running_server(run: &ClassicRun) -> serde_json::Value {
 /// A re-sign keeps the record unauthorized at the MCP commit boundary.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
     use stellar_agent_core::approval::{
@@ -3299,6 +3455,7 @@ async fn signed_origin_resign_between_issuance_and_persistence_refuses() {
 /// not, leaves the durable record's proof admitted, and the commit sends once.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_commit_rechecks_consent_after_policy_change() {
     let diagnostics = Diagnostics::install();
@@ -3442,6 +3599,7 @@ async fn refused_commit(run: &ClassicRun, args: serde_json::Value) -> serde_json
 /// rejected and a consumed approval keep their own codes.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mainnet_presence_failures_are_indistinguishable() {
     let run = ClassicRun::new(Tool::Pay).await;
@@ -3732,6 +3890,7 @@ const EXPECTED: &str = include_str!("require_approval_results.txt");
 /// its partial proof with the same texts.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn require_approval_mainnet_results_stay_byte_identical() {
     let mut actual = Vec::new();
@@ -3753,14 +3912,7 @@ async fn require_approval_mainnet_results_stay_byte_identical() {
             text.push_str(&format!("=== {name} {call}\n{result}\n"));
         }
     }
-    if text != EXPECTED {
-        let path = std::env::temp_dir().join("require_approval_results.actual.txt");
-        std::fs::write(&path, &text).unwrap();
-        panic!(
-            "the results differ; the actual texts are in {}",
-            path.display()
-        );
-    }
+    assert_eq!(text, EXPECTED, "the approval results differ");
 }
 
 /// The audit rows of `f` whose kind is `kind`.
@@ -3828,6 +3980,7 @@ fn allow_rules(raw: &str, tools: &[&str]) -> String {
 /// approval block and leaves the approval store bytes unchanged.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn allow_prepare_records_no_pending_approval_for_every_kind() {
     for tool in Tool::ALL {
@@ -3861,6 +4014,7 @@ async fn allow_prepare_records_no_pending_approval_for_every_kind() {
 /// consent row; the pending row records `allow` with its provenance.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn allow_commit_signs_without_an_approval_for_every_kind() {
     for tool in Tool::ALL {
@@ -3901,6 +4055,7 @@ async fn allow_commit_signs_without_an_approval_for_every_kind() {
 /// `policy.approval_required` before anything is minted or signed.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn require_approval_commit_without_proof_refuses_for_every_kind() {
     for tool in Tool::ALL {
@@ -3926,6 +4081,7 @@ async fn require_approval_commit_without_proof_refuses_for_every_kind() {
 /// commit signs under its approval and records `require_approval`.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn commit_requires_approval_when_either_name_requires_it() {
     for tool in Tool::ALL {
@@ -3967,6 +4123,7 @@ async fn commit_requires_approval_when_either_name_requires_it() {
 /// attestation refuses with the uniform envelope before anything signs.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn allow_with_supplied_proof_without_a_record_refuses() {
     for tool in Tool::ALL {
@@ -4005,6 +4162,7 @@ async fn allow_with_supplied_proof_without_a_record_refuses() {
 /// and nothing is minted.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn partial_proof_refuses_under_both_decisions() {
     for tool in Tool::ALL {
@@ -4035,6 +4193,7 @@ async fn partial_proof_refuses_under_both_decisions() {
 /// A real loopback ceremony records a correlated row before the commit signer.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn mcp_approve_browser_round_trip_records_before_signing() {
     use stellar_agent_approval_ui::{
@@ -4249,6 +4408,7 @@ mod durable_gate {
     /// the uniform envelope.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_commit_uses_durable_facts_after_collection() {
         for tool in Tool::ALL {
@@ -4335,6 +4495,7 @@ mod durable_gate {
     /// corrupt window and another profile's proof stay uniform.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_durable_state_envelopes() {
         for case in ["revoked", "revoked and expired"] {
@@ -4342,9 +4503,7 @@ mod durable_gate {
             revoke(&run);
             let outcome = pay_decision(&run).await;
             let clock = (case == "revoked and expired").then(|| {
-                stellar_agent_network::mainnet::clock::set_now_ms_for_test(
-                    run.entry.expires_at_unix_ms + 1,
-                )
+                stellar_agent_network::clock::set_now_ms_for_test(run.entry.expires_at_unix_ms + 1)
             });
             let gate =
                 pay_gate_under(&run, &outcome, own_proof(&run), Some(run.operation_id())).await;
@@ -4418,6 +4577,7 @@ mod durable_gate {
     /// durable record is read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_reuse_keeps_receipt_and_operation_boundaries() {
         let run = ClassicRun::new(Tool::Pay).await.envelope_route();
@@ -4482,12 +4642,78 @@ mod durable_gate {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    async fn durable_operation_binding_reaches_both_surfaces() {
+        use base64::Engine as _;
+        use stellar_agent_network::policy_state::LookupOutcome;
+        for envelope in [false, true] {
+            let run = ClassicRun::new(Tool::Pay).await;
+            let run = if envelope { run.envelope_route() } else { run };
+            let server = &run.f.server;
+            let policy = server.current_mainnet_policy().unwrap();
+            let decision = pay_decision(&run).await;
+            let business = BusinessId::parse(run.args["business_id"].as_str().unwrap()).unwrap();
+            let Some(LookupOutcome::Resumable(handle)) = server
+                .operation_step(|recorder| {
+                    recorder
+                        .lookup(&business)
+                        .map_err(stellar_agent_network::operation_entry::operation_refusal)
+                })
+                .unwrap()
+            else {
+                panic!("resumable operation")
+            };
+            let intent = stellar_agent_network::operation_entry::preparation_intent(
+                &handle,
+                server.security_profile(),
+                policy,
+            )
+            .unwrap();
+            let presented: [u8; 32] = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(run.args["approval_attestation"].as_str().unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let expected = GatedApprovalKind::Payment.expectation(approval_subject_classic(
+                run.args["envelope_xdr"].as_str().unwrap(),
+            ));
+            for operation in [
+                Some(run.operation_id()),
+                Some(OperationId::from_bytes([0xee; 16])),
+                None,
+            ] {
+                let result = crate::tools::common::durable_proof_witness(
+                    server,
+                    &run.entry.approval_nonce,
+                    &presented,
+                    &expected,
+                    intent
+                        .as_ref()
+                        .map(|intent| (intent, decision.mainnet_decision().unwrap())),
+                    policy,
+                    operation,
+                );
+                match operation {
+                    Some(id) if id == run.operation_id() => {
+                        assert!(result.is_ok(), "own operation: {result:?}")
+                    }
+                    Some(_) => assert_eq!(result.unwrap_err().code(), "approval.consumed"),
+                    None => assert_eq!(result.unwrap_err().code(), "approval.binding_mismatch"),
+                }
+            }
+        }
+    }
+
     /// The commit's early lookup returns the continuing operation from a
     /// read that writes nothing, also while the window holds another
     /// operation whose waiting time has ended, which a recorder lookup
     /// would expire.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn classic_commit_identity_is_read_only() {
         use stellar_agent_network::operation_entry::{self, OpenedEntry};
@@ -4502,7 +4728,7 @@ mod durable_gate {
             .unwrap();
         let stale = crate::tools::common::tests::fresh_business_id();
         let request = OpenRequest {
-            business_id: BusinessId::parse(&stale).unwrap(),
+            business_id: Some(BusinessId::parse(&stale).unwrap()),
             tool: view.tool.unwrap(),
             kind: view.kind.unwrap(),
             intent: operation_entry::envelope_slot(
@@ -4555,6 +4781,7 @@ mod durable_gate {
     /// under `Allow` signs under that approval.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn policy_path_reads_no_record() {
         let run = ClassicRun::allowed(Tool::Pay).await.envelope_route();
@@ -4591,6 +4818,7 @@ mod durable_gate {
     /// wall time is still inside it. An unenforced kind decides at wall time.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_durable_verifier_uses_fresh_floor() {
         use stellar_agent_core::approval::witness::ApprovedKind;
@@ -4663,6 +4891,7 @@ mod durable_gate {
     /// approval inbox is collected, with the same reply and no new send.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn collected_inbox_keeps_the_stored_replay() {
         for tool in Tool::ALL {
@@ -4692,6 +4921,7 @@ mod durable_gate {
     /// read.
     #[tokio::test]
     #[serial_test::serial(keyring)]
+    #[serial_test::serial(mainnet_clock)]
     #[serial_test::serial]
     async fn mcp_gate_lineage_receipt_passes_the_receipt_check() {
         use crate::tools::common::verify_attestation_subject_gate;
@@ -4801,6 +5031,7 @@ fn assert_mainnet_forbidden(context: &str, result: &serde_json::Value) {
 /// commits.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn missing_signed_policy_or_enablement_refuses_every_kind() {
     for tool in Tool::ALL {
@@ -4898,6 +5129,7 @@ fn windows(record: &stellar_agent_network::policy_state::WireApproval) -> (u64, 
 /// and the restarted server refuses a second commit under it.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn durable_approval_keeps_state_and_windows_across_restart_for_every_kind() {
     use stellar_agent_network::policy_state::ApprovalState;
@@ -5141,6 +5373,7 @@ fn assert_signed_origin_row(context: &str, f: &Fixture, nonce: &str) {
 /// with that attestation signs and spends the approval.
 #[tokio::test]
 #[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
 #[serial_test::serial]
 async fn signed_origin_consent_commits_every_kind() {
     for tool in Tool::ALL {

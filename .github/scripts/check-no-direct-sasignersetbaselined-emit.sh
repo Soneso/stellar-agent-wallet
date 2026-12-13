@@ -69,7 +69,9 @@ fi
 
 tmp_root=${TMPDIR:-/tmp}
 TMP=$(mktemp -d "${tmp_root%/}/check-no-direct-sasignersetbaselined-emit.XXXXXX")
-trap 'rm -rf "$TMP"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$TMP"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 
 find crates -path '*/src/*' -name '*.rs' | LC_ALL=C sort >"$TMP/files"
 
@@ -432,3 +434,4 @@ BEGIN {
   print name ": ok (" files " files; SaSignerSetBaselinedV2 is built only in emit_baseline, reached from list_signers, refresh_signer_baseline and baseline_confirmed_install, each with its own baseline reason; no version-1 baseline constructor call exists in production code)"
 }
 '
+DONE=1

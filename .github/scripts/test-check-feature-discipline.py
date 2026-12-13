@@ -17,6 +17,7 @@ violate too.
 """
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -105,7 +106,8 @@ LIVE = {}
 def load(path):
     spec = importlib.util.spec_from_file_location('feature_discipline', path)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    # Mutation and control loads use current source even when cached timestamps match.
+    exec(compile(path.read_bytes(), str(path), 'exec', dont_inherit=True), module.__dict__)
     return module
 
 
@@ -516,12 +518,257 @@ for _family, _edges in {'build': 'normal,build', 'check': 'normal,build',
     UNITS['translation-' + _family] = translation_case(_family, _edges)
 
 
+@unit('translation-nextest')
+def translation_nextest(m, tmp, checker):
+    for mode, flags in (('run', '--profile ci'),):
+        for shard in (1, 2, 3):
+            try:
+                row = m.translate(f'cargo nextest {mode} --workspace --features mainnet-write --partition count:{shard}/3 {flags}')
+            except ValueError as error:
+                raise AssertionError(f'nextest translation: {error}') from error
+            assert row == {'selection': ['--workspace'], 'features': ['--features', 'mainnet-write'],
+                           'edges': 'normal,build,dev', 'target': None, 'bins': None}, 'nextest translation'
+    try:
+        row = m.translate("cargo nextest run --workspace --partition=count:2/3 --profile=ci")
+    except ValueError as error:
+        raise AssertionError(f"nextest equal flags: {error}") from error
+    assert row["edges"] == "normal,build,dev", "nextest equal flags"
+    try:
+        row = m.translate('cargo nextest run --workspace --no-default-features --partition count:1/3 --profile ci')
+    except ValueError as error:
+        raise AssertionError(f'nextest offline features: {error}') from error
+    assert row['features'] == ['--no-default-features'], 'nextest offline features'
+    for suffix in ('', 'bench --partition count:1/3 --profile ci', 'bench', 'list', 'list --partition count:1/3 --profile ci', 'run', 'run --partition count:1/3', 'run --profile ci', 'run --unknown', 'run --partition', 'run --partition count:4/3 --profile ci',
+                   'run --profile dev --partition count:1/3',
+                   'run --partition count:1/3 --profile ci --message-format json', 'run --partition count:1/3 --profile ci -- --ignored', 'run --release',
+                   'run --partition count:1/3junk --profile ci'):
+        try:
+            m.translate('cargo nextest ' + suffix)
+        except ValueError:
+            continue
+        except Exception as error:
+            raise AssertionError(f'nextest rejection: {suffix}: {error}') from error
+        raise AssertionError('accepted nextest ' + suffix)
+
+
+@unit('nextest-command')
+def nextest_command(m, tmp, checker):
+    for command in ('cross nextest run --partition count:1/3 --profile ci',
+                    'cargo --locked nextest run --partition count:1/3 --profile ci'):
+        try:
+            m.translate(command)
+        except ValueError:
+            continue
+        raise AssertionError('accepted non-CI nextest command')
+
+
+@unit('translation-nextest-scope')
+def translation_nextest_scope(m, tmp, checker):
+    assert m.translate('cargo test --workspace --message-format json')['edges'] == 'normal,build,dev'
+    for command in ('cargo test --profile ci', 'cargo test --partition count:1/3'):
+        try:
+            m.translate(command)
+        except ValueError:
+            continue
+        raise AssertionError('nextest flag leaked into ' + command)
+
+
+@unit('translation-llvm-cov-nextest')
+def translation_llvm_cov_nextest(m, tmp, checker):
+    """Instrumented nextest keeps the coverage selection, features and test dependencies."""
+    base = 'cargo llvm-cov nextest --profile ci --workspace'
+    for features, expected in (
+            ('--no-default-features --features test-helpers,test-hooks',
+             ['--no-default-features', '--features', 'test-helpers,test-hooks']),
+            ('--features mainnet-write,test-helpers', ['--features', 'mainnet-write,test-helpers'])):
+        for report in ('--json --summary-only --output-path cov.json', '--json --output-path=cov.json'):
+            try:
+                row = m.translate(f'{base} {features} {report}')
+            except ValueError as error:
+                raise AssertionError(f'llvm-cov nextest translation: {error}') from error
+            assert row == {'selection': ['--workspace'], 'features': expected,
+                           'edges': 'normal,build,dev', 'target': None, 'bins': None}, 'llvm-cov nextest translation'
+    assert m.translate('cargo llvm-cov nextest --profile=ci --workspace')['edges'] == 'normal,build,dev', \
+        'llvm-cov nextest equal profile'
+    for suffix in ('nextest --workspace', 'nextest --profile dev --workspace', 'nextest --profile',
+                   'nextest --profile ci --partition count:1/3', 'nextest --profile ci --lib',
+                   'nextest --profile ci --workspace policy::', 'nextest --profile ci -- --ignored',
+                   'nextest --profile ci --unknown', 'nextest --profile ci --all-features',
+                   'run --workspace', 'test --workspace', 'report --json', 'clean', 'show-env'):
+        try:
+            m.translate('cargo llvm-cov ' + suffix)
+        except ValueError:
+            continue
+        except Exception as error:
+            raise AssertionError(f'llvm-cov rejection: {suffix}: {error}') from error
+        raise AssertionError('accepted llvm-cov ' + suffix)
+    # The plain llvm-cov form keeps its translation.
+    assert m.translate('cargo llvm-cov --workspace --summary-only --json')['edges'] == 'normal,build,dev'
+
+
+@unit('nextest-job-allowlist')
+def nextest_job_allowlist(m, tmp, checker):
+    for job in ('feature-on-test', 'feature-on-test-extra', 'feature-on-test-other',
+                'feature-on-test-shadow', 'test', 'test (1/3)', 'test-extra'):
+        instance = object.__new__(m.Checker)
+        instance.root, instance.errors, instance.scripts = tmp, [], {}
+        instance.workflows = {'ci.yml': {'jobs': {job: {'steps': [
+            {'run': 'cargo nextest run --workspace --features mainnet-write --partition count:1/3 --profile ci'}]}}}}
+        instance.D9()
+        assert bool(instance.errors) == (job not in ('feature-on-test', 'feature-on-test-extra')), job
+
+
+@unit('nextest-inventory')
+def nextest_inventory(m, tmp, checker):
+    workflows, scripts = m.workflow_inputs(ROOT)
+    actual = m.inventory(ROOT, workflows, scripts)
+    from collections import Counter
+    encode = lambda rows: Counter(json.dumps(row, sort_keys=True) for row in rows)
+    assert encode(actual) == encode(m.INVOCATIONS), 'reviewed inventory differs'
+    for job in ('test', 'feature-on-test'):
+        rows = [row for row in actual if row['job'] == job]
+        assert len(rows) == 3, 'three run partitions'
+        assert {row['edges'] for row in rows} == {'normal,build,dev'}, 'nextest dev dependencies'
+
+
+
+@unit('windows-prebuilds')
+def windows_prebuilds(m, tmp, checker):
+    """Every timed package, feature, host and test-target selection is prebuilt."""
+    import copy
+
+    def targets(command):
+        words = m.shlex.split(command)
+        words = words[:words.index('--')] if '--' in words else words
+        return tuple(sorted(
+            tuple(word.split('=', 1)) if word.startswith(('--test=', '--bin='))
+            else (word, words[index + 1]) if word in ('--test', '--bin') else (word,)
+            for index, word in enumerate(words)
+            if word in ('--lib', '--bins', '--bin', '--doc', '--test') or word.startswith(('--test=', '--bin='))))
+
+    assert targets('cargo test --lib --bins --doc --test first --test second') == (
+        ('--bins',), ('--doc',), ('--lib',), ('--test', 'first'), ('--test', 'second')), 'Windows target selection'
+    assert targets('cargo test --lib -- --test ignored --bins --doc') == (('--lib',),), 'Windows libtest separator'
+    assert targets('cargo test --test=first --test second -- --test=ignored') == (
+        ('--test', 'first'), ('--test', 'second')), 'Windows equals target selection'
+    assert targets('cargo test --no-run') == (), 'Windows unrestricted prebuild'
+    assert targets('cargo test --bin stellar-agent --bin=other -- --bin ignored') == (
+        ('--bin', 'other'), ('--bin', 'stellar-agent')), 'Windows named binary selection'
+
+    def matches(configuration, selection, built):
+        return any(config == configuration and (not targets or (selection and set(selection) <= set(targets)))
+                   for config, targets in built)
+
+    assert matches('config', (('--test', 'mcp'),), {('config', ())}), 'Windows all-target prebuild'
+    assert not matches('config', (('--test', 'other'),), {('config', (('--test', 'mcp'),))}), 'Windows different target'
+    assert not matches('other', (('--lib',),), {('config', ())}), 'Windows different configuration'
+    combined = {('config', (('--lib',), ('--test', 'network')))}
+    assert matches('config', (('--lib',),), combined), 'Windows combined prebuild covers library'
+    assert matches('config', (('--test', 'network'),), combined), 'Windows combined prebuild covers integration'
+    assert not matches('config', (), combined), 'Windows restricted prebuild cannot cover all targets'
+    assert not matches('config', (('--test', 'other'),), combined), 'Windows combined prebuild misses target'
+    assert not matches('config', (('--bin', 'stellar-agent'),), combined), 'Windows library cannot cover binary'
+
+    def validate(steps):
+        built, timed = set(), 0
+        for step in steps:
+            for line in step.get('run', '').splitlines():
+                line = line.strip()
+                if not line.startswith(('cargo test ', 'timeout 600 cargo test ')):
+                    continue
+                command = line.removeprefix('timeout 600 ').split(' 2>&1')[0]
+                row = m.translate(command)
+                configuration = (tuple(row['selection']), tuple(row['features']), row['target'])
+                selection = targets(command)
+                assert row['target'] is None, 'Windows uses the host target throughout'
+                if line.startswith('cargo test '):
+                    assert '--no-run' in command, 'Windows prebuild executes tests'
+                    assert (configuration, selection) not in built, 'Windows configuration built twice'
+                    built.add((configuration, selection))
+                else:
+                    timed += 1
+                    assert matches(configuration, selection, built), 'Windows timed configuration lacks an earlier prebuild'
+        return len(built), timed
+
+    # Each Windows job prebuilds what it times; a job never reuses another job's build.
+    lanes = {'windows-storage': (4, 7), 'windows-libraries': (3, 4), 'windows-console': (2, 8)}
+
+    def validate_lanes(jobs):
+        counts = {lane: validate(jobs[lane]['steps']) for lane in lanes}
+        assert counts == lanes, 'Windows per-job configuration or timed command count differs'
+        assert tuple(map(sum, zip(*counts.values()))) == (9, 19), 'Windows configuration or timed command count differs'
+
+    workflows, _ = m.workflow_inputs(ROOT)
+    jobs = workflows['ci.yml']['jobs']
+    validate_lanes(jobs)
+    windows = {row['job'] for row in m.INVOCATIONS if row['workflow'] == 'ci.yml' and row.get('runner') == 'windows-2025'}
+    assert windows == set(lanes), 'Windows invocation records name another owner'
+    for lane in lanes:
+        steps = {step.get('name') for step in jobs[lane]['steps']}
+        records = {row['step'] for row in m.INVOCATIONS if row['workflow'] == 'ci.yml' and row['job'] == lane}
+        assert records <= steps, f'{lane} invocation records name a step of another job'
+    for old, new, reason in (
+            ('--lib --no-run', '--bins --no-run', 'Windows timed configuration lacks an earlier prebuild'),
+            ('--lib --test network --test network_test_helpers --no-run',
+             '--lib --test network --no-run', 'Windows timed configuration lacks an earlier prebuild'),
+            ('--no-default-features --features test-helpers --no-run',
+             '--no-default-features --features test-helpers --lib --no-run',
+             'Windows timed configuration lacks an earlier prebuild')):
+        mutated = copy.deepcopy(jobs)
+        step = next(step for lane in lanes for step in mutated[lane]['steps'] if old in step.get('run', ''))
+        step['run'] = step['run'].replace(old, new, 1)
+        try:
+            validate_lanes(mutated)
+        except AssertionError as exc:
+            assert str(exc) == reason, (reason, str(exc))
+        else:
+            raise AssertionError('Windows target mutation survived: ' + reason)
+    # A prebuild moved to another job leaves its timed run without a build in its own job.
+    mutated = copy.deepcopy(jobs)
+    build = next(step for step in mutated['windows-libraries']['steps']
+                 if step.get('name') == 'Build smart-account tests (unbounded compile phase)')
+    mutated['windows-libraries']['steps'].remove(build)
+    mutated['windows-storage']['steps'].insert(0, build)
+    try:
+        validate_lanes(mutated)
+    except AssertionError as exc:
+        assert str(exc) == 'Windows timed configuration lacks an earlier prebuild', str(exc)
+    else:
+        raise AssertionError('Windows cross-job prebuild reuse survived')
+    # The single-job layout keeps the 9/19 union but fails the per-job counts.
+    single = copy.deepcopy(jobs)
+    single['windows-storage']['steps'] += single['windows-libraries']['steps'] + single['windows-console']['steps']
+    single['windows-libraries']['steps'] = single['windows-console']['steps'] = []
+    try:
+        validate_lanes(single)
+    except AssertionError as exc:
+        assert str(exc) == 'Windows per-job configuration or timed command count differs', str(exc)
+    else:
+        raise AssertionError('Windows single-job layout survived')
+
+
 @unit('translation-doctests')
 def translation_doctests(m, tmp, checker):
-    assert m.translate('cargo test -p stellar-agent-core --doc policy::pin') == {
+    assert m.translate('cargo test -p stellar-agent-core --doc policy::pin::read') == {
         'selection': ['-p', 'stellar-agent-core'], 'features': [],
         'edges': 'normal,build,dev', 'target': None, 'bins': [],
     }
+
+
+@unit('production-surface-build')
+def production_surface_build(m, tmp, checker):
+    records = [row for row in m.INVOCATIONS if row['source'] == '.github/scripts/check-production-surface.py']
+    assert len(records) == 1, records
+    record = records[0]
+    assert record['relied_on'] == 'off' and record['edges'] == 'normal,build', record
+    assert record['features'] == ['--no-default-features'], record
+    assert record['selection'] == ['-p', 'stellar-agent-core', '-p', 'stellar-agent-smart-account'], record
+    assert record['bins'] == [], record
+    translated = m.translate(record['command'])
+    assert translated == {key: record[key] for key in ('selection', 'features', 'edges', 'bins')} | {'target': None}, translated
+    for script in ('test-check-production-surface.py', 'test-check-test-results.py'):
+        assert m.DATA_SCRIPTS['.github/scripts/' + script], script
+    assert '.github/scripts/check-production-surface.py' not in m.DATA_SCRIPTS
 
 
 @unit('translation-dev-targets')
@@ -742,11 +989,15 @@ def testnet_driver(m, function=None, assignment=None, extra=''):
     mainnet-write, crate b does not."""
     function = m.TESTNET_FEATURES_FUNCTION if function is None else function
     assignment = m.TESTNET_FEATURES_ASSIGNMENT if assignment is None else assignment
-    return (function + '\n'
+    return (m.TESTNET_BINARY_FUNCTION + '\n' + m.TESTNET_BINARY_CALL + '\n' + function + '\n'
             'SUITES=(\n  "a testnet-acceptance a_testnet"\n  "b testnet-integration b_testnet"\n)\n'
             'run_suite() {\n  local crate="$1" feature="$2" target="$3" features\n'
             f'  {assignment}\n{extra}'
-            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n')
+            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
+            'build_provider_preflight() {\n' + f'  {assignment}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_oracle_outcome() {\n' + f'  {assignment}\n' + m.TESTNET_ORACLE_BUILD + '\n}\n'
+            'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n'
+            'build_browser_origin() {\n' + '\n'.join(m.TESTNET_BROWSER_BUILDS) + '\n}\n')
 
 
 def testnet_inventory(m, tmp, driver, manifests=('a', 'b')):
@@ -763,7 +1014,8 @@ def testnet_inventory(m, tmp, driver, manifests=('a', 'b')):
 @unit('testnet-driver-features')
 def case_testnet_driver_features(m, tmp, checker):
     rows = testnet_inventory(m, tmp, testnet_driver(m))
-    found = sorted((row['job'], row['selection'][1], row['features'][-1], row['relied_on']) for row in rows)
+    found = sorted((row['job'], row['selection'][1], row['features'][-1], row['relied_on'])
+                   for row in rows if '--test' in row['command'])
     assert found == [('acceptance-1', 'a', 'mainnet-write,testnet-acceptance', 'on'),
                      ('acceptance-1', 'a', 'testnet-acceptance', 'off'),
                      ('acceptance-2', 'b', 'testnet-integration', 'off')], f'testnet-driver-features: {found}'
@@ -773,12 +1025,12 @@ def case_testnet_driver_features(m, tmp, checker):
 def case_testnet_driver_partitions(m, tmp, checker):
     source = (ROOT / m.TESTNET_DRIVER).read_text()
     full = list(m.testnet_suite_entries(source))
-    assert len(full) == 61
+    assert len(full) == 65
     assert list(m.testnet_suite_entries(source, '')) == full
     for denominator in (2, 3):
         shares = [list(m.testnet_suite_entries(source, f'{k}/{denominator}'))
                   for k in range(1, denominator + 1)]
-        assert sum(map(len, shares)) == 61
+        assert sum(map(len, shares)) == 65
         for index, share in enumerate(shares):
             assert share == full[index::denominator], 'partition omits, duplicates or reorders a suite'
     for share in ('0/2', '3/2', '1/0', 'a/b', '1/2/3'):
@@ -790,15 +1042,78 @@ def case_testnet_driver_partitions(m, tmp, checker):
             raise AssertionError(f'invalid share accepted: {share}')
     workflows = {'testnet.yml': {'jobs': {f'acceptance-{k}': {
         'runs-on': 'ubuntu-24.04', 'env': {'SHARE': f'{k}/2'},
-        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER}]}
+        'steps': [{'name': 'Run testnet acceptance suites', 'run': 'bash ' + m.TESTNET_DRIVER + ' --delegate-provider-preflight'}]}
         for k in (1, 2)}}}
-    rows = m.inventory(ROOT, workflows, {m.TESTNET_DRIVER: source})
+    workflows['testnet.yml']['jobs']['provider-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build provider preflight',
+        'env': {'SHARE': '2/2'}, 'run': m.TESTNET_PROVIDER_ENTRY}]}
+    workflows['testnet.yml']['jobs']['oracle-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build oracle outcome acceptance',
+        'env': {}, 'run': m.TESTNET_ORACLE_ENTRY}]}
+    workflows['testnet.yml']['jobs']['platform-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build protected provisioning bundle',
+        'env': {'SHARE': '1/2'}, 'run': m.TESTNET_PLATFORM_ENTRY}]}
+    workflows['testnet.yml']['jobs']['browser-build'] = {
+        'runs-on': 'ubuntu-24.04', 'steps': [{'name': 'Build protected browser origin bundle',
+        'env': {'SHARE': '2/2'}, 'run': m.TESTNET_BROWSER_ENTRY}]}
+    helper = '.github/scripts/run-testnet-attempt.sh'
+    try:
+        rows = m.inventory(ROOT, workflows, {
+            m.TESTNET_DRIVER: source, helper: (ROOT / helper).read_text()})
+    except ValueError as error:
+        raise AssertionError(f'testnet-driver-partitions: valid driver rejected: {error}') from error
     reviewed = [row for row in m.INVOCATIONS if row['workflow'] == 'testnet.yml']
     assert sorted(map(str, rows)) == sorted(map(str, reviewed)), 'reviewed share inventory differs'
     for index in (1, 2):
         targets = {re.search(r'--test "([^" ]+)"', row['command'])[1]
-                   for row in rows if row['job'] == f'acceptance-{index}' and '--no-run' not in row['command']}
-        assert targets == {entry['target'] for entry in full[index - 1::2]}
+                   for row in rows if row['job'] == f'acceptance-{index}' and '--test' in row['command']}
+        assert targets == {entry['target'] for entry in full[index - 1::2]
+                           if entry['target'] not in (m.TESTNET_PROVIDER_TARGET, m.TESTNET_PLATFORM_TARGET, m.TESTNET_BROWSER_TARGET,
+                                                      m.TESTNET_ORACLE_TARGET)}
+    builds = [row for row in rows if row['job'] == 'provider-build']
+    assert len(builds) == 2 and {row['relied_on'] for row in builds} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and m.TESTNET_PROVIDER_TARGET in row['command'] for row in builds)
+    oracle = [row for row in rows if row['job'] == 'oracle-build']
+    assert len(oracle) == 2 and {row['relied_on'] for row in oracle} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and m.TESTNET_ORACLE_TARGET in row['command'] for row in oracle)
+    platform = [row for row in rows if row['job'] == 'platform-build']
+    assert len(platform) == 2 and {row['relied_on'] for row in platform} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and '--bin' not in row['command'] and m.TESTNET_PLATFORM_TARGET in row['command'] for row in platform)
+    browser = [row for row in rows if row['job'] == 'browser-build']
+    assert len(browser) == 2 and {row['relied_on'] for row in browser} == {'off', 'on'}
+    assert all('--no-run' in row['command'] and '--bin' not in row['command'] and m.TESTNET_BROWSER_TARGET in row['command'] for row in browser)
+
+
+@unit('testnet-driver-binary')
+def case_testnet_driver_binary(m, tmp, checker):
+    source = testnet_driver(m)
+    rows = testnet_inventory(m, tmp / 'valid', source)
+    builds = [row for row in rows if row['command'].startswith('cargo build ')]
+    assert len(builds) == 4, 'one isolated build per share and feature state'
+    for job in ('acceptance-1', 'acceptance-2'):
+        found = {row['relied_on']: row for row in builds if row['job'] == job}
+        for state, command in (('off', m.TESTNET_BINARY_OFF), ('on', m.TESTNET_BINARY_ON)):
+            row = found[state]
+            assert row['command'] == command
+            assert row['selection'] == ['-p', 'stellar-agent-cli']
+            assert row['edges'] == 'normal,build' and row['bins'] == ['stellar-agent']
+            assert row['features'] == ['--no-default-features', '--features',
+                                      ('mainnet-write,' if state == 'on' else '') + 'test-helpers',
+                                      '--features', 'stellar-agent-network/test-helpers']
+    for index, broken in enumerate((
+            source.replace(m.TESTNET_BINARY_FUNCTION, ''),
+            source.replace(m.TESTNET_BINARY_CALL, ''),
+            source.replace(m.TESTNET_BINARY_CALL, m.TESTNET_BINARY_CALL + '\n' + m.TESTNET_BINARY_CALL),
+            source.replace('if [ "$MAINNET_WRITE" = on ]', 'if [ "$MAINNET_WRITE" = off ]'),
+            source.replace(m.TESTNET_BINARY_OFF, m.TESTNET_BINARY_OFF.replace(' --features stellar-agent-network/test-helpers', '')),
+            source.replace(m.TESTNET_BINARY_ON, m.TESTNET_BINARY_ON.replace('mainnet-write,test-helpers', 'test-helpers')),
+    )):
+        try:
+            testnet_inventory(m, tmp / str(index), broken)
+        except ValueError as error:
+            assert 'isolated binary build differs' in str(error)
+        else:
+            raise AssertionError('changed or missing isolated binary build accepted')
 
 
 @unit('testnet-driver-reviewed-text')
@@ -836,15 +1151,117 @@ def case_testnet_driver_activation(m, tmp, checker):
     c = bare_checker(m, root, workflows, scripts)
     c.D9()
     expected = f'D9: testnet.yml:nightly: feature activation outside allowed jobs: {m.TESTNET_DRIVER} (mainnet-write,'
-    assert c.errors and all(error.startswith(expected) for error in c.errors), \
+    assert c.errors and any(error.startswith(expected) for error in c.errors), \
         f'testnet-driver-activation: nightly fixture accepted or wrong failure: {c.errors}'
+    assert any('testnet.yml:nightly:' in error and m.TESTNET_BINARY_ON in error for error in c.errors), \
+        'testnet-driver-activation: isolated build allowed in another job'
+    workflows, scripts = m.workflow_inputs(ROOT)
+    scripts[m.TESTNET_DRIVER] += '\ncargo test -p stellar-agent-cli --features mainnet-write\n'
+    c = bare_checker(m, ROOT, workflows, scripts)
+    c.D9()
+    assert f'D9: {m.TESTNET_DRIVER}: feature activation: cargo test -p stellar-agent-cli --features mainnet-write' in c.errors, \
+        'testnet-driver-activation: another command allowed in the script'
+    assert any('testnet.yml:acceptance-1:' in error and 'cargo test -p stellar-agent-cli --features mainnet-write' in error
+               for error in c.errors), 'testnet-driver-activation: another command allowed in the job'
+    scripts['.github/scripts/foreign-build.sh'] = m.TESTNET_BINARY_ON
+    c = bare_checker(m, ROOT, workflows, scripts)
+    c.D9()
+    assert any('.github/scripts/foreign-build.sh: feature activation:' in error for error in c.errors), \
+        'testnet-driver-activation: another script allowed'
+
+
+@unit('provider-build-activation')
+def case_provider_build_activation(m, tmp, checker):
+    workflows, scripts = m.workflow_inputs(ROOT)
+    accepts(bare_checker(m, ROOT, workflows, scripts), 'D9', 'provider-build-activation')
+    import copy
+    for label, workflow_edit, source in [
+        ('wrong-job', True, scripts[m.TESTNET_DRIVER]),
+        ('changed-command', False, scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PROVIDER_BUILD, m.TESTNET_PROVIDER_BUILD.replace(' --no-run', ''))),
+        ('extra-command', False, scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PROVIDER_BUILD, 'cargo check -p stellar-agent-cli\n  ' + m.TESTNET_PROVIDER_BUILD)),
+    ]:
+        changed = copy.deepcopy(workflows)
+        if workflow_edit:
+            changed['testnet.yml']['jobs']['provider-other'] = changed['testnet.yml']['jobs'].pop('provider-build')
+        c = bare_checker(m, ROOT, changed, {**scripts, m.TESTNET_DRIVER: source})
+        c.D9()
+        assert c.errors, f'{label}: provider activation accepted'
+    wrong = copy.deepcopy(workflows)
+    steps = wrong['testnet.yml']['jobs']['provider-build']['steps']
+    for step in steps:
+        if m.TESTNET_PROVIDER_ENTRY in step.get('run', ''):
+            step['run'] = step['run'].replace(m.TESTNET_PROVIDER_ENTRY, 'bash ' + m.TESTNET_DRIVER)
+    rejects(bare_checker(m, ROOT, wrong, scripts), 'D9', 'provider build entry differs')
+    duplicate = copy.deepcopy(workflows)
+    for step in duplicate['testnet.yml']['jobs']['provider-build']['steps']:
+        if m.TESTNET_PROVIDER_ENTRY in step.get('run', ''):
+            step['run'] += '\nbash ' + m.TESTNET_DRIVER + '\n'
+    rejects(bare_checker(m, ROOT, duplicate, scripts), 'D9', 'provider build entry differs')
+
+
+@unit('platform-build-activation')
+def case_platform_build_activation(m, tmp, checker):
+    import copy
+    workflows, scripts = m.workflow_inputs(ROOT)
+    accepts(bare_checker(m, ROOT, workflows, scripts), 'D9', 'platform-build-activation')
+    for label, source in [
+        ('changed-command', scripts[m.TESTNET_DRIVER].replace(m.TESTNET_PLATFORM_BUILDS[0],
+            m.TESTNET_PLATFORM_BUILDS[0].replace(' --no-run', ''))),
+        ('extra-command', scripts[m.TESTNET_DRIVER] + '\ncargo test -p stellar-agent-cli --features mainnet-write\n'),
+    ]:
+        c = bare_checker(m, ROOT, workflows, {**scripts, m.TESTNET_DRIVER: source})
+        c.D9()
+        assert c.errors, f'platform-build-activation: {label} accepted'
+    wrong = copy.deepcopy(workflows)
+    wrong['testnet.yml']['jobs']['platform-other'] = wrong['testnet.yml']['jobs'].pop('platform-build')
+    c = bare_checker(m, ROOT, wrong, scripts)
+    c.D9()
+    assert any('platform-other:' in error and m.TESTNET_PLATFORM_BUILDS[0] in error for error in c.errors), \
+        'platform-build-activation: platform command allowed in another job'
+    foreign = {**scripts, '.github/scripts/foreign-platform.sh': m.TESTNET_PLATFORM_BUILDS[0]}
+    rejects(bare_checker(m, ROOT, workflows, foreign), 'D9', 'foreign-platform.sh: feature activation:')
+    for entry in ('bash ' + m.TESTNET_DRIVER, m.TESTNET_PLATFORM_ENTRY + '\n' + m.TESTNET_PLATFORM_ENTRY):
+        changed = copy.deepcopy(workflows)
+        for step in changed['testnet.yml']['jobs']['platform-build']['steps']:
+            if m.TESTNET_PLATFORM_ENTRY in step.get('run', ''):
+                step['run'] = step['run'].replace(m.TESTNET_PLATFORM_ENTRY, entry)
+        rejects(bare_checker(m, ROOT, changed, scripts), 'D9', 'platform build entry differs')
+
+
+@unit('browser-build-activation')
+def case_browser_build_activation(m, tmp, checker):
+    import copy
+    workflows, scripts = m.workflow_inputs(ROOT)
+    accepts(bare_checker(m, ROOT, workflows, scripts), 'D9', 'browser-build-activation')
+    for label, source in [
+        ('changed-command', scripts[m.TESTNET_DRIVER].replace(m.TESTNET_BROWSER_BUILDS[0],
+            m.TESTNET_BROWSER_BUILDS[0].replace(' --no-run', ''))),
+        ('extra-command', scripts[m.TESTNET_DRIVER] + '\ncargo test -p stellar-agent-cli --features mainnet-write\n'),
+    ]:
+        c = bare_checker(m, ROOT, workflows, {**scripts, m.TESTNET_DRIVER: source})
+        c.D9()
+        assert c.errors, f'browser-build-activation: {label} accepted'
+    wrong = copy.deepcopy(workflows)
+    wrong['testnet.yml']['jobs']['browser-other'] = wrong['testnet.yml']['jobs'].pop('browser-build')
+    c = bare_checker(m, ROOT, wrong, scripts)
+    c.D9()
+    assert any('browser-other:' in error and m.TESTNET_BROWSER_BUILDS[0] in error for error in c.errors), \
+        'browser-build-activation: browser command allowed in another job'
+    foreign = {**scripts, '.github/scripts/foreign-browser.sh': m.TESTNET_BROWSER_BUILDS[0]}
+    rejects(bare_checker(m, ROOT, workflows, foreign), 'D9', 'foreign-browser.sh: feature activation:')
+    for entry in ('bash ' + m.TESTNET_DRIVER, m.TESTNET_BROWSER_ENTRY + '\n' + m.TESTNET_BROWSER_ENTRY):
+        changed = copy.deepcopy(workflows)
+        for step in changed['testnet.yml']['jobs']['browser-build']['steps']:
+            if m.TESTNET_BROWSER_ENTRY in step.get('run', ''):
+                step['run'] = step['run'].replace(m.TESTNET_BROWSER_ENTRY, entry)
+        rejects(bare_checker(m, ROOT, changed, scripts), 'D9', 'browser build entry differs')
 
 
 def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
     """A testnet acceptance driver with three MCP suites, two of them
     child-driver suites in share 1/2, and one suite of crate b."""
     prebuild = m.TESTNET_PREBUILD if prebuild is None else prebuild
-    return (m.TESTNET_FEATURES_FUNCTION + '\n'
+    return (m.TESTNET_BINARY_FUNCTION + '\n' + m.TESTNET_BINARY_CALL + '\n' + m.TESTNET_FEATURES_FUNCTION + '\n'
             f'CHILD_DRIVER_SUITES=(\n  {children}\n)\n'
             'SUITES=(\n  "stellar-agent-mcp testnet-acceptance m_child"\n'
             '  "stellar-agent-mcp testnet-acceptance m_plain"\n'
@@ -853,7 +1270,11 @@ def prebuild_driver(m, children='"m_child" "m_child_two"', prebuild=None):
             'run_suite() {\n  local crate="$1" feature="$2" target="$3" features\n'
             f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n'
             f'  if needs_server_child "$crate" "$target"; then\n    {prebuild} 2>&1 | tee "$log"\n  fi\n'
-            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n')
+            '  cargo test -p "$crate" --no-default-features --features "$features" --test "$target"\n}\n'
+            'build_provider_preflight() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_PROVIDER_BUILD + '\n}\n'
+            'build_oracle_outcome() {\n' + f'  {m.TESTNET_FEATURES_ASSIGNMENT}\n' + m.TESTNET_ORACLE_BUILD + '\n}\n'
+            'build_platform_provisioning() {\n' + '\n'.join(m.TESTNET_PLATFORM_BUILDS) + '\n}\n'
+            'build_browser_origin() {\n' + '\n'.join(m.TESTNET_BROWSER_BUILDS) + '\n}\n')
 
 
 def prebuild_inventory(m, tmp, driver):
@@ -1193,6 +1614,30 @@ def case_cargo_error(m, tmp, checker):
             raise AssertionError('cargo error accepted')
     finally:
         m.subprocess.run = original
+
+
+@unit('rehearsal-security-inventory')
+def case_rehearsal_security_inventory(m, tmp, checker):
+    workflows, scripts = m.workflow_inputs(ROOT)
+    found = [row for row in m.inventory(ROOT, workflows, scripts)
+             if row['step'] == 'Verify optimized Wasm identity and deployment security']
+    reviewed = [row for row in m.INVOCATIONS
+                if row['step'] == 'Verify optimized Wasm identity and deployment security']
+    assert sorted(reviewed, key=lambda row: json.dumps(row, sort_keys=True)) == found, \
+        'rehearsal security inventory drift'
+    command = "cargo test --release --locked --target x86_64-unknown-linux-gnu -p stellar-agent-smart-account --features test-helpers,deploy-cli --lib --test vendored_wasm_release_cfg -- vendored_wasm_tests deployment::deploy::tests:: vendored_table_entries embedded_wasm_constants digest_constants verifier_allowlist_ threshold_policy_hashes weighted_threshold_policy_hashes deploy_smart_account_dry_run deploy_webauthn_verifier_dry_run deploy_ed25519_verifier_dry_run deploy_spending_limit_policy_dry_run deploy_timelock_controller_dry_run deploy_policy_dry_run"
+    expected = {'workflow': 'release-rehearsal.yml', 'job': 'build',
+                'step': 'Verify optimized Wasm identity and deployment security',
+                'source': 'release-rehearsal.yml', 'command': command,
+                'relied_on': 'off', 'selection': ['-p', 'stellar-agent-smart-account'],
+                'features': ['--features', 'test-helpers,deploy-cli'],
+                'edges': 'normal,build,dev', 'target': 'x86_64-unknown-linux-gnu',
+                'bins': None}
+    normalized = sorted([{**row, 'command': ' '.join(row['command'].split())} for row in reviewed],
+                        key=lambda row: row['runner'])
+    assert normalized == [{**expected, 'runner': runner} for runner in
+                          ('macos-26', 'macos-26', 'ubuntu-24.04', 'ubuntu-24.04', 'windows-2025')], \
+        'rehearsal security inventory must retain all five matrix expansions'
 
 
 @unit('inventory-order')
@@ -2090,7 +2535,7 @@ MUTATIONS = {
         "if prebuild and (entry['crate'] != PACKAGES[3] or entry['target'] not in children):",
         'if False:', 'testnet-driver-prebuild: prebuild rows'),
     'D3-testnet-prebuild-text': ('testnet-driver-prebuild',
-        "if '--no-run' in words and not prebuild:", 'if False:',
+        "if '--no-run' in words and not (prebuild or provider_build or oracle_build):", 'if False:',
         'testnet-driver-prebuild: changed prebuild: accepted'),
     'D3-isolate-workspace': ('graph-binary-views',
         "*translated['selection'], *translated['features']",
@@ -2125,13 +2570,13 @@ MUTATIONS = {
         'if functions != [TESTNET_FEATURES_FUNCTION]:', 'if False:',
         'testnet-driver-reviewed-text: changed function: accepted'),
     'D3-testnet-assignment': ('testnet-driver-reviewed-text',
-        'if assignments != [TESTNET_FEATURES_ASSIGNMENT]:', 'if False:',
+        'if assignments != [TESTNET_FEATURES_ASSIGNMENT] * 3:', 'if False:',
         'testnet-driver-reviewed-text: changed assignment: accepted'),
     'D3-testnet-manifest': ('testnet-driver-reviewed-text',
         'if not manifest.is_file():', 'if False:',
         'testnet-driver-reviewed-text: missing manifest: FileNotFoundError'),
     'D9-testnet-allowance': ('testnet-driver-activation',
-        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER) for job in ('acceptance-1', 'acceptance-2'))",
+        "TESTNET_ACTIVATION_ALLOWANCE = tuple(\n    ('testnet.yml', job, TESTNET_DRIVER)\n    for job in ('acceptance-1', 'acceptance-2', 'provider-build', 'oracle-build', 'platform-build', 'browser-build'))",
         'TESTNET_ACTIVATION_ALLOWANCE = ()',
         'testnet-driver-activation: accepted form rejected: [\'D9: testnet.yml:acceptance-1:'),
     'D9-coverage-allowance': ('d9-coverage-allowance',
@@ -2140,7 +2585,38 @@ MUTATIONS = {
         'd9-coverage-allowance coverage-on: accepted form rejected'),
     'D9-testnet-detection': ('testnet-driver-activation',
         'if path.as_posix() == TESTNET_DRIVER:', 'if False:',
-        'testnet-driver-activation: nightly fixture accepted or wrong failure: []'),
+        'testnet-driver-activation: nightly fixture accepted or wrong failure:'),
+    'D3-testnet-binary': ('testnet-driver-binary',
+        'if functions != [TESTNET_BINARY_FUNCTION] or source.splitlines().count(TESTNET_BINARY_CALL) != 1:',
+        'if False:', 'changed or missing isolated binary build accepted'),
+    'D3-testnet-build-expansion': ('testnet-driver-binary',
+        "if source.endswith('run-testnet-acceptance.sh') and family != 'build' and not (platform_build or browser_build):",
+        "if source.endswith('run-testnet-acceptance.sh'):",
+        'one isolated build per share and feature state'),
+    'D9-testnet-build-job': ('testnet-driver-activation',
+        'and (workflow, job_name, TESTNET_DRIVER) in TESTNET_ACTIVATION_ALLOWANCE',
+        'and True', 'testnet-driver-activation: isolated build allowed in another job'),
+    'D9-testnet-build-command': ('testnet-driver-activation',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0])\n',
+        'and True\n', 'testnet-driver-activation: another command allowed in the job'),
+    'D9-testnet-build-script': ('testnet-driver-activation',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):',
+        'if command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):', 'testnet-driver-activation: another script allowed'),
+    'D9-testnet-script-command': ('testnet-driver-activation',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):',
+        'if path == TESTNET_DRIVER:', 'testnet-driver-activation: another command allowed in the script'),
+    'D9-platform-job-command': ('platform-build-activation',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0])\n',
+        'and command in (TESTNET_BINARY_ON, TESTNET_BROWSER_BUILDS[0])\n', 'platform-build-activation: accepted form rejected'),
+    'D9-platform-script-command': ('platform-build-activation',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_BROWSER_BUILDS[0]):', 'platform-build-activation: accepted form rejected'),
+    'D9-browser-job-command': ('browser-build-activation',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0])\n',
+        'and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0])\n', 'browser-build-activation: accepted form rejected'),
+    'D9-browser-script-command': ('browser-build-activation',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0], TESTNET_BROWSER_BUILDS[0]):',
+        'if path == TESTNET_DRIVER and command in (TESTNET_BINARY_ON, TESTNET_PLATFORM_BUILDS[0]):', 'browser-build-activation: accepted form rejected'),
     'D8-mapping-flags': ('workflow-flag-guards',
         'yield name, json.dumps(document)',
         "yield name, '\\n'.join(run_text(step) for job in document.get('jobs', {}).values() for step in job.get('steps', []))",
@@ -2166,6 +2642,99 @@ MUTATIONS.update({
     "fold-lexical-boundaries": ("d15_keeps_fixture_and_lexical_boundaries", "|dbus)\\b", "|unused_dbus)\\b", "D15 accepts storage escape: fn test() { dbus::Connection::new_session(); }"),
 })
 
+MUTATIONS.update({
+    'nextest-command': ('nextest-command',
+        "if words[:2] != ['cargo', 'nextest']:", "if False:", 'accepted non-CI nextest command'),
+    'nextest-list-rejected': ('translation-nextest',
+        "words[i] != 'run'", "words[i] not in ('run', 'list')", 'accepted nextest list --partition'),
+    'nextest-edges': ('translation-nextest',
+        "'nextest': 'normal,build,dev'",
+        "'nextest': 'normal,build'", 'nextest translation'),
+    'nextest-subcommand': ('translation-nextest',
+        "words[i] != 'run'",
+        "words[i] not in ('run', 'bench')", 'accepted nextest bench'),
+    'nextest-separator': ('translation-nextest',
+        "if word == '--' and nextest_mode is None and not coverage_nextest:",
+        "if word == '--' and not coverage_nextest:", 'accepted nextest run --partition count:1/3 --profile ci -- --ignored'),
+    'llvm-cov-nextest-detect': ('translation-llvm-cov-nextest',
+        "coverage_nextest = family == 'llvm-cov' and i < len(words) and words[i] == 'nextest'",
+        'coverage_nextest = False', 'llvm-cov nextest translation'),
+    'llvm-cov-nextest-mode-word': ('translation-llvm-cov-nextest',
+        "    if coverage_nextest:\n        i += 1", "    if False:\n        i += 1", 'llvm-cov nextest translation'),
+    'llvm-cov-modes': ('translation-llvm-cov-nextest',
+        "if family == 'llvm-cov' and i < len(words) and words[i] in LLVM_COV_MODES:", 'if False:',
+        'accepted llvm-cov run --workspace'),
+    'llvm-cov-nextest-flags': ('translation-llvm-cov-nextest',
+        'if flag not in LLVM_COV_NEXTEST_FLAGS:', 'if False:', 'accepted llvm-cov nextest --profile ci --lib'),
+    'llvm-cov-nextest-profile-value': ('translation-llvm-cov-nextest',
+        "if value != 'ci':", 'if False:', 'accepted llvm-cov nextest --profile dev --workspace'),
+    'llvm-cov-nextest-profile-required': ('translation-llvm-cov-nextest',
+        "if coverage_nextest and nextest_options != {'--profile'}:", 'if False:',
+        'accepted llvm-cov nextest --workspace'),
+    'llvm-cov-nextest-separator': ('translation-llvm-cov-nextest',
+        "if word == '--' and nextest_mode is None and not coverage_nextest:",
+        "if word == '--' and nextest_mode is None:", 'accepted llvm-cov nextest --profile ci -- --ignored'),
+    'nextest-profile': ('translation-nextest',
+        "value == 'ci'",
+        "value in ('ci', 'dev', 'json')", 'accepted nextest run --profile dev --partition count:1/3'),
+    'nextest-partition': ('translation-nextest',
+        "r'count:[123]/3'",
+        "r'count:[1234]/3'", 'accepted nextest run --partition count:4/3 --profile ci'),
+    'nextest-validity': ('translation-nextest',
+        'if not valid:',
+        'if False:', 'accepted nextest run --partition count:4/3 --profile ci'),
+    'nextest-scope': ('translation-nextest-scope',
+        "if nextest_mode is not None and flag in ('--partition', '--profile'):",
+        "if flag in ('--partition', '--profile'):", 'nextest flag leaked into cargo test --profile ci'),
+    'nextest-extra-job': ('nextest-job-allowlist',
+        "'feature-on-test-extra')", "'unapproved-extra')", 'feature-on-test-extra'),
+    'nextest-shadow-job': ('nextest-job-allowlist',
+        "'feature-on-test-extra')", "'feature-on-test-extra', 'feature-on-test-shadow')", 'feature-on-test-shadow'),
+    'nextest-job-scope': ('nextest-job-allowlist',
+        "'feature-on-test-extra')", "'feature-on-test-extra', 'feature-on-test-other')", 'feature-on-test-other'),
+    'nextest-missing-mode': ('translation-nextest',
+        "if i == len(words) or words[i] != 'run':",
+        "if i == len(words):\n            return {}\n        if words[i] != 'run':", 'accepted nextest '),
+    'nextest-allowed': ('translation-nextest',
+        'if flag not in allowed:',
+        'if False:', 'accepted nextest run --partition count:1/3 --profile ci --message-format json'),
+    'nextest-missing-value': ('translation-nextest',
+        "if i == len(words):\n                    raise ValueError(f'missing value for {flag}')\n                value = words[i]\n            valid =",
+        "if False:\n                    raise ValueError(f'missing value for {flag}')\n                value = words[i]\n            valid =", 'nextest rejection: run --partition'),
+    'nextest-mode-advance': ('translation-nextest',
+        'nextest_mode = words[i]\n        i += 1',
+        'nextest_mode = words[i]\n        i += 0', 'nextest translation'),
+    'nextest-value-advance': ('translation-nextest',
+        '            i += 1\n            continue\n        if flag == ALL_FEATURES:',
+        '            i += 0\n            continue\n        if flag == ALL_FEATURES:', 'nextest translation'),
+    'nextest-equals': ('translation-nextest',
+        "if not equal:\n                i += 1\n                if i == len(words):\n                    raise ValueError(f'missing value for {flag}')\n                value = words[i]\n            valid =",
+        "if True:\n                i += 1\n                if i == len(words):\n                    raise ValueError(f'missing value for {flag}')\n                value = words[i]\n            valid =", 'nextest equal flags'),
+    'nextest-matrix': ('nextest-inventory',
+        "for cell in matrix['include']]",
+        "for cell in matrix['include'][:1]]", 'reviewed inventory differs'),
+    'nextest-family': ('translation-nextest',
+        "if family == 'nextest':",
+        'if False:', 'nextest translation'),
+    'nextest-option': ('translation-nextest',
+        "if nextest_mode is not None and flag in ('--partition', '--profile'):",
+        'if False:', 'nextest translation'),
+})
+
+MUTATIONS.update({
+    'nextest-partition-anchor': ('translation-nextest',
+        "re.fullmatch(r'count:[123]/3', value)",
+        "re.match(r'count:[123]/3', value)", 'accepted nextest run --partition count:1/3junk --profile ci'),
+    'nextest-required': ('translation-nextest',
+        "if nextest_mode is not None and nextest_options != {'--partition', '--profile'}:",
+        "if False:", 'accepted nextest run'),
+    'nextest-options': ('translation-nextest',
+        'nextest_options.add(flag)', 'nextest_options.add("--partition")', 'nextest translation'),
+    'nextest-offline': ('translation-nextest',
+        "allowed = {'--workspace', '--no-default-features', '--features', '--partition', '--profile'}",
+        "allowed = {'--workspace', '--features', '--partition', '--profile'}", 'nextest'),
+})
+
 def named_mutations(checker, directory, selected=None):
     source = checker.read_text()
     for name, (case, needle, replacement, diagnostic) in MUTATIONS.items():
@@ -2181,6 +2750,7 @@ def named_mutations(checker, directory, selected=None):
             f'{name}: expected assertion does not fail: {result.stdout}\n{result.stderr}'
         print(f'ok mutation-{name}: {result.stderr.strip()}')
         path.write_text(source)
+        assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), 'restore differs'
         path.touch()
         result = subprocess.run([sys.executable, str(HERE / 'test-check-feature-discipline.py'),
                                  '--case', case, '--checker', str(path)], text=True, capture_output=True)
@@ -2402,6 +2972,49 @@ fn test() { tempfile::tempdir(); TempDir::new(); tempfile::Builder::new(); std::
         assert d15_fixture(m, tmp, source).errors, f'D15 accepts storage escape: {source}'
 
 
+@unit('d15_platform_target_keeps_shared_and_offline_boundaries')
+def case_d15_platform(m, tmp, checker):
+    paths = ['crates/stellar-agent-cli/tests/acceptance/platform.rs',
+             'crates/stellar-agent-cli/tests/platform_provisioning.rs',
+             'crates/stellar-agent-cli/tests/platform_provisioning_testnet_acceptance.rs']
+    sources = ['use live::LivePlatformKeyring; fn entry() { init_platform_keyring_store_live(permit); }',
+               'use crate::acceptance_storage; fn entry() { acceptance_storage::child_argument(); }',
+               '#[path = "../src/acceptance_storage.rs"] mod selected;',
+               'fn entry() { child.arg("--test-live-platform-keyring"); }']
+    for relative in paths:
+        path = tmp / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for source in sources:
+            path.write_text(source)
+            c = bare_checker(m)
+            c.root = tmp
+            c.D15()
+            assert bool(c.errors) == (relative != paths[-1]), (relative, source, c.errors)
+        path.write_text('// injected operations only\n')
+
+
+@unit('d15_browser_target_keeps_shared_and_offline_boundaries')
+def case_d15_browser(m, tmp, checker):
+    paths = ['crates/stellar-agent-cli/tests/acceptance/browser.rs',
+             'crates/stellar-agent-cli/tests/acceptance/consent.rs',
+             'crates/stellar-agent-cli/tests/browser_origin.rs',
+             'crates/stellar-agent-cli/tests/browser_origin_testnet_acceptance.rs']
+    sources = ['use live::LivePlatformKeyring; fn entry() { init_platform_keyring_store_live(permit); }',
+               'use crate::acceptance_storage; fn entry() { acceptance_storage::child_argument(); }',
+               '#[path = "../src/acceptance_storage.rs"] mod selected;',
+               'fn entry() { child.arg("--test-live-platform-keyring"); }']
+    for relative in paths:
+        path = tmp / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for source in sources:
+            path.write_text(source)
+            c = bare_checker(m)
+            c.root = tmp
+            c.D15()
+            assert bool(c.errors) == (relative != paths[-1]), (relative, source, c.errors)
+        path.write_text('// injected operations only\n')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--mutations', action='store_true')
@@ -2413,9 +3026,8 @@ def main():
         print(f'FAIL unknown case {args.case}', file=sys.stderr)
         return 2
     m = load(args.checker)
-    (ROOT / 'target/tmp').mkdir(parents=True, exist_ok=True)
     try:
-        with tempfile.TemporaryDirectory(dir=ROOT / 'target/tmp') as scratch:
+        with tempfile.TemporaryDirectory() as scratch:
             tmp = pathlib.Path(scratch)
             for name, case in UNITS.items():
                 if not args.case or args.case in (name, 'units'):

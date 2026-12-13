@@ -184,6 +184,8 @@ impl Respond for AccountOnlyResponder {
             .unwrap_or("");
         let result = if method_name == "getNetwork" {
             crate::common::EndpointNetwork::testnet().result()
+        } else if let Some(operational) = crate::common::operational_result(method_name) {
+            operational
         } else if method_name == "getLedgerEntries"
             && String::from_utf8_lossy(&request.body).contains(&self.account_key_xdr)
         {

@@ -2,6 +2,12 @@
 //! Each binary renders the results in its own wire form.
 
 pub(crate) mod recovery;
+mod selection;
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub use selection::settlement_selections_for_test;
+pub use selection::{ClearSelection, clear_requirements, status_requirements};
+use selection::{Subject, settlement_selection};
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,8 +29,8 @@ use crate::policy_state::{
 };
 use crate::submission_record::repair_approval_consumption;
 use crate::{
-    IntentBinding, IntentProof, MainnetSubmitGrant, NetworkContext, OperationAttempt,
-    SignedIntentPlan, StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
+    IntentBinding, IntentProof, NetworkContext, OperationAttempt, SignedIntentPlan,
+    StellarRpcClient, SubmissionIntent, SubmissionOutcome, SubmissionRecorder,
     WalletSubmissionRecorder, envelope_hash_hex,
 };
 
@@ -166,12 +172,6 @@ impl<'a> StageMarkedRecorder<'a> {
         }
     }
 
-    /// Moves out the transitions the wrapped recorder committed; see
-    /// [`WalletSubmissionRecorder::take_committed`].
-    pub fn take_committed(&self) -> CommittedBatch {
-        self.inner.take_committed()
-    }
-
     /// See [`WalletSubmissionRecorder::complete_owed_approval`].
     pub fn complete_owed_approval(&self) {
         self.inner.complete_owed_approval();
@@ -213,7 +213,7 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
     async fn pre_send_authorized(
         &self,
         intent: &SubmissionIntent,
-        grant: MainnetSubmitGrant,
+        grant: crate::RecorderSubmitGrant,
     ) -> Result<AuthorizationConsumed, WalletError> {
         self.pre_send_entered.store(true, Ordering::SeqCst);
         self.inner.pre_send_authorized(intent, grant).await
@@ -228,8 +228,12 @@ impl SubmissionRecorder for StageMarkedRecorder<'_> {
 ///
 /// Returns `None` for every error other than a submission timeout, an
 /// already-submitted transaction and a hash mismatch: those are the
-/// submissions whose outcome the wallet does not know. `reconcile_with`
-/// names the tool or verb that resolves the outcome.
+/// submissions whose outcome the wallet does not know. For
+/// `TxAlreadySubmitted`, `envelope_hash` and the retry bound are populated
+/// only when `signed_xdr` is a signed envelope whose local transaction hash
+/// matches the blocking hash; sequence conflicts emit only `tx_hash` and
+/// `MissingBound`. `reconcile_with` names the tool or verb that resolves the
+/// outcome.
 pub fn submission_details(
     err: &WalletError,
     signed_xdr: &str,
@@ -254,8 +258,17 @@ pub fn submission_details(
         _ => return None,
     }
     // The envelope hash names the submission record the operator verbs
-    // address. A caller that does not hold the signed bytes reports the
-    // transaction hash alone rather than a hash of nothing.
+    // address. A caller that does not hold the blocking transaction's own
+    // signed bytes reports the transaction hash alone rather than metadata
+    // derived from an unsigned envelope or another conflicting transaction.
+    let signed_xdr = match submission {
+        SubmissionError::TxAlreadySubmitted { hash }
+            if !signed_envelope_matches_tx_hash(signed_xdr, hash) =>
+        {
+            ""
+        }
+        _ => signed_xdr,
+    };
     if !signed_xdr.is_empty() {
         details.insert(
             "envelope_hash".to_owned(),
@@ -266,6 +279,35 @@ pub fn submission_details(
     details.insert("outcome".to_owned(), "unknown".into());
     details.insert("reconcile_with".to_owned(), reconcile_with.into());
     Some(serde_json::Value::Object(details))
+}
+
+fn signed_envelope_matches_tx_hash(signed_xdr: &str, expected_tx_hash: &str) -> bool {
+    if signed_xdr.is_empty() || expected_tx_hash.is_empty() {
+        return false;
+    }
+    let limits = stellar_agent_xdr_limits::untrusted_decode_limits(signed_xdr.len());
+    let Ok(envelope) = <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+        signed_xdr, limits,
+    ) else {
+        return false;
+    };
+    let has_signature = match &envelope {
+        stellar_xdr::TransactionEnvelope::TxV0(env) => !env.signatures.is_empty(),
+        stellar_xdr::TransactionEnvelope::Tx(env) => !env.signatures.is_empty(),
+        stellar_xdr::TransactionEnvelope::TxFeeBump(env) => !env.signatures.is_empty(),
+    };
+    if !has_signature {
+        return false;
+    }
+    [
+        stellar_agent_core::profile::caip2::Caip2::Mainnet,
+        stellar_agent_core::profile::caip2::Caip2::Testnet,
+    ]
+    .iter()
+    .any(|chain| {
+        crate::submit::compute_local_tx_hash_hex(&envelope, chain.network_passphrase())
+            .is_ok_and(|local| local == expected_tx_hash)
+    })
 }
 
 #[derive(serde::Serialize)]
@@ -315,7 +357,11 @@ pub fn submission_error_envelope(
 /// Returns `None` off mainnet, when the window store cannot name the chain
 /// scope of `profile`, when the profile configures no oracle, and when the
 /// oracle client cannot be built. The recovery driver requires checked
-/// evidence from both the primary and the oracle.
+/// evidence from both the primary and the oracle. On testnet the paired
+/// recovery engine does not run and the legacy pass reads no oracle, so an
+/// ordinary target settles on the primary alone, while a target with
+/// protected opening provenance keeps its evidence unavailable: its status is
+/// the cached result or `UNKNOWN`, never an ordinary primary answer.
 pub fn settlement_oracle(
     window: &PersistedWindowStore,
     profile: &Profile,
@@ -508,10 +554,13 @@ const SEQUENCES_MISSING_EVIDENCE: &str = "sequence recovery evidence missing; ";
 /// returns [`ReconcilePass::Completed`], or [`ReconcilePass::Failed`] on refusal.
 /// Earlier committed work remains committed.
 ///
-/// After a completed legacy stage, the recovery stage runs the bounded
-/// recovery driver of [`crate::policy_state::recover_outcomes`] once, then repairs the receipt of
-/// every retained committed recovery decision when `receipts` and the writer are available.
-/// Idle passes repair too. Accounting obligations drain in [`finish_reconciliation`].
+/// After a completed legacy stage on mainnet, the recovery stage runs the
+/// bounded recovery driver `recover_outcomes_committed` once,
+/// then repairs the receipt of every retained committed recovery decision
+/// when `receipts` and the writer are available. Idle passes repair too. On
+/// testnet the paired recovery engine does not run, so the pass returns the
+/// legacy stage's result. Accounting obligations drain in
+/// [`finish_reconciliation`].
 ///
 /// The pass binds no host. On mainnet the caller passes clients whose hosts
 /// the enablement verified in the same process.
@@ -562,6 +611,7 @@ pub async fn reconcile_pass_committed(
         now_ms,
         operations_writer,
         true,
+        None,
         committed,
     )
     .await
@@ -620,29 +670,55 @@ pub async fn reconcile_legacy_pass_committed(
         now_ms,
         operations_writer,
         false,
+        None,
         committed,
     )
     .await
 }
 
-/// Whether `business_id` names a record or tombstone in the verified window.
+/// Runs the dispatch-time pass for an invocation naming `business_id`, with
+/// the stages the shared security selection admits.
 ///
-/// The read sends no request, so the caller's request order stays as it is.
-/// An absent, unparsable or unreadable id reads as not stored.
-#[must_use]
-pub fn business_id_is_stored(
+/// The full pass runs on mainnet when the business id is absent, unparsable
+/// or not stored. An invocation whose business id is already stored replays
+/// or conflicts before it builds anything, so its pass runs the legacy stage
+/// alone, as [`reconcile_legacy_pass`] does. When the stored-id read fails,
+/// the pass also runs the legacy stage alone and logs the read error once; it
+/// never fails the dispatch. On testnet the paired recovery engine does not
+/// run, so the pass is the legacy stage's. The stored-id read sends no
+/// request, so the caller's request order stays as it is.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the pass arguments plus the invocation's business id"
+)]
+pub async fn reconcile_dispatch(
     profile: &Profile,
     window: &PersistedWindowStore,
+    client: &StellarRpcClient,
+    oracle: Option<&StellarRpcClient>,
+    receipts: Option<&ReceiptStore>,
+    now_ms: u64,
     business_id: Option<&str>,
-) -> bool {
-    let Some(Ok(business_id)) = business_id.map(crate::policy_state::BusinessId::parse) else {
-        return false;
-    };
-    crate::policy_state::OperationStatus::new(window, profile)
-        .view(&business_id)
-        .is_ok_and(|view| view.is_some())
+    operations_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
+) -> ReconcilePass {
+    reconcile_stages(
+        profile,
+        window,
+        client,
+        oracle,
+        receipts,
+        now_ms,
+        operations_writer,
+        true,
+        business_id,
+        &mut CommittedBatch::default(),
+    )
+    .await
 }
 
+/// The pass stages: the expiry edges and the legacy stage, then the recovery
+/// stage when the caller requests it (`requested`) and the shared security
+/// selection admits it for the invocation's business id (`business_id`).
 #[allow(
     clippy::too_many_arguments,
     reason = "the pass arguments plus the stage selection and the caller's batch"
@@ -655,9 +731,22 @@ async fn reconcile_stages(
     receipts: Option<&ReceiptStore>,
     now_ms: u64,
     operations_writer: impl FnOnce() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
-    recovery: bool,
+    requested: bool,
+    business_id: Option<&str>,
     committed: &mut CommittedBatch,
 ) -> ReconcilePass {
+    let recovery = requested
+        && match settlement_selection(profile, window, Subject::Dispatch(business_id)) {
+            Ok(selection) => selection.recovery,
+            Err(error) => {
+                tracing::warn!(
+                    code = error.submission_code(),
+                    "window reconcile: the stored business id could not be read; the pass runs \
+                     the legacy stage alone"
+                );
+                false
+            }
+        };
     #[cfg(test)]
     RECOVERY_STAGE_TRACE.with_borrow_mut(|trace| trace.push("expire"));
     let writer = if profile.chain_id.is_mainnet() {
@@ -884,7 +973,7 @@ pub struct StatusRequest<'a> {
     pub window: &'a PersistedWindowStore,
     /// The primary endpoint.
     pub client: &'a StellarRpcClient,
-    /// The mainnet settlement oracle, when available.
+    /// The mainnet settlement oracle, when available; the testnet lookup reads none.
     pub oracle: Option<&'a StellarRpcClient>,
     /// Starts one fresh bounded evidence run for this hash's stopped attempt,
     /// before its retry time or after its runs are exhausted. The run resets
@@ -896,11 +985,14 @@ pub struct StatusRequest<'a> {
 /// The chain observation and the records after reconciliation and delivery.
 #[derive(Debug)]
 pub struct StatusOutcome {
-    /// Recovery results for authenticated mainnet classic attempts.
+    /// Recovery results for authenticated mainnet classic attempts and
+    /// detached subjects, and the cached results of a protected testnet
+    /// target.
     pub recovery: crate::policy_state::RecoveryReport,
     /// Authenticated progress after repair, with any current repair failure marked pending.
     pub progress: Option<crate::policy_state::operations::SubmissionProgress>,
-    /// Managed cached status or UNKNOWN; otherwise the endpoint's status.
+    /// Checked recovery status or UNKNOWN for a wallet-owned mainnet subject
+    /// and a protected testnet target; otherwise the endpoint's status.
     pub chain_status: String,
     /// The including ledger, when known.
     pub ledger: Option<u32>,
@@ -940,9 +1032,10 @@ pub enum StatusFailure {
     SelectorRefused(WalletError),
 }
 
-/// Resolves a status call's selectors before any reconciliation. A testnet
-/// profile keeps no operation records, so its selectors read nothing and
-/// target only the supplied hash.
+/// Resolves a status call's selectors from the authenticated window, on
+/// either network, before any settlement readiness, client or
+/// reconciliation. The read uses window authentication keys only and sends
+/// no request.
 ///
 /// # Errors
 ///
@@ -953,12 +1046,6 @@ pub fn select_status(
     window: &PersistedWindowStore,
     selectors: &crate::policy_state::StatusSelectors,
 ) -> Result<crate::policy_state::StatusTarget, StatusFailure> {
-    if !profile.chain_id.is_mainnet() {
-        return Ok(crate::policy_state::StatusTarget {
-            operation_id: None,
-            tx_hash: selectors.tx_hash.clone(),
-        });
-    }
     crate::policy_state::OperationStatus::new(window, profile)
         .select(selectors)
         .map_err(StatusFailure::WindowUnreadable)?
@@ -1046,17 +1133,27 @@ impl<F: Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>> OnceWriter<F> {
 }
 
 /// Reconciles one transaction and reads its resulting receipt and reservation.
-/// Managed hashes use cached recovery evidence or UNKNOWN without an extra RPC.
-/// Unmanaged hashes retain the primary lookup.
+///
+/// One shared security selection decides the lookup's steps from the
+/// authenticated window. Wallet-owned mainnet hashes use checked recovery
+/// evidence or UNKNOWN without a primary lookup. A testnet hash that selects
+/// an operation or tombstone with protected opening provenance does the
+/// same from its cached results: its paired recovery engine does not run
+/// here, an attempt without a checked decision reports `NeedsEvidence` with
+/// its stored reason, and `retry_recovery` changes nothing. A selected
+/// tombstone without a checked decision reports UNKNOWN with no recovery
+/// object. Every other hash, ordinary testnet included, retains the primary
+/// lookup, whose answer settles only an ordinary exposure.
 ///
 /// Mainnet recovery and accounting delivery use the caller's audit writer.
 /// After reconciliation, recovery, the drain and receipt repair share one
 /// writer acquisition, made by the first of them that needs it.
 ///
-/// On a mainnet profile, after accounting delivery, the lookup repairs the
-/// checked receipt of the transaction's committed recovery decision. A
-/// repair refusal is logged with its code and detail, and the lookup
-/// continues. Approval repair then reads the receipt again.
+/// For a mainnet hash and a protected testnet target, after accounting
+/// delivery, the lookup repairs the checked receipt of the transaction's
+/// committed recovery decision. A repair refusal is logged with its code and
+/// detail, and the lookup continues. Approval repair then reads the receipt
+/// again.
 ///
 /// # Errors
 /// Returns the typed failure at the step that refuses the status lookup.
@@ -1082,7 +1179,7 @@ pub async fn transaction_status(
 ///
 /// # Errors
 /// The errors of [`transaction_status`].
-pub async fn transaction_status_committed(
+pub(crate) async fn transaction_status_committed(
     request: StatusRequest<'_>,
     approval_dir: impl FnOnce() -> Result<PathBuf, StateDirError>,
     writer: impl Fn() -> Result<Arc<Mutex<AuditWriter>>, WalletError>,
@@ -1091,14 +1188,19 @@ pub async fn transaction_status_committed(
     status_lookup(request, approval_dir, writer, committed, true).await
 }
 
-/// [`transaction_status`] without its settlement steps, for a mainnet
-/// profile with no verified enablement.
+/// [`transaction_status`] without its settlement steps, for a target whose
+/// protected settlement readiness is not verified: a mainnet profile with no
+/// verified enablement, or a protected testnet target whose profile cannot
+/// pass the protected enablement check.
 ///
 /// It runs no reconciliation, no recovery stage, and no release, so no
 /// reservation, hold, or outcome changes. It reads the cached recovery
 /// results, delivers owed accounting obligations, repairs the receipts of
-/// committed decisions, and asks the primary endpoint for a hash with no
-/// cached result.
+/// committed decisions and approval consumption, reports `UNKNOWN` for every
+/// wallet-owned mainnet subject and protected testnet target without a
+/// checked decision, and asks the primary endpoint only for any other hash.
+/// The delivery and the repairs write the window, the receipts and the audit
+/// log, so the call is not read-only.
 ///
 /// # Errors
 /// The errors of [`transaction_status`], except a reconciliation refusal.
@@ -1145,6 +1247,16 @@ async fn status_lookup(
     let receipt = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
+    let selection = settlement_selection(
+        profile,
+        window,
+        Subject::Transaction {
+            tx_hash,
+            recorded: receipt.is_some() || held.is_some(),
+        },
+    )
+    .map_err(StatusFailure::WindowUnreadable)?;
+    let wallet_owned = selection.managed;
     let envelope_hash = receipt
         .as_ref()
         .map(|r| r.envelope_hash.as_str())
@@ -1152,8 +1264,10 @@ async fn status_lookup(
     // The caller asked about this transaction by name, so the reservation and
     // the receipt reconcile together with no budget. A submission whose
     // receipt is missing reconciles from its authenticated reservation.
-    // On mainnet this legacy pass sends no chain request and keeps unexpired reservations pending.
-    // The recovery stage below checks primary and oracle evidence for authenticated classic attempts.
+    // On mainnet, and for a testnet exposure the exposure classification
+    // keeps, this legacy pass sends no chain request and keeps unexpired
+    // reservations pending. On mainnet the recovery stage below checks
+    // primary and oracle evidence for authenticated classic attempts.
     if settle && let Some(envelope_hash) = envelope_hash {
         let now_ms =
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?;
@@ -1194,7 +1308,9 @@ async fn status_lookup(
     };
     let mut sequences = "not run";
     let mut recovery_report = crate::policy_state::RecoveryReport::default();
-    if profile.chain_id.is_mainnet()
+    // A protected testnet target reads its cached projection only: its paired
+    // recovery engine does not run, and no primary answer replaces it.
+    if selection.cached
         && status_recovery_enabled()
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
@@ -1205,7 +1321,10 @@ async fn status_lookup(
             stellar_agent_core::timefmt::now_unix_ms().map_err(StatusFailure::ClockUnavailable)?,
         )
         .map_err(StatusFailure::WindowUnreadable)?;
-        if settle && let Some(handle) = writer.handle() {
+        if settle
+            && selection.recovery
+            && let Some(handle) = writer.handle()
+        {
             let recovered = crate::policy_state::recovery::recover_outcomes_committed(
                 window,
                 profile,
@@ -1248,7 +1367,7 @@ async fn status_lookup(
     let _ = drain_accounting_obligations(window, profile, profile_name, Some(&receipts), || {
         writer.for_drain()
     });
-    let repair = if profile.chain_id.is_mainnet()
+    let repair = if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         writer.handle().map(|writer| {
@@ -1273,8 +1392,8 @@ async fn status_lookup(
             "transaction status: checked receipt repair refused; completed work remains committed"
         );
     }
-    // Approval repair reads the receipt after projection, so a restored
-    // nonce is consumed in this call.
+    // Approval repair reads the projected receipt and window on both networks.
+    // Durable NotSent evidence excludes consumption without independent exposure.
     let projected = receipts
         .find_by_tx_hash(tx_hash)
         .map_err(StatusFailure::ReceiptStoreRead)?;
@@ -1287,11 +1406,11 @@ async fn status_lookup(
             &record.envelope_hash,
             &approval_dir,
             profile_name,
-            profile.chain_id.is_mainnet().then_some((window, profile)),
+            Some((window, profile)),
         )
         .map_err(StatusFailure::RepairRefused)?;
     }
-    if profile.chain_id.is_mainnet()
+    if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         recovery_report.refresh_settlements(
@@ -1299,7 +1418,7 @@ async fn status_lookup(
             Some(&hash),
         );
     }
-    let mut progress = if profile.chain_id.is_mainnet()
+    let mut progress = if selection.cached
         && let Ok(hash) = stellar_agent_core::hex::decode_hex32(tx_hash)
     {
         crate::policy_state::OperationStatus::new(window, profile)
@@ -1332,6 +1451,43 @@ async fn status_lookup(
         .is_some_and(|r| r.state_unavailable)
     {
         ("UNKNOWN".to_owned(), None)
+    } else if wallet_owned {
+        if let Some(subject) = &recovery_report.subject {
+            let (status, ledger) = subject.chain_status();
+            (status.to_owned(), ledger)
+        } else {
+            let hash = stellar_agent_core::hex::decode_hex32(tx_hash).ok();
+            let checked = crate::policy_state::OperationStatus::new(window, profile)
+                .detached_projections(hash.as_ref())
+                .map_err(StatusFailure::WindowUnreadable)?;
+            match checked.first() {
+                Some(decision) => (
+                    if decision.state == crate::policy_state::OperationState::Succeeded {
+                        "SUCCESS"
+                    } else {
+                        "FAILED"
+                    }
+                    .to_owned(),
+                    Some(decision.ledger),
+                ),
+                // A compacted tombstone keeps no attempt to recover: its
+                // stored projection is the answer, with no recovery object.
+                None if selection.tombstone => ("UNKNOWN".to_owned(), None),
+                None => {
+                    let reason = if settle {
+                        crate::policy_state::recovery::RecoveryReason::MissingProvenance
+                    } else {
+                        crate::policy_state::recovery::RecoveryReason::ConfigurationRequired
+                    };
+                    recovery_report.subject = Some(
+                        crate::policy_state::RecoverySubjectResult::missing_evidence(
+                            tx_hash, reason,
+                        ),
+                    );
+                    ("UNKNOWN".to_owned(), None)
+                }
+            }
+        }
     } else {
         let chain = client
             .get_transaction_status(tx_hash)
@@ -1383,6 +1539,8 @@ mod tests {
 
     use super::*;
 
+    include!("submission_flow_selection_tests.rs");
+
     /// A reconciliation pass on a mainnet profile applies the operation store's
     /// expiry edges before its other work. A `Sending` attempt whose
     /// authorization expired unused, never claimed and never exposed, ends as
@@ -1432,7 +1590,7 @@ mod tests {
         for legacy in [false, true] {
             let linked = StoreLinked::new();
             let attempt = linked.begin(&mut CommittedBatch::default()).unwrap();
-            let later = crate::mainnet::clock::now_ms().unwrap() + 120_001;
+            let later = crate::clock::now_ms().unwrap() + 120_001;
             linked.fx.clock.set(later);
             let client = StellarRpcClient::new("http://127.0.0.1:1").unwrap();
             let writer = || Ok(Arc::clone(&linked.writer));
@@ -1574,29 +1732,38 @@ mod tests {
     #[test]
     fn submission_details_recovery_required() {
         use stellar_agent_test_support::signed_envelope::SignedTestEnvelope;
-        let errors = [
-            SubmissionError::TxTimeout {
-                tx_hash: "ab".repeat(32),
-                seconds: 30,
-            },
-            SubmissionError::TxAlreadySubmitted {
-                hash: "ab".repeat(32),
-            },
-            SubmissionError::HashMismatch {
-                local: "ab".repeat(32),
-                server: "cd".repeat(32),
-            },
-        ];
         let edge = u64::MAX / 1000 - 6;
-        for error in errors {
-            let error = WalletError::Submission(error);
-            for bound in [0, 1, edge, edge + 1, u64::MAX - 1, u64::MAX] {
-                let signed = SignedTestEnvelope::builder([1; 32])
-                    .time_bounds(0, bound)
-                    .build();
+        for bound in [0, 1, edge, edge + 1, u64::MAX - 1, u64::MAX] {
+            let signed = SignedTestEnvelope::builder([1; 32])
+                .time_bounds(0, bound)
+                .build();
+            let matching_errors = [
+                (
+                    SubmissionError::TxTimeout {
+                        tx_hash: "ab".repeat(32),
+                        seconds: 30,
+                    },
+                    "ab".repeat(32),
+                ),
+                (
+                    SubmissionError::TxAlreadySubmitted {
+                        hash: signed.tx_hash_hex().to_owned(),
+                    },
+                    signed.tx_hash_hex().to_owned(),
+                ),
+                (
+                    SubmissionError::HashMismatch {
+                        local: "ab".repeat(32),
+                        server: "cd".repeat(32),
+                    },
+                    "ab".repeat(32),
+                ),
+            ];
+            for (error, expected_tx_hash) in matching_errors {
+                let error = WalletError::Submission(error);
                 let details = submission_details(&error, signed.envelope_xdr(), "status").unwrap();
                 let recovery = &details["recovery"];
-                assert_eq!(details["tx_hash"], "ab".repeat(32));
+                assert_eq!(details["tx_hash"], expected_tx_hash);
                 assert_eq!(
                     details["envelope_hash"],
                     envelope_hash_hex(signed.envelope_xdr())
@@ -1620,6 +1787,72 @@ mod tests {
                 }
                 assert!(recovery.get("attempt_index").is_none());
             }
+
+            // A sequence conflict names another transaction hash than the supplied
+            // signed envelope, so losing envelope_hash and retry bounds are omitted.
+            let conflict = WalletError::Submission(SubmissionError::TxAlreadySubmitted {
+                hash: "ab".repeat(32),
+            });
+            let conflict_details =
+                submission_details(&conflict, signed.envelope_xdr(), "status").unwrap();
+            assert_eq!(conflict_details["tx_hash"], "ab".repeat(32));
+            assert!(conflict_details.get("envelope_hash").is_none());
+            assert_eq!(
+                conflict_details["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert!(
+                conflict_details["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+
+            // An unsigned envelope omits envelope_hash and retry bounds even when
+            // its transaction hash matches the blocking hash.
+            let mut env =
+                <stellar_xdr::TransactionEnvelope as stellar_xdr::ReadXdr>::from_xdr_base64(
+                    signed.envelope_xdr(),
+                    stellar_xdr::Limits::none(),
+                )
+                .unwrap();
+            if let stellar_xdr::TransactionEnvelope::Tx(inner) = &mut env {
+                inner.signatures = Default::default();
+            }
+            let unsigned_xdr =
+                stellar_xdr::WriteXdr::to_xdr_base64(&env, stellar_xdr::Limits::none()).unwrap();
+            let unsigned_conflict = WalletError::Submission(SubmissionError::TxAlreadySubmitted {
+                hash: signed.tx_hash_hex().to_owned(),
+            });
+            let unsigned_details =
+                submission_details(&unsigned_conflict, &unsigned_xdr, "status").unwrap();
+            assert_eq!(unsigned_details["tx_hash"], signed.tx_hash_hex());
+            assert!(unsigned_details.get("envelope_hash").is_none());
+            assert_eq!(
+                unsigned_details["recovery"]["retry_time_unavailable"],
+                "MissingBound"
+            );
+            assert!(
+                unsigned_details["recovery"]
+                    .get("earliest_retry_ms")
+                    .is_none()
+            );
+        }
+
+        let empty_cases = [
+            SubmissionError::TxTimeout {
+                tx_hash: "ab".repeat(32),
+                seconds: 30,
+            },
+            SubmissionError::TxAlreadySubmitted {
+                hash: "ab".repeat(32),
+            },
+            SubmissionError::HashMismatch {
+                local: "ab".repeat(32),
+                server: "cd".repeat(32),
+            },
+        ];
+        for error in empty_cases {
+            let error = WalletError::Submission(error);
             for text in ["", "malformed"] {
                 let details = submission_details(&error, text, "status").unwrap();
                 assert_eq!(
@@ -1707,7 +1940,7 @@ mod tests {
             .await;
         assert!(!recorder.pre_send_entered());
         let _ = recorder
-            .pre_send_authorized(&intent, MainnetSubmitGrant::Tx(authorization))
+            .pre_send_authorized(&intent, crate::MainnetSubmitGrant::Tx(authorization).into())
             .await;
         assert!(recorder.pre_send_entered());
         assert!(format!("{recorder:?}").contains("pre_send_entered: true"));
@@ -1723,5 +1956,346 @@ mod tests {
         assert!(!is_tx_hash(&"AB".repeat(32)));
         assert!(!is_tx_hash(&"ab".repeat(31)));
         assert!(!is_tx_hash(&"zz".repeat(32)));
+    }
+
+    struct TestnetStatusFixture {
+        client: StellarRpcClient,
+        _server: wiremock::MockServer,
+        profile: Profile,
+        profile_name: String,
+        audit: Arc<Mutex<AuditWriter>>,
+        now: u64,
+        receipts: stellar_agent_core::profile::receipt::ReceiptStore,
+        window: PersistedWindowStore,
+        approvals_dir: PathBuf,
+        approval_path: PathBuf,
+        approval_nonce: String,
+        _storage_home: stellar_agent_test_support::StellarAgentHomeGuard,
+        _storage_sandbox: stellar_agent_test_support::sandbox::StateSandbox,
+    }
+
+    impl TestnetStatusFixture {
+        async fn start(
+            profile_name: &str,
+            build_profile: impl FnOnce() -> Profile,
+            source: String,
+            envelope_bytes: &[u8],
+        ) -> Self {
+            use serde_json::json;
+            use stellar_agent_core::approval::{PendingApproval, PendingApprovalStore};
+            use stellar_agent_test_support::EchoIdResponder;
+            use wiremock::matchers::{body_partial_json, method};
+            use wiremock::{Mock, MockServer};
+
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getTransaction"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "status": "NOT_FOUND",
+                    "latestLedger": 200,
+                    "oldestLedger": 1,
+                    "latestLedgerCloseTime": "1800000000",
+                    "oldestLedgerCloseTime": "1",
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getHealth"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "status": "healthy",
+                    "latestLedger": 200,
+                    "oldestLedger": 1,
+                    "ledgerRetentionWindow": 200,
+                })))
+                .mount(&server)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLedgerEntries"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "entries": [],
+                    "latestLedger": 200,
+                })))
+                .mount(&server)
+                .await;
+            let client = StellarRpcClient::new(&server.uri()).unwrap();
+
+            let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let storage_home =
+                stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+            stellar_agent_test_support::keyring_mock::install().unwrap();
+            let mut profile = build_profile();
+            profile.audit_log_path = storage_sandbox.path().join("audit.jsonl");
+            let audit = Arc::new(Mutex::new(
+                AuditWriter::open(profile.audit_log_path.clone(), None).unwrap(),
+            ));
+            let now = stellar_agent_core::timefmt::now_unix_ms().unwrap();
+            let receipts = open_receipts(profile_name).unwrap();
+            let window = PersistedWindowStore::for_profile(profile_name);
+            let approvals_dir = storage_sandbox.path().join("approvals");
+            let approval_path = approvals_dir.join(format!("{profile_name}.toml"));
+            let approval_entry = PendingApproval::new_payment_pending(
+                "b64xdr".to_owned(),
+                envelope_bytes,
+                source,
+                1_000_000,
+                "XLM".to_owned(),
+                None,
+                100,
+                1,
+                "1000".to_owned(),
+                600_000,
+            )
+            .unwrap();
+            let approval_nonce = approval_entry.approval_nonce.clone();
+            {
+                let mut inbox = PendingApprovalStore::open(approval_path.clone()).unwrap();
+                let created = approval_entry.created_at_unix_ms;
+                inbox.insert(approval_entry, created).unwrap();
+            }
+
+            Self {
+                client,
+                _server: server,
+                profile,
+                profile_name: profile_name.to_owned(),
+                audit,
+                now,
+                receipts,
+                window,
+                approvals_dir,
+                approval_path,
+                approval_nonce,
+                _storage_home: storage_home,
+                _storage_sandbox: storage_sandbox,
+            }
+        }
+
+        async fn transaction_status(&self, tx_hash: &str) -> StatusOutcome {
+            transaction_status(
+                StatusRequest {
+                    profile: &self.profile,
+                    profile_name: &self.profile_name,
+                    tx_hash,
+                    window: &self.window,
+                    client: &self.client,
+                    oracle: None,
+                    retry_recovery: false,
+                },
+                || Ok(self.approvals_dir.clone()),
+                || Ok(Arc::clone(&self.audit)),
+            )
+            .await
+            .unwrap()
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn testnet_transaction_status_repairs_unsubmitted_exposed_receipt() {
+        use stellar_agent_core::approval::{ApprovalKind, ConsumedOutcome, PendingApprovalStore};
+        use stellar_agent_core::policy::v1::{CheckedSizing, SizingBasis};
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::receipt::PaymentDestinations;
+
+        struct ResetMark;
+        impl Drop for ResetMark {
+            fn drop(&mut self) {
+                crate::submission_record::TEST_FAIL_MARK_SUBMITTED.set(false);
+            }
+        }
+
+        for approval_already_consumed in [true, false] {
+            let fx = TestnetStatusFixture::start(
+                "intent",
+                || {
+                    Profile::builder_testnet_named(
+                        "intent", "si-owner", "account", "si-nonce", "account",
+                    )
+                    .build()
+                },
+                format!("{}", stellar_strkey::ed25519::PublicKey([0x2f; 32])),
+                b"testnet-status-repair-envelope",
+            )
+            .await;
+            let (plan, envelope) = crate::signed_intent::test_helpers::intent_fixture_plan(1, 60);
+            let entries = plan.legs().to_vec();
+            let sizing =
+                CheckedSizing::for_test(SizingBasis::MeasuredValue, entries.clone()).unwrap();
+            let facts =
+                crate::BindFacts::from_envelope(&envelope, Caip2::Testnet.network_passphrase())
+                    .unwrap();
+            let (source, sequence) = crate::submit::replay_identity(&envelope).unwrap();
+            let intent = SubmissionIntent {
+                chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+                envelope_hash: facts.envelope_hash,
+                tx_hash: facts.tx_hash,
+                source,
+                sequence,
+                max_time: 0,
+                submission_ledger: 123,
+                submission_anchor: None,
+                send_by_ms: None,
+                destinations: PaymentDestinations::None,
+            };
+            {
+                let recorder = WalletSubmissionRecorder::new(
+                    &fx.profile,
+                    "intent",
+                    "stellar_pay_commit",
+                    Some("stellar:testnet".to_owned()),
+                    PolicyDecision::RequireApproval,
+                    vec![],
+                    entries,
+                    fx.receipts.clone(),
+                    fx.window.clone(),
+                    Some(Arc::clone(&fx.audit)),
+                    None,
+                    "request",
+                    fx.now,
+                )
+                .with_signing_sizing(sizing)
+                .with_approval(Some(crate::ApprovalTombstone {
+                    store_dir: fx.approvals_dir.clone(),
+                    profile_name: "intent".to_owned(),
+                    approval_nonce: fx.approval_nonce.clone(),
+                }))
+                .with_deferred_approval(!approval_already_consumed);
+                let exposure = recorder.admit_signed_intent(&plan).await.unwrap().expose();
+                let _reset = ResetMark;
+                crate::submission_record::TEST_FAIL_MARK_SUBMITTED.set(true);
+                let err = recorder
+                    .pre_send_bound(&intent, &IntentBinding::new(&exposure, &envelope))
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.code(), "submission.record_unavailable");
+            }
+
+            let before = fx.receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert!(
+                !before.submitted,
+                "already_consumed={approval_already_consumed}"
+            );
+            assert_eq!(
+                before.approval_consumed, approval_already_consumed,
+                "already_consumed={approval_already_consumed}"
+            );
+
+            let outcome = fx.transaction_status(&intent.tx_hash).await;
+
+            let reported = outcome.record.unwrap();
+            assert!(
+                reported.submitted,
+                "already_consumed={approval_already_consumed}"
+            );
+            assert!(
+                reported.approval_consumed,
+                "already_consumed={approval_already_consumed}"
+            );
+            let stored = fx.receipts.get(&intent.envelope_hash).unwrap().unwrap();
+            assert!(
+                stored.submitted,
+                "already_consumed={approval_already_consumed}"
+            );
+            assert!(
+                stored.approval_consumed,
+                "already_consumed={approval_already_consumed}"
+            );
+            let inbox = PendingApprovalStore::open(fx.approval_path.clone()).unwrap();
+            assert!(
+                matches!(
+                    &inbox.get(&fx.approval_nonce).unwrap().kind,
+                    ApprovalKind::Consumed {
+                        tx_hash,
+                        outcome: ConsumedOutcome::Unknown,
+                        ..
+                    } if tx_hash == &intent.tx_hash
+                ),
+                "already_consumed={approval_already_consumed}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn testnet_transaction_status_leaves_unexposed_pending_reservation_abandonable() {
+        use stellar_agent_core::approval::{ApprovalKind, PendingApprovalStore};
+        use stellar_agent_core::policy::v1::criteria::state_store::{
+            StateKey, WindowEntry, WindowLimit,
+        };
+        use stellar_agent_core::profile::caip2::Caip2;
+        use stellar_agent_core::profile::receipt::PaymentDestinations;
+
+        let profile_name = "unexposed-status";
+        let source = format!("{}", stellar_strkey::ed25519::PublicKey([0x30; 32]));
+        let fx = TestnetStatusFixture::start(
+            profile_name,
+            || Profile::builder_testnet(profile_name, "s", "n", "a").build(),
+            source.clone(),
+            b"testnet-status-unexposed-envelope",
+        )
+        .await;
+        let envelope_hash = "c".repeat(64);
+        let tx_hash = "d".repeat(64);
+        fx.receipts
+            .begin_submission_with_approval(
+                stellar_agent_core::profile::receipt::PairExclusionPolicy::Ordinary,
+                &envelope_hash,
+                &tx_hash,
+                &source,
+                1,
+                0,
+                123,
+                Some(&fx.approval_nonce),
+            )
+            .unwrap();
+        let entries = vec![WindowEntry::new(
+            StateKey::new(profile_name, 1, "native", 86_400),
+            fx.now,
+            10,
+            WindowLimit::Amount {
+                asset: "native".to_owned(),
+                window: "1d".to_owned(),
+                max_stroops: 1_000,
+            },
+        )];
+        let hold = crate::policy_state::SubmissionHold {
+            chain_scope: crate::policy_state::ChainScope::for_chain(Caip2::Testnet),
+            destinations: PaymentDestinations::None,
+            id: envelope_hash.clone(),
+            tx_hash: tx_hash.clone(),
+            source,
+            sequence: 1,
+            max_time: 0,
+            pending_since_ms: fx.now,
+            submission_ledger: 123,
+            submission_anchor: None,
+            operator_required: false,
+        };
+        let _unsent = fx
+            .window
+            .record_pending_unsent(&fx.profile, &entries, &hold)
+            .unwrap();
+        assert!(
+            fx.window
+                .holds_reservation(&fx.profile, &envelope_hash)
+                .unwrap()
+        );
+
+        let outcome = fx.transaction_status(&tx_hash).await;
+
+        let reported = outcome.record.unwrap();
+        assert!(!reported.submitted);
+        assert!(!reported.approval_consumed);
+        let stored = fx.receipts.get(&envelope_hash).unwrap().unwrap();
+        assert!(!stored.submitted);
+        assert!(!stored.approval_consumed);
+        let inbox = PendingApprovalStore::open(fx.approval_path.clone()).unwrap();
+        assert!(matches!(
+            inbox.get(&fx.approval_nonce).unwrap().kind,
+            ApprovalKind::PaymentSimulated { .. }
+        ));
+
+        fx.receipts.abandon_pre_submit(&envelope_hash).unwrap();
+        assert!(fx.receipts.get(&envelope_hash).unwrap().is_none());
     }
 }

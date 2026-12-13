@@ -1,0 +1,1 @@
+- An audit open refuses only temporary files of the log it opens. A profile writing its root HMAC sidecar in the shared audit directory does not block the opens of other profiles.

@@ -45,7 +45,7 @@ The effective profile name is resolved in this order:
 2. The `STELLAR_AGENT_PROFILE` environment variable.
 3. The literal `"default"`.
 
-A mainnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a mainnet `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
+A mainnet profile or a protected testnet profile loads only through `--profile <name>`. `STELLAR_AGENT_PROFILE` never selects one, and a protected `default.toml` needs `--profile default`. Keep the filename: its identity is bound to its keyring entries.
 
 Some commands take the profile as a positional argument instead of a flag (the `profile` group itself); those cases are noted on their page.
 
@@ -54,28 +54,40 @@ The selected name must also be the name the profile file carries. Every command 
 ### Network
 
 Transaction commands read the chain from the resolved profile. An unnamed, missing profile uses the zero-config testnet profile.
-`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch` before the command's structural mainnet refusal.
+`--network <NETWORK>` optionally asserts `testnet` or `mainnet`, case-insensitive. A value differing from the profile refuses with `profile.network_flag_mismatch`. For `pay`, `claim` and `accounts create`, mode and build refusals precede network and endpoint flags, which precede the write halt check. Mainnet Friendbot refusal also precedes these flags. `trustline` checks the build before halt and has no endpoint flags.
 
 `balances` keeps its endpoint-based selection, standalone `friendbot` keeps its testnet-class network selector, and `profile init --network` selects the chain for a new file.
 `trustline` reads its chain from the profile.
 
 ### RPC endpoints
 
-`--rpc-url <URL>` and `--secondary-rpc-url <URL>` are optional. Without a flag, each endpoint comes from the profile.
-On testnet, a flag replaces its profile field. On mainnet, either flag refuses with `profile.non_overlayable_field`, including an equal value. The same code refuses environment and programmatic overlays outside their classes; see [Loader source order](../profiles.md#loader-source-order).
+`--rpc-url <URL>` and `--secondary-rpc-url <URL>` are optional on commands that expose them; `pay` exposes only `--rpc-url`. Without a flag, each endpoint comes from the profile.
+On standard testnet, a flag replaces its profile field. On protected profiles, either flag refuses with `profile.non_overlayable_field`, including an equal value. The same code refuses environment and programmatic overlays outside their classes; see [Loader source order](../profiles.md#loader-source-order).
 RPC URL flags refuse credentials. Configure credentialed endpoints in the profile.
 An overriding URL gets the keyring credential only when it equals the profile's `rpc_url`.
 Store a provider key with `profile enroll-rpc-credential` (see [Provider credentials](../profiles.md#provider-credentials)).
 
 Smart-account writes require a secondary endpoint on the same network and on a host other than the primary's; see [Pre-submission checks](smart-account.md#pre-submission-checks).
 Read-only smart-account commands use the primary when no secondary is configured.
-A configured mainnet secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
+A configured protected-profile secondary requires `providers.secondary`, a host distinct from the primary, and a `[providers.primary]` record; the fallback provides no independent provider.
 `balances` keeps its testnet endpoint default. Standalone `friendbot` derives its endpoint from its network selector.
 `fees stats --profile` applies the endpoint rules above. Without `--profile`, it reads `--rpc-url`, else the testnet endpoint, and sends no credential. That `--rpc-url` must be an HTTPS URL; another scheme refuses with `validation.config_invalid`.
 
 ### Timeout
 
-`--timeout-seconds <SECONDS>` bounds submission and simulation. On `pay`, `claim`, sponsored `accounts create`, and `trustline`, it bounds the send and the confirmation poll; without the flag the profile's `submit_timeout_seconds` applies, then `60`. The [endpoint checks](#endpoint-identity-before-the-first-read) and the reads before the send run under a fixed 30-second pre-send budget instead. On `pool init` the flag also bounds the endpoint identity check, which gets a budget of its own, and the default is `120`.
+`--timeout-seconds <SECONDS>` bounds submission and simulation. On `pay`, `claim`, sponsored `accounts create`, and `trustline`, it bounds the send and the confirmation poll; without the flag the profile's `submit_timeout_seconds` applies, then `60`. On `pool init` the flag also bounds the endpoint identity check, which gets a budget of its own, and the default is `120`.
+
+On those four classic value commands, each CLI endpoint identity check and each readiness check gets its own 30-second budget. The submit layer starts a separate 30-second budget shared by its endpoint identity probe and signer-set read. Source-account reads that use the readiness deadline share that check's budget. These budgets do not cover every read before signing. On mainnet, an earlier signed send-by deadline ends the submit layer's budget first and returns `network.mainnet_authorization_refused`.
+
+For those four classic value verbs, `network.pre_send_timeout` means no transaction is sent.
+A send timeout can leave a transaction that succeeds later.
+`--timeout-seconds 1` can return `submission.tx_timeout` even when the transaction succeeds.
+Check recovery with [`stellar-agent tx status <HASH>`](stellar-ops.md#stellar-agent-tx-status-hash-flags).
+Mainnet recovery requires checked evidence from the primary RPC (`rpc_url`) and the settlement oracle (`oracle_provider_url`).
+`secondary_rpc_url` names a separate endpoint role.
+A `NOT_FOUND` answer alone neither allows a retry nor releases the spending reservation.
+[Sequence release, confirmed outcome and budget release](stellar-ops.md#stellar-agent-tx-status-hash-flags)
+require distinct checked evidence. Sequence release alone grants no retry or budget release.
 
 ### Output format
 
@@ -85,7 +97,7 @@ A configured mainnet secondary requires `providers.secondary`, a host distinct f
 
 Signing commands take a mutually exclusive signer-source group. Exactly one source is selected:
 
-- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim` and `accounts create`, `--deployer-secret-env` on `accounts deploy-c`, and `--signer-secret-env` on the `smart-account` commands; the per-group pages give the exact spelling. On a mainnet profile `pay`, `claim` and `accounts create` refuse `--secret-env` with `validation.mainnet_secret_env_refused` and, without a signer flag, sign with the enrolled seed in the keyring.
+- The secret-env flag: the name of an environment variable holding the source account S-strkey. Set the variable as [Pass a secret seed](../getting-started.md#pass-a-secret-seed) shows; pass the variable name, never the secret itself. Its spelling is `--secret-env` on `pay`, `claim`, and `accounts create`, `--deployer-secret-env` on `accounts deploy-c` and `smart-account deploy-*`, `--signer-secret-env` on the `smart-account` commands, and `--rule-signer-ed25519-secret-env` on `smart-account execute`; the per-group pages give the exact spelling. Protected profiles (mainnet and protected testnet) refuse runtime environment seeds with `validation.mainnet_secret_env_refused` before identity preflight, keyring reads, or requests. On mainnet, `pay`, `claim`, and `accounts create` sign with the enrolled seed in the keyring when no signer flag is given; protected-testnet runtime writes remain latched.
 - `--sign-with-ledger`: sign with a connected Ledger hardware device.
 - `--account-index <INDEX>`: the BIP-44 account index for the Ledger derivation path. Default `0`.
 
@@ -107,10 +119,11 @@ A signing command refuses before any signature or send when its signer source fa
 - the named variable holds no valid S-strkey: `validation.secret_env_invalid`, which names the variable and never its value;
 - the key's public key is not the account or key the command expects: `auth.signer_key_mismatch`, which reports the derived public key beside the expected value.
 
-`profile.key_scope_conflict` reports shared, self-colliding or out-of-scope
-keyring entries, a non-default owner account, a mainnet window-state entry other
-than the profile's default, or an unreadable comparison input.
-It refuses mainnet reconciliation and warns on testnet. An unreadable sibling
+`profile.key_scope_conflict` reports shared, self-colliding, or out-of-scope
+keyring entries, a non-default owner account, a protected profile's window-state
+entry other than its default, or an unreadable comparison input.
+It refuses reconciliation on protected profiles (mainnet and protected testnet)
+and warns on standard testnet. An unreadable sibling
 only warns. See [profile key scoping](../profiles.md#file-location-and-selection)
 for the two recovery paths. `profile show` remains available for diagnosis.
 
@@ -119,6 +132,8 @@ for the two recovery paths. `profile show` remains available for diagnosis.
 By default every command prints one JSON envelope on stdout. Exit code `0` means success, and exit code `1` means an error. `profile policy-check`, `profile apply-fragment`, and `profile enable-mainnet --state` use more exit codes; see [profile-and-governance](profile-and-governance.md). `mcp serve` exits `2` on a usage refusal and `3` on a second shutdown event; see [MCP server](../mcp.md). Scripts can branch on the exit code and parse the JSON for details.
 
 An argument the parser refuses, such as an unknown flag or a missing required one, also prints one envelope: `validation.usage_error`, exit code `1`, and nothing on stderr. The message names the error class and the schema-defined argument, never the rejected text. `--help` and `--version` print their text and exit `0`.
+
+The message is built from the error class and the argument names the command schema defines. The parser's own diagnostic and the rejected value never enter it. The lookup checks reported arguments against the top-level command schema and every subcommand schema. An unknown flag is named if another command defines it. Only when no reported argument matches any schema does the message use the fixed text `command-line arguments are not valid; run the command with --help for the accepted arguments`, which names no argument. Every refusal the argument parser reports ends with `run the command with --help for the accepted arguments`.
 
 Before it parses the arguments, the CLI on Linux marks its process non-dumpable. When it cannot, it prints one `wallet.process_hardening_failed` envelope, exits `1` and runs no command. A CLI that cannot start its async runtime prints `wallet.runtime_unavailable` the same way.
 
@@ -148,10 +163,14 @@ policy ([approval credentials](../profiles.md#approval-credentials)). Terminal i
 pseudo-terminal, `--yes`, and the local process identity supply no mainnet
 consent.
 
-Without a signed approval origin, mainnet consent uses the localhost passkey page.
-Headless consent, `--yes`, `--no-open` on the local inbox, and remote mainnet approval then refuse.
-Without a display, mainnet consent needs `--open-by-operator`, which prints the localhost URL for the operator to open.
-With a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
+Without a signed approval origin, mainnet and protected Stellar Testnet profiles use the localhost passkey page for local consent.
+Both builds support this consent without granting transaction-signing authority.
+Protected-testnet signing and submission remain unavailable.
+Protected-testnet remote selection uses the verified current policy's signed origin and the shared protected remote admission checks.
+Mainnet signed-origin consent retains its HTTPS listener.
+Headless consent on a local protected profile requires operator-open mode. Local protected consent refuses `--yes` and `--no-open`. Mainnet remote consent requires a signed approval origin.
+Without a display, local protected consent needs `--open-by-operator`, which prints the localhost URL once without invoking a browser opener.
+For mainnet with a signed approval origin, the HTTPS listener serves consent using an owner-pinned credential.
 The CLI prints the signed approval link without opening a browser or requiring a display.
 Ledger signing also requires this passkey ceremony when the CLI policy requires approval.
 After the ceremony the CLI verifies the consent against its durable record and exits 1 before signing on any refusal.
@@ -160,6 +179,9 @@ A receipt whose attempt is a checked non-inclusion of the admitted canonical ope
 The record check refuses with `approval.not_found`, `approval.revoked`, `approval.expired`, `approval.presence_required`, `approval.presence_invalid`, `approval.presence_policy_unavailable`, `approval.attestation_invalid`, `approval.wrong_kind`, or `approval.binding_mismatch`.
 An unreadable wall clock refuses with `approval.clock_error`; window store, keyring, and audit evidence failures keep their own codes.
 
+Local protected listeners verify the current profile, policy, enablement and credential scope before binding.
+A signed-origin policy refuses local serving before either socket opens.
+The page displays the actual chain and redacted endpoint.
 A localhost ceremony binds `127.0.0.1` and `[::1]` on one port before it
 creates any token, serves the same session on both, and closes both together.
 When either family cannot be held, the ceremony does not start.
@@ -172,11 +194,15 @@ with `policy.approval_required`.
 Each challenge lasts at most 120 seconds. The command waits until pending
 expiry. A canceled authenticator prompt ends the ceremony; retry the command
 for a fresh challenge.
-Testnet approvals retain version 4 and their terminal and remote paths.
+Standard testnet approvals retain version 4 and their terminal and remote paths.
 
 `approval.presence_required`: `Mainnet consent requires a verified assertion from an approval credential in the owner-signed policy; use the local passkey approval page.`
 
 `approve.yes_refused_on_mainnet`: `approve --yes is refused on a mainnet profile; approve with a pinned passkey in the local browser.`
+
+Protected testnet refuses `--yes` with `approval.presence_required`:
+`approve --yes is refused on a protected testnet profile; approval requires a verified assertion from a passkey in the owner-signed policy.`
+Protected-testnet execution remains unavailable.
 
 `network.mainnet_write_forbidden` means the build, operation, or selected context
 has no admitted path. Missing CLI engine, verified policy, or enablement is an
@@ -187,8 +213,8 @@ entry refusal with the prerequisite named. Resolver refusal uses
 `network.mainnet_keyring_backend_unsupported` means
 `STELLAR_AGENT_KEYRING_BACKEND` is set to any value. Mainnet readiness and
 `profile enable-mainnet` refuse such a process before the
-keyring initializes; mainnet needs the platform keyring. Testnet is
-unaffected.
+keyring initializes.
+Running `profile enable-protections` (alias `enable-mainnet`) in any mode and signing mainnet transactions, payment authorizations, or SEP-10 challenges require the platform keyring. Standard testnet is unaffected.
 
 CLI messages distinguish the withheld result:
 
@@ -224,9 +250,9 @@ Authorized signing and submission independently check sealed authorization.
 
 ## Halted-profile refusal
 
-`stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. While the profile is halted, every verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
+`stellar-agent profile halt <name>` stops the agent actions on a profile that sign or submit until `stellar-agent profile resume <name>` runs. After applicable structural, build, and endpoint refusals, every halted verb that signs or submits refuses with `profile.halted` and exits `1`. The refusal comes after the reconciled profile load and before the verb reads a signer or sends a request. The message names the halt time, the operator's reason, and the resume command. A halt marker that exists but cannot be read refuses the same verbs with `profile.halt_unreadable`.
 
-Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb.
+Read-only commands, `pay --build-only`, `claim --build-only`, `smart-account migrate-verifier --dry-run`, the operator ceremonies (`profile sign-policy`, `profile enroll-*`, `profile rotate-*`), `approve`, and the verbs that only record or reconcile local state (`mpp receipt record`, `mpp settlement reconcile`, `mpp state prune`, `tx status`) keep working. [`profile halt`](profile-and-governance.md#profile-halt-name---reason-reason) lists every refused verb. A protected testnet profile (`protections = "mainnet-equivalent"`) refuses the same verbs after the halt check with `profile.protected_writes_unavailable`.
 
 ## Endpoint identity before the first read
 
@@ -250,13 +276,13 @@ The submit layer does not take the declared network on trust. Before sending, it
 - the endpoint's identity cannot be established: `network.endpoint_identity_unavailable`;
 - the identity probe or the signer-set read does not answer within the 30-second pre-send budget: `network.pre_send_timeout`, whose message names the read; nothing is sent;
 - the endpoint answers the identity request with HTTP 401 or 403: `network.rpc_credential_refused`, which is not retried;
-- a mainnet endpoint runs a protocol version outside the supported range: `network.unsupported_protocol_version`.
+- a protected profile probe reports a protocol version outside the supported range: `network.unsupported_protocol_version`.
 
 The probe is retried with bounded exponential backoff inside the pre-send budget and is fail-closed: it never falls back to the declared network. An answer that does not parse, for example one without `protocolVersion`, is not retried and reports `network.endpoint_identity_unavailable`. The endpoint check uses an RPC round trip. Authorized paths verify mainnet identity against their bound context. [Retries, deadlines, and failover](../maintainers/security-internals.md#retries-deadlines-and-failover) gives the retry numbers and the deadlines.
 
-After the identity check, `pay`, `claim`, sponsored `accounts create`, and `trustline` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock. An endpoint that fails the check is refused with `network.endpoint_not_ready`, and the message names the reason. The check runs before the first account read, and the summary of a mainnet write names the ledger the check observed.
+After the identity check, `pay`, `claim`, sponsored `accounts create`, and `trustline` check that the endpoint reports a healthy status and that its latest ledger closed within 60 seconds of the host clock. An endpoint that fails the check is refused with `network.endpoint_not_ready`, and the message names the reason. The check runs before the first account read. Mainnet `pay` and `claim` repeat it with a fresh deadline after reservation reconciliation, policy reload, and operation start. The source account read shares that fresh deadline. On testnet and mainnet, a matched floor on these four verbs adds a readiness check and observed source read under a separate readiness deadline. The mainnet summary of a canonical record renders the stored intent and has no ledger line. The summary of an envelope record names the ledger of the last check before the build.
 
-This release supports protocol versions 29 and 30. A release adds a version only after its testnet acceptance tests ran against it. On testnet and on any other network that matches the declaration, a version outside the range is logged as a warning and the submission continues. On mainnet the same version is refused with `network.unsupported_protocol_version`. Ordinary submission refuses a mainnet endpoint before this rule. Authorized submission enforces the mainnet protocol range.
+Supported protocol versions are 29 and 30. Profile-aware probes enforce this range on protected Testnet and Mainnet, returning `network.unsupported_protocol_version` outside it. Standard Testnet profile probes warn instead. Compatibility probes also warn for matching Testnet or custom passphrases; they have no profile protection input. Ordinary submission refuses Mainnet before this rule. Without `mainnet-write`, public Mainnet write probes refuse before a request, even with an expired deadline. Protected Testnet runtime writes remain latched.
 
 The layer then verifies the envelope's signatures against that network. It fetches the ed25519 signer sets of the transaction source account and of every distinct operation-level source account in one `getLedgerEntries` call (for a fee-bump, the fee source answers for the outer signatures and the inner transaction's sources for the inner ones); an account absent from the ledger is refused with `network.account_not_found` before anything is sent, unless the transaction itself creates it, in which case its own master key is the signer it will have at apply time and no ledger entry is needed. Every decorated signature must then verify: the SEP-23 signing payload is rebuilt under the network id the endpoint reported and checked against the gathered signers whose key hint matches.
 
@@ -265,7 +291,7 @@ The layer then verifies the envelope's signatures against that network. It fetch
 - verifies under neither: `network.envelope_signature_unverifiable`;
 - the envelope carries no signature, or on a fee-bump the outer or the inner transaction carries none: `network.envelope_unsigned`.
 
-Every signature must pass, and each signature set must have at least one: on a fee-bump the outer and the inner transaction are checked separately, so an outer signature cannot stand in for a missing inner one. Hash-x and pre-auth-tx signers contribute no ed25519 key, so a signature only such a signer could account for is refused. Two consequences follow. An envelope signed for one network cannot be submitted under another network's passphrase at either submit entry point, including from a library consumer of the published crate with no CLI involved. And the submit layer performs two reads before it sends, so inside the submit layer every submission makes two round trips before the send.
+Every signature must pass, and each signature set must have at least one: on a fee-bump the outer and the inner transaction are checked separately, so an outer signature cannot stand in for a missing inner one. Hash-x and pre-auth-tx signers contribute no ed25519 key, so a signature only such a signer could account for is refused. Two consequences follow. An envelope signed for one network cannot be submitted under another network's passphrase at any submit entry point, including from a library consumer of the published crate with no CLI involved. Before an admitted envelope is sent, the submit layer probes endpoint identity and fetches signer sets.
 
 ## Audit-key pre-flight refusal
 
@@ -340,7 +366,7 @@ Signing under a rule pinned to a revoked or retired verifier refuses with `sa.ve
 | `pool` | Initialize and inspect a channel-account pool for parallel transaction submission. | [defi-and-pool](defi-and-pool.md) |
 | `profile` | Create, list, show, and migrate profiles; enroll and rotate their keys; sign and check policies; enable mainnet; reset window and MPP state; halt and resume agent actions. | [profile-and-governance](profile-and-governance.md) |
 | `credentials` | Register, list, show, and delete WebAuthn passkeys in the per-profile registry. | [profile-and-governance](profile-and-governance.md) |
-| `approve` | Approve a pending request by terminal prompt on testnet or by passkey ceremony on mainnet. Subcommands list, inspect, revoke, serve, and collect approvals and manage approval credentials. | [profile-and-governance](profile-and-governance.md) |
+| `approve` | Approve a pending request by terminal prompt on standard testnet or by passkey ceremony on a protected profile. Subcommands list, inspect, revoke, serve, and collect approvals and manage approval credentials. | [profile-and-governance](profile-and-governance.md) |
 | `audit` | Verify a hash-chained audit log, repair its tip anchor, acknowledge outbox loss, and bind the audit carriers. | [profile-and-governance](profile-and-governance.md) |
 | `toolsets` | Install, list, run, and uninstall agent toolsets with cryptographic provenance verification. | [toolsets](../toolsets.md) |
 | `mcp` | Run the MCP stdio server with `stellar-agent mcp serve`. | [MCP server](../mcp.md) |

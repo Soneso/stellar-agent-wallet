@@ -1,0 +1,2 @@
+- Share signed-transaction submission, witness-anchor transfer, and restriction lifetime through outcome reporting between checked Mainnet and protected-Testnet library calls. Public protected-Testnet writes remain unavailable.
+- Keep protected-Testnet negative outcomes uncertain without querying a Mainnet oracle. Reject unrepresentable submit timeouts before recording and authorized deadlines whose millisecond conversion overflows.

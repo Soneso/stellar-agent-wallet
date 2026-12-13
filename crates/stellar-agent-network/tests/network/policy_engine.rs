@@ -310,7 +310,6 @@ decision = "allow"
         String::from_utf8(canonical_bytes(V1).unwrap()).unwrap(),
         EXPECTED
     );
-    noop_has_no_proofs_and_v1_is_verified();
     for mainnet in [false, true] {
         keyring_mock::install().unwrap();
         let dir = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
@@ -463,9 +462,9 @@ fn enabled_mainnet_verifies_and_bad_binding_refuses() {
         OwnerKeySource::Keyring,
     )
     .unwrap();
-    assert_eq!(built.enablement.is_some(), cfg!(feature = "mainnet-write"));
+    assert!(built.enablement.is_some());
     entry.set_password("changed").unwrap();
-    assert_eq!(
+    assert!(
         build_policy_engine(
             &profile,
             Some(flag_selection(&profile_dir)),
@@ -474,8 +473,7 @@ fn enabled_mainnet_verifies_and_bad_binding_refuses() {
             pk,
             OwnerKeySource::Keyring,
         )
-        .is_err(),
-        cfg!(feature = "mainnet-write")
+        .is_err()
     );
     let legacy = build_policy_engine(
         &profile,
@@ -487,6 +485,110 @@ fn enabled_mainnet_verifies_and_bad_binding_refuses() {
     )
     .unwrap();
     assert!(legacy.enablement.is_none());
+}
+
+#[test]
+#[serial]
+fn protected_selection_verifies_enablement_in_both_builds() {
+    use sha2::Digest as _;
+    use stellar_agent_core::profile::ProtectionSetting;
+    use stellar_agent_network::policy_engine::PolicyEngineBuildError;
+    for mainnet in [false, true] {
+        for alias in [false, true] {
+            keyring_mock::install().unwrap();
+            let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+            let _home = StellarAgentHomeGuard::new(home.path());
+            let mut profile = if mainnet {
+                profile(true)
+            } else {
+                Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+                    .protections(ProtectionSetting::MainnetEquivalent)
+                    .rpc_url("https://rpc.example.invalid")
+                    .build()
+            };
+            let oracle = self::profile(true);
+            profile.oracle_provider_url = oracle.oracle_provider_url;
+            profile.providers = oracle.providers;
+            let directory = default_profile_dir().unwrap();
+            loader::save_to_dir("operator", &profile, &directory).unwrap();
+            let nonce_hash =
+                stellar_agent_core::hex::encode(&sha2::Sha256::digest(b"installation-nonce"));
+            let mut body = FULL.replace(&"0".repeat(64), &nonce_hash);
+            if !mainnet {
+                body = body
+                    .replace("stellar:mainnet", "stellar:testnet")
+                    .replace("[mainnet]", "[mainnet]\nchain = \"stellar:testnet\"");
+            }
+            if alias {
+                body = body.replace("[mainnet", "[protections");
+            }
+            let owner = write_policy(&body);
+            let build = |selection| {
+                build_policy_engine(
+                    &profile,
+                    selection,
+                    "operator",
+                    None,
+                    owner,
+                    OwnerKeySource::Keyring,
+                )
+            };
+            assert!(build(None).unwrap().enablement.is_none());
+            let coordinate = mainnet_enablement_entry_ref(&profile.policy_window_state_key_id);
+            let entry = keyring_core::Entry::new(&coordinate.service, &coordinate.account).unwrap();
+            entry.set_password("installation-nonce").unwrap();
+            let built = build(Some(flag_selection(&directory))).unwrap();
+            let record = built.enablement.unwrap();
+            assert_eq!(record.profile(), "operator");
+            assert_eq!(record.endpoint_host(), "rpc.example.invalid");
+            assert_eq!(record.oracle_host(), "oracle.example.invalid");
+            assert_eq!(record.policy_sequence(), built.verified.unwrap().sequence());
+            assert_eq!(record.fee_cap(), 500);
+            assert_eq!(record.authorization_ttl(), Some(60));
+            for (case, binding) in [
+                ("name", "profile"),
+                ("source", "source"),
+                ("disk_chain", "chain_id"),
+                ("disk_host", "on_disk_host"),
+                ("disk_oracle", "on_disk_oracle_host"),
+            ] {
+                let mut disk = profile.clone();
+                let mut selection = flag_selection(&directory);
+                match case {
+                    "name" => selection.name = "other",
+                    "source" => selection.source = ProfileNameSource::Env,
+                    "disk_chain" => {
+                        disk.chain_id = if mainnet {
+                            stellar_agent_core::profile::caip2::Caip2::Testnet
+                        } else {
+                            stellar_agent_core::profile::caip2::Caip2::Mainnet
+                        }
+                    }
+                    "disk_host" => disk.rpc_url = "https://other.example.invalid".into(),
+                    "disk_oracle" => disk.oracle_provider_url = None,
+                    _ => unreachable!(),
+                }
+                loader::save_to_dir("operator", &disk, &directory).unwrap();
+                let result = build(Some(selection));
+                assert!(
+                    matches!(result, Err(PolicyEngineBuildError::Enablement(
+                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid { binding: found }
+                )) if found == binding),
+                    "{case}"
+                );
+            }
+            loader::save_to_dir("operator", &profile, &directory).unwrap();
+            entry.set_password("changed").unwrap();
+            assert!(matches!(
+                build(Some(flag_selection(&directory))),
+                Err(PolicyEngineBuildError::Enablement(
+                    stellar_agent_core::error::ValidationError::MainnetEnablementInvalid {
+                        binding: "nonce_digest"
+                    }
+                ))
+            ));
+        }
+    }
 }
 /// An installation that holds an enablement nonce but no pin: the engine
 /// refuses with `policy.pin_absent`, with and without a selection, and writes
@@ -554,26 +656,57 @@ fn signed_fee_cap_precedence() {
     let _storage_home =
         stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
     use stellar_agent_core::error::FeeSource;
+    use stellar_agent_core::profile::ProtectionSetting;
     use stellar_agent_network::fees::check_classic_fee_cap_signed;
-    let mut profile = profile(true);
-    for (configured, signed, cap) in [
-        (None, Some(100), 100),
-        (Some(100), None, 100),
-        (Some(200), Some(100), 100),
-        (Some(100), Some(200), 100),
-        (Some(100), Some(100), 100),
-    ] {
-        profile.classic_max_fee_per_op_stroops = configured;
-        assert!(
-            check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, signed).is_ok()
-        );
-        assert!(
-            check_classic_fee_cap_signed(cap + 1, FeeSource::ProfileDefault, &profile, signed)
-                .is_err()
-        );
+
+    let protected_testnet = Profile::builder_testnet_named("operator", "s", "a", "n", "a")
+        .protections(ProtectionSetting::MainnetEquivalent)
+        .rpc_url("https://rpc.example.invalid")
+        .build();
+
+    for mut profile in [profile(true), protected_testnet] {
+        for (configured, signed, cap) in [
+            (None, Some(100), 100),
+            (Some(200), Some(100), 100),
+            (Some(100), Some(200), 100),
+            (Some(100), Some(100), 100),
+        ] {
+            profile.classic_max_fee_per_op_stroops = configured;
+            assert!(
+                check_classic_fee_cap_signed(cap, FeeSource::ProfileDefault, &profile, signed)
+                    .is_ok()
+            );
+            assert_eq!(
+                check_classic_fee_cap_signed(cap + 1, FeeSource::ProfileDefault, &profile, signed)
+                    .unwrap_err()
+                    .code(),
+                "fees.percentile_exceeds_cap"
+            );
+        }
+        // Protected profiles require a signed cap even when a stored cap exists.
+        for configured in [None, Some(100)] {
+            profile.classic_max_fee_per_op_stroops = configured;
+            assert_eq!(
+                check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &profile, None)
+                    .unwrap_err()
+                    .code(),
+                "validation.mainnet_fee_cap_required"
+            );
+        }
     }
-    profile.classic_max_fee_per_op_stroops = None;
-    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &profile, None).is_err());
+
+    // Standard testnet preserves stored-only and absent-cap controls.
+    let mut standard = profile(false);
+    standard.classic_max_fee_per_op_stroops = Some(100);
+    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &standard, None).is_ok());
+    assert_eq!(
+        check_classic_fee_cap_signed(101, FeeSource::ProfileDefault, &standard, None)
+            .unwrap_err()
+            .code(),
+        "fees.percentile_exceeds_cap"
+    );
+    standard.classic_max_fee_per_op_stroops = None;
+    assert!(check_classic_fee_cap_signed(100, FeeSource::ProfileDefault, &standard, None).is_ok());
 }
 #[test]
 #[serial_test::serial]

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Executes the two binaries from the exact archive that will be distributed.
 # Before anything runs, both names must be regular files with one link each,
-# not symbolic links, and must hold equal bytes. The marker check then runs
+# not symbolic links, and must hold equal bytes. The name, version, and marker check runs
 # under each name.
 #
 # Usage: verify-archive.sh <archive-dir> <version> <target> <on|off>
@@ -17,7 +17,9 @@ expected=$4
 stem="stellar-agent-$version-$target"
 mkdir -p target/tmp
 unpack=$(mktemp -d target/tmp/archive.XXXXXX)
-trap 'rm -rf "$unpack"' EXIT
+DONE=0
+# shellcheck disable=SC2154 # rc is assigned inside the trap.
+trap 'rc=$?; rm -rf "$unpack"; [ "$rc" -ne 0 ] || [ "${DONE:-}" = 1 ] || rc=70; exit "$rc"' EXIT
 suffix=
 if [ "$target" = x86_64-pc-windows-msvc ]; then
   7z x "$archive_dir/$stem.zip" "-o$unpack" >/dev/null
@@ -41,5 +43,6 @@ if ! cmp -s "$unpack/$stem/stellar-agent$suffix" "$unpack/$stem/stellar-agent-mc
   exit 1
 fi
 for binary in stellar-agent stellar-agent-mcp; do
-  bash .github/scripts/check-binary-marker.sh "$unpack/$stem/$binary$suffix" "$expected"
+  bash .github/scripts/check-binary-marker.sh "$unpack/$stem/$binary$suffix" "$expected" "$binary $version"
 done
+DONE=1

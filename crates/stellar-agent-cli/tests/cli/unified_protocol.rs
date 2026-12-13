@@ -29,10 +29,16 @@ impl Drop for Process {
 }
 
 pub(super) fn session(binary: &Binary, args: &[&str]) -> (Vec<Value>, String) {
+    session_with_command(binary.command(args), "stellar_enroll_owner_key")
+}
+
+pub(super) fn session_with_command(
+    mut command: std::process::Command,
+    tool: &str,
+) -> (Vec<Value>, String) {
     let mut child = Process(
         Binary::spawn(
-            binary
-                .command(args)
+            command
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped()),
@@ -62,7 +68,7 @@ pub(super) fn session(binary: &Binary, args: &[&str]) -> (Vec<Value>, String) {
             "clientInfo":{"name":"unified-test","version":"1"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{
-            "name":"stellar_enroll_owner_key","arguments":{}}}),
+            "name":tool,"arguments":{}}}),
     ] {
         writeln!(input, "{request}").expect("write request");
         input.flush().expect("flush request");

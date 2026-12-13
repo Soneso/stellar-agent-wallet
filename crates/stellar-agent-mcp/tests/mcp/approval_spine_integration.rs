@@ -51,7 +51,6 @@
 use std::sync::Arc;
 
 use crate::common::policy_mock::MockPolicyEngine;
-use async_trait::async_trait;
 use base64::Engine as _;
 use serial_test::serial;
 use stellar_agent_core::{
@@ -64,7 +63,7 @@ use stellar_agent_mcp::server::{
 use stellar_agent_nonce::{NonceMint, ToolCatalogue};
 use stellar_agent_test_support::keyring_mock;
 use wiremock::matchers::method;
-use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+use wiremock::{Mock, MockServer};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers
@@ -485,59 +484,6 @@ fn t7_account_ledger_key_xdr(account_id: &str) -> String {
         .expect("key XDR encoding must succeed")
 }
 
-/// EchoIdResponder echoes the JSON-RPC request id back in the response.
-/// Required because the RPC client validates that the response id matches the request id.
-///
-/// A `getLedgerEntries` request receives only the configured entries whose key
-/// it names, so a read of a key the fixture does not hold, such as a SEP-29
-/// data entry, finds no entry.
-struct T7EchoIdResponder {
-    result: std::sync::Arc<serde_json::Value>,
-}
-
-impl T7EchoIdResponder {
-    fn new(result: serde_json::Value) -> Self {
-        Self {
-            result: std::sync::Arc::new(result),
-        }
-    }
-}
-
-#[async_trait]
-impl Respond for T7EchoIdResponder {
-    fn respond(&self, request: &Request) -> ResponseTemplate {
-        let request_value = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
-        let req_id = request_value
-            .as_ref()
-            .and_then(|v| v.get("id").cloned())
-            .unwrap_or(serde_json::json!(1));
-        let mut result = (*self.result).clone();
-        let requested_keys = request_value
-            .as_ref()
-            .filter(|v| {
-                v.get("method").and_then(serde_json::Value::as_str) == Some("getLedgerEntries")
-            })
-            .and_then(|v| v.pointer("/params/keys"))
-            .and_then(serde_json::Value::as_array);
-        if let (Some(keys), Some(entries)) = (
-            requested_keys,
-            result
-                .get_mut("entries")
-                .and_then(serde_json::Value::as_array_mut),
-        ) {
-            entries.retain(|entry| entry.get("key").is_some_and(|key| keys.contains(key)));
-        }
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "result": result,
-        });
-        ResponseTemplate::new(200)
-            .set_body_json(body)
-            .insert_header("content-type", "application/json")
-    }
-}
-
 /// `RequireApproval` engine + freshly-minted valid nonce + zero attestation
 /// fields → asserts SPECIFICALLY `policy.approval_required`.
 ///
@@ -576,28 +522,9 @@ async fn commit_with_valid_nonce_but_no_attestation_returns_indistinguishable_ap
         .expect("set_password for nonce key");
 
     // ── Start mock RPC ────────────────────────────────────────────────────────
-    let mock_server = MockServer::start().await;
-    crate::common::mount_testnet_identity(&mock_server).await;
-
     const SOURCE: &str = "GBZXN7PIRZGNMHGA7MUUUF4GWPY5AYPV6LY4UV2GL6VJGIQRXFDNMADI";
     const DEST: &str = "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN";
-
-    let account_xdr = t7_account_entry_xdr(SOURCE, 1_000_000_000);
-    let key_xdr = t7_account_ledger_key_xdr(SOURCE);
-
-    Mock::given(method("POST"))
-        .respond_with(T7EchoIdResponder::new(serde_json::json!({
-            "entries": [
-                {
-                    "key": key_xdr,
-                    "xdr": account_xdr,
-                    "lastModifiedLedgerSeq": 1000
-                }
-            ],
-            "latestLedger": 1001
-        })))
-        .mount(&mock_server)
-        .await;
+    let mock_server = local_endpoint_for(SOURCE).await;
 
     // ── Build profile with mock RPC URL ───────────────────────────────────────
     // Explicitly set Noop so WalletServer::new succeeds without a policy file
