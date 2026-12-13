@@ -594,7 +594,7 @@ COVERAGE_OFF_COMMAND = (f"{COVERAGE_RUNNER} --workspace --no-default-features --
 COVERAGE_ON_COMMAND = (f"{COVERAGE_RUNNER} --workspace --features "
                        f"mainnet-write,test-helpers,test-hooks,test-loopback,verifier-registry {COVERAGE_SUMMARY} "
                        "--output-path cov-feature-on.json")
-COVERAGE_INSTALL_ACTION = "taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a"
+COVERAGE_INSTALL_ACTION = "taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02"
 # Each part installs these tools, each in its own step, before its measurement.
 COVERAGE_TOOLS = ("cargo-llvm-cov@0.8.7", "cargo-nextest@0.9.152")
 # Both parts free the directories of the test shards' cleanup and print the
@@ -1001,7 +1001,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                             'sudo rm -rf /opt/ghc\n'
                             'sudo rm -rf /opt/hostedtoolcache/CodeQL\n'
                             'sudo docker image prune --all --force >/dev/null 2>&1 || true\n'},
-                    {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
+                    {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31',
                      'with': {'toolchain': '1.100.0'}},
                     {'name': 'Install libudev (Linux hidapi)',
                      'timeout-minutes': 5,
@@ -1009,7 +1009,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
                      'with': {'shared-key': 'test',
                               'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 }}"}},
-                    {'uses': 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a',
+                    {'uses': 'taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02',
                      'with': {'tool': 'cargo-nextest@0.9.152'}},
                     {'name': 'Run the shard tests',
                      'run': 'cargo nextest run --workspace --no-default-features --features '
@@ -1030,7 +1030,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                   'sudo rm -rf /opt/ghc\n'
                                   'sudo rm -rf /opt/hostedtoolcache/CodeQL\n'
                                   'sudo docker image prune --all --force >/dev/null 2>&1 || true\n'},
-                          {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
+                          {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31',
                            'with': {'toolchain': '1.100.0'}},
                           {'name': 'Install libudev (Linux hidapi)',
                            'timeout-minutes': 5,
@@ -1072,7 +1072,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                        'sudo rm -rf /opt/ghc\n'
                                        'sudo rm -rf /opt/hostedtoolcache/CodeQL\n'
                                        'sudo docker image prune --all --force >/dev/null 2>&1 || true\n'},
-                               {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
+                               {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31',
                                 'with': {'toolchain': '1.100.0'}},
                                {'name': 'Install libudev (Linux hidapi)',
                                 'timeout-minutes': 5,
@@ -1081,7 +1081,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                 'with': {'shared-key': 'feature-on',
                                          'save-if': "${{ github.event_name == 'push' && matrix.shard == 1 "
                                                     '}}'}},
-                               {'uses': 'taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a',
+                               {'uses': 'taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02',
                                 'with': {'tool': 'cargo-nextest@0.9.152'}},
                                {'name': 'Run the shard tests',
                                 'run': 'cargo nextest run --workspace --features '
@@ -1103,7 +1103,7 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                              'sudo rm -rf /opt/hostedtoolcache/CodeQL\n'
                                              'sudo docker image prune --all --force >/dev/null 2>&1 || '
                                              'true\n'},
-                                     {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8',
+                                     {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31',
                                       'with': {'toolchain': '1.100.0'}},
                                      {'name': 'Install libudev (Linux hidapi)',
                                       'timeout-minutes': 5,
@@ -1541,7 +1541,7 @@ WINDOWS_ENV = {"CARGO_PROFILE_TEST_DEBUG": "0"}
 # action adds the job ID to its key, so each job caches its own build.
 WINDOWS_SETUP = [
     {'uses': 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1', 'with': {'persist-credentials': False}},
-    {'uses': 'dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8', 'with': {'toolchain': '1.100.0'}},
+    {'uses': 'dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31', 'with': {'toolchain': '1.100.0'}},
     TEST_RESULTS_PYTHON,
     {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
      'with': {'prefix-key': 'windows-storage', 'cache-on-failure': True,
