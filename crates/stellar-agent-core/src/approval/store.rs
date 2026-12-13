@@ -7155,6 +7155,14 @@ impl PendingApprovalStore {
         })?;
 
         // Create temp file in the same directory for atomic rename.
+        #[cfg(any(test, feature = "test-helpers"))]
+        let mut tmp = persist_test_seam::run_call(
+            &self.path,
+            persist_test_seam::PersistCall::CreateTemp,
+            || tempfile::NamedTempFile::new_in(parent),
+        )
+        .map_err(ApprovalError::from_io)?;
+        #[cfg(not(any(test, feature = "test-helpers")))]
         let mut tmp = tempfile::NamedTempFile::new_in(parent).map_err(ApprovalError::from_io)?;
 
         // Set permissions 0o600 before writing on Unix.
@@ -7172,6 +7180,13 @@ impl PendingApprovalStore {
         persist_test_seam::run(&self.path, persist_test_seam::Step::TemporarySynced);
 
         // Atomic rename.
+        #[cfg(any(test, feature = "test-helpers"))]
+        let final_path =
+            persist_test_seam::run_call(&self.path, persist_test_seam::PersistCall::Rename, || {
+                tmp.persist(&self.path).map_err(|e| e.error)
+            })
+            .map_err(ApprovalError::from_io)?;
+        #[cfg(not(any(test, feature = "test-helpers")))]
         let final_path = tmp
             .persist(&self.path)
             .map_err(|e| ApprovalError::from_io(e.error))?;
@@ -7194,9 +7209,24 @@ impl PendingApprovalStore {
         // last write to a crash is recoverable, not silently corrupting.
         #[cfg(unix)]
         {
+            #[cfg(any(test, feature = "test-helpers"))]
+            let parent_file = persist_test_seam::run_call(
+                &self.path,
+                persist_test_seam::PersistCall::OpenParentDir,
+                || fs::File::open(parent),
+            )
+            .map_err(ApprovalError::from_io)?;
+            #[cfg(not(any(test, feature = "test-helpers")))]
             let parent_file = fs::File::open(parent).map_err(ApprovalError::from_io)?;
             parent_file.sync_data().map_err(ApprovalError::from_io)?;
         }
+        #[cfg(all(not(unix), any(test, feature = "test-helpers")))]
+        persist_test_seam::run_call(
+            &self.path,
+            persist_test_seam::PersistCall::OpenParentDir,
+            || Ok(()),
+        )
+        .map_err(ApprovalError::from_io)?;
         #[cfg(any(test, feature = "test-helpers"))]
         persist_test_seam::run(&self.path, persist_test_seam::Step::DirectorySynced);
 
@@ -7204,9 +7234,10 @@ impl PendingApprovalStore {
     }
 }
 
-/// File persistence boundaries for process-exit tests of approval and receipt callers.
+/// File persistence boundaries for process-exit and fault-injection tests of approval and receipt callers.
 #[cfg(any(test, feature = "test-helpers"))]
 pub mod persist_test_seam {
+    use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -7223,14 +7254,64 @@ pub mod persist_test_seam {
         DirectorySynced,
     }
 
+    /// The filesystem call in [`PendingApprovalStore`](super::PendingApprovalStore)
+    /// persistence whose result a test fault replaces.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum PersistCall {
+        /// Creating the temporary file in the parent directory.
+        CreateTemp,
+        /// Atomically renaming the temporary file over the target.
+        Rename,
+        /// Opening the parent directory after syncing the renamed file.
+        OpenParentDir,
+    }
+
     type Hook = Box<dyn FnOnce() + Send>;
     static HOOKS: Mutex<Vec<(PathBuf, Step, Hook)>> = Mutex::new(Vec::new());
+    static CALL_FAULTS: Mutex<Vec<(PathBuf, PersistCall, io::ErrorKind)>> = Mutex::new(Vec::new());
+    static REOPEN_PARENT_FAULTS: Mutex<Vec<(PathBuf, io::ErrorKind)>> = Mutex::new(Vec::new());
 
     /// Calls `hook` once when the named file reaches `step`, inside its writer lock.
     /// The callback must not acquire the same file's writer lock.
     pub fn on_step(path: &Path, step: Step, hook: impl FnOnce() + Send + 'static) {
         if let Ok(mut hooks) = HOOKS.lock() {
             hooks.push((path.to_path_buf(), step, Box::new(hook)));
+        }
+    }
+
+    /// Fails the next `call` while persisting `path` with an [`io::Error`] of `kind`.
+    pub fn fail_call(path: &Path, call: PersistCall, kind: io::ErrorKind) {
+        if let Ok(mut faults) = CALL_FAULTS.lock() {
+            faults.push((path.to_path_buf(), call, kind));
+        }
+    }
+
+    /// Fails the next parent-directory metadata check during reopen for `path` with `kind`.
+    pub fn fail_reopen_parent(path: &Path, kind: io::ErrorKind) {
+        if let Ok(mut faults) = REOPEN_PARENT_FAULTS.lock() {
+            faults.push((path.to_path_buf(), kind));
+        }
+    }
+
+    /// Runs `metadata` for `path`'s parent directory, or returns an armed test fault.
+    ///
+    /// # Errors
+    ///
+    /// Returns the armed [`io::Error`] or the error from `metadata`.
+    pub fn reopen_parent_metadata<T>(
+        path: &Path,
+        metadata: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let fault = REOPEN_PARENT_FAULTS.lock().ok().and_then(|mut faults| {
+            let index = faults.iter().position(|(p, _)| p == path)?;
+            Some(faults.swap_remove(index).1)
+        });
+        match fault {
+            Some(kind) => Err(io::Error::new(
+                kind,
+                "test fault: approval parent directory unavailable",
+            )),
+            None => metadata(),
         }
     }
 
@@ -7241,6 +7322,23 @@ pub mod persist_test_seam {
         });
         if let Some(hook) = hook {
             hook();
+        }
+    }
+
+    pub(crate) fn run_call<T>(
+        path: &Path,
+        call: PersistCall,
+        op: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        let fault = CALL_FAULTS.lock().ok().and_then(|mut faults| {
+            let index = faults
+                .iter()
+                .position(|(p, c, _)| p == path && *c == call)?;
+            Some(faults.swap_remove(index).2)
+        });
+        match fault {
+            Some(kind) => Err(io::Error::new(kind, "test fault: approval persist failed")),
+            None => op(),
         }
     }
 }

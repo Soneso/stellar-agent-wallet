@@ -204,8 +204,8 @@ pub const PROFILE_ENV_VAR: &str = "STELLAR_AGENT_PROFILE";
 /// lifted out.
 ///
 /// Split from the public entry point so the whole table is unit-testable
-/// without mutating process-global environment state, which this crate's
-/// `#![forbid(unsafe_code)]` makes impossible in-crate under Rust 2024.
+/// without mutating process-global environment state, which requires unsafe
+/// code under Rust 2024. Only the seed-page allocation module may allow it.
 fn resolve_from_parts(arg: Option<&str>, env_value: Option<String>) -> ResolvedProfileName {
     if let Some(name) = arg {
         return ResolvedProfileName {

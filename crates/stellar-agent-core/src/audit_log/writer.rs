@@ -445,6 +445,10 @@ pub struct AuditWriter {
     /// before the next one fails, or `None` for no fault.
     #[cfg(test)]
     appends_before_fault: Option<usize>,
+    /// Test-only fault seam: fails the path-identity `stat` in
+    /// [`Self::refuse_if_replaced`] with this I/O error kind.
+    #[cfg(any(test, feature = "test-helpers"))]
+    fail_path_identity_check: Option<io::ErrorKind>,
     /// Test-only fault seam for a crash between a drain's appends and the
     /// outbox truncation: the drain appends and returns without truncating.
     #[cfg(test)]
@@ -1594,6 +1598,8 @@ impl AuditWriter {
             skip_tip_anchor_write: false,
             #[cfg(test)]
             appends_before_fault,
+            #[cfg(any(test, feature = "test-helpers"))]
+            fail_path_identity_check: None,
             #[cfg(test)]
             skip_outbox_truncate: false,
             #[cfg(test)]
@@ -1918,6 +1924,14 @@ impl AuditWriter {
         }
         let entry = build(self);
         self.commit_append(entry)
+    }
+
+    /// Fails the path-identity check on this writer with [`WriterError::Io`] of
+    /// `kind`, modelling an untraversable parent directory.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-helpers"))]
+    pub fn fail_path_identity_check_for_test(&mut self, kind: io::ErrorKind) {
+        self.fail_path_identity_check = Some(kind);
     }
 
     /// Returns `true` when this writer drains the audit outbox.
@@ -4379,7 +4393,17 @@ impl AuditWriter {
             return Err(self.diverged_error(anchor, reason));
         }
         let held = same_file::Handle::from_file(self.file.try_clone()?)?;
-        let replaced = match same_file::Handle::from_path(&self.path) {
+        let path_handle = {
+            #[cfg(any(test, feature = "test-helpers"))]
+            {
+                self.path_handle_for_identity_check(|| same_file::Handle::from_path(&self.path))
+            }
+            #[cfg(not(any(test, feature = "test-helpers")))]
+            {
+                same_file::Handle::from_path(&self.path)
+            }
+        };
+        let replaced = match path_handle {
             Ok(at_path) => at_path != held,
             Err(e) if e.kind() == io::ErrorKind::NotFound => true,
             Err(e) => return Err(WriterError::Io(e)),
@@ -4388,6 +4412,20 @@ impl AuditWriter {
             return Ok(());
         }
         Err(self.latch(anchor, LOG_REPLACED_REASON))
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn path_handle_for_identity_check(
+        &self,
+        lookup: impl FnOnce() -> io::Result<same_file::Handle>,
+    ) -> io::Result<same_file::Handle> {
+        if let Some(kind) = self.fail_path_identity_check {
+            return Err(io::Error::new(
+                kind,
+                "test fault: audit path identity check failed",
+            ));
+        }
+        lookup()
     }
 
     /// Proves, on the append path, that the file at the path is still the file

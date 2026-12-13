@@ -2552,10 +2552,9 @@ mod tests {
                 ))),
                 "credential store operation failed",
             ),
-            #[cfg(target_os = "windows")]
             (
-                keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::from_raw_os_error(
-                    1312,
+                keyring_core::Error::NoStorageAccess(Box::new(std::io::Error::other(
+                    keyring_mock::WINDOWS_NO_LOGON_SESSION_TEXT,
                 ))),
                 "credential store requires an interactive logon session",
             ),

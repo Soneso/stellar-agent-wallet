@@ -770,6 +770,9 @@ jobs:
     # 3. MPP authorization state: NamedTempFile replacement, sidecar locking,
     #    authenticated-record validation, and repeated mutation must preserve
     #    the same behavior on Windows as on Unix.
+    # 4. Portable network/core regressions: approval recovery, lock-safe reuse,
+    #    counterparty cache clock/overflow bounds, keyring logon-session errors,
+    #    and seam-injected audit/store failures.
     #
     # Bounded to the touched crates' unit tests (not the full workspace
     # matrix) to keep each job cheap. The smart-account closure builds
@@ -830,13 +833,25 @@ jobs:
           python3 .github/scripts/check-test-results.py test-results-identity.log --results 2 --expect stellar_agent_headless_keyring=lib --expect stellar_agent_windows_identity=lib
       - name: Build network tests (unbounded compile phase)
         shell: bash
-        run: cargo test -p stellar-agent-network --no-default-features --lib --no-run
+        run: cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib --test network --test network_test_helpers --no-run
       - name: DPAPI protect failure regression
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-network --no-default-features --lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- --exact 2>&1 | tee dpapi-regression.log
+          timeout 600 cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib keyring::tests::dpapi_protect_failure_reaches_wallet_error -- --exact 2>&1 | tee dpapi-regression.log
           grep -q 'test result: ok. 1 passed' dpapi-regression.log
+      - name: Network portable unit regressions (stellar-agent-network)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-network --no-default-features --features test-helpers --lib -- keyring::tests::platform_store_initialization_failure_is_platform_error operation_entry::approval_reuse::tests:: counterparty::cache::tests:: submission_record::tests::exposed_mark_failure_branches_consume_or_defer_approval 2>&1 | tee test-results-network-portable-lib.log
+          python3 .github/scripts/check-test-results.py test-results-network-portable-lib.log --results 1 --expect stellar_agent_network=lib --require-prefix stellar_agent_network=lib=keyring::tests::platform_store_initialization_failure_is_platform_error --require-prefix stellar_agent_network=lib=operation_entry::approval_reuse::tests:: --require-prefix stellar_agent_network=lib=counterparty::cache::tests:: --require-prefix stellar_agent_network=lib=submission_record::tests::exposed_mark_failure_branches_consume_or_defer_approval
+      - name: Network portable integration regressions (stellar-agent-network)
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-network --no-default-features --features test-helpers --test network --test network_test_helpers -- submission_record_integration::an_untraversable_audit_directory_refuses_as_record_unavailable_before_the_receipt builder_cache_account_topup2::read_cache_entry_fresh_file_binding_stale_is_false 2>&1 | tee test-results-network-portable-int.log
+          python3 .github/scripts/check-test-results.py test-results-network-portable-int.log --results 2 --expect network=test:network --expect network_test_helpers=test:network_test_helpers --require-prefix network=test:network=submission_record_integration::an_untraversable_audit_directory_refuses_as_record_unavailable_before_the_receipt --require-prefix network_test_helpers=test:network_test_helpers=builder_cache_account_topup2::read_cache_entry_fresh_file_binding_stale_is_false
       - name: Build core tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-core --no-default-features --lib --no-run
@@ -844,14 +859,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib audit_log:: 2>&1 | tee test-results-audit.log
-          python3 .github/scripts/check-test-results.py test-results-audit.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=audit_log::
+          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- audit_log:: wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset 2>&1 | tee test-results-audit.log
+          python3 .github/scripts/check-test-results.py test-results-audit.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=audit_log:: --require-prefix stellar_agent_core=lib=wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset
       - name: Approval + toolset-grant store persist regression (stellar-agent-core)
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist 2>&1 | tee test-results-persist.log
-          python3 .github/scripts/check-test-results.py test-results-persist.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=approval::store::tests::persist --require-prefix stellar_agent_core=lib=approval::toolset_grant::tests::persist
+          timeout 600 cargo test -p stellar-agent-core --no-default-features --lib -- approval::store::tests::persist approval::toolset_grant::tests::persist approval::store::recovery:: 2>&1 | tee test-results-persist.log
+          python3 .github/scripts/check-test-results.py test-results-persist.log --results 1 --expect stellar_agent_core=lib --require-prefix stellar_agent_core=lib=approval::store::tests::persist --require-prefix stellar_agent_core=lib=approval::toolset_grant::tests::persist --require-prefix stellar_agent_core=lib=approval::store::recovery::
       - name: Build MPP tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-mpp --no-default-features --lib --no-run
@@ -872,11 +887,10 @@ jobs:
     # debuginfo setting match windows-storage.
     env:
       CARGO_PROFILE_TEST_DEBUG: "0"
-    # 4. Smart-account wire-code suite and MCP rule-tool suite: the rule
-    #    tools open the per-profile audit writer/reader through the same
-    #    sidecar-lock design as the audit log (windows-storage, item 1), so
-    #    they exercise the audit path end-to-end on Windows on top of the
-    #    wire-code coverage.
+    # 4. Smart-account wire-code and mock submission-records suites,
+    #    toolsets-runtime lock-safe refusal regressions, and the MCP rule-tool
+    #    and business-entry reopen suites: they exercise the sidecar-lock and
+    #    seam-injected failure paths end-to-end on Windows.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -912,13 +926,28 @@ jobs:
       # timed run can change dependency feature unification.
       - name: Build smart-account tests (unbounded compile phase)
         shell: bash
-        run: cargo test -p stellar-agent-smart-account --no-default-features --lib --no-run
+        run: cargo test -p stellar-agent-smart-account --no-default-features --lib --test smart_account --no-run
       - name: Smart-account wire-code suite
         shell: bash
         run: |
           set -euo pipefail
           timeout 600 cargo test -p stellar-agent-smart-account --no-default-features --lib 2>&1 | tee test-results-smart-account.log
           python3 .github/scripts/check-test-results.py test-results-smart-account.log --results 1 --expect stellar_agent_smart_account=lib
+      - name: Smart-account submission-records mock regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-smart-account --no-default-features --test smart_account -- submission_records_mock::multicall_chain_mismatch_has_no_side_effects 2>&1 | tee test-results-smart-account-mock.log
+          python3 .github/scripts/check-test-results.py test-results-smart-account-mock.log --results 1 --expect smart_account=test:smart_account --require-prefix smart_account=test:smart_account=submission_records_mock::multicall_chain_mismatch_has_no_side_effects
+      - name: Build toolsets-runtime tests (unbounded compile phase)
+        shell: bash
+        run: cargo test -p stellar-agent-toolsets-runtime --no-default-features --features test-helpers --lib --no-run
+      - name: Toolset-runtime lock-safe refusal regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-toolsets-runtime --no-default-features --features test-helpers --lib -- tests::a_lease_refuses_a_changed_protection_scope tests::requirements_binding_refuses_before_effects 2>&1 | tee test-results-toolsets-runtime.log
+          python3 .github/scripts/check-test-results.py test-results-toolsets-runtime.log --results 1 --expect stellar_agent_toolsets_runtime=lib --require-prefix stellar_agent_toolsets_runtime=lib=tests::a_lease_refuses_a_changed_protection_scope --require-prefix stellar_agent_toolsets_runtime=lib=tests::requirements_binding_refuses_before_effects
       - name: Build MCP library tests (unbounded compile phase)
         shell: bash
         run: cargo test -p stellar-agent-mcp --no-default-features --lib --no-run
@@ -926,8 +955,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          timeout 600 cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create:: 2>&1 | tee test-results-mcp.log
-          python3 .github/scripts/check-test-results.py test-results-mcp.log --results 1 --expect stellar_agent_mcp=lib --require-prefix stellar_agent_mcp=lib=tools::rules:: --require-prefix stellar_agent_mcp=lib=tools::rule_create::
+          timeout 600 cargo test -p stellar-agent-mcp --no-default-features --lib -- tools::rules:: tools::rule_create:: tools::business_entry::tests::classic_failed_reopen_preserves_write_channel tools::business_entry::tests::payment_failed_reopen_preserves_write_channel 2>&1 | tee test-results-mcp.log
+          python3 .github/scripts/check-test-results.py test-results-mcp.log --results 1 --expect stellar_agent_mcp=lib --require-prefix stellar_agent_mcp=lib=tools::rules:: --require-prefix stellar_agent_mcp=lib=tools::rule_create:: --require-prefix stellar_agent_mcp=lib=tools::business_entry::tests::classic_failed_reopen_preserves_write_channel --require-prefix stellar_agent_mcp=lib=tools::business_entry::tests::payment_failed_reopen_preserves_write_channel
 
   windows-console:
     name: windows-console
@@ -983,7 +1012,9 @@ jobs:
       #    the same two packages and flags. The log check requires all three
       #    to run and pass. In each state a second run covers the
       #    pseudoconsole driver: one process test and three environment block
-      #    tests.
+      #    tests. Portable CLI and MCP regressions (lock-safe snapshots,
+      #    seam-injected audit/store failures, consent child timeout, and
+      #    unrepresentable deadline checks) run against the same two builds.
       - name: MCP binary and console-event tests, feature off (unbounded compile phase)
         shell: bash
         run: |
@@ -998,6 +1029,18 @@ jobs:
           grep -q 'test result: ok. 4 passed' windows-driver-off.log
           test "$(grep -c '^test common::child_process::windows_tests::.* \.\.\. ok' windows-driver-off.log)" -eq 1
           test "$(grep -c '^test common::child_process::pseudo_console::tests::.* \.\.\. ok' windows-driver-off.log)" -eq 3
+      - name: Portable CLI unit regressions, feature off
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --bin stellar-agent -- commands::approve::serve::tests::protected_serve_refusals_precede_presence_state commands::approve::serve::tests::run_remote_without_profile_block_exits_1_without_panic commands::approve::serve::tests::protected_testnet_serve_refuses_remote_before_effects commands::profile::enable_mainnet::tests::protected_provisioning_cycle_keeps_runtime_writes_latched commands::profile::policy_authoring::tests::guard_open_does_not_truncate commands::tx::receipt::tests::a_clear_row_that_cannot_be_appended_keeps_the_disposition_clearable commands::tx::receipt::tests::an_unrepresentable_oracle_deadline_refuses_before_any_request 2>&1 | tee windows-cli-bin-off.log
+          grep -q 'test result: ok. 7 passed' windows-cli-bin-off.log
+      - name: Portable CLI integration regressions, feature off
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --no-default-features --features test-helpers --test browser_origin --test cli --test platform_provisioning -- tx_receipt_clear_integration::a_failed_clear_append_is_retried_without_a_failure_row platform_worker_composes_cleanup_and_offline_evidence platform_concurrent_workers_keep_distinct_ownership acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping 2>&1 | tee windows-cli-int-off.log
+          python3 .github/scripts/check-test-results.py windows-cli-int-off.log --results 3 --expect browser_origin=test:browser_origin --expect cli=test:cli --expect platform_provisioning=test:platform_provisioning --require-prefix browser_origin=test:browser_origin=acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping --require-prefix cli=test:cli=tx_receipt_clear_integration::a_failed_clear_append_is_retried_without_a_failure_row --require-prefix platform_provisioning=test:platform_provisioning=platform_worker_composes_cleanup_and_offline_evidence --require-prefix platform_provisioning=test:platform_provisioning=platform_concurrent_workers_keep_distinct_ownership --require-prefix platform_provisioning=test:platform_provisioning=acceptance::consent::lifecycle_tests::child_wait_timeout_retains_attempt_after_reaping
       - name: MCP binary and console-event tests, feature on (unbounded compile phase)
         shell: bash
         run: |
@@ -1012,6 +1055,14 @@ jobs:
           grep -q 'test result: ok. 4 passed' windows-driver-on.log
           test "$(grep -c '^test common::child_process::windows_tests::.* \.\.\. ok' windows-driver-on.log)" -eq 1
           test "$(grep -c '^test common::child_process::pseudo_console::tests::.* \.\.\. ok' windows-driver-on.log)" -eq 3
+      - name: Portable CLI and MCP regressions, feature on
+        shell: bash
+        run: |
+          set -euo pipefail
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --bin stellar-agent -- common::mainnet_confirm::tests::canonical_consent_tests::cli_insertion_failures_release_store_and_preserve_atomic_image common::mainnet_confirm::tests::canonical_consent_tests::failed_open_cleanup_preserves_protected_work_and_scope common::proof_row_status_tests::every_cli_row_reports_its_approval_without_consuming_it 2>&1 | tee windows-cli-bin-on.log
+          grep -q 'test result: ok. 3 passed' windows-cli-bin-on.log
+          timeout 600 cargo test -p stellar-agent-cli -p stellar-agent-mcp --features test-helpers --lib -- tools::business_entry::tests::canonical_prepare_crashes_and_races_converge 2>&1 | tee windows-mcp-lib-on.log
+          grep -q 'test result: ok. 1 passed' windows-mcp-lib-on.log
 
   platform-keyring:
     name: platform-keyring

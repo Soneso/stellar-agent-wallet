@@ -3788,18 +3788,34 @@ attestation_version = 3
 
     // ── Verified grants, leases, and rechecks ─────────────────────────────────
 
-    /// Every file under `dir` with its bytes; directories appear with no bytes.
     #[cfg(feature = "test-helpers")]
-    fn tree(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum TreeEntry {
+        Directory,
+        File(Vec<u8>),
+        Lock { len: u64 },
+    }
+
+    /// Every file under `dir` with its bytes (lock files by length); directories appear as `Directory`.
+    #[cfg(feature = "test-helpers")]
+    fn tree(dir: &Path) -> Vec<(PathBuf, TreeEntry)> {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
+            let entry = entry.unwrap();
+            let path = entry.path();
             if path.is_dir() {
                 entries.extend(tree(&path));
-                entries.push((path, None));
+                entries.push((path, TreeEntry::Directory));
+            } else if path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .is_some_and(|name| name.ends_with(".lock"))
+            {
+                let len = entry.metadata().unwrap().len();
+                entries.push((path, TreeEntry::Lock { len }));
             } else {
                 let bytes = std::fs::read(&path).unwrap();
-                entries.push((path, Some(bytes)));
+                entries.push((path, TreeEntry::File(bytes)));
             }
         }
         entries.sort();
@@ -4844,7 +4860,7 @@ attestation_version = 3
 
     /// Every file under `root` with its bytes, except the lock files.
     #[cfg(feature = "test-helpers")]
-    fn protected_files(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    fn protected_files(root: &Path) -> Vec<(PathBuf, TreeEntry)> {
         tree(root)
             .into_iter()
             .filter(|(path, _)| path.extension().is_none_or(|ext| ext != "lock"))

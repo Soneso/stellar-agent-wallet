@@ -94,12 +94,22 @@ fn command(fixture: &MainnetConsentFixture) -> Command {
 
 fn tree_hash(fixture: &MainnetConsentFixture) -> Vec<u8> {
     let mut hash = Sha256::new();
-    for (path, bytes) in support::tree(fixture.home()) {
+    for (path, entry) in support::tree(fixture.home()) {
         let path = path.as_os_str().as_encoded_bytes();
         hash.update(path.len().to_le_bytes());
         hash.update(path);
-        hash.update(bytes.len().to_le_bytes());
-        hash.update(bytes);
+        match entry {
+            support::TreeEntry::Directory => hash.update([0_u8]),
+            support::TreeEntry::File(bytes) => {
+                hash.update([1_u8]);
+                hash.update(bytes.len().to_le_bytes());
+                hash.update(bytes);
+            }
+            support::TreeEntry::Lock { len } => {
+                hash.update([2_u8]);
+                hash.update(len.to_le_bytes());
+            }
+        }
     }
     hash.finalize().to_vec()
 }

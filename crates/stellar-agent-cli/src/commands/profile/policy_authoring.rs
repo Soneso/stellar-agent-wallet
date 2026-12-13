@@ -178,7 +178,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let lock = dir.path().join("policy.toml.authoring.lock");
         std::fs::write(&lock, "marker").unwrap();
-        let _guard = acquire(&dir.path().join("policy.toml")).unwrap();
+        let guard = acquire(&dir.path().join("policy.toml")).unwrap();
+        drop(guard);
         assert_eq!(std::fs::read_to_string(lock).unwrap(), "marker");
     }
 

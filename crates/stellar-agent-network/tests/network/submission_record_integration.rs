@@ -1327,10 +1327,8 @@ async fn assert_audit_append_refusal(failure: AuditAppendFailure) {
             (audit_path.clone(), changed)
         }
         AuditAppendFailure::Io => {
-            let held = fx._dir.path().join("held-audit");
-            std::fs::rename(&audit_dir, &held).unwrap();
-            std::fs::write(&audit_dir, b"a file cannot be traversed as a directory").unwrap();
-            (held.join("log.jsonl"), original.clone())
+            writer.fail_path_identity_check_for_test(std::io::ErrorKind::NotADirectory);
+            (audit_path.clone(), original.clone())
         }
     };
     let audit = Arc::new(Mutex::new(writer));

@@ -164,7 +164,7 @@ class TestResults(unittest.TestCase):
             self.test_workflow_execution()
 
     def test_workflow_guards(self):
-        expected = {"ci.yml": 6, "release-rehearsal.yml": 1}
+        expected = {"ci.yml": 11, "release-rehearsal.yml": 1}
         for filename, count in expected.items():
             source = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
             self.assertEqual(source.count("python3 .github/scripts/check-test-results.py "), count, filename)
@@ -188,7 +188,7 @@ class TestResults(unittest.TestCase):
                         break
                     lines.append(line)
                 blocks.append((name, textwrap.dedent("\n".join(lines))))
-        self.assertEqual(len(blocks), 7)
+        self.assertEqual(len(blocks), 12)
         for name, block in blocks:
             command = next(line for line in block.splitlines() if line.startswith("python3 "))
             args = shlex.split(command)
@@ -205,7 +205,8 @@ class TestResults(unittest.TestCase):
                         ("missing", "", 0, 1),
                         ("failed command", "".join(logs), 42, 42),
                         ("timeout", "".join(logs), 0 if "timeout 600 " in block else 124, 124),
-                        ("wrong target", "".join(logs).replace("Running unittests", "Running tests/foreign.rs"), 0, 1),
+                        ("wrong target", re.sub(r"Running [^\n]+? \(", "Running tests/foreign.rs (",
+                                                "".join(logs)), 0, 1),
                         ("malformed", "".join(logs).replace(" failed;", " failures;"), 0, 1)]
             if prefixes:
                 prefix = prefixes[0].split("=", 2)[2]
@@ -237,7 +238,7 @@ class TestResults(unittest.TestCase):
 
     def test_windows_lane_inventory(self):
         """Each Windows job times its own commands after prebuilding their configuration."""
-        lanes = {"windows-storage": (4, 5), "windows-libraries": (2, 2), "windows-console": (2, 4)}
+        lanes = {"windows-storage": (4, 7), "windows-libraries": (3, 4), "windows-console": (2, 8)}
         jobs = self.windows_jobs()
         self.assertEqual(set(jobs), set(lanes))
         owners = {}
@@ -250,13 +251,13 @@ class TestResults(unittest.TestCase):
                 elif line.startswith("timeout 600 cargo test "):
                     command = line.removeprefix("timeout 600 ").split(" 2>&1")[0]
                     # The configuration is the packages and features before the target and filter.
-                    configuration = re.split(r" --lib| --test ", command)[0]
+                    configuration = re.split(r" --lib| --test | --bin ", command)[0]
                     self.assertTrue(any(build.startswith(configuration) for build in builds),
                                     f"{lane}: {command} has no earlier prebuild in its job")
                     timed.append(command)
                     owners.setdefault(command, []).append(lane)
             self.assertEqual((len(builds), len(timed)), (build_count, timed_count), lane)
-        self.assertEqual(len(owners), 11)
+        self.assertEqual(len(owners), 19)
         self.assertTrue(all(len(lanes) == 1 for lanes in owners.values()), owners)
 
     def test_windows_grep_guards_stop_on_failure(self):
@@ -272,10 +273,10 @@ class TestResults(unittest.TestCase):
                             break
                         lines.append(line)
                     steps.append((name, textwrap.dedent("\n".join(lines))))
-        self.assertEqual(len(steps), 3)
+        self.assertEqual(len(steps), 5)
         log = "".join(f"test common::child_process::{family}::case{n} ... ok\n"
                       for family, count in (("windows_tests", 1), ("pseudo_console::tests", 3)) for n in range(count))
-        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4))
+        log += "".join(f"test result: ok. {n} passed; 0 failed\n" for n in (1, 3, 4, 7))
         for name, block in steps:
             for status in (0, 7):
                 with self.subTest(step=name, status=status), tempfile.TemporaryDirectory() as temporary:

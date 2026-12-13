@@ -212,8 +212,10 @@ pub struct StellarTomlBinding {
     pub fetched_at: SystemTime,
 
     /// The expiry instant represented by the binding.
-    /// The resolver derives it from `fetched_at` and its configured TTL through
-    /// `cache_expires_at`, whose overflow policy uses a fixed fallback instant.
+    /// The resolver derives it from `fetched_at` and its configured TTL. When
+    /// the TTL reaches past the platform's time range, the entry never expires
+    /// and this field holds `9999-12-31T23:59:59Z`, or `fetched_at` when that
+    /// is later.
     pub expires_at: SystemTime,
 
     /// For [`StellarTomlResolver`], `true` when the opt-in fallback returns HMAC-verified cached evidence

@@ -5003,17 +5003,24 @@ CASES.extend([
     ("production helper profile", "production-surface", "metadata consumer body differs", [
         (".github/scripts/check-production-surface.py", '"CARGO_PROFILE_DEV_DEBUG": "0"', '"CARGO_PROFILE_DEV_DEBUG": "2"', 1)]),
 ])
-for name in ("Headless keyring and Windows identity suites", "Audit-log regression (stellar-agent-core)",
+for name in ("Headless keyring and Windows identity suites",
+             "Network portable unit regressions (stellar-agent-network)",
+             "Network portable integration regressions (stellar-agent-network)",
+             "Audit-log regression (stellar-agent-core)",
              "Approval + toolset-grant store persist regression (stellar-agent-core)",
-             "MPP authorization-store regression", "Smart-account wire-code suite", "MCP rule-tool suite (audit path end-to-end)"):
+             "MPP authorization-store regression", "Smart-account wire-code suite",
+             "Smart-account submission-records mock regression",
+             "Toolset-runtime lock-safe refusal regressions",
+             "MCP rule-tool suite (audit path end-to-end)",
+             "Portable CLI integration regressions, feature off"):
     block = delivery_step(CI, name)
     for defect, changed in (
             ("guard", re.sub(r"^          python3 .*check-test-results.py.*\n", "", block, flags=re.M)),
             ("pipefail", block.replace("set -euo pipefail", "set -eu")),
             ("masked status", re.sub(r"(2>&1 \| tee [^\n]+)", r"\1 || true", block)),
             ("timeout", block.replace("timeout 600 ", "")),
-            ("count", block.replace("--results 1", "--results 3").replace("--results 2", "--results 3")),
-            ("binary", block.replace("--expect stellar_agent_", "--expect foreign_"))):
+            ("count", re.sub(r"--results (\d+)", lambda match: f"--results {int(match[1]) + 1}", block)),
+            ("binary", re.sub(r"--expect [\w-]+=", "--expect foreign_=", block))):
         label = "executed test guards" if name.startswith("Headless") and defect == "guard" else f"executed {name} {defect}"
         CASES.append((label, "executed-tests", "result guard differs", [(CI, block, changed, 1)]))
     for defect, changed in (
@@ -5023,10 +5030,19 @@ for name in ("Headless keyring and Windows identity suites", "Audit-log regressi
         if changed != block:
             CASES.append((f"executed {name} {defect}", "executed-tests", "result guard differs",
                           [(CI, block, changed, 1)]))
+block = delivery_step(CI, "Audit-log regression (stellar-agent-core)")
+seed_page_test = "wallet::mlock::tests::fresh_threads_allocate_seed_pages_at_every_stack_offset"
+for defect, removed in (
+        ("seed-page filter", f" {seed_page_test}"),
+        ("seed-page prefix", f" --require-prefix stellar_agent_core=lib={seed_page_test}")):
+    CASES.append((f"executed audit-log {defect}", "executed-tests", "result guard differs",
+                  [(CI, block, block.replace(removed, "", 1), 1)]))
 # The grep-guarded Windows steps: each pins errexit beside pipefail, so a
 # failing pipeline stops the step before the later grep or count check.
 for name in ("DPAPI protect failure regression", "MCP console-event shutdown tests, feature off",
-             "MCP console-event shutdown tests, feature on"):
+             "Portable CLI unit regressions, feature off",
+             "MCP console-event shutdown tests, feature on",
+             "Portable CLI and MCP regressions, feature on"):
     block = delivery_step(CI, name)
     for defect, changed in (
             ("pipefail", block.replace("set -euo pipefail", "set -o pipefail")),
@@ -5120,7 +5136,7 @@ WINDOWS_FIRST_BUILDS = {"windows-storage": WINDOWS_BUILD_STEP,
                             CI, "MCP binary and console-event tests, feature off (unbounded compile phase)")}
 WINDOWS_LAST_TESTS = {"windows-storage": delivery_step(CI, "MPP authorization-store regression"),
                       "windows-libraries": delivery_step(CI, "MCP rule-tool suite (audit path end-to-end)"),
-                      "windows-console": delivery_step(CI, "MCP console-event shutdown tests, feature on")}
+                      "windows-console": delivery_step(CI, "Portable CLI and MCP regressions, feature on")}
 WINDOWS_CACHE_PREFIX = "          prefix-key: windows-storage\n"
 WINDOWS_DEBUG_ENV = '    env:\n      CARGO_PROFILE_TEST_DEBUG: "0"\n'
 for lane, block in WINDOWS_LANE_BLOCKS.items():
@@ -5181,10 +5197,10 @@ CASES.extend([
         (CI, "  windows-console:\n    name: windows-console\n", "  windows-terminal:\n    name: windows-console\n", 1),
         (CI, " windows-console, platform-keyring,", " windows-terminal, platform-keyring,", 1),
         (CI_RESULT_SCRIPT, '"windows-console"', '"windows-terminal"', 2)]),
-    ("windows command union", "windows-command-union", "expected 8 and 11", [
+    ("windows command union", "windows-command-union", "expected 9 and 19", [
         (CI, WINDOWS_LANE_BLOCKS["windows-console"], WINDOWS_LANE_BLOCKS["windows-console"].replace(
             WINDOWS_LAST_TESTS["windows-console"], WINDOWS_LAST_TESTS["windows-console"].replace(
-                "MCP console-event shutdown tests, feature on", "Repeated console-event shutdown tests")
+                "Portable CLI and MCP regressions, feature on", "Repeated portable CLI and MCP regressions")
             + WINDOWS_LAST_TESTS["windows-console"]), 1)]),
 ])
 for key, needle, label in (

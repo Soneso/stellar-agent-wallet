@@ -641,10 +641,10 @@ def windows_prebuilds(m, tmp, checker):
         words = m.shlex.split(command)
         words = words[:words.index('--')] if '--' in words else words
         return tuple(sorted(
-            ('--test', word.split('=', 1)[1]) if word.startswith('--test=')
-            else (word, words[index + 1]) if word == '--test' else (word,)
+            tuple(word.split('=', 1)) if word.startswith(('--test=', '--bin='))
+            else (word, words[index + 1]) if word in ('--test', '--bin') else (word,)
             for index, word in enumerate(words)
-            if word in ('--lib', '--bins', '--doc', '--test') or word.startswith('--test=')))
+            if word in ('--lib', '--bins', '--bin', '--doc', '--test') or word.startswith(('--test=', '--bin='))))
 
     assert targets('cargo test --lib --bins --doc --test first --test second') == (
         ('--bins',), ('--doc',), ('--lib',), ('--test', 'first'), ('--test', 'second')), 'Windows target selection'
@@ -652,13 +652,22 @@ def windows_prebuilds(m, tmp, checker):
     assert targets('cargo test --test=first --test second -- --test=ignored') == (
         ('--test', 'first'), ('--test', 'second')), 'Windows equals target selection'
     assert targets('cargo test --no-run') == (), 'Windows unrestricted prebuild'
+    assert targets('cargo test --bin stellar-agent --bin=other -- --bin ignored') == (
+        ('--bin', 'other'), ('--bin', 'stellar-agent')), 'Windows named binary selection'
 
     def matches(configuration, selection, built):
-        return (configuration, selection) in built or (configuration, ()) in built
+        return any(config == configuration and (not targets or (selection and set(selection) <= set(targets)))
+                   for config, targets in built)
 
     assert matches('config', (('--test', 'mcp'),), {('config', ())}), 'Windows all-target prebuild'
     assert not matches('config', (('--test', 'other'),), {('config', (('--test', 'mcp'),))}), 'Windows different target'
     assert not matches('other', (('--lib',),), {('config', ())}), 'Windows different configuration'
+    combined = {('config', (('--lib',), ('--test', 'network')))}
+    assert matches('config', (('--lib',),), combined), 'Windows combined prebuild covers library'
+    assert matches('config', (('--test', 'network'),), combined), 'Windows combined prebuild covers integration'
+    assert not matches('config', (), combined), 'Windows restricted prebuild cannot cover all targets'
+    assert not matches('config', (('--test', 'other'),), combined), 'Windows combined prebuild misses target'
+    assert not matches('config', (('--bin', 'stellar-agent'),), combined), 'Windows library cannot cover binary'
 
     def validate(steps):
         built, timed = set(), 0
@@ -682,12 +691,12 @@ def windows_prebuilds(m, tmp, checker):
         return len(built), timed
 
     # Each Windows job prebuilds what it times; a job never reuses another job's build.
-    lanes = {'windows-storage': (4, 5), 'windows-libraries': (2, 2), 'windows-console': (2, 4)}
+    lanes = {'windows-storage': (4, 7), 'windows-libraries': (3, 4), 'windows-console': (2, 8)}
 
     def validate_lanes(jobs):
         counts = {lane: validate(jobs[lane]['steps']) for lane in lanes}
         assert counts == lanes, 'Windows per-job configuration or timed command count differs'
-        assert tuple(map(sum, zip(*counts.values()))) == (8, 11), 'Windows configuration or timed command count differs'
+        assert tuple(map(sum, zip(*counts.values()))) == (9, 19), 'Windows configuration or timed command count differs'
 
     workflows, _ = m.workflow_inputs(ROOT)
     jobs = workflows['ci.yml']['jobs']
@@ -700,6 +709,8 @@ def windows_prebuilds(m, tmp, checker):
         assert records <= steps, f'{lane} invocation records name a step of another job'
     for old, new, reason in (
             ('--lib --no-run', '--bins --no-run', 'Windows timed configuration lacks an earlier prebuild'),
+            ('--lib --test network --test network_test_helpers --no-run',
+             '--lib --test network --no-run', 'Windows timed configuration lacks an earlier prebuild'),
             ('--no-default-features --features test-helpers --no-run',
              '--no-default-features --features test-helpers --lib --no-run',
              'Windows timed configuration lacks an earlier prebuild')):
@@ -724,7 +735,7 @@ def windows_prebuilds(m, tmp, checker):
         assert str(exc) == 'Windows timed configuration lacks an earlier prebuild', str(exc)
     else:
         raise AssertionError('Windows cross-job prebuild reuse survived')
-    # The single-job layout keeps the 8/11 union but fails the per-job counts.
+    # The single-job layout keeps the 9/19 union but fails the per-job counts.
     single = copy.deepcopy(jobs)
     single['windows-storage']['steps'] += single['windows-libraries']['steps'] + single['windows-console']['steps']
     single['windows-libraries']['steps'] = single['windows-console']['steps'] = []

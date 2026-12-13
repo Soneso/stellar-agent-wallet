@@ -36,7 +36,7 @@
 //! See the [research record](https://github.com/christian-rogobete/stellar-cli-wallet-agents-research)
 //! for architecture, threat model, and requirements.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(missing_docs)]
 
 /// Wallet-owned approval spine — storage and cryptographic substrate.
