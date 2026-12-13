@@ -173,8 +173,8 @@ async fn dispatch(words: &[&str]) -> (i32, Value) {
     (code, envelope)
 }
 
-/// Every file of the data root with its bytes.
-fn data_root() -> Vec<(std::path::PathBuf, Vec<u8>)> {
+/// Every file of the data root with its bytes (lock files by length).
+fn data_root() -> Vec<(std::path::PathBuf, crate::common::test_support::TreeEntry)> {
     crate::common::test_support::tree(
         &stellar_agent_core::profile::schema::canonical_data_root().unwrap(),
     )

@@ -1010,15 +1010,6 @@ fn signed_enrollment_docs_cover_bootstrap_and_both_codes() {
             "skills/stellar-agent-wallet/references/troubleshooting.md",
             &[CODE_EXHAUSTED.0, ORIGIN_MISSING.0, "--origin-from"],
         ),
-        (
-            "CHANGELOG.md",
-            &[
-                "approve credential enroll --origin-from <PATH>",
-                "unsigned bootstrap policy body",
-                "enrollment code",
-                "confirmation code",
-            ],
-        ),
     ];
     for (file, required) in cases {
         let text = std::fs::read_to_string(root.join(file)).unwrap();

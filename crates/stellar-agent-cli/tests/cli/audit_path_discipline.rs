@@ -72,7 +72,7 @@ fn no_cli_source_opens_the_audit_writer_registry() {
     assert!(
         owner_hits
             .iter()
-            .any(|(path, _)| path.ends_with("commands/value_audit.rs")),
+            .any(|(path, _)| std::path::Path::new(path).ends_with("commands/value_audit.rs")),
         "expected commands/value_audit.rs to delegate to audit_acquisition::"
     );
 }

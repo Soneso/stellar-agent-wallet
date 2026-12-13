@@ -145,7 +145,7 @@ The recommended path needs
 the prebuilt release archive for your platform:
 
 ```bash
-cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.1
+cargo binstall --locked --disable-strategies quick-install,compile stellar-agent-cli@0.2.0-alpha.2
 ```
 
 Start the MCP server with `stellar-agent mcp serve`. The executable also runs
@@ -161,7 +161,7 @@ cp ~/.cargo/bin/stellar-agent ~/.cargo/bin/stellar-agent-mcp
 This path needs a Rust toolchain and the build tools that
 [Prerequisites](docs/getting-started.md#prerequisites) lists. It builds from
 the sources on crates.io:
-`cargo install --locked stellar-agent-cli@0.2.0-alpha.1`. Make the same copy
+`cargo install --locked stellar-agent-cli@0.2.0-alpha.2`. Make the same copy
 if you need it.
 
 ### Build from source
@@ -170,7 +170,7 @@ A source build needs a Rust toolchain and the same build tools. Clone the
 release tag and build with its committed `Cargo.lock`:
 
 ```bash
-git clone --branch v0.2.0-alpha.1 https://github.com/Soneso/stellar-agent-wallet.git
+git clone --branch v0.2.0-alpha.2 https://github.com/Soneso/stellar-agent-wallet.git
 cd stellar-agent-wallet
 cargo build --release --locked
 cp target/release/stellar-agent target/release/stellar-agent-mcp

@@ -102,9 +102,8 @@ struct FixedStatusRpc {
     source_absent: bool,
     /// Alternates the initial status with a successful reconciliation answer.
     reconcile_success: bool,
-    /// A profile home whose audit directory is moved aside, once, when the
-    /// first `getLedgerEntries` arrives: an audit log that stops being
-    /// appendable after the verb acquired its writer.
+    /// Path to a marker file created, once, when the first `getLedgerEntries`
+    /// arrives so the child's audit writer refuses the subsequent append.
     break_audit: Option<PathBuf>,
     broken: Arc<AtomicBool>,
     log: RpcLog,
@@ -160,11 +159,10 @@ impl Respond for FixedStatusRpc {
                 json!({"latestLedger": 2_000, "entries": []})
             }
             "getLedgerEntries" => {
-                if let Some(home) = &self.break_audit
+                if let Some(marker) = &self.break_audit
                     && !self.broken.swap(true, Ordering::SeqCst)
                 {
-                    std::fs::rename(home.join("audit"), home.join("audit-held")).unwrap();
-                    std::fs::write(home.join("audit"), b"not a directory").unwrap();
+                    std::fs::write(marker, b"fail-append").unwrap();
                 }
                 let mut entries =
                     stellar_agent_test_support::signed_envelope::ledger_entries_result_for(&[
@@ -215,18 +213,25 @@ async fn endpoint(rpc: &FixedStatusRpc) -> MockServer {
 }
 
 fn run_cli(home: &Path, args: &[&str]) -> (i32, Value) {
-    let output = stellar_agent_test_support::cli_child::cli_command(
+    run_cli_with_env(home, args, &[])
+}
+
+fn run_cli_with_env(home: &Path, args: &[&str], extra_env: &[(&str, &Path)]) -> (i32, Value) {
+    let mut command = stellar_agent_test_support::cli_child::cli_command(
         env!("CARGO_BIN_EXE_stellar-agent"),
         home,
     )
-    .expect("isolated CLI child")
-    .args(args)
-    .env("STELLAR_AGENT_HOME", home)
-    .env_remove("STELLAR_AGENT_PROFILE")
-    .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
-    .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY)
-    .output()
-    .expect("stellar-agent binary must run");
+    .expect("isolated CLI child");
+    command
+        .args(args)
+        .env("STELLAR_AGENT_HOME", home)
+        .env_remove("STELLAR_AGENT_PROFILE")
+        .env("STELLAR_AGENT_KEYRING_BACKEND", "headless-env")
+        .env("STELLAR_AGENT_HEADLESS_KEYRING_KEY", HEADLESS_KEY);
+    for (key, value) in extra_env {
+        command.env(key, value);
+    }
+    let output = command.output().expect("stellar-agent binary must run");
 
     let code = output.status.code().expect("process must exit with a code");
     let stdout = String::from_utf8(output.stdout).expect("stdout must be UTF-8");
@@ -1622,12 +1627,25 @@ async fn a_reconciliation_endpoint_failure_refuses_the_clear() {
 #[tokio::test]
 async fn a_failed_clear_append_is_retried_without_a_failure_row() {
     let home = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+    let marker = home.path().join("fail-audit-append.marker");
     let mut rpc = FixedStatusRpc::new("NOT_FOUND");
-    rpc.break_audit = Some(home.path().to_path_buf());
+    rpc.break_audit = Some(marker.clone());
     let server = endpoint(&rpc).await;
     fixture_with(home.path(), &server.uri(), 1, 0);
 
-    let (code, envelope) = clear(home.path(), true);
+    let (code, envelope) = run_cli_with_env(
+        home.path(),
+        &[
+            "tx",
+            "receipt",
+            "clear",
+            ENVELOPE_HASH,
+            "--acknowledge",
+            "--profile",
+            PROFILE,
+        ],
+        &[("STELLAR_AGENT_TEST_FAIL_AUDIT_DIR_READ_MARKER", &marker)],
+    );
 
     assert_eq!(code, 1, "{envelope}");
     assert!(
@@ -1644,8 +1662,7 @@ async fn a_failed_clear_append_is_retried_without_a_failure_row() {
         "the receipt stays clearable with an unknown outcome"
     );
 
-    std::fs::remove_file(home.path().join("audit")).unwrap();
-    std::fs::rename(home.path().join("audit-held"), home.path().join("audit")).unwrap();
+    std::fs::remove_file(&marker).unwrap();
     assert!(rows_of_kind(home.path(), "value_action_failed").is_empty());
     assert_eq!(cleared_rows(home.path()), 0);
 

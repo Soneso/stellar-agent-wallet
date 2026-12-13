@@ -421,7 +421,7 @@ impl CounterpartyResolver for StellarTomlResolver {
             body.as_bytes(),
         )?;
 
-        let expires_at = cache_expires_at(fetched_at, self.ttl);
+        let expires_at = binding_expires_at(fetched_at, cache_expires_at(fetched_at, self.ttl));
 
         tracing::debug!(
             home_domain = %home_domain,
@@ -511,7 +511,7 @@ impl CounterpartyResolver for StellarTomlResolver {
                     bindings.push(StellarTomlBinding {
                         home_domain,
                         fetched_at,
-                        expires_at,
+                        expires_at: binding_expires_at(fetched_at, expires_at),
                         stale: false,
                         accounts,
                     });
@@ -588,7 +588,7 @@ impl StellarTomlResolver {
         Ok(Some(StellarTomlBinding {
             home_domain: cached_home_domain,
             fetched_at,
-            expires_at,
+            expires_at: binding_expires_at(fetched_at, expires_at),
             stale: true,
             accounts: sep1.accounts,
         }))
@@ -974,44 +974,71 @@ fn fetched_at_i64_to_unix_s(fetched_at_unix_s: i64) -> u64 {
 /// How far a recorded fetch time may lie ahead of the host clock before reads reject the entry.
 const FUTURE_FETCH_TOLERANCE: Duration = Duration::from_secs(300);
 
+/// Portable far-future instant (`9999-12-31T23:59:59Z`) stored in
+/// [`StellarTomlBinding::expires_at`] when `fetched_at + ttl` overflows `SystemTime`.
+const BINDING_EXPIRES_AT_FALLBACK: Duration = Duration::from_secs(253_402_300_799);
+
 /// Returns true when `fetched_at` lies more than `FUTURE_FETCH_TOLERANCE` after `now`.
 ///
 /// The tolerance limits how far a backward clock correction can extend a cache
 /// entry's life.
 fn fetched_in_future(fetched_at: SystemTime, now: SystemTime) -> bool {
-    fetched_at > cache_expires_at(now, FUTURE_FETCH_TOLERANCE)
+    cache_expires_at(now, FUTURE_FETCH_TOLERANCE).is_some_and(|limit| fetched_at > limit)
 }
 
 /// Returns true when the entry is expired at `now`.
 ///
-/// An entry is expired when `expires_at <= now` (equality counts as expired),
-/// or when `fetched_at` lies more than `FUTURE_FETCH_TOLERANCE` after `now`.
-fn is_expired(fetched_at: SystemTime, expires_at: SystemTime, now: SystemTime) -> bool {
-    expires_at <= now || fetched_in_future(fetched_at, now)
+/// An entry is expired when `expires_at` is `Some(t)` with `t <= now` (equality
+/// counts as expired), or when `fetched_at` lies more than
+/// `FUTURE_FETCH_TOLERANCE` after `now`. `None` means the entry never expires.
+fn is_expired(fetched_at: SystemTime, expires_at: Option<SystemTime>, now: SystemTime) -> bool {
+    expires_at.is_some_and(|exp| exp <= now) || fetched_in_future(fetched_at, now)
 }
 
 /// Returns true when the stale-if-error fallback may return the entry at `now`.
 ///
 /// The fallback is permitted while `now` lies at or before one `ttl` past
-/// `expires_at` (the deadline itself is permitted), and only when `fetched_at`
-/// lies no more than `FUTURE_FETCH_TOLERANCE` after `now`.
+/// `expires_at` (the deadline itself is permitted; `None` means no expiry), and
+/// only when `fetched_at` lies no more than `FUTURE_FETCH_TOLERANCE` after `now`.
 fn stale_fallback_permitted(
     fetched_at: SystemTime,
-    expires_at: SystemTime,
+    expires_at: Option<SystemTime>,
     ttl: Duration,
     now: SystemTime,
 ) -> bool {
-    now <= cache_expires_at(expires_at, ttl) && !fetched_in_future(fetched_at, now)
+    expires_at
+        .and_then(|exp| cache_expires_at(exp, ttl))
+        .is_none_or(|deadline| now <= deadline)
+        && !fetched_in_future(fetched_at, now)
 }
 
 /// Computes a cache entry's expiry instant as `fetched_at + ttl`.
 ///
-/// If addition overflows, returns the UNIX epoch plus 10,000,000,000,000 seconds.
-fn cache_expires_at(fetched_at: SystemTime, ttl: Duration) -> SystemTime {
-    const NEVER: Duration = Duration::from_secs(10_000_000_000_000);
-    fetched_at
-        .checked_add(ttl)
-        .unwrap_or_else(|| SystemTime::UNIX_EPOCH + NEVER)
+/// Returns `None` when addition overflows `SystemTime`, meaning the entry never
+/// expires.
+fn cache_expires_at(fetched_at: SystemTime, ttl: Duration) -> Option<SystemTime> {
+    fetched_at.checked_add(ttl)
+}
+
+/// Projects an optional expiry instant into a [`SystemTime`] for
+/// [`StellarTomlBinding::expires_at`] without panicking on any platform.
+fn binding_expires_at(fetched_at: SystemTime, expires_at: Option<SystemTime>) -> SystemTime {
+    expires_at.unwrap_or_else(|| {
+        SystemTime::UNIX_EPOCH
+            .checked_add(BINDING_EXPIRES_AT_FALLBACK)
+            .filter(|&fallback| fallback > fetched_at)
+            .unwrap_or(fetched_at)
+    })
+}
+
+/// Converts a non-negative UNIX timestamp into a [`SystemTime`], returning
+/// `CacheInvalid` when it exceeds the platform's `SystemTime` range.
+fn fetched_at_from_unix_s(fetched_at_unix_s: u64) -> Result<SystemTime, CounterpartyError> {
+    SystemTime::UNIX_EPOCH
+        .checked_add(Duration::from_secs(fetched_at_unix_s))
+        .ok_or_else(|| CounterpartyError::CacheInvalid {
+            detail: "cached fetched_at timestamp exceeds platform SystemTime range".to_owned(),
+        })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1188,8 +1215,7 @@ fn read_and_verify_cache(
 
     verify_hmac_v2(hmac_key, &home_domain, fetched_at_unix_s, body, &stored_tag)?;
 
-    let fetched_at =
-        SystemTime::UNIX_EPOCH + Duration::from_secs(fetched_at_i64_to_unix_s(fetched_at_unix_s));
+    let fetched_at = fetched_at_from_unix_s(fetched_at_i64_to_unix_s(fetched_at_unix_s))?;
 
     Ok((home_domain, body.to_vec(), fetched_at))
 }
@@ -1237,7 +1263,7 @@ pub fn read_cache_entry(
     let binding = StellarTomlBinding {
         home_domain,
         fetched_at,
-        expires_at,
+        expires_at: binding_expires_at(fetched_at, expires_at),
         stale: false,
         accounts: parsed.accounts.clone(),
     };
@@ -1997,34 +2023,35 @@ mod tests {
     #[test]
     fn is_expired_at_equality() {
         let now = clock_rule_now();
-        assert!(is_expired(now - DEFAULT_TTL, now, now));
+        assert!(is_expired(now - DEFAULT_TTL, Some(now), now));
     }
 
     #[test]
-    fn is_expired_one_nanosecond_before_expiry_is_live() {
+    fn is_expired_100_nanoseconds_before_expiry_is_live() {
         let now = clock_rule_now();
-        assert!(!is_expired(now, now + Duration::from_nanos(1), now));
+        // 100 ns is the coarsest SystemTime quantum (Windows FILETIME).
+        assert!(!is_expired(now, Some(now + Duration::from_nanos(100)), now));
     }
 
     #[test]
     fn is_expired_future_fetch_outside_tolerance() {
         let now = clock_rule_now();
         let fetched_at = now + FUTURE_FETCH_TOLERANCE + Duration::from_secs(1);
-        assert!(is_expired(fetched_at, fetched_at + DEFAULT_TTL, now));
+        assert!(is_expired(fetched_at, Some(fetched_at + DEFAULT_TTL), now));
     }
 
     #[test]
     fn is_expired_future_fetch_at_tolerance_is_live() {
         let now = clock_rule_now();
         let fetched_at = now + FUTURE_FETCH_TOLERANCE;
-        assert!(!is_expired(fetched_at, fetched_at + DEFAULT_TTL, now));
+        assert!(!is_expired(fetched_at, Some(fetched_at + DEFAULT_TTL), now));
     }
 
     #[test]
     fn is_expired_future_fetch_within_tolerance() {
         let now = clock_rule_now();
         let fetched_at = now + FUTURE_FETCH_TOLERANCE - Duration::from_secs(1);
-        assert!(!is_expired(fetched_at, fetched_at + DEFAULT_TTL, now));
+        assert!(!is_expired(fetched_at, Some(fetched_at + DEFAULT_TTL), now));
     }
 
     #[test]
@@ -2034,20 +2061,21 @@ mod tests {
         let fetched_at = expires_at - DEFAULT_TTL;
         assert!(stale_fallback_permitted(
             fetched_at,
-            expires_at,
+            Some(expires_at),
             DEFAULT_TTL,
             now
         ));
     }
 
     #[test]
-    fn stale_fallback_refused_one_nanosecond_past_grace_deadline() {
+    fn stale_fallback_refused_100_nanoseconds_past_grace_deadline() {
         let now = clock_rule_now();
-        let expires_at = now - DEFAULT_TTL - Duration::from_nanos(1);
+        // 100 ns is the coarsest SystemTime quantum (Windows FILETIME).
+        let expires_at = now - DEFAULT_TTL - Duration::from_nanos(100);
         let fetched_at = expires_at - DEFAULT_TTL;
         assert!(!stale_fallback_permitted(
             fetched_at,
-            expires_at,
+            Some(expires_at),
             DEFAULT_TTL,
             now
         ));
@@ -2059,10 +2087,109 @@ mod tests {
         let fetched_at = now + FUTURE_FETCH_TOLERANCE + Duration::from_secs(1);
         assert!(!stale_fallback_permitted(
             fetched_at,
-            fetched_at + DEFAULT_TTL,
+            Some(fetched_at + DEFAULT_TTL),
             DEFAULT_TTL,
             now
         ));
+    }
+
+    #[test]
+    fn ttl_near_duration_max_keeps_entry_live_without_panicking() {
+        let now = clock_rule_now();
+        let near_max_ttl = Duration::MAX - Duration::from_secs(1);
+        assert_eq!(cache_expires_at(now, near_max_ttl), None);
+        assert!(!is_expired(now, None, now + Duration::from_secs(86_400)));
+        assert!(stale_fallback_permitted(
+            now,
+            None,
+            near_max_ttl,
+            now + Duration::from_secs(86_400)
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let key = [0xAB_u8; 32];
+        let home_domain = "circle.com";
+        let body = b"VERSION = \"2.0.0\"\n";
+        let fetched_at_unix_s = TEST_FETCHED_AT;
+        let tag = compute_hmac_v2(
+            &key,
+            home_domain,
+            fetched_at_unix_s_to_i64(fetched_at_unix_s),
+            body,
+        )
+        .unwrap();
+        let path = cache_file_path(dir.path(), home_domain);
+        write_cache_atomic(
+            dir.path(),
+            &path,
+            &tag,
+            home_domain,
+            fetched_at_unix_s,
+            body,
+        )
+        .unwrap();
+
+        let (_, binding) = read_cache_entry(&path, &key, near_max_ttl)
+            .expect("valid entry with near-max TTL must not error")
+            .expect("near-max TTL must keep the entry live");
+        assert_eq!(binding.home_domain, home_domain);
+        assert!(binding.expires_at > SystemTime::now());
+    }
+
+    /// Verifies out-of-range fetch timestamps return `CacheInvalid` without
+    /// panicking. On Unix (`SystemTime` represents signed `i64` seconds),
+    /// `u64::MAX` exercises helper overflow directly and the signed `i64::MAX`
+    /// file read takes the in-range far-future-rejected branch; on Windows
+    /// (`FILETIME` overflows below `i64::MAX`), the signed file read takes the
+    /// overflow `CacheInvalid` branch and runs in the `windows-storage` job via
+    /// `counterparty::cache::tests::`.
+    #[test]
+    fn signed_fetch_time_past_platform_system_time_range_reads_as_invalid() {
+        assert!(matches!(
+            fetched_at_from_unix_s(u64::MAX),
+            Err(CounterpartyError::CacheInvalid { .. })
+        ));
+
+        let dir = TempDir::new().unwrap();
+        let key = [0xAB_u8; 32];
+        let home_domain = "circle.com";
+        let body = b"VERSION = \"2.0.0\"\n";
+        let fetched_at_unix_s = i64::MAX;
+        let tag = compute_hmac_v2(&key, home_domain, fetched_at_unix_s, body).unwrap();
+        let path = cache_file_path(dir.path(), home_domain);
+        write_cache_atomic(
+            dir.path(),
+            &path,
+            &tag,
+            home_domain,
+            u64::try_from(fetched_at_unix_s).unwrap(),
+            body,
+        )
+        .unwrap();
+
+        let max_i64_in_range = SystemTime::UNIX_EPOCH
+            .checked_add(Duration::from_secs(u64::try_from(i64::MAX).unwrap()));
+        let raw_read = read_and_verify_cache(&path, &key);
+        let entry_read = read_cache_entry(&path, &key, DEFAULT_TTL);
+        if let Some(expected) = max_i64_in_range {
+            let (_, _, recovered) = raw_read.expect("in-range timestamp must read without panic");
+            assert_eq!(recovered, expected);
+            assert!(
+                entry_read
+                    .expect("in-range future timestamp must not error")
+                    .is_none(),
+                "far-future fetch time must be rejected as expired"
+            );
+        } else {
+            assert!(
+                matches!(raw_read, Err(CounterpartyError::CacheInvalid { .. })),
+                "out-of-range signed fetch time must read as CacheInvalid, got: {raw_read:?}"
+            );
+            assert!(
+                matches!(entry_read, Err(CounterpartyError::CacheInvalid { .. })),
+                "out-of-range signed fetch time must read as CacheInvalid, got: {entry_read:?}"
+            );
+        }
     }
 
     /// The stale read refuses an entry whose fetch time lies more than the

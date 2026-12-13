@@ -385,10 +385,15 @@ fn recovery_retains_explicit_protection_in_every_entry() {
         (Caip2::Testnet, ProtectionSetting::Standard, true),
         (Caip2::Testnet, ProtectionSetting::Standard, false),
     ] {
+        let chain_label = if chain.is_mainnet() {
+            "mainnet"
+        } else {
+            "testnet"
+        };
         for route in 0..3 {
-            let path = fixture
-                .home()
-                .join(format!("origin-{chain}-{setting}-{retained}-{route}.toml"));
+            let path = fixture.home().join(format!(
+                "origin-{chain_label}-{setting}-{retained}-{route}.toml"
+            ));
             let context = PaymentRecoveryContext {
                 profile: "recovery",
                 chain,
@@ -1294,7 +1299,12 @@ fn payment_recovery_process_exit_preserves_atomic_pair() {
         .into_iter()
         .flat_map(|chain| ["temporary", "rename", "file", "directory"].map(|step| (chain, step)))
     {
-        let path = fixture.home().join(format!("{chain}-{step}.toml"));
+        let chain_label = if chain.is_mainnet() {
+            "mainnet"
+        } else {
+            "testnet"
+        };
+        let path = fixture.home().join(format!("{chain_label}-{step}.toml"));
         let store = PendingApprovalStore::open(path.clone()).unwrap();
         store.persist().unwrap();
         drop(store);

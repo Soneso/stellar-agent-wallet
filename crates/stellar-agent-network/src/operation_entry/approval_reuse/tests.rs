@@ -611,13 +611,11 @@ fn reconcile_case(case: &str) {
 }
 
 fn reconcile_persistence_failure(case: &str) {
-    use stellar_agent_core::approval::store::persist_test_seam::{self, Step};
+    use stellar_agent_core::approval::store::persist_test_seam;
     let fx = WinnerFixture::on_chain(ApprovedKind::Payment, false, true);
     let now = fx.entry.created_at_unix_ms;
     let _clock = crate::clock::set_now_ms_for_test(now);
     let path = fx.fixture.store_path();
-    let parent = path.parent().unwrap().to_path_buf();
-    let moved = fx.fixture.home().join("surviving-image");
     let mut candidate = fx.entry.clone();
     if case != "matching-write" {
         candidate.approval_nonce = fx.fixture.payment(300_000).approval_nonce;
@@ -627,22 +625,21 @@ fn reconcile_persistence_failure(case: &str) {
     if case == "matching-write" {
         inbox.remove(&candidate.approval_nonce).unwrap();
     }
-    let (from, to) = (parent.clone(), moved.clone());
-    persist_test_seam::on_step(
+    persist_test_seam::fail_call(
         &path,
         if matches!(case, "after-rename" | "matching-write") {
-            Step::Renamed
+            persist_test_seam::PersistCall::OpenParentDir
         } else {
-            Step::TemporarySynced
+            persist_test_seam::PersistCall::Rename
         },
-        move || std::fs::rename(from, to).unwrap(),
+        std::io::ErrorKind::NotFound,
     );
     let failure = inbox.insert(candidate.clone(), now).unwrap_err();
     assert!(matches!(failure, ApprovalError::Io { .. }));
     let original = record_error(&failure).to_string();
     drop(inbox);
-    if case != "reopen-fails" {
-        std::fs::rename(&moved, &parent).unwrap();
+    if case == "reopen-fails" {
+        persist_test_seam::fail_reopen_parent(&path, std::io::ErrorKind::NotFound);
     }
     let status = ApprovalStatus::new(&fx.window, &fx.profile);
     let binding = AttestationBinding::new(fx.fixture.name(), fx.profile.chain_id.caip2_str());
@@ -690,8 +687,6 @@ fn reconcile_persistence_failure(case: &str) {
     if case == "reopen-fails" {
         assert_eq!(result.unwrap_err().to_string(), original);
         assert_eq!(opens.get(), 0);
-        assert!(!parent.exists());
-        std::fs::rename(moved, parent).unwrap();
     } else if case == "matching-write" {
         assert!(
             matches!(
@@ -2073,6 +2068,11 @@ fn bound_payloads_preserve_origin_clocks_and_terminal_metadata() {
         (Caip2::Testnet, ProtectionSetting::MainnetEquivalent),
         (Caip2::Testnet, ProtectionSetting::Standard),
     ] {
+        let chain_label = if chain.is_mainnet() {
+            "mainnet"
+        } else {
+            "testnet"
+        };
         for disposition in [
             "active",
             "rejected",
@@ -2083,7 +2083,7 @@ fn bound_payloads_preserve_origin_clocks_and_terminal_metadata() {
         ] {
             let path = fixture
                 .home()
-                .join(format!("{chain}-{setting}-{disposition}.toml"));
+                .join(format!("{chain_label}-{setting}-{disposition}.toml"));
             let mut store = PendingApprovalStore::open(path.clone()).unwrap();
             let entry = fixture.payment(300_000);
             store
@@ -2426,7 +2426,7 @@ fn clawback_opt_in_is_not_a_value_orphan() {
 }
 
 fn persistence_failure(
-    step: stellar_agent_core::approval::store::persist_test_seam::Step,
+    call: stellar_agent_core::approval::store::persist_test_seam::PersistCall,
     removed: bool,
 ) {
     use stellar_agent_core::approval::store::persist_test_seam;
@@ -2438,10 +2438,7 @@ fn persistence_failure(
         .insert(entry.clone(), entry.created_at_unix_ms)
         .unwrap();
     drop(store);
-    let parent = path.parent().unwrap().to_path_buf();
-    let moved = fixture.home().join("surviving-image");
-    let (from, to) = (parent.clone(), moved.clone());
-    persist_test_seam::on_step(&path, step, move || std::fs::rename(from, to).unwrap());
+    persist_test_seam::fail_call(&path, call, std::io::ErrorKind::NotFound);
     let producer = ApprovalProducer::acquire(&path, ProducerWait::Once).unwrap();
     let window = PersistedWindowStore::at_path(fixture.home().join("producer.window"));
     let result = producer.remove_disposable_orphans(
@@ -2457,7 +2454,6 @@ fn persistence_failure(
         result.is_err(),
         "persistence failure is never reported as cleanup success"
     );
-    std::fs::rename(moved, parent).unwrap();
     let reopened = PendingApprovalStore::open(path);
     assert!(reopened.is_ok(), "a failed cleanup releases the inbox lock");
     let store = reopened.unwrap();
@@ -2472,7 +2468,7 @@ fn persistence_failure(
 #[serial_test::serial]
 fn cleanup_failure_before_rename_discards_store() {
     persistence_failure(
-        stellar_agent_core::approval::store::persist_test_seam::Step::TemporarySynced,
+        stellar_agent_core::approval::store::persist_test_seam::PersistCall::Rename,
         false,
     );
 }
@@ -2481,7 +2477,7 @@ fn cleanup_failure_before_rename_discards_store() {
 #[serial_test::serial]
 fn cleanup_failure_after_rename_discards_store() {
     persistence_failure(
-        stellar_agent_core::approval::store::persist_test_seam::Step::Renamed,
+        stellar_agent_core::approval::store::persist_test_seam::PersistCall::OpenParentDir,
         true,
     );
 }
@@ -2548,6 +2544,7 @@ fn producer_creates_and_preserves_lock_file() {
     std::fs::write(&lock, "retained lock contents").unwrap();
     let acquired = ApprovalProducer::acquire(&path, ProducerWait::Once);
     assert!(acquired.is_ok(), "an existing lock file remains usable");
+    drop(acquired);
     assert_eq!(
         std::fs::read_to_string(lock).unwrap(),
         "retained lock contents",

@@ -1917,8 +1917,8 @@ fn build_env_filter() -> Result<EnvFilter, InitError> {
 /// snapshot.
 ///
 /// Separated out so tests can exercise the three-level fallback without
-/// mutating the process-global environment (Rust 2024 forbids `unsafe` and
-/// env-var mutation requires it).  Precedence:
+/// mutating the process-global environment (Rust 2024 env-var mutation requires
+/// unsafe code, allowed only in the seed-page allocation module). Precedence:
 ///
 /// 1. `stellar_agent_log` if set AND parseable → return it.
 /// 2. `stellar_agent_log` set but unparseable: try `rust_log` as fallback;

@@ -41,7 +41,7 @@ CHECKS = {
         r'explicit `ring`.*?`rustls` and `tokio-rustls`',
         r'`rustls-pki-types` supplies certificate and key types'),
     'README.md': (r'reviewing changes', r'handling review feedback', r'your own approval before publication'),
-    'changelog.d/maintenance-validation-and-tooling.fixed.md': (
+    'CHANGELOG.md': (
         r'nested criteria.*?count overflow', r'Repeated rejection.*?tombstone and expiry',
         r'Invalid profile passphrases.*?no direct-store side effects',
         r'SEP-7 amounts receive complete input validation\.', r'Extreme deadlines refuse',

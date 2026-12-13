@@ -2457,8 +2457,8 @@ mod tests {
         let broken =
             crate::commands::value_audit::require_value_audit_writer(&broken_profile, broken_name)
                 .expect("the second writer");
-        std::fs::rename(&broken_dir, dir.path().join("moved")).expect("move");
-        std::fs::write(&broken_dir, b"not a directory").expect("block");
+        let _fault =
+            stellar_agent_core::audit_log::reader::test_seam::fail_audit_dir_read(&broken_dir);
 
         let refused = record_and_mark_clear(
             name,
@@ -6030,7 +6030,6 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial]
     async fn an_unrepresentable_oracle_deadline_refuses_before_any_request() {
-        use crate::common::selection_fixture::TestnetFixture;
         assert!(checked_deadline(std::time::Duration::from_secs(60)).is_ok());
         let refused = checked_deadline(std::time::Duration::from_secs(u64::MAX))
             .expect_err("unrepresentable")
@@ -6043,25 +6042,30 @@ mod tests {
             refused.message
         );
 
-        let mut fixture = TestnetFixture::new("carry-deadline", false).await;
-        fixture.profile.submit_timeout_seconds = Some(u64::try_from(i64::MAX).expect("max"));
-        fixture.store_profile();
-        let receipt_only = TestnetFixture::unlinked(0x91, 0);
-        fixture.seed_receipt(&receipt_only);
-        let window = fixture.window_bytes();
-        let (code, envelope) = fixture
-            .clear(&receipt_only.envelope_hash, true, false)
-            .await;
-        assert_eq!(code, 1, "{envelope}");
-        let (code, message) = refusal(&envelope);
-        assert_eq!(code, "validation.config_invalid", "{envelope}");
-        assert!(message.contains("submit_timeout_seconds"), "{message}");
-        assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
-        assert_eq!(fixture.window_bytes(), window);
-        assert_eq!(
-            fixture.receipt_of(&receipt_only.envelope_hash),
-            Some(ReceiptStatus::Pending)
-        );
+        // Windows `Instant` represents `u64` seconds, so `i64::MAX` succeeds there.
+        #[cfg(unix)]
+        {
+            use crate::common::selection_fixture::TestnetFixture;
+            let mut fixture = TestnetFixture::new("carry-deadline", false).await;
+            fixture.profile.submit_timeout_seconds = Some(u64::try_from(i64::MAX).expect("max"));
+            fixture.store_profile();
+            let receipt_only = TestnetFixture::unlinked(0x91, 0);
+            fixture.seed_receipt(&receipt_only);
+            let window = fixture.window_bytes();
+            let (code, envelope) = fixture
+                .clear(&receipt_only.envelope_hash, true, false)
+                .await;
+            assert_eq!(code, 1, "{envelope}");
+            let (code, message) = refusal(&envelope);
+            assert_eq!(code, "validation.config_invalid", "{envelope}");
+            assert!(message.contains("submit_timeout_seconds"), "{message}");
+            assert_eq!(fixture.requests().await, Vec::<String>::new(), "no request");
+            assert_eq!(fixture.window_bytes(), window);
+            assert_eq!(
+                fixture.receipt_of(&receipt_only.envelope_hash),
+                Some(ReceiptStatus::Pending)
+            );
+        }
     }
 
     /// Mainnet clear tests: the operation clear helpers on seeded exposed

@@ -236,6 +236,13 @@ impl ApprovalProducer {
         let reopen = || {
             // A vanished directory cannot contain either surviving image.
             if let Some(parent) = path.parent() {
+                #[cfg(any(test, feature = "test-helpers"))]
+                stellar_agent_core::approval::store::persist_test_seam::reopen_parent_metadata(
+                    path,
+                    || parent.metadata(),
+                )
+                .map_err(io_error)?;
+                #[cfg(not(any(test, feature = "test-helpers")))]
                 parent.metadata().map_err(io_error)?;
             }
             open()
