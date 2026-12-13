@@ -1,1 +1,0 @@
-- Correct the `counterparty refresh --help` text for the home domain. It states the validator's limits: lowercase LDH ASCII, 1 to 255 bytes, each label 1 to 63 bytes.

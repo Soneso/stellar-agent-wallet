@@ -1138,11 +1138,12 @@ for gate, command, step in (
 PY
 }
 
-# CHANGELOG.md is Markdown outside the surface scope.
+# CHANGELOG.md is Markdown outside the surface scope; it selects the maintenance
+# documentation self-test.
 case_docs_only() {
   start_case
   edit CHANGELOG.md
-  expect_list "${ALWAYS[@]}"
+  expect_list "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # Upstream has a workflow commit beyond origin, and the branch changes
@@ -1160,7 +1161,7 @@ case_upstream_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}"
+  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # Origin has a workflow commit beyond local next, and the fixture has no
@@ -1177,7 +1178,7 @@ case_origin_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}"
+  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # Origin is a synced fork that contains a stale upstream/next plus a workflow
@@ -1195,7 +1196,7 @@ case_synced_fork_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}"
+  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # Upstream next is the default when both remotes also have main refs.
@@ -1213,7 +1214,7 @@ case_next_before_main_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}"
+  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # Local next is the default when neither remote has a next ref.
@@ -1227,7 +1228,7 @@ case_local_next_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base next "${ALWAYS[@]}"
+  expect_list --default-base next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
 }
 
 # The install-surface check reads CONTRIBUTING.md, and its self-test injects
@@ -1684,7 +1685,7 @@ case_maintenance_inputs() {
   local path
   for path in README.md docs/maintainers/building.md docs/mcp.md \
     skills/stellar-agent-wallet/references/troubleshooting.md skills/stellar-agent-wallet/references/mcp-tools.md \
-    changelog.d/maintenance-validation-and-tooling.fixed.md \
+    CHANGELOG.md \
     crates/stellar-agent-mcp/src/tools/transaction_status.rs crates/stellar-agent-approval-remote/Cargo.toml \
     .github/scripts/test-maintenance-docs.py; do
     check_input_gate "$path" self-test:test-maintenance-docs.py

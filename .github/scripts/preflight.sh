@@ -368,7 +368,7 @@ is_invariant_script() {
 # that still exists.
 select_self_tests() {
   case "$1" in
-    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | changelog.d/maintenance-validation-and-tooling.fixed.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
+    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | CHANGELOG.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
       select_gate self-test:test-maintenance-docs.py ;;
   esac
   case "$1" in

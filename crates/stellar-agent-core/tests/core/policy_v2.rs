@@ -1316,7 +1316,7 @@ fn protections_chain_mismatch_reference_covers_missing_chain() {
 
 #[test]
 fn protections_public_constants_are_announced() {
-    let text = include_str!("../../../../changelog.d/protected-policy-verification.added.md");
+    let text = include_str!("../../../../CHANGELOG.md");
     for marker in [
         "stellar_agent_core::policy::v1::schema::{PROTECTIONS_TABLE, LEGACY_PROTECTIONS_TABLE}",
         r#"`"protections"`"#,

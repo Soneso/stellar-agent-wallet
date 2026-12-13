@@ -586,7 +586,7 @@ two doctest rows, which need `--no-suites`.
    - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
    - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
    - `test-maintenance-docs.py`: `README.md`, this guide, `docs/mcp.md`, the skill's
-     `troubleshooting.md` and `mcp-tools.md`, and the maintenance validation fragment.
+     `troubleshooting.md` and `mcp-tools.md`, and `CHANGELOG.md`.
      Its inputs also include MCP's `transaction_status.rs` and approval-remote's `Cargo.toml`.
    - `test-check-docs-style.py` and its separate `--mutations` row:
      `check-docs-style.py`
