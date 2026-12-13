@@ -2706,8 +2706,11 @@ pub fn refuse_mainnet_write(network_passphrase: &str, rpc_url: &str) -> Result<(
 /// Exported so `stellar-agent-cli` can reuse this without maintaining a
 /// duplicate implementation.
 pub fn redact_tx_hash(hash: &str) -> String {
-    if hash.len() > 16 {
-        format!("{}...{}", &hash[..8], &hash[hash.len() - 8..])
+    let chars: Vec<char> = hash.chars().collect();
+    if chars.len() > 16 {
+        let prefix: String = chars[..8].iter().collect();
+        let suffix: String = chars[chars.len() - 8..].iter().collect();
+        format!("{prefix}...{suffix}")
     } else {
         hash.to_owned()
     }
@@ -3373,6 +3376,14 @@ mod tests {
     fn redact_tx_hash_short() {
         let hash = "abcd1234";
         assert_eq!(redact_tx_hash(hash), hash);
+    }
+
+    #[test]
+    fn redact_tx_hash_multibyte_utf8_does_not_panic() {
+        // 'é' is 2 bytes; placing it at byte 7 crosses byte 8.
+        let hash = format!("abcdef0{}1234567890abcdef", "é");
+        let r = redact_tx_hash(&hash);
+        assert!(r.contains("..."));
     }
 
     #[test]

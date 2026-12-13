@@ -101,7 +101,6 @@ pub(crate) const LOSER_MAX_POLLS: u32 = 120; // 60 seconds at 500 ms intervals
 /// # Panics
 ///
 /// Panics if adding `timeout` to the current instant overflows during submission.
-/// Stale recovery can panic if a 64-byte stored transaction hash crosses a UTF-8 character boundary at a two-byte slice boundary.
 ///
 /// # Examples
 ///
@@ -1456,10 +1455,6 @@ where
 /// changing stored Success. Receipt-store failures return [`WalletError::Internal`].
 /// Malformed stored transaction hashes can return [`ProtocolError::XdrCodecFailed`].
 ///
-/// # Panics
-///
-/// Can panic if a 64-byte stored transaction hash crosses a UTF-8 character boundary at a two-byte slice boundary.
-///
 /// # Examples
 ///
 /// ```no_run
@@ -1694,11 +1689,14 @@ fn transport_failure(endpoint: &RpcEndpoint, e: &stellar_rpc_client::Error) -> W
     WalletError::Network(rpc_unreachable(endpoint, "", e))
 }
 
-/// Decodes a 64-character lowercase hex string to a 32-byte array.
+/// Decodes a 64-character ASCII hex string to a 32-byte array.
 fn hex_to_hash32(hex: &str) -> Result<[u8; 32], WalletError> {
-    if hex.len() != 64 {
+    if hex.len() != 64 || !hex.is_ascii() {
         return Err(WalletError::Protocol(ProtocolError::XdrCodecFailed {
-            detail: format!("expected 64-char hex tx hash, got {} chars", hex.len()),
+            detail: format!(
+                "expected 64-char ASCII hex tx hash, got {} bytes",
+                hex.len()
+            ),
         }));
     }
     let mut out = [0u8; 32];
@@ -1828,13 +1826,42 @@ mod tests {
         assert_eq!(extract_max_time(&env), 1_800_000_099);
     }
 
-    /// `hex_to_hash32` round-trip: encode 32 bytes → hex → decode back.
+    /// `hex_to_hash32` round-trip and malformed-input handling.
     #[test]
     fn hex_to_hash32_round_trip() {
         let original = [0xABu8; 32];
-        let hex = crate::submit::bytes_to_hex(&original);
-        let decoded = hex_to_hash32(&hex).unwrap();
-        assert_eq!(original, decoded);
+        let lower = crate::submit::bytes_to_hex(&original);
+        let mixed: String = lower
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let multibyte_64_bytes = format!("a{}b{}", "é".repeat(30), "a".repeat(2));
+        assert_eq!(multibyte_64_bytes.len(), 64);
+
+        let cases: &[(&str, Option<[u8; 32]>)] = &[
+            (&lower, Some(original)),
+            (&mixed, Some(original)),
+            ("abcd", None),
+            (&"z".repeat(64), None),
+            (&multibyte_64_bytes, None),
+        ];
+
+        for (input, expected) in cases {
+            match expected {
+                Some(bytes) => assert_eq!(hex_to_hash32(input).unwrap(), *bytes),
+                None => assert!(matches!(
+                    hex_to_hash32(input),
+                    Err(WalletError::Protocol(ProtocolError::XdrCodecFailed { .. }))
+                )),
+            }
+        }
     }
 
     /// The idempotency key is the one `submit_transaction_and_wait` records
