@@ -78,7 +78,7 @@ skill-source-stale skill-source-cr skill-source-link skill-source-symlink skill-
 skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk skill-archive-list-failed shell-exit-sentinels package-skill-script"
 CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
-CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools"
+CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs"
 CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
 CASES+=" no-suites-usage no-suites-featureless drift-doctest"
 
@@ -138,6 +138,7 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations
+self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations
@@ -152,6 +153,7 @@ self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.p
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations
+shellcheck-release-notes	shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh
 deploy-harness	bash scripts/deploy/test-deploy.sh
@@ -1138,12 +1140,11 @@ for gate, command, step in (
 PY
 }
 
-# CHANGELOG.md is Markdown outside the surface scope; it selects the maintenance
-# documentation self-test.
+# CHANGELOG.md is Markdown outside the surface scope.
 case_docs_only() {
   start_case
   edit CHANGELOG.md
-  expect_list "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list "${ALWAYS[@]}"
 }
 
 # Upstream has a workflow commit beyond origin, and the branch changes
@@ -1161,7 +1162,7 @@ case_upstream_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base upstream/next "${ALWAYS[@]}"
 }
 
 # Origin has a workflow commit beyond local next, and the fixture has no
@@ -1178,7 +1179,7 @@ case_origin_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base origin/next "${ALWAYS[@]}"
 }
 
 # Origin is a synced fork that contains a stale upstream/next plus a workflow
@@ -1196,7 +1197,7 @@ case_synced_fork_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base origin/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base origin/next "${ALWAYS[@]}"
 }
 
 # Upstream next is the default when both remotes also have main refs.
@@ -1214,7 +1215,7 @@ case_next_before_main_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base upstream/next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base upstream/next "${ALWAYS[@]}"
 }
 
 # Local next is the default when neither remote has a next ref.
@@ -1228,7 +1229,7 @@ case_local_next_base() {
   edit CHANGELOG.md
   git add CHANGELOG.md
   git commit -q -m "edit the changelog"
-  expect_list --default-base next "${ALWAYS[@]}" self-test:test-maintenance-docs.py
+  expect_list --default-base next "${ALWAYS[@]}"
 }
 
 # The install-surface check reads CONTRIBUTING.md, and its self-test injects
@@ -1685,10 +1686,16 @@ case_maintenance_inputs() {
   local path
   for path in README.md docs/maintainers/building.md docs/mcp.md \
     skills/stellar-agent-wallet/references/troubleshooting.md skills/stellar-agent-wallet/references/mcp-tools.md \
-    CHANGELOG.md \
     crates/stellar-agent-mcp/src/tools/transaction_status.rs crates/stellar-agent-approval-remote/Cargo.toml \
     .github/scripts/test-maintenance-docs.py; do
     check_input_gate "$path" self-test:test-maintenance-docs.py
+  done
+}
+
+case_release_notes_inputs() {
+  local path
+  for path in .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh; do
+    check_input_gate "$path" self-test:test-release-notes.sh
   done
 }
 
@@ -2135,8 +2142,8 @@ case_full() {
     esac
     ids+=("$id")
   done <<<"$EXPECTED_REGISTRY"
-  if [ "$original" -ne 74 ] || [ "$added" -ne 12 ]; then
-    fail "the expected registry requires 86 rows besides the doctest rows (74 original plus 12 added)"
+  if [ "$original" -ne 76 ] || [ "$added" -ne 12 ]; then
+    fail "the expected registry requires 88 rows besides the doctest rows (76 original plus 12 added)"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -2155,7 +2162,7 @@ case_no_suites_full() {
       *) ids+=("$id") ;;
     esac
   done <<<"$EXPECTED_REGISTRY"
-  [ "${#ids[@]}" -eq 81 ] || fail "the --full --no-suites selection requires 81 rows, not ${#ids[@]}"
+  [ "${#ids[@]}" -eq 83 ] || fail "the --full --no-suites selection requires 83 rows, not ${#ids[@]}"
   expect_list --full --no-suites "${ids[@]}"
 }
 

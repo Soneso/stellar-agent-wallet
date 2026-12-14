@@ -170,6 +170,7 @@ self-test:test-ci-result.py	python3 .github/scripts/test-ci-result.py	-	ci.yml	r
 self-test:test-ci-result.py-mutations	python3 .github/scripts/test-ci-result.py --mutations	-	ci.yml	release-contracts	Self-test the CI result gate
 self-test:test-compare-crate-sums.py	python3 .github/scripts/test-compare-crate-sums.py	-	ci.yml	release-contracts	Self-test the crate checksum comparison
 self-test:test-preflight.sh	bash .github/scripts/test-preflight.sh && bash .github/scripts/test-preflight.sh --mutations	-	install-surface.yml	install-surface	Self-test the preflight
+self-test:test-release-notes.sh	bash .github/scripts/test-release-notes.sh	-	ci.yml	release-contracts	Self-test release notes
 self-test:test-publish-crates-check.sh	.github/scripts/test-publish-crates-check.sh	cargo	ci.yml	release-contracts	Self-test the publish tier check
 self-test:test-publish-crates-verify.sh	bash .github/scripts/test-publish-crates-verify.sh	cargo	ci.yml	release-contracts	Self-test the publish verification
 self-test:test-publish-release-evidence.py	python3 .github/scripts/test-publish-release-evidence.py --mutations	jq	ci.yml	release-contracts	Self-test the publish release evidence
@@ -184,6 +185,7 @@ self-test:test-triage-workflow.py	python3 .github/scripts/test-triage-workflow.p
 self-test:test-validate-unsigned-archive.py	python3 .github/scripts/test-validate-unsigned-archive.py	-	ci.yml	release-contracts	Self-test the unsigned archive validation
 self-test:test-welcome-workflow.py	python3 .github/scripts/test-welcome-workflow.py	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
 self-test:test-welcome-workflow.py-mutations	python3 .github/scripts/test-welcome-workflow.py --mutations	jq	ci.yml	workflow-selftests	Self-test the workflow structure and the label sync
+shellcheck-release-notes	shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh	shellcheck	ci.yml	release-contracts	Shellcheck release notes scripts
 shellcheck-preflight	shellcheck -s bash .github/scripts/preflight.sh .github/scripts/test-preflight.sh	shellcheck	install-surface.yml	install-surface	Shellcheck the preflight
 shellcheck-changed	shellcheck -s bash	shellcheck	-	-	-
 deploy-shellcheck	shellcheck -s bash scripts/deploy/bootstrap.sh scripts/deploy/mcp-launch scripts/deploy/cli-launch scripts/deploy/provision scripts/deploy/validate-macos.sh scripts/deploy/validate-linux.sh scripts/deploy/test-deploy.sh scripts/deploy/acl-check.sh scripts/deploy/validation-common.sh	shellcheck	ci.yml	deploy-scripts	Shellcheck the deployment scripts
@@ -368,7 +370,7 @@ is_invariant_script() {
 # that still exists.
 select_self_tests() {
   case "$1" in
-    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | CHANGELOG.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
+    README.md | docs/maintainers/building.md | docs/mcp.md | skills/stellar-agent-wallet/references/troubleshooting.md | skills/stellar-agent-wallet/references/mcp-tools.md | crates/stellar-agent-mcp/src/tools/transaction_status.rs | crates/stellar-agent-approval-remote/Cargo.toml)
       select_gate self-test:test-maintenance-docs.py ;;
   esac
   case "$1" in
@@ -417,6 +419,7 @@ select_self_tests() {
     .github/scripts/check-workflow-invariants.py) select_gate self-test:test-check-workflow-invariants.py ;;
     .github/scripts/compare-crate-sums.py) select_gate self-test:test-compare-crate-sums.py ;;
     .github/scripts/preflight.sh | .github/scripts/package-skill.sh) select_gate self-test:test-preflight.sh ;;
+    .github/scripts/release/notes.sh) select_gate self-test:test-release-notes.sh ;;
     .github/scripts/publish-crates.sh)
       select_gate self-test:test-publish-crates-check.sh
       select_gate self-test:test-publish-crates-verify.sh
@@ -551,6 +554,7 @@ select_for_path() {
   esac
   select_self_tests "$path"
   case "$path" in
+    .github/scripts/release/notes.sh | .github/scripts/test-release-notes.sh) select_gate shellcheck-release-notes ;;
     .github/scripts/preflight.sh | .github/scripts/test-preflight.sh) select_gate shellcheck-preflight ;;
     scripts/deploy/*)
       select_gate deploy-shellcheck

@@ -146,6 +146,11 @@ jobs:
         env:
           TAG_VERSION: ${{ steps.version.outputs.version }}
 
+      - name: Verify written release notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: bash .github/scripts/release/notes.sh "$VERSION" "$RUNNER_TEMP/release-notes.txt"
+
       - name: Verify no pending changelog fragments
         shell: bash
         run: |
@@ -741,28 +746,10 @@ jobs:
           name: stellar-agent-${{ steps.version.outputs.version }}.intoto.jsonl
           path: ${{ runner.temp }}/release/release-provenance
 
-      - name: Extract release notes from CHANGELOG
+      - name: Prepare written release notes
         env:
           VERSION: ${{ steps.version.outputs.version }}
-        run: |
-          set -euo pipefail
-          NOTES="$RUNNER_TEMP/release-notes.txt"
-          awk '
-            /^## \['"$VERSION"'\]/ { found=1; next }
-            found && /^## \[/ { exit }
-            found { print }
-          ' CHANGELOG.md > "$NOTES"
-
-          # Standing preface on every release while versions are prereleases.
-          if printf '%s' "$VERSION" | grep -q -- '-'; then
-            { echo '> Alpha software - no warranty, use at your own risk. See LICENSE (Apache-2.0, sections 7-8) and SECURITY.md.'; echo; cat "$NOTES"; } > "$NOTES.tmp"
-            mv "$NOTES.tmp" "$NOTES"
-          fi
-
-          if [ ! -s "$NOTES" ]; then
-            echo "No release notes found for v$VERSION in CHANGELOG.md"
-            exit 1
-          fi
+        run: bash .github/scripts/release/notes.sh "$VERSION" "$RUNNER_TEMP/release-notes.txt"
 
       - name: Verify the publication archives
         run: bash .github/scripts/release/verify-sums.sh "$RUNNER_TEMP/release"

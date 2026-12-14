@@ -38,6 +38,11 @@ for the local reproduction command.
    python3 .github/scripts/changelog.py release --version VERSION
    ```
 
+   Write the release notes for the users of the release in `.github/release-notes/<version>.md`.
+   They say what the release gives its users, what they must do when they upgrade, and how to install it.
+   They name the contributors and link to the version's CHANGELOG section.
+   The release workflow publishes the file as the release body, after the alpha preface for a prerelease.
+
    Rebuild `skills/stellar-agent-wallet.zip` with `bash .github/scripts/package-skill.sh`.
    Verify it with `bash .github/scripts/package-skill.sh --check`.
    Run `bash .github/scripts/preflight.sh --full` on the release candidate.
@@ -126,6 +131,7 @@ these holds:
 - A workspace member's version differs from the tag.
 - A workspace member's `repository` differs from this repository's URL.
 - `CHANGELOG.md` has no heading for the version.
+- `.github/release-notes/<version>.md` is missing or blank, or the release body built from it exceeds 125,000 bytes.
 - `changelog.d/` contains any entry other than `README.md`, including hidden
   files or directories.
 - The documented install surface fails
@@ -133,14 +139,13 @@ these holds:
 - `cargo deny check` fails.
 - The checkout has uncommitted or untracked files.
 
-`Verify no pending changelog fragments` reads the tagged tree immediately
-after the version header check.
+`Verify no pending changelog fragments` reads the tagged tree right after
+the release notes check.
 When it fails, rerun release mode during preparation, review the fold, and
 merge the prepared version before tagging.
 Only release preparation pull requests to `main` change the compiled
 changelog; reviewers enforce this policy on `main`.
-The release workflow reads the folded entries and leaves the tagged tree
-unchanged.
+The release workflow leaves the tagged tree unchanged.
 
 Only `ci.yml` accepts a dispatched run in place of its push run. When the
 `ci.yml` push run of the tagged commit was cancelled or failed for a reason
