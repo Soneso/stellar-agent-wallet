@@ -1065,46 +1065,6 @@ pub async fn create_payment_with_pre_sign(
         profile_passphrase,
         identity_deadline,
         DEFAULT_POST_SIGN_TIMEOUT,
-        before_payer_sign,
-        before_transmit,
-    )
-    .await
-}
-
-/// Constructs a non-mainnet payment with an explicit post-sign `submit_timeout`
-/// and optional pre-sign caller check.
-///
-/// Preparation reads intersect `identity_deadline` with a shared 30-second
-/// [`PreSendBudget`]. After signing, the signed re-simulation and payload
-/// return are bounded by the earlier of `phase_start + submit_timeout` and the
-/// observation-time send-by bound.
-///
-/// # Errors
-///
-/// Returns every error of [`create_payment`] or the caller check.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "additive sibling with explicit post-sign submit timeout"
-)]
-pub async fn create_payment_with_pre_sign_and_timeout(
-    requirements: &PaymentRequirements,
-    signer: &(dyn Signer + Send + Sync),
-    client: &StellarRpcClient,
-    cross_check: &SorobanCrossCheck,
-    profile_passphrase: &str,
-    identity_deadline: Instant,
-    submit_timeout: Duration,
-    before_payer_sign: Option<BeforePayerSign<'_>>,
-    before_transmit: impl FnOnce(&AuthorizationToTransmit<'_>) -> Result<(), X402Error>,
-) -> Result<CreatedPayment, X402Error> {
-    create_payment_with_pre_sign_timeout_and_ledger(
-        requirements,
-        signer,
-        client,
-        cross_check,
-        profile_passphrase,
-        identity_deadline,
-        submit_timeout,
         None,
         before_payer_sign,
         before_transmit,
@@ -1116,14 +1076,19 @@ pub async fn create_payment_with_pre_sign_and_timeout(
 /// optional prior observed ledger (such as a pre-SEP-10 readiness check), and
 /// optional pre-sign caller check.
 ///
+/// Preparation reads intersect `identity_deadline` with a shared 30-second
+/// [`PreSendBudget`]. After signing, the signed re-simulation and payload
+/// return are bounded by the earlier of `phase_start + submit_timeout` and the
+/// observation-time send-by bound.
+///
 /// # Errors
 ///
-/// Returns every error of [`create_payment_with_pre_sign_and_timeout`].
+/// Returns every error of [`create_payment`] or the caller check.
 #[allow(
     clippy::too_many_arguments,
-    reason = "payment construction requires the caller's prior readiness ledger"
+    reason = "additive sibling with explicit post-sign submit timeout and optional prior observed ledger"
 )]
-pub async fn create_payment_with_pre_sign_timeout_and_ledger(
+pub async fn create_payment_with_pre_sign_and_timeout(
     requirements: &PaymentRequirements,
     signer: &(dyn Signer + Send + Sync),
     client: &StellarRpcClient,

@@ -457,7 +457,7 @@ impl WalletServer {
         };
         use stellar_agent_network::keyring::enrolled_keyring_signer;
         use stellar_agent_x402::exact::{
-            create_payment_with_pre_sign_timeout_and_ledger, validate_requirements,
+            create_payment_with_pre_sign_and_timeout, validate_requirements,
         };
         use stellar_agent_x402::wire::encode_payment_signature;
 
@@ -891,7 +891,7 @@ impl WalletServer {
         // profile submit timeout); `submit_timeout` bounds the post-sign phase.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
         let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
-        let created = create_payment_with_pre_sign_timeout_and_ledger(
+        let created = create_payment_with_pre_sign_and_timeout(
             &requirements,
             signer.as_ref(),
             client,
