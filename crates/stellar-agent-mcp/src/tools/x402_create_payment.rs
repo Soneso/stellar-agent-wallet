@@ -581,7 +581,7 @@ impl WalletServer {
         // BEFORE shared-window admission so an unready or incompatible endpoint
         // records no authorization and spends no window budget.
         let entry_deadline = early_deadline.get();
-        if let Err(result) = crate::tools::common::check_x402_entry_ready(
+        let entry_report = match crate::tools::common::check_x402_entry_ready(
             self,
             client,
             &requirements.pay_to,
@@ -589,8 +589,9 @@ impl WalletServer {
         )
         .await
         {
-            return Ok(result);
-        }
+            Ok(report) => report,
+            Err(result) => return Ok(result),
+        };
 
         let payer_address = account.to_owned();
 
@@ -644,6 +645,7 @@ impl WalletServer {
             profile_passphrase,
             prep_deadline,
             submit_timeout,
+            Some(entry_report.latest_ledger),
             x402_approval_callback(self, &approval_proof, &approval_refusal),
             |authorization| audit.before_transmit(authorization),
         )

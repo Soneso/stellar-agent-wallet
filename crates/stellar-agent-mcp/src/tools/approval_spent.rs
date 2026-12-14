@@ -106,14 +106,17 @@ impl WalletServer {
         let keyring = stellar_agent_network::keyring::KeyringRuleApprovalSpentStore::new(
             &self.profile.attestation_key_id,
         );
-        let backend_override: Option<&dyn RuleApprovalSpentStore> = None;
         #[cfg(any(test, feature = "test-helpers"))]
-        let backend_override = self
-            .rule_approval_spent_store_override
-            .as_deref()
-            .or(backend_override);
-        let value = backend_override
-            .unwrap_or(&keyring)
+        let backend_override = self.rule_approval_spent_store_override.as_deref();
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let backend_override: Option<&dyn RuleApprovalSpentStore> = None;
+
+        #[cfg(any(test, feature = "test-helpers"))]
+        let backend: &dyn RuleApprovalSpentStore = backend_override.unwrap_or(&keyring);
+        #[cfg(not(any(test, feature = "test-helpers")))]
+        let backend: &dyn RuleApprovalSpentStore = &keyring;
+
+        let value = backend
             .load()
             .map_err(|_| ApprovalSpentError::Unavailable("it cannot be read"))?;
         let spent = SpentSet::parse(value.as_deref())

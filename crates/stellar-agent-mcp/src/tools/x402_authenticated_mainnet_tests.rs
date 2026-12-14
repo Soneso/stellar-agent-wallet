@@ -3595,6 +3595,70 @@ async fn a_lagging_headroom_read_counts_from_the_entry_readiness_ledger() {
     }
 }
 
+/// The pre-SEP-10 readiness ledger bounds MCP authenticated mainnet headroom.
+/// When the pre-SEP-10 `getHealth` reports 107 while every post-SEP-10 read
+/// (library entry health, simulation, oracle, later health, and
+/// `getLatestLedger`) lags at 100, a 60-second timeout (`expiration = 112`)
+/// leaves only 5 ledgers after 107 and refuses with `Margin`
+/// (`network.mainnet_authorization_refused`) before mint or signing; a
+/// 70-second timeout (`expiration = 114`, 7 ledgers) signs.
+#[tokio::test]
+#[serial_test::serial(keyring)]
+#[serial_test::serial(mainnet_clock)]
+#[serial_test::serial]
+async fn pre_sep10_readiness_ledger_refuses_margin_when_later_reads_lag() {
+    for (timeout_secs, signs) in [(60_u32, false), (70_u32, true)] {
+        let case = format!("pre_sep10=107 later=100 timeout={timeout_secs}s");
+        let run = Run::build(|raw| authenticated_policy(&raw)).await;
+        let control = Arc::clone(&run.control);
+        let health_calls = Arc::new(AtomicUsize::new(0));
+        // The first `getHealth` + `getLedgers` pair is the pre-SEP-10 gate
+        // (`check_x402_entry_ready`); every subsequent primary read lags at 100.
+        run.control.on_request(move |method| match method {
+            "getHealth" => {
+                let n = health_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                control
+                    .latest_ledger_override
+                    .store(if n == 1 { 107 } else { 100 }, Ordering::SeqCst);
+            }
+            "getLedgers" => {
+                let n = health_calls.load(Ordering::SeqCst);
+                control
+                    .latest_ledger_override
+                    .store(if n == 1 { 107 } else { 100 }, Ordering::SeqCst);
+            }
+            _ => {
+                control.latest_ledger_override.store(100, Ordering::SeqCst);
+            }
+        });
+        let mut req = run.f.requirements();
+        req.max_timeout_seconds = timeout_secs;
+        let mut args = run.args(HOME, None);
+        args.payment_required = serde_json::to_string(&req).unwrap();
+        let result = run.call(args).await;
+        if signs {
+            assert_eq!(result["ok"], true, "{case}: {result}");
+            assert!(result["data"]["paymentSignature"].is_string(), "{case}");
+        } else {
+            assert_eq!(result["ok"], false, "{case}: {result}");
+            assert_eq!(
+                result["error"]["code"], "network.mainnet_authorization_refused",
+                "{case}: {result}"
+            );
+            assert!(
+                result["error"]["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("required send margin"),
+                "{case}: expected Margin refusal, got {result}"
+            );
+            assert_eq!(run.f.seed_reads.load(Ordering::SeqCst), 0, "{case}");
+            assert!(records(&run.f, "soroban").is_empty(), "{case}");
+            assert_eq!(run.control.count("simulateTransaction"), 1, "{case}");
+        }
+    }
+}
+
 /// Rule 5 x402 matrix: both tools persist the exact authorization-capped
 /// `AttemptRequest.send_by_ms` (unchanged across storage reopen), forbid signed
 /// transmission when crossing `send_by_ms` between signing/recording and signed

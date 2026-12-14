@@ -6,7 +6,10 @@ mod classic;
 mod digest;
 pub mod inputs;
 mod soroban;
-pub use bound::{BoundSorobanInputs, obtain_classic_witness_bound, obtain_soroban_witness_bound};
+pub use bound::{
+    BoundSorobanInputs, BoundSorobanOutcome, obtain_classic_witness_bound,
+    obtain_soroban_witness_bound, obtain_soroban_witness_bound_with_ledger,
+};
 pub use inputs::*;
 
 use crate::{
@@ -867,7 +870,7 @@ async fn oracle_ledger_bound(
     inputs: &SorobanWitnessInputs<'_>,
     timing: WitnessTiming,
     tool: &'static str,
-) -> Result<(), WalletError> {
+) -> Result<u32, WalletError> {
     let client = &oracle.client;
     let answer = read_with_identity(oracle, context, timing, tool, true, move || {
         client.witness_latest_ledger()
@@ -877,7 +880,8 @@ async fn oracle_ledger_bound(
         inputs.primary.latest_ledger,
         answer.sequence,
         inputs.expiration_ledger,
-    )
+    )?;
+    Ok(answer.sequence)
 }
 
 /// The witness requirement of one Soroban payment, prepared before the

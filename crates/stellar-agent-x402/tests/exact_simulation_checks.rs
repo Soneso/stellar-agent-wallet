@@ -713,6 +713,13 @@ impl Scenario {
         self
     }
 
+    /// Entry readiness reports `entry`, while later health reads report `later`.
+    fn with_entry_and_later_health(mut self, entry: MethodAnswer, later: MethodAnswer) -> Self {
+        self.entry_health = Some(entry);
+        self.health = later;
+        self
+    }
+
     fn with_ledgers(mut self, ledgers: MethodAnswer) -> Self {
         self.ledgers = Some(ledgers);
         self
@@ -2059,6 +2066,37 @@ async fn simulation_ledger_must_bracket_health_and_expiration() {
     }
 }
 
+/// Entry readiness at or past the computed expiration (`LATEST_LEDGER + 1` for
+/// a 5-second timeout) refuses the payment even when the later readiness ledger
+/// lags at `LATEST_LEDGER`.
+#[tokio::test]
+async fn lagging_later_readiness_cannot_hide_expired_entry_readiness() {
+    let outcome = run(Scenario::honest()
+        .with_max_timeout_seconds(5)
+        .with_first(answer_at(&[honest_entry()], LATEST_LEDGER))
+        .with_entry_and_later_health(
+            MethodAnswer::Result(health_result("healthy", LATEST_LEDGER + 1)),
+            MethodAnswer::Result(health_result("healthy", LATEST_LEDGER)),
+        )
+        .with_resimulation(|_| answer_at(&[], LATEST_LEDGER)))
+    .await;
+    assert_simulate_failed(
+        &outcome.result,
+        "the endpoint's health ledger has reached the signature expiration ledger",
+    );
+    assert_nothing_signed_after(
+        &outcome,
+        &[
+            "getNetwork",
+            "getHealth",
+            "getLedgers",
+            "simulateTransaction",
+            "getHealth",
+            "getLedgers",
+        ],
+    );
+}
+
 /// A simulation ledger without room for the window refuses before the later
 /// readiness check and before signing.
 #[tokio::test]
@@ -3048,6 +3086,419 @@ async fn busy_mainnet_resimulation(busy: usize) {
         })
         .count();
     assert_eq!(exposures, 1, "{audit}");
+
+    if busy == 1 {
+        mainnet_oracle_ledger_ahead_of_primary_refuses_margin_before_signing().await;
+    }
+
+    // This regression runs inside the existing gated helper because the consolidation check forbids another mainnet-write gate.
+    /// Mainnet headroom checks count from the oracle ledger when it is ahead of
+    /// lagging primary reads, so an oracle ledger that passes `oracle < E`
+    /// (1007 < 1012 for a 60-second timeout at simulation ledger 1000) but leaves
+    /// fewer than six ledgers of headroom refuses with `X402Error::Margin` before
+    /// minting or signing, both above threshold (oracle simulation) and below
+    /// threshold (oracle `getLatestLedger`).
+    async fn mainnet_oracle_ledger_ahead_of_primary_refuses_margin_before_signing() {
+        use base64::Engine as _;
+        use stellar_agent_core::approval::{
+            PendingApproval,
+            mainnet_fixtures::{ENABLEMENT_NONCE, ENDPOINT_HOST, MainnetConsentFixture},
+            witness::{ApprovalExpectation, ApprovedKind, verify_approval},
+        };
+        use stellar_agent_core::profile::{
+            name::{ProfileNameSource, ResolvedProfileName},
+            schema::{default_policy_window_state_path_for, signer_identity_entry_ref},
+            signer_identity::SignerIdentityRecord,
+        };
+        use stellar_agent_network::keyring::{
+            EnrolledRole, enrolled_signer, lazy_signer_from_keyring, rotate_keyring_secret_32,
+            write_keyring_string,
+        };
+        use stellar_agent_network::mainnet::{
+            MainnetConsumer, audit_readiness::audit_readiness, authority::MainnetAuthority,
+        };
+        use stellar_agent_network::policy_state::{
+            AttemptAuthorization, AttemptRequest, BusinessId, IntentSlot, OpenOutcome, OpenRequest,
+            OperationKind, OperationRecorder, OperationTool, PersistedWindowStore, X402Intent,
+        };
+        use stellar_agent_x402::exact::{X402MainnetProofs, intent_digest, payment_root};
+
+        async fn oracle_at_ledger(ledger: u32) -> MockServer {
+            struct OracleAtLedger {
+                ledger: u32,
+                inner: PaymentRpc,
+            }
+            impl Respond for OracleAtLedger {
+                fn respond(&self, request: &Request) -> ResponseTemplate {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    if body["method"] == "getLatestLedger" {
+                        return ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                            "jsonrpc": "2.0", "id": body["id"],
+                            "result": {"id": "0".repeat(64), "protocolVersion": 29, "sequence": self.ledger}
+                        }));
+                    }
+                    self.inner.respond(request)
+                }
+            }
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(OracleAtLedger {
+                    ledger,
+                    inner: PaymentRpc {
+                        network: MethodAnswer::Result(network_result(MAINNET_PASSPHRASE)),
+                        entry_health: None,
+                        health: MethodAnswer::Result(health_result("healthy", ledger)),
+                        ledgers: None,
+                        first: answer_at(&[honest_entry()], ledger),
+                        resimulation: Box::new(|_| answer(&[])),
+                        simulate_delay: Duration::ZERO,
+                        network_requests: AtomicUsize::new(0),
+                        health_requests: AtomicUsize::new(0),
+                        ledgers_requests: AtomicUsize::new(0),
+                        received_signed: Arc::new(Mutex::new(Vec::new())),
+                    },
+                })
+                .mount(&server)
+                .await;
+            server
+        }
+
+        // Both above-threshold (witness simulation) and below-threshold (oracle
+        // `getLatestLedger` bound) must surface oracle ledger 1007 into
+        // `PaymentLedgers::observed()` and refuse `Margin` (1012 - 1007 = 5 < 6).
+        for (case, threshold) in [
+            ("above_threshold", "10000000"),
+            ("below_threshold", "10000000000"),
+        ] {
+            let server = busy_resimulation_server(0, MAINNET_PASSPHRASE).await;
+            let oracle = oracle_at_ledger(LATEST_LEDGER + 7).await;
+            let payer = account_strkey(PAYER_SEED);
+            let fixture =
+                MainnetConsentFixture::with_profile(&format!("oracle-margin-{case}"), |profile| {
+                    profile.mcp_signer_default.account.clone_from(&payer);
+                    profile.oracle_provider_url =
+                        Some("https://oracle.example.invalid".parse().unwrap());
+                    let providers = profile.providers.get_or_insert_with(Default::default);
+                    providers.primary = Some(
+                        stellar_agent_core::profile::schema::PrimaryProviderRecord::new(
+                            "primary",
+                            ENDPOINT_HOST,
+                        ),
+                    );
+                    providers.oracle =
+                        Some(stellar_agent_core::profile::schema::ProviderRecord::new(
+                            "oracle",
+                            "oracle.example.invalid",
+                            true,
+                        ));
+                });
+            let profile = fixture.profile();
+            let profiles = fixture.home().join("profiles");
+            let requirements = PaymentRequirements {
+                network: stellar_agent_x402::constants::X402_STELLAR_PUBNET.to_owned(),
+                max_timeout_seconds: 60,
+                ..crate::requirements()
+            };
+            let body = fixture
+                .policy_body(
+                    fixture.sequence() + 1,
+                    &[&stellar_agent_test_support::webauthn::fixture_authenticator()],
+                )
+                .replace("stellar_pay", "stellar_x402_create_payment")
+                .replace("\"native\"", &format!("\"{ASSET}\""))
+                .replace("max_stroops = \"100\"", "max_stroops = \"10000000\"")
+                .replace("max_stroops = \"200\"", "max_stroops = \"20000000\"")
+                .replace(
+                    stellar_agent_core::approval::mainnet_fixtures::ALLOWED_DESTINATION,
+                    &requirements.pay_to,
+                )
+                .replace(
+                    "native = \"10000000000\"",
+                    &format!("\"{ASSET}\" = \"{threshold}\""),
+                );
+            fixture.write_signed(&body);
+            let owner = ed25519_dalek::SigningKey::from_bytes(&[11; 32]);
+            let window_path = default_policy_window_state_path_for(fixture.name());
+            let policy = stellar_agent_core::policy::v1::verified::load_verified_policy(
+                &stellar_agent_core::policy::v1::verified::PolicyLoad {
+                    path: &fixture.policy_path(),
+                    profile,
+                    profile_name: fixture.name(),
+                    owner_pubkey: &owner.verifying_key().to_bytes(),
+                    owner_source: stellar_agent_core::policy::v1::verified::OwnerKeySource::Keyring,
+                    window_path: &window_path,
+                },
+                stellar_agent_core::policy::v1::PolicyStateStore::new(),
+                stellar_agent_core::policy::v1::verified::PinMode::Advance,
+            )
+            .unwrap();
+            let public_key = ed25519_dalek::SigningKey::from_bytes(&PAYER_SEED)
+                .verifying_key()
+                .to_bytes();
+            write_keyring_string(
+                &profile.mcp_signer_default,
+                &stellar_strkey::Unredacted(&stellar_strkey::ed25519::PrivateKey(PAYER_SEED))
+                    .to_string(),
+            )
+            .unwrap();
+            write_keyring_string(
+                &signer_identity_entry_ref(&profile.mcp_signer_default),
+                &SignerIdentityRecord::signed_for_test(public_key, fixture.name(), profile, &owner)
+                    .render()
+                    .unwrap(),
+            )
+            .unwrap();
+            let signer = enrolled_signer(
+                fixture.name(),
+                &profiles,
+                profile,
+                EnrolledRole::Agent,
+                &public_key,
+                &policy.owner(),
+            )
+            .unwrap();
+            let signing_handle = lazy_signer_from_keyring(signer.seed_entry(), &payer).unwrap();
+            let enablement = stellar_agent_core::mainnet::enablement::verify_enablement(
+                &policy,
+                fixture.name(),
+                ProfileNameSource::Flag,
+                profile,
+                &profiles,
+                &|_| Ok(ENABLEMENT_NONCE.to_owned()),
+            )
+            .unwrap();
+            let context = NetworkContext::mainnet_write(
+                profile,
+                &ResolvedProfileName::from_flag(fixture.name()),
+                &profiles,
+                stellar_agent_network::MainnetEndpointFlags::default(),
+            )
+            .unwrap()
+            .with_test_transport_routes(&[
+                (ENDPOINT_HOST, &server.uri()),
+                ("oracle.example.invalid", &oracle.uri()),
+            ]);
+            let root = payment_root(&requirements, &payer).unwrap();
+            let digest = intent_digest(&requirements, &payer).unwrap();
+            let entry = PendingApproval::new_x402_pending(
+                &Sha256::digest(MAINNET_PASSPHRASE.as_bytes()).into(),
+                &root,
+                None,
+                stellar_agent_core::approval::process_uid_for_attestation().unwrap(),
+                600_000,
+            )
+            .unwrap();
+            let (approvals, blob) = fixture.consent(&entry);
+            let blob = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(blob.unwrap())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let approval = verify_approval(
+                &approvals,
+                profile,
+                fixture.name(),
+                &entry.approval_nonce,
+                &blob,
+                &ApprovalExpectation {
+                    kind: ApprovedKind::X402Payment,
+                    subject: stellar_agent_core::approval::subject::approval_subject_x402(&digest),
+                },
+                &policy,
+                stellar_agent_core::timefmt::now_unix_ms().unwrap(),
+            )
+            .unwrap();
+            let key = &profile.audit_log_hash_chain_key_id;
+            rotate_keyring_secret_32(&key.service, &key.account).unwrap();
+            let readiness = audit_readiness(profile, fixture.name()).unwrap();
+            let writer = Arc::clone(readiness.writer());
+            let store = PersistedWindowStore::at_path(window_path);
+            let OpenOutcome::New(operation) = OperationRecorder::new(
+                &store,
+                profile,
+                &mut *writer.lock().unwrap(),
+                "oracle-margin",
+            )
+            .open(&OpenRequest {
+                business_id: Some(BusinessId::parse("oracle-margin").unwrap()),
+                tool: OperationTool::X402CreatePayment,
+                kind: OperationKind::X402Payment,
+                intent: IntentSlot::X402 {
+                    intent_digest: digest,
+                    intent: X402Intent {
+                        network: requirements.network.clone(),
+                        asset: requirements.asset.clone(),
+                        payer,
+                        pay_to: requirements.pay_to.clone(),
+                        amount: requirements.amount.clone(),
+                    },
+                },
+                envelope_xdr: None,
+                prepared_decision: None,
+                rule_ttl_ms: Some(600_000),
+            })
+            .unwrap() else {
+                panic!("the operation is new");
+            };
+            {
+                use stellar_agent_network::policy_state::{
+                    ApprovalRecorder, ConsentPayload, ConsentRow, PendingApprovalFacts,
+                };
+                let mut audit = writer.lock().unwrap();
+                let mut recorder =
+                    ApprovalRecorder::new(&store, profile, &mut *audit, "oracle-margin-approval");
+                let view = recorder
+                    .open_pending(
+                        operation.id(),
+                        &PendingApprovalFacts {
+                            nonce: entry.approval_nonce.clone(),
+                            kind: ApprovedKind::X402Payment,
+                            subject_kind: approval.subject_kind(),
+                            subject: approval.subject(),
+                            intent_digest: digest,
+                            created_at_ms: approval.created_at_ms(),
+                            waiting_expires_at_ms: approval.expires_at_ms(),
+                            rule_ttl_ms: approval.expires_at_ms() - approval.created_at_ms(),
+                        },
+                        stellar_agent_core::audit_log::PolicyDecision::RequireApproval,
+                    )
+                    .unwrap();
+                let stored = approvals.get(&entry.approval_nonce).unwrap();
+                recorder
+                    .record_consent(
+                        view.record.id,
+                        &approval,
+                        &ConsentPayload::new(
+                            blob,
+                            stored.mainnet_presence.clone().unwrap(),
+                            stored.process_uid.clone(),
+                            ConsentRow::Written,
+                        ),
+                    )
+                    .unwrap();
+            }
+            use stellar_agent_core::mainnet::decision::{
+                EvaluationScope, MainnetEvaluationRequest, evaluate_mainnet,
+            };
+            use stellar_agent_core::policy::v1::{ActionKind, ValueClass, ValueLeg};
+            use stellar_agent_core::policy::{McpToolRegistration, ToolDescriptor, ToolValueKind};
+            let mut descriptor = ToolDescriptor::from_registration(&McpToolRegistration {
+                name: "stellar_x402_create_payment",
+                destructive_hint: true,
+                read_only_hint: false,
+                chain_id_required: true,
+                value_kind: ToolValueKind::MovesValue,
+            });
+            descriptor.chain_id = profile.chain_id.caip2_str().to_owned();
+            let decision = evaluate_mainnet(
+                &policy,
+                EvaluationScope::Classic,
+                stellar_agent_network::clock::now_ms().unwrap(),
+                MainnetEvaluationRequest {
+                    chain_id: profile.chain_id.caip2_str(),
+                    tool: &descriptor,
+                    args: &serde_json::json!({}),
+                    profile,
+                    value: Some(ValueClass::single(ValueLeg {
+                        kind: ActionKind::X402Payment,
+                        amount: Some(i128::from(AMOUNT)),
+                        asset: Some(requirements.asset.clone()),
+                        destination: Some(requirements.pay_to.clone()),
+                    })),
+                    account_view: None,
+                    identity_view: None,
+                    counterparty_cache: None,
+                    sep10_sessions: None,
+                    sep45_sessions: None,
+                },
+            )
+            .unwrap();
+            let primary_client = context.primary_client().unwrap();
+            let gates = AtomicUsize::new(0);
+            let exposures = AtomicUsize::new(0);
+            let result = X402MainnetProofs::new(
+                &context,
+                &policy,
+                &enablement,
+                &MainnetAuthority::from_decision(&decision, Some(&approval)).unwrap(),
+                &signer,
+                &signing_handle,
+                readiness,
+                &store,
+            )
+            .with_operation(stellar_agent_network::operation_entry::next_attempt_link(
+                &operation,
+            ))
+            .create_payment_with_timeout(
+                &primary_client,
+                &requirements,
+                MainnetConsumer::X402Create,
+                CrossCheckValue::Amount {
+                    asset: &stellar_agent_core::asset_id::CanonicalAsset::Contract(
+                        ASSET.to_owned(),
+                    ),
+                    base_units: i128::from(AMOUNT),
+                },
+                tokio::time::Instant::now() + GENEROUS_DEADLINE,
+                Duration::from_secs(60),
+                |_| {
+                    gates.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+                |_, send_by_ms| {
+                    let started = OperationRecorder::new(
+                        &store,
+                        profile,
+                        &mut *writer.lock().unwrap(),
+                        "oracle-margin",
+                    )
+                    .begin_attempt(
+                        &operation,
+                        &AttemptRequest {
+                            envelope: None,
+                            authorization: AttemptAuthorization::Linked,
+                            send_by_ms,
+                        },
+                    )
+                    .unwrap();
+                    Ok(Some(stellar_agent_network::OperationAttempt {
+                        operation_id: operation.id(),
+                        attempt_index: started.attempt_index,
+                    }))
+                },
+                Box::new(|_| {
+                    exposures.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+            )
+            .await;
+            let result = result.map(|authorized| authorized.payment);
+            assert!(
+                matches!(result, Err(X402Error::Margin)),
+                "{case}: expected Margin when oracle ledger 1007 leaves 5 ledgers before 1012, got {result:?}"
+            );
+            assert_eq!(
+                result.unwrap_err().wire_code(),
+                "network.mainnet_authorization_refused",
+                "{case}"
+            );
+            assert_eq!(
+                gates.load(Ordering::SeqCst),
+                0,
+                "{case}: nothing transmitted"
+            );
+            assert_eq!(
+                exposures.load(Ordering::SeqCst),
+                0,
+                "{case}: nothing exposed"
+            );
+            assert_eq!(
+                rpc_request_count(&server, "simulateTransaction").await,
+                1,
+                "{case}: only unsigned simulation ran"
+            );
+        }
+    }
 }
 
 /// A simulation answer's `error` string reaches the refusal detail of both
@@ -3757,6 +4208,7 @@ async fn x402_additive_payment_api_preserves_callers() {
         tokio::time::Instant::now() + GENEROUS_DEADLINE,
         Duration::from_millis(250),
         None,
+        None,
         |_| {
             gate_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -4127,6 +4579,7 @@ async fn x402_signed_simulation_busy_retry_cuts_off_at_send_by() {
             TESTNET_PASSPHRASE,
             tokio::time::Instant::now() + GENEROUS_DEADLINE,
             Duration::from_secs(60),
+            None,
             None,
             |_| Ok(()),
         )
