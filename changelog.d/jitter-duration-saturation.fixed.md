@@ -1,1 +1,1 @@
-- Saturate a retry delay built from a duration longer than `u64` nanoseconds instead of wrapping it to zero.
+- The network crate's retry policy caps a jitter delay at `u64::MAX` nanoseconds when a delay setting is longer than that. Thanks to @Beehtrix.
