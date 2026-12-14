@@ -1058,6 +1058,14 @@ pub fn cache_file_path(cache_dir: &Path, home_domain: &str) -> PathBuf {
 /// Minimum header size for the [cache format](crate::counterparty::cache#cache-file-format-v2), with a one-byte domain.
 const CACHE_HEADER_MIN_LEN: usize = HMAC_TAG_LEN + 2 + 1 + 8 + 4;
 
+/// Maximum header size for the [cache format](crate::counterparty::cache#cache-file-format-v2), with the longest valid domain.
+const CACHE_HEADER_MAX_LEN: usize =
+    HMAC_TAG_LEN + 2 + stellar_agent_core::counterparty::MAX_HOME_DOMAIN_BYTES + 8 + 4;
+
+/// Maximum cache file size the reader accepts: the longest header and a body
+/// of [`MAX_BODY_BYTES`](crate::counterparty::fetch::MAX_BODY_BYTES).
+const CACHE_FILE_MAX_LEN: usize = CACHE_HEADER_MAX_LEN + crate::counterparty::fetch::MAX_BODY_BYTES;
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Cache I/O
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1127,14 +1135,17 @@ fn write_cache_atomic(
 
 /// Reads the [cache format](crate::counterparty::cache#cache-file-format-v2) and returns authenticated domain, body bytes and fetch time.
 ///
-/// Returns `Io` for read errors, `CacheInvalid` for malformed or truncated
-/// headers, invalid domains or truncated bodies, and `HmacMismatch` for failed authentication.
-/// Trailing bytes after the declared body are ignored.
+/// Returns `Io` for read errors, `CacheInvalid` for files over
+/// `CACHE_FILE_MAX_LEN` bytes, malformed or truncated headers, invalid
+/// domains, bodies over `MAX_BODY_BYTES` or truncated bodies, and
+/// `HmacMismatch` for failed authentication.
+/// Trailing bytes after the declared body are ignored within the file size limit.
 fn read_and_verify_cache(
     path: &Path,
     hmac_key: &[u8],
 ) -> Result<(String, Vec<u8>, SystemTime), CounterpartyError> {
-    let file_bytes = std::fs::read(path).map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
+    let file = std::fs::File::open(path).map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
+    let file_bytes = read_cache_bytes(file)?;
 
     if file_bytes.len() < CACHE_HEADER_MIN_LEN {
         return Err(CounterpartyError::CacheInvalid {
@@ -1206,6 +1217,15 @@ fn read_and_verify_cache(
     let body_len = u32::from_be_bytes(body_len_bytes) as usize;
     let rest = &rest[4..];
 
+    if body_len > crate::counterparty::fetch::MAX_BODY_BYTES {
+        return Err(CounterpartyError::CacheInvalid {
+            detail: format!(
+                "cache body exceeds the limit of {} bytes",
+                crate::counterparty::fetch::MAX_BODY_BYTES
+            ),
+        });
+    }
+
     if rest.len() < body_len {
         return Err(CounterpartyError::CacheInvalid {
             detail: "cache file truncated in TOML body bytes".to_owned(),
@@ -1218,6 +1238,28 @@ fn read_and_verify_cache(
     let fetched_at = fetched_at_from_unix_s(fetched_at_i64_to_unix_s(fetched_at_unix_s))?;
 
     Ok((home_domain, body.to_vec(), fetched_at))
+}
+
+/// Reads at most one byte past `CACHE_FILE_MAX_LEN`, so an oversized file is
+/// refused without reading the rest of it. File metadata is not consulted, as
+/// the file can grow after it is opened.
+///
+/// Returns `Io` for read errors and `CacheInvalid` for more than
+/// `CACHE_FILE_MAX_LEN` bytes.
+fn read_cache_bytes(reader: impl std::io::Read) -> Result<Vec<u8>, CounterpartyError> {
+    use std::io::Read as _;
+
+    let mut file_bytes = Vec::new();
+    reader
+        .take(CACHE_FILE_MAX_LEN as u64 + 1)
+        .read_to_end(&mut file_bytes)
+        .map_err(|e| CounterpartyError::Io { kind: e.kind() })?;
+    if file_bytes.len() > CACHE_FILE_MAX_LEN {
+        return Err(CounterpartyError::CacheInvalid {
+            detail: format!("cache file exceeds the limit of {CACHE_FILE_MAX_LEN} bytes"),
+        });
+    }
+    Ok(file_bytes)
 }
 
 /// Reads a cache file, verifies HMAC, parses body, and checks TTL.
@@ -1549,6 +1591,125 @@ mod tests {
         );
     }
 
+    /// The longest valid home domain: four labels of 63, 63, 63 and 63 bytes.
+    fn longest_home_domain() -> String {
+        ["a", "b", "c", "d"].map(|c| c.repeat(63)).join(".")
+    }
+
+    /// Writes an entry for `home_domain` sealed under `key`, then appends `trailing` bytes.
+    fn write_entry(
+        dir: &Path,
+        home_domain: &str,
+        key: &[u8],
+        fetched_at: u64,
+        body: &[u8],
+        trailing: usize,
+    ) -> PathBuf {
+        let tag =
+            compute_hmac_v2(key, home_domain, fetched_at_unix_s_to_i64(fetched_at), body).unwrap();
+        let path = cache_file_path(dir, home_domain);
+        write_cache_atomic(dir, &path, &tag, home_domain, fetched_at, body).unwrap();
+        if trailing > 0 {
+            use std::io::Write as _;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(&vec![b'#'; trailing]).unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn oversized_cache_body_returns_cache_invalid() {
+        let dir = TempDir::new().unwrap();
+        let key = [0xAB_u8; 32];
+        let body = vec![b'a'; crate::counterparty::fetch::MAX_BODY_BYTES + 1];
+        for (label, sealing_key) in [("valid tag", [0xAB_u8; 32]), ("invalid tag", [0xCD_u8; 32])] {
+            let path = write_entry(
+                dir.path(),
+                "circle.com",
+                &sealing_key,
+                TEST_FETCHED_AT,
+                &body,
+                0,
+            );
+            let result = read_and_verify_cache(&path, &key);
+            assert!(
+                matches!(result, Err(CounterpartyError::CacheInvalid { .. })),
+                "{label}: expected CacheInvalid, got: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_body_at_limit_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let key = [0xAB_u8; 32];
+        let home_domain = longest_home_domain();
+        let body = vec![b'a'; crate::counterparty::fetch::MAX_BODY_BYTES];
+        // The cache file name would carry the whole domain and pass the
+        // 255-byte file name limit, so the entry is written under a short name.
+        let tag = compute_hmac_v2(
+            &key,
+            &home_domain,
+            fetched_at_unix_s_to_i64(TEST_FETCHED_AT),
+            &body,
+        )
+        .unwrap();
+        let path = dir.path().join("longest.toml.cache");
+        write_cache_atomic(
+            dir.path(),
+            &path,
+            &tag,
+            &home_domain,
+            TEST_FETCHED_AT,
+            &body,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().len(),
+            CACHE_FILE_MAX_LEN as u64
+        );
+
+        let (recovered_domain, read_body, fetched_at) = read_and_verify_cache(&path, &key).unwrap();
+        assert_eq!(read_body, body);
+        assert_eq!(recovered_domain, home_domain);
+        assert_eq!(
+            fetched_at,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(TEST_FETCHED_AT)
+        );
+    }
+
+    #[test]
+    fn oversized_cache_file_with_short_declared_body_is_rejected() {
+        let dir = TempDir::new().unwrap();
+        let key = [0xAB_u8; 32];
+        let body = b"VERSION = \"2.0.0\"";
+        let header_len = HMAC_TAG_LEN + 2 + "circle.com".len() + 8 + 4;
+        let trailing = CACHE_FILE_MAX_LEN + 1 - header_len - body.len();
+        let path = write_entry(
+            dir.path(),
+            "circle.com",
+            &key,
+            TEST_FETCHED_AT,
+            body,
+            trailing,
+        );
+        let result = read_and_verify_cache(&path, &key);
+        assert!(
+            matches!(result, Err(CounterpartyError::CacheInvalid { .. })),
+            "expected CacheInvalid, got: {result:?}"
+        );
+
+        // An endless source ends the read one byte past the limit.
+        let result = read_cache_bytes(std::io::repeat(b'#'));
+        assert!(
+            matches!(result, Err(CounterpartyError::CacheInvalid { .. })),
+            "expected CacheInvalid, got: {result:?}"
+        );
+    }
+
     /// A cache file with a control character in the home_domain must fail with
     /// `CacheInvalid` (strict RFC 1035 LDH gate at cache-read).
     #[test]
@@ -1791,6 +1952,48 @@ mod tests {
             resolver.read_stale_binding(home_domain),
             Err(CounterpartyError::KeyMatchesOwnerPublicKey)
         ));
+    }
+
+    /// Listing returns the valid entry and skips an authenticated, unexpired
+    /// entry whose trailing bytes take its file past `CACHE_FILE_MAX_LEN`.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listing_skips_oversized_cache_entries() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
+        let profile_name = "oversized-listing";
+        let key = [0x11_u8; HMAC_KEY_LEN];
+        set_cache_key_value(profile_name, &base64_encode_key(&key));
+        let dir = TempDir::new().unwrap();
+        let body = b"VERSION = \"2.0.0\"\nACCOUNTS = [\"GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY\"]\n";
+        let fetched_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        write_entry(dir.path(), "circle.com", &key, fetched_at, body, 0);
+        write_entry(
+            dir.path(),
+            "oversized.example",
+            &key,
+            fetched_at,
+            body,
+            CACHE_FILE_MAX_LEN,
+        );
+        let resolver = StellarTomlResolver::new(
+            profile_name,
+            KeyringEntryRef::default_counterparty_key(profile_name),
+            dir.path(),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let domains: Vec<String> = resolver
+            .list_cached()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|binding| binding.home_domain)
+            .collect();
+        assert_eq!(domains, ["circle.com"]);
     }
 
     /// The load branch of the lazy-mint path refuses a cache key equal to the
