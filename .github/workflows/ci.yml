@@ -619,6 +619,14 @@ jobs:
       - name: Self-test the publish tier check
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: .github/scripts/test-publish-crates-check.sh
+      - name: Self-test release notes
+        if: needs.changes.outputs.selftest_scripts != 'false'
+        run: bash .github/scripts/test-release-notes.sh
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: shellcheck@0.11.0
+      - name: Shellcheck release notes scripts
+        run: shellcheck -s bash .github/scripts/release/notes.sh .github/scripts/test-release-notes.sh
       - name: Check the publish tiers
         run: .github/scripts/publish-crates.sh --check
       # Pull requests into next leave the archive for the release pull request into main to rebuild and verify.

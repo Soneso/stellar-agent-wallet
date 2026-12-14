@@ -24,6 +24,9 @@ ENV = {"EVENT_NAME": "pull_request", "BASE_REF": "next", "BASE_SHA": "a" * 40, "
 PATHS = {
     ".config/nextest.toml": {"scripts"},
     ".github/scripts/check-workflow-invariants.py": GROUPS,
+    ".github/scripts/release/notes.sh": GROUPS,
+    ".github/scripts/test-release-notes.sh": GROUPS,
+    ".github/release-notes/1.0.0.md": GROUPS,
     "unrelated.txt": set(),
     "build.rs": {"rust"},
     "nested/deep/build.rs": {"rust"},

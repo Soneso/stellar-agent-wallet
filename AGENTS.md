@@ -13,5 +13,7 @@ Use these guide sections while working:
 - [Commit and pull request conventions](CONTRIBUTING.md#commit-and-pull-request-conventions)
 - [Review process](CONTRIBUTING.md#review-process)
 
+Tests never read `CHANGELOG.md`, because release preparation rewrites it.
+
 The [review checklist](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/maintainers/review-checklist.md#self-review-before-you-open-a-pull-request) covers self-review.
 The [wallet skill](skills/stellar-agent-wallet/SKILL.md) explains wallet behavior.

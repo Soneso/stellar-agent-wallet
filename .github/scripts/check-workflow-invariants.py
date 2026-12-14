@@ -946,6 +946,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-check-test-results.py": "scripts",
 
         ".github/scripts/test-publish-crates-check.sh": "scripts",
+        "bash .github/scripts/test-release-notes.sh": "scripts",
         "bash .github/scripts/test-check-no-direct-sasignersetbaselined-emit.sh": "rust",
         "bash .github/scripts/test-check-ref-on-main.sh": "scripts",
         "bash .github/scripts/test-run-testnet-acceptance.sh": "rust",
@@ -3264,7 +3265,7 @@ class Checker:
         headers = [i for i, step in enumerate(steps) if step.get("name") == "Verify CHANGELOG version header exists"]
         pending = [(i, step) for i, step in enumerate(steps)
                    if step.get("name") == "Verify no pending changelog fragments"]
-        if (len(headers) != 1 or len(pending) != 1 or pending[0][0] != headers[0] + 1
+        if (len(headers) != 1 or len(pending) != 1 or pending[0][0] != headers[0] + 2
                 or self.may_skip(job) or "needs" in job or self.may_skip(pending[0][1])
                 or pending[0][1].get("shell") != "bash"
                 or self.run_text(pending[0][1]).strip() != PENDING_FRAGMENTS):
