@@ -32,7 +32,7 @@ def block(source, name):
 
 
 def executable(path, source):
-    path.write_text("#!" + sys.executable + "\n" + textwrap.dedent(source))
+    path.write_text("#!" + sys.executable + "\n" + textwrap.dedent(source), encoding="utf-8", newline="\n")
     path.chmod(0o755)
 
 
@@ -42,20 +42,20 @@ def case(source, name):
         tools, assets, release = (root / n for n in ("bin", "assets", "release"))
         tools.mkdir()
         assets.mkdir()
-        fixture = json.loads((ROOT / ".github/scripts/fixtures/stellar-agent-0.1.0-alpha.12.intoto.jsonl").read_text())
+        fixture = json.loads((ROOT / ".github/scripts/fixtures/stellar-agent-0.1.0-alpha.12.intoto.jsonl").read_text(encoding="utf-8"))
         statement = json.loads(base64.b64decode(fixture["dsseEnvelope"]["payload"]))
         invocation = statement["predicate"]["invocation"]
         environment = invocation["environment"]
         tag = environment["github_ref"].removeprefix("refs/tags/")
         repository = invocation["configSource"]["uri"].split("github.com/", 1)[1].split("@")[0]
-        sums = (ROOT / ".github/scripts/fixtures/SHA256SUMS").read_text()
+        sums = (ROOT / ".github/scripts/fixtures/SHA256SUMS").read_text(encoding="utf-8")
         archives = [line[66:] for line in sums.splitlines()]
         provenance = "stellar-agent-" + tag.removeprefix("v") + ".intoto.jsonl"
         names = archives + ["SHA256SUMS"] + [n + ".sigstore.json" for n in archives + ["SHA256SUMS"]] + [provenance]
         for n in names:
-            (assets / n).write_text("fixture")
-        (assets / "SHA256SUMS").write_text(sums)
-        (assets / provenance).write_text(json.dumps(fixture))
+            (assets / n).write_text("fixture", encoding="utf-8", newline="\n")
+        (assets / "SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
+        (assets / provenance).write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
         document = {"isDraft": False, "assets": [{"name": n} for n in names]}
         if name == "draft":
             document["isDraft"] = True
@@ -70,12 +70,12 @@ def case(source, name):
         elif name == "duplicate":
             document["assets"].append(document["assets"][0])
         elif name == "four-archives":
-            (assets / "SHA256SUMS").write_text("\n".join(sums.splitlines()[1:]) + "\n")
+            (assets / "SHA256SUMS").write_text("\n".join(sums.splitlines()[1:]) + "\n", encoding="utf-8", newline="\n")
             document["assets"] = [a for a in document["assets"] if a["name"] not in (archives[0], archives[0] + ".sigstore.json")]
         metadata = root / "metadata.json"
-        metadata.write_text(json.dumps(document))
+        metadata.write_text(json.dumps(document), encoding="utf-8", newline="\n")
         log = root / "calls"
-        log.write_text("")
+        log.write_text("", encoding="utf-8", newline="\n")
         env = dict(os.environ, PATH=str(tools) + os.pathsep + os.environ["PATH"], CALLS=str(log),
                    ASSETS=str(assets), METADATA=str(metadata), TAG=tag, GITHUB_REPOSITORY=repository,
                    RELEASE_DIR=str(release), RUNNER_TEMP=str(root), SOURCE_SHA=environment["github_sha1"],
@@ -83,10 +83,10 @@ def case(source, name):
         executable(tools / "gh", '''
             import fnmatch, json, os, pathlib, shutil, sys
             args = sys.argv[1:]
-            with open(os.environ["CALLS"], "a") as out:
+            with open(os.environ["CALLS"], "a", encoding="utf-8", newline="\\n") as out:
                 out.write(json.dumps(args) + "\\n")
             assert args[:1] == ["release"] and args[2:5] == [os.environ["TAG"], "--repo", os.environ["GITHUB_REPOSITORY"]]
-            data = json.loads(pathlib.Path(os.environ["METADATA"]).read_text())
+            data = json.loads(pathlib.Path(os.environ["METADATA"]).read_text(encoding="utf-8"))
             if args[1] == "view":
                 assert args[5:] == ["--json", "isDraft,assets"]
                 print(json.dumps(data))
@@ -102,9 +102,9 @@ def case(source, name):
         verifying = name.startswith(("verify-", "digest-", "verifier-", "provenance-", "run-"))
         if not verifying:
             result = subprocess.run(["bash", "-c", block(source, "Download the published release assets")],
-                                    env=env, cwd=ROOT, capture_output=True, text=True)
+                                    env=env, cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
             assert (result.returncode == 0) == (name == "assets-success"), f"{name}: acceptance differs: {result.stderr}"
-            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
             assert calls[0][1] == "view", f"{name}: inventory must be read first"
             if name == "draft":
                 assert len(calls) == 1, f"{name}: draft downloaded assets"
@@ -117,14 +117,14 @@ def case(source, name):
         for directory in ("all-artifacts", "release-combined", "provenance"):
             (release / directory).mkdir(parents=True)
         for n in archives:
-            (release / "all-artifacts" / n).write_text("fixture")
+            (release / "all-artifacts" / n).write_text("fixture", encoding="utf-8", newline="\n")
         if name == "verify-hidden":
             (release / "all-artifacts" / archives[0]).rename(release / "all-artifacts" / ("." + archives[0]))
-        (release / "release-combined/SHA256SUMS").write_text(sums)
+        (release / "release-combined/SHA256SUMS").write_text(sums, encoding="utf-8", newline="\n")
         if name != "provenance-zero":
-            (release / "provenance" / provenance).write_text(json.dumps(fixture))
+            (release / "provenance" / provenance).write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
         if name == "provenance-two":
-            (release / "provenance/extra.intoto.jsonl").write_text(json.dumps(fixture))
+            (release / "provenance/extra.intoto.jsonl").write_text(json.dumps(fixture), encoding="utf-8", newline="\n")
         if name == "run-binding":
             env["RELEASE_RUN_ID"] = "999"
         env["BAD_DIGEST"] = "1" if name == "digest-failure" else ""
@@ -132,7 +132,7 @@ def case(source, name):
         verifier_source = '''
             import json, os, sys
             args = sys.argv[1:]
-            with open(os.environ["CALLS"], "a") as out:
+            with open(os.environ["CALLS"], "a", encoding="utf-8", newline="\\n") as out:
                 out.write(json.dumps(args) + "\\n")
             assert args[0] == "verify-artifact" and args[2] == "--provenance-path"
             assert args[4:8] == ["--source-uri", "github.com/" + os.environ["GITHUB_REPOSITORY"], "--source-tag", os.environ["TAG"]]
@@ -145,7 +145,7 @@ def case(source, name):
             assert sys.argv[1:-2] == ["--proto", "=https", "--tlsv1.2", "--fail", "--silent", "--show-error", "--location",
                 "https://github.com/slsa-framework/slsa-verifier/releases/download/v2.7.1/slsa-verifier-linux-amd64"]
             assert sys.argv[-2] == "--output"
-            pathlib.Path(sys.argv[-1]).write_text(os.environ["VERIFIER_SOURCE"])
+            pathlib.Path(sys.argv[-1]).write_text(os.environ["VERIFIER_SOURCE"], encoding="utf-8", newline="\\n")
         ''')
         executable(tools / "sha256sum", '''
             import os, pathlib, sys
@@ -155,10 +155,10 @@ def case(source, name):
             sys.exit(1 if os.environ["BAD_DIGEST"] else 0)
         ''')
         result = subprocess.run(["bash", "-c", block(source, "Verify provenance signatures and run binding")],
-                                env=env, cwd=ROOT, capture_output=True, text=True)
+                                env=env, cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
         success = name in ("verify-success", "verify-hidden")
         assert (result.returncode == 0) == success, f"{name}: acceptance differs: {result.stderr}"
-        calls = [json.loads(line) for line in log.read_text().splitlines()]
+        calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         expected = 0 if name in ("digest-failure", "provenance-zero", "provenance-two") else 1 if name == "verifier-failure" else 5
         assert len(calls) == expected, f"{name}: expected {expected} verifier calls, got {len(calls)}"
         if name == "digest-failure":
@@ -187,7 +187,7 @@ def main():
     parser.add_argument("--mutations", action="store_true")
     parser.add_argument("--workflow", type=Path, default=WORKFLOW)
     args = parser.parse_args()
-    source = args.workflow.read_text()
+    source = args.workflow.read_text(encoding="utf-8")
     try:
         for name in ([args.case] if args.case else CASES):
             case(source, name)
@@ -197,13 +197,14 @@ def main():
                 path = Path(scratch) / "publish.yml"
                 for name, (old, new) in MUTATIONS.items():
                     assert source.count(old) == 1, f"{name}: mutation target differs"
-                    path.write_text(source.replace(old, new, 1))
+                    path.write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
                     result = subprocess.run([sys.executable, __file__, "--case", name, "--workflow", str(path)],
-                                            capture_output=True, text=True)
+                                            capture_output=True, text=True, encoding="utf-8",
+                                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                     assert result.returncode == 1 and f"FAIL {name}:" in result.stderr, f"{name}: mutant survives: {result.stderr}"
-                    path.write_text(source)
+                    path.write_text(source, encoding="utf-8", newline="\n")
                     assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest()
-                    case(path.read_text(), name)
+                    case(path.read_text(encoding="utf-8"), name)
                     print("ok mutation/control", name)
     except AssertionError as error:
         print("FAIL", error, file=sys.stderr)

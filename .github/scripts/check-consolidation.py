@@ -127,6 +127,7 @@ import fnmatch
 import itertools
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -196,7 +197,7 @@ ANALYSES, LEXED = {}, {}
 
 
 def git(*args, check=True):
-    result = subprocess.run(['git', *args], capture_output=True, text=True)
+    result = subprocess.run(['git', *args], capture_output=True, text=True, encoding='utf-8')
     if check and result.returncode:
         raise ValueError(f'git {" ".join(args)}: {result.stderr.strip()}')
     return result.stdout if check else (result.returncode, result.stdout.strip())
@@ -588,7 +589,7 @@ class Tree:
         if path not in self.blobs:
             return None
         if path not in self.texts:
-            self.texts[path] = (pathlib.Path(path).read_text() if self.rev is None
+            self.texts[path] = (pathlib.Path(path).read_text(encoding='utf-8') if self.rev is None
                                 else git('cat-file', 'blob', self.blobs[path]))
         return self.texts[path]
 
@@ -666,13 +667,13 @@ class Tree:
             for kind in ('lib', 'bin', 'test', 'bench', 'example'):
                 for entry in manifest.get(kind, []) if kind != 'lib' else [manifest.get('lib', {})]:
                     if 'path' in entry:
-                        root(os.path.normpath(f'{directory}/{entry["path"]}'), kind not in ('lib', 'bin'))
+                        root(posixpath.normpath(f'{directory}/{entry["path"]}'.replace('\\', '/')), kind not in ('lib', 'bin'))
         declared, row_errors = form_rows(self, unresolved)
         queue = [(path, True) for path in roots if path in self.blobs]
         seen = set(queue)
         while queue:
             path, mod_rs = queue.pop()
-            here = os.path.dirname(path) if mod_rs else path[:-3]
+            here = posixpath.dirname(path) if mod_rs else path[:-3]
             for kind, value, test, line in self.analysis(path)['forms']:
                 if kind == 'unresolved':
                     row = declared.get((path, line, value))
@@ -680,7 +681,7 @@ class Tree:
                 elif kind == 'mod':
                     found = [(f'{here}/{value}.rs', test, False), (f'{here}/{value}/mod.rs', test, True)]
                 else:
-                    found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]
+                    found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\', '/'))), test, True)]
                 for target, gated, child_rs in found:
                     if target in self.blobs:
                         # Edges join (file, mod.rs mode) nodes: each way of loading a

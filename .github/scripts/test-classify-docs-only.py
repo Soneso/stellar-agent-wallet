@@ -68,7 +68,7 @@ def git(root, *args):
     env = dict(os.environ, GIT_AUTHOR_NAME="Fixture", GIT_COMMITTER_NAME="Fixture",
                GIT_AUTHOR_EMAIL="fixture", GIT_COMMITTER_EMAIL="fixture",
                GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
-    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True,
+    return subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True, encoding="utf-8",
                           env=env).stdout.strip()
 
 
@@ -79,7 +79,7 @@ def write(root, files):
         if body is None:
             path.unlink()
         else:
-            path.write_text(body)
+            path.write_text(body, encoding="utf-8", newline="\n")
 
 
 def classify(root, environ):
@@ -87,7 +87,8 @@ def classify(root, environ):
            if key not in ("EVENT_NAME", "BASE_REF", "BASE_SHA", "HEAD_SHA", "REF",
                           "BEFORE_SHA", "AFTER_SHA", "FORCED")}
     env.update(environ)
-    result = subprocess.run([sys.executable, str(SCRIPT.resolve())], cwd=root, capture_output=True, text=True,
+    env["PYTHONIOENCODING"] = "utf-8"
+    result = subprocess.run([sys.executable, str(SCRIPT.resolve())], cwd=root, capture_output=True, text=True, encoding="utf-8",
                             env=env, check=False)
     return result.returncode, result.stdout
 

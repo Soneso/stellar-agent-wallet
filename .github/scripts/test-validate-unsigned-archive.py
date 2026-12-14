@@ -101,7 +101,8 @@ CASES = [
 def run(tar_path, out_dir, arch):
     return subprocess.run(
         [sys.executable, str(SCRIPT), str(tar_path), str(out_dir), arch],
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False,
     )
 
 

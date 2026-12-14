@@ -221,16 +221,17 @@ def workspace(tmp, lib_extra="", tests=None, files=None):
     for relative, body in write.items():
         path = root / relative
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
+        path.write_text(body, encoding="utf-8", newline="\n")
     return root
 
 
 def run(root, registry):
     path = root / "registry.tsv"
     path.write_text(registry if isinstance(registry, str) else
-                    "".join("\t".join(row) + "\n" for row in registry))
+                    "".join("\t".join(row) + "\n" for row in registry), encoding="utf-8", newline="\n")
     result = subprocess.run([sys.executable, str(SCRIPT.resolve()), "--root", str(root), "--registry", str(path)],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
     return result.returncode, result.stdout + result.stderr
 
 

@@ -67,7 +67,7 @@ def load():
 
 
 def save(state):
-    with open(state_path, "w", encoding="utf-8") as handle:
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(state, handle)
 
 
@@ -119,7 +119,7 @@ for hook in state["hooks"]:
             env = dict(os.environ)
             env.update(hook["env"])
             result = subprocess.run(["bash", "-c", os.environ["TAKE_SCRIPT"]], env=env,
-                                    capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                                    capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL)
             state = load()
             state["nested"].append({"run": hook["env"]["TAKE_RUN"], "rc": result.returncode,
                                     "stdout": result.stdout, "stderr": result.stderr})
@@ -496,7 +496,7 @@ def run_case(case, script, bindir, ignore_pagination_flag=False):
             "calls": [], "comments": {}, "nested": [],
         }
         state_path = tmp / "state.json"
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         env = {
             "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
             "TAKE_STATE": str(state_path), "TAKE_SCRIPT": script, "TAKE_RUN": "R",
@@ -505,7 +505,7 @@ def run_case(case, script, bindir, ignore_pagination_flag=False):
         }
         for _ in range(case.repeats):
             result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                    text=True, stdin=subprocess.DEVNULL, timeout=60)
+                                    text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
             if result.returncode:
                 break
         final = json.loads(state_path.read_text(encoding="utf-8"))
@@ -597,17 +597,17 @@ def run_mutations(script, bindir):
             continue
         mutant = script.replace(old, new, 1)
         scratch = pathlib.Path(bindir) / 'take.sh'
-        scratch.write_text(mutant)
+        scratch.write_text(mutant, encoding="utf-8", newline="\n")
         for case_name in selected:
-            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
+            problems = run_case(cases[case_name], scratch.read_text(encoding="utf-8"), bindir, 'pagination' in name)
             if not problems:
                 print(f"FAIL  mutation {name}: {case_name} stayed green")
                 failures += 1
             else:
                 print(f"ok    mutation {name}: {case_name} turns red")
-        scratch.write_text(script)
+        scratch.write_text(script, encoding="utf-8", newline="\n")
         for case_name in selected:
-            problems = run_case(cases[case_name], scratch.read_text(), bindir, 'pagination' in name)
+            problems = run_case(cases[case_name], scratch.read_text(encoding="utf-8"), bindir, 'pagination' in name)
             if problems:
                 print(f"FAIL  restored {name}: {case_name}: {problems}")
                 failures += 1
@@ -630,7 +630,7 @@ def main():
         print("ok    workflow structure")
     with tempfile.TemporaryDirectory() as bindir:
         stub = pathlib.Path(bindir) / "gh"
-        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8")
+        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         for case in CASES:
             problems = run_case(case, script, bindir)

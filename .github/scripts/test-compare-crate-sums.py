@@ -146,7 +146,8 @@ def main():
             sums_path.write_bytes(sums if isinstance(sums, bytes) else sums.encode("ascii"))
             result = subprocess.run(
                 [sys.executable, str(SCRIPT), str(sums_path), str(pkg), version],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8",
+                env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False,
             )
             stream, other = (result.stdout, result.stderr) if want_rc == 0 else (result.stderr, result.stdout)
             if (

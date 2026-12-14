@@ -442,6 +442,7 @@ def cargo_listing(configuration, packages, workspace, problems):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if result.returncode != 0:
@@ -484,6 +485,7 @@ def cargo_listing(configuration, packages, workspace, problems):
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                encoding="utf-8",
                 check=False,
             )
             if listing.returncode != 0:
@@ -514,6 +516,7 @@ def target_libdir(problems):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     if result.returncode != 0 or not result.stdout.strip():
@@ -613,7 +616,7 @@ def main(argv):
 
     if args.listing_file is not None:
         try:
-            entries = json.loads(args.listing_file.read_text())
+            entries = json.loads(args.listing_file.read_text(encoding="utf-8"))
         except (OSError, ValueError) as error:
             problems.append(f"the listing file cannot be read: {error}")
             return report(problems)

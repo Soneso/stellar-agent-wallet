@@ -101,26 +101,46 @@ class Selection(unittest.TestCase):
             with patch.object(selector, "collect", side_effect=[(files, ""), ([], "")]):
                 self.assert_deploy_output("false", expected)
 
-    def assert_deploy_output(self, expected, groups, env=ENV):
+    def assert_deploy_output(self, expected, groups, env=ENV, windows="false"):
         output = io.StringIO()
         with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(output), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(selector.main(), 0)
         self.assertEqual(output.getvalue(), "".join(f"selftest_{g}={'true' if g in groups else 'false'}\n"
                                                   for g in ("scripts", "rust", "docs", "preflight"))
-                         + f"deploy_macos={expected}\n")
+                         + f"deploy_macos={expected}\nwindows_gates={windows}\n")
 
     def test_deploy_paths(self):
-        for path, expected, groups in (
-                ("crates/example/src/lib.rs", "false", {"rust"}),
-                ("scripts/deploy/mcp-launch", "true", GROUPS),
-                (".github/workflows/ci.yml", "true", GROUPS),
-                (".github/scripts/check-workflow-invariants.py", "false", GROUPS),
-                (".github/scripts/classify-self-tests.py", "true", GROUPS),
-                (".github/scripts/changed_paths.py", "true", GROUPS)):
+        for path, expected, groups, windows in (
+                ("crates/example/src/lib.rs", "false", {"rust"}, "false"),
+                ("scripts/deploy/mcp-launch", "true", GROUPS, "false"),
+                (".github/workflows/ci.yml", "true", GROUPS, "true"),
+                (".github/scripts/check-workflow-invariants.py", "false", GROUPS, "true"),
+                (".github/scripts/classify-self-tests.py", "true", GROUPS, "true"),
+                (".github/scripts/changed_paths.py", "true", GROUPS, "true")):
             with self.subTest(path=path), patch.object(changed_paths, "changed_files",
                                                      side_effect=[[path], []]):
-                self.assert_deploy_output(expected, groups)
+                self.assert_deploy_output(expected, groups, windows=windows)
+
+    def test_windows_gates_paths(self):
+        for path, windows, groups in (
+                (".github/scripts/check-consolidation.py", "true", GROUPS),
+                (".github/scripts/release/build.sh", "true", GROUPS),
+                (".gitattributes", "true", set()),
+                ("rustfmt.toml", "true", set()),
+                (".github/workflows/ci.yml", "true", GROUPS),
+                (".github/workflows/coverage.yml", "false", GROUPS),
+                ("crates/example/src/lib.rs", "false", {"rust"}),
+                ("README.md", "false", {"docs"})):
+            with self.subTest(path=path), patch.object(changed_paths, "changed_files",
+                                                     side_effect=[[path], []]):
+                deploy = "true" if path == ".github/workflows/ci.yml" else "false"
+                self.assert_deploy_output(deploy, groups, windows=windows)
+
+    def test_windows_gates_deletion(self):
+        with patch.object(selector, "collect", side_effect=[
+                (["crates/example/src/lib.rs"], ""), ([".gitattributes"], "")]):
+            self.assert_deploy_output("false", {"scripts", "rust"}, windows="true")
 
     def test_deploy_deletion(self):
         with patch.object(changed_paths, "changed_files", side_effect=[
@@ -137,34 +157,36 @@ class Selection(unittest.TestCase):
         for env in (dict(ENV, BASE_REF="main"), {"EVENT_NAME": "workflow_dispatch"},
                     {"EVENT_NAME": "unknown"}):
             with self.subTest(env=env), patch.object(changed_paths, "changed_files") as diff:
-                self.assert_deploy_output("true", GROUPS, env)
+                self.assert_deploy_output("true", GROUPS, env, windows="true")
                 diff.assert_not_called()
 
     def test_deploy_push(self):
         env = {"EVENT_NAME": "push", "REF": "refs/heads/next", "BEFORE_SHA": "a" * 40,
                "AFTER_SHA": "b" * 40, "FORCED": "false"}
         with patch.object(changed_paths, "changed_files", side_effect=[["crates/example/src/lib.rs"], []]):
-            self.assert_deploy_output("true", {"rust"}, env)
+            self.assert_deploy_output("true", {"rust"}, env, windows="false")
+        with patch.object(changed_paths, "changed_files", side_effect=[[".gitattributes"], []]):
+            self.assert_deploy_output("true", set(), env, windows="true")
 
     def test_deploy_diff_failure(self):
         with patch.object(changed_paths.subprocess, "run",
                           return_value=subprocess.CompletedProcess([], 1, b"", b"bad diff")):
-            self.assert_deploy_output("true", GROUPS)
+            self.assert_deploy_output("true", GROUPS, windows="true")
 
     def test_deploy_unknown_deletions(self):
         with patch.object(selector, "collect", side_effect=[
                 (["crates/example/src/lib.rs"], ""), (None, "unknown")]) as collect:
-            self.assert_deploy_output("true", GROUPS)
+            self.assert_deploy_output("true", GROUPS, windows="true")
             self.assertEqual(collect.call_args_list, [call(os.environ), call(os.environ, deleted=True)])
 
     def test_deploy_unknown_changes(self):
         with patch.object(selector, "collect", side_effect=[(None, "unknown"), ([], "")]) as collect:
-            self.assert_deploy_output("true", GROUPS)
+            self.assert_deploy_output("true", GROUPS, windows="true")
             collect.assert_called_once_with(os.environ)
 
     def test_deploy_empty_diff(self):
         with patch.object(changed_paths, "changed_files", return_value=[]):
-            self.assert_deploy_output("true", GROUPS)
+            self.assert_deploy_output("true", GROUPS, windows="true")
 
     def test_unexpected_error(self):
         with patch.object(selector, "collect", side_effect=RuntimeError("broken")), \
@@ -240,11 +262,11 @@ class Selection(unittest.TestCase):
 
             def git(*args):
                 return subprocess.run(["git", "-C", str(root), *args], env=env, check=True,
-                                      capture_output=True, text=True).stdout.strip()
+                                      capture_output=True, text=True, encoding="utf-8").stdout.strip()
 
             git("init", "--quiet", "--initial-branch=next")
             for path in ("old.txt", "guide.md", "gone.txt"):
-                (root / path).write_text(path + "\n")
+                (root / path).write_text(path + "\n", encoding="utf-8", newline="\n")
             git("add", "--all")
             git("commit", "--quiet", "-m", "base")
             base = git("rev-parse", "HEAD")
@@ -254,7 +276,7 @@ class Selection(unittest.TestCase):
                                        ("gone.txt", None, {"scripts"})):
                 git("checkout", "--quiet", "--detach", base)
                 if new == old:
-                    (root / old).write_text("modified\n")
+                    (root / old).write_text("modified\n", encoding="utf-8", newline="\n")
                 elif new:
                     git("mv", old, new)
                 else:
@@ -266,19 +288,21 @@ class Selection(unittest.TestCase):
                               {"EVENT_NAME": "push", "REF": "refs/heads/next", "BEFORE_SHA": base,
                                "AFTER_SHA": head, "FORCED": "false"}):
                     result = subprocess.run([sys.executable, str(Path(selector.__file__).resolve())], cwd=root,
-                                            env=dict(env, **event), capture_output=True, text=True, check=True)
+                                            env=dict(env, **event, PYTHONIOENCODING="utf-8"),
+                                            capture_output=True, text=True, encoding="utf-8", check=True)
                     self.assertEqual(result.stdout, "".join(f"selftest_{g}={'true' if g in expected else 'false'}\n"
                                                            for g in ("scripts", "rust", "docs", "preflight"))
-                                     + f"deploy_macos={'false' if event['EVENT_NAME'] == 'pull_request' else 'true'}\n")
+                                     + f"deploy_macos={'false' if event['EVENT_NAME'] == 'pull_request' else 'true'}\n"
+                                     + "windows_gates=false\n")
             # Divergent endpoints distinguish a direct push diff from a merge-base diff.
             git("checkout", "--quiet", "--detach", base)
             (root / "crates").mkdir()
-            (root / "crates/example.rs").write_text("source\n")
+            (root / "crates/example.rs").write_text("source\n", encoding="utf-8", newline="\n")
             git("add", "--all")
             git("commit", "--quiet", "-m", "before")
             before = git("rev-parse", "HEAD")
             git("checkout", "--quiet", "--detach", base)
-            (root / "guide.md").write_text("edited\n")
+            (root / "guide.md").write_text("edited\n", encoding="utf-8", newline="\n")
             git("add", "--all")
             git("commit", "--quiet", "-m", "after")
             after = git("rev-parse", "HEAD")
@@ -286,10 +310,12 @@ class Selection(unittest.TestCase):
                                     ({"EVENT_NAME": "push", "REF": "refs/heads/next", "BEFORE_SHA": before,
                                       "AFTER_SHA": after, "FORCED": "false"}, {"scripts", "rust", "docs"})):
                 result = subprocess.run([sys.executable, str(Path(selector.__file__).resolve())], cwd=root,
-                                        env=dict(env, **event), capture_output=True, text=True, check=True)
+                                        env=dict(env, **event, PYTHONIOENCODING="utf-8"),
+                                        capture_output=True, text=True, encoding="utf-8", check=True)
                 self.assertEqual(result.stdout, "".join(f"selftest_{g}={'true' if g in expected else 'false'}\n"
                                                        for g in ("scripts", "rust", "docs", "preflight"))
-                                 + f"deploy_macos={'false' if event['EVENT_NAME'] == 'pull_request' else 'true'}\n")
+                                 + f"deploy_macos={'false' if event['EVENT_NAME'] == 'pull_request' else 'true'}\n"
+                                 + "windows_gates=false\n")
 
 
 if __name__ == "__main__":

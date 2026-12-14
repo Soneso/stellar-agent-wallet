@@ -82,7 +82,7 @@ CRATE_SRC = re.compile(r"/crates/([^/]+)/src/")
 
 def crate_of(filename: str) -> str | None:
     """Returns the owning crate for a `crates/<crate>/src/...` path, else None."""
-    match = CRATE_SRC.search(filename)
+    match = CRATE_SRC.search(filename.replace("\\", "/"))
     return match.group(1) if match else None
 
 
@@ -92,7 +92,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 def workspace_members(root):
     """Map manifest members to the directory names used in coverage reports."""
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     members = {}
     excluded = manifest["workspace"].get("exclude", [])
     for member in manifest["workspace"]["members"]:
@@ -114,7 +114,7 @@ def comment_only(path):
     files = list((path / "src").rglob("*.rs"))
     return bool(files) and all(
         not line.strip() or line.lstrip().startswith("//")
-        for source in files for line in source.read_text().splitlines()
+        for source in files for line in source.read_text(encoding="utf-8").splitlines()
     )
 
 
@@ -126,7 +126,7 @@ def main(path: str, configuration: str, root=ROOT) -> int:
     except (OSError, ValueError, KeyError) as error:
         print(f"error: cannot read workspace sources: {error}", file=sys.stderr)
         return 1
-    document = json.loads(pathlib.Path(path).read_text())
+    document = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))
     # covered, total
     per_crate: dict[str, list[int]] = collections.defaultdict(lambda: [0, 0])
     for export in document["data"]:

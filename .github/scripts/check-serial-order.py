@@ -129,7 +129,7 @@ def roots(root):
         if not manifest.exists():
             continue
         directory = manifest.parent
-        doc = tomllib.loads(manifest.read_text())
+        doc = tomllib.loads(manifest.read_text(encoding='utf-8'))
         for pattern in ('src/lib.rs', 'src/main.rs', 'src/bin/*.rs', 'src/bin/*/main.rs',
                         'tests/*.rs', 'tests/*/main.rs', 'examples/*.rs', 'examples/*/main.rs'):
             found.update(directory.glob(pattern))
@@ -160,7 +160,7 @@ def check(root):
             reached.add(path)
             relative = path.relative_to(root).as_posix()
             if path not in parsed:
-                parsed[path] = inspect(relative, path.read_text())
+                parsed[path] = inspect(relative, path.read_text(encoding='utf-8'))
             tests, edges = parsed[path]
             for name, line, keys, body in tests:
                 needs_clock = 'ClassicRun' in body or relative == MINT_PATH and name in MINT_NAMES
@@ -191,7 +191,7 @@ def check(root):
             done.add(key)
             return False
         if any(cycle(key, set(), set()) for key in graph):
-            errors.append(f'{binary.relative_to(root)}: contradictory serial key order in test binary')
+            errors.append(f'{binary.relative_to(root).as_posix()}: contradictory serial key order in test binary')
     return sorted(set(errors))
 
 
@@ -204,7 +204,7 @@ def main():
     if not mint_path.is_file():
         errors.append(f'{MINT_PATH}: required mint test file is missing')
     else:
-        tests, _ = inspect(MINT_PATH, mint_path.read_text())
+        tests, _ = inspect(MINT_PATH, mint_path.read_text(encoding='utf-8'))
         names = {name for name, _, _, _ in tests}
         for name in sorted(MINT_NAMES - names):
             errors.append(f'{MINT_PATH}: required mint test {name} is missing')

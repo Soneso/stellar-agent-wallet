@@ -427,7 +427,7 @@ CROSS_PRE_BUILD = ['dpkg --add-architecture $CROSS_DEB_ARCH',
 
 
 def run_cargo(root, args):
-    result = subprocess.run(['cargo', '--color', 'never', *args], cwd=root, text=True, capture_output=True,
+    result = subprocess.run(['cargo', '--color', 'never', *args], cwd=root, text=True, encoding='utf-8', capture_output=True,
                             env={**os.environ, 'CARGO_NET_OFFLINE': 'true'})
     if result.returncode:
         raise ValueError('cargo ' + ' '.join(args) + ': ' + result.stderr.strip())
@@ -961,7 +961,7 @@ def workflow_inputs(root):
     workflows, scripts = {}, {}
     directory = root / '.github/workflows'
     for path in sorted([*directory.glob('*.yml'), *directory.glob('*.yaml')]):
-        document = yaml.safe_load(path.read_text())
+        document = yaml.safe_load(path.read_text(encoding='utf-8'))
         workflows[path.name] = document
         for job in (document.get('jobs') or {}).values():
             for step in job.get('steps', []):
@@ -970,18 +970,18 @@ def workflow_inputs(root):
     # Include transitive script references and local composite actions.
     actions = root / '.github/actions'
     for path in sorted([*actions.rglob('action.yml'), *actions.rglob('action.yaml')]):
-        workflows[str(path.relative_to(root))] = yaml.safe_load(path.read_text())
-        for reference in SCRIPT_REF.findall(path.read_text()):
+        workflows[path.relative_to(root).as_posix()] = yaml.safe_load(path.read_text(encoding='utf-8'))
+        for reference in SCRIPT_REF.findall(path.read_text(encoding='utf-8')):
             scripts[reference] = None
         for script in path.parent.rglob('*.sh'):
-            scripts[str(script.relative_to(root))] = None
+            scripts[script.relative_to(root).as_posix()] = None
     pending = list(scripts)
     while pending:
         reference = pending.pop()
         path = root / reference
         if not path.is_file():
             raise ValueError(f'missing named script {reference}')
-        source = path.read_text()
+        source = path.read_text(encoding='utf-8')
         scripts[reference] = source
         if reference in DATA_SCRIPTS or path.suffix == '.py':
             continue
@@ -1085,7 +1085,7 @@ def testnet_feature_lists(root, source, entry):
     if not manifest.is_file():
         raise ValueError(f'{TESTNET_DRIVER}: no manifest for suite crate {entry["crate"]}')
     lists = [entry['feature']]
-    if re.search(r'^mainnet-write *=', manifest.read_text(), re.M):
+    if re.search(r'^mainnet-write *=', manifest.read_text(encoding='utf-8'), re.M):
         lists.append(f'{FEATURE},{entry["feature"]}')
     return lists
 
@@ -1575,17 +1575,17 @@ class Checker:
             except ValueError:
                 relative = None
             reviewed = REVIEWED_EMISSIONS.get(relative, frozenset())
-            for number, problem, line in cfg_emissions(path.read_text(), reviewed):
+            for number, problem, line in cfg_emissions(path.read_text(encoding='utf-8'), reviewed):
                 self.fail('D4', f'{relative or path}:{number}: {problem}: {line}')
 
     def D5(self):
         """The tree holds no cargo configuration file."""
         for path in config_paths(self.root):
-            self.fail('D5', f'cargo config: {path.relative_to(self.root)}')
+            self.fail('D5', f'cargo config: {path.relative_to(self.root).as_posix()}')
 
     def D6(self):
         """Cross.toml holds the pinned image and the pre-build commands."""
-        cross = tomllib.loads((self.root / 'Cross.toml').read_text())
+        cross = tomllib.loads((self.root / 'Cross.toml').read_text(encoding='utf-8'))
         targets = cross.get('target') if isinstance(cross.get('target'), dict) else {}
         entry = targets.get('aarch64-unknown-linux-gnu')
         entry = entry if isinstance(entry, dict) else {}
@@ -1713,7 +1713,7 @@ class Checker:
         for path, text in self.scripts.items():
             if path not in EXEMPT:
                 yield path, text
-        yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text()
+        yield 'building.md', (self.root / 'docs/maintainers/building.md').read_text(encoding='utf-8')
 
     def D9(self):
         """Allow legacy acceptance and the exact provider, oracle, platform and browser build entries."""
@@ -1779,7 +1779,7 @@ class Checker:
         actual = self.workflows['ci.yml'].get('env', {}).get('FEATURES_EXCEPT_MAINNET_WRITE', '')
         if set(actual.split(',')) != expected:
             self.fail('D10', 'CI feature set differs from metadata')
-        docs = (self.root / 'docs/maintainers/building.md').read_text()
+        docs = (self.root / 'docs/maintainers/building.md').read_text(encoding='utf-8')
         match = re.search(r'^FEATURES_EXCEPT_MAINNET_WRITE=["\']?([\w,-]+)', docs, re.M)
         if not match or set(match[1].split(',')) != expected:
             self.fail('D10', 'documented feature set differs from metadata')
@@ -1793,11 +1793,11 @@ class Checker:
     def D12(self):
         """The marker literal appears only in core's two cfg arms."""
         for path in (self.root / 'crates').rglob('*.rs'):
-            text = rust_code(path.read_text())[0]
+            text = rust_code(path.read_text(encoding='utf-8'))[0]
             count = text.count(MARKER)
             expected = 2 if path.relative_to(self.root).as_posix() == 'crates/stellar-agent-core/src/build_info.rs' else 0
             if count != expected:
-                self.fail('D12', f'{path.relative_to(self.root)}: {count} marker literals, expected {expected}')
+                self.fail('D12', f'{path.relative_to(self.root).as_posix()}: {count} marker literals, expected {expected}')
 
     def D13(self):
         """Product features and dependencies activate no test-only code."""
@@ -1888,15 +1888,15 @@ class Checker:
                 for name, value in table.items():
                     if isinstance(value, dict):
                         if value.get('package') in storage_packages and name != value['package']:
-                            self.fail('D15', f'{manifest.relative_to(self.root)}: renamed storage dependency')
+                            self.fail('D15', f'{manifest.relative_to(self.root).as_posix()}: renamed storage dependency')
                         check_renames(value)
-            tables = tomllib.loads(manifest.read_text())
+            tables = tomllib.loads(manifest.read_text(encoding='utf-8'))
             if manifest == self.root / 'Cargo.toml':
                 tables = tables.get('workspace', {}).get('dependencies', {})
             check_renames(tables)
         for path in (self.root / 'crates').rglob('*.rs'):
             relative = path.relative_to(self.root).as_posix()
-            source = path.read_text()
+            source = path.read_text(encoding='utf-8')
             code, strings = rust_code(source)
             if '--test-live-platform-keyring' in code and relative not in acceptance_children:
                 self.fail('D15', f'{relative}: live child entry outside acceptance')
@@ -2178,8 +2178,13 @@ INVOCATIONS = [
     {'workflow': 'ci.yml', 'job': 'deny', 'step': 'Check licenses and advisories', 'source': 'ci.yml', 'command': 'cargo deny check', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'release.yml', 'job': 'preflight', 'step': 'unnamed', 'source': 'release.yml', 'command': 'cargo deny check', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'feature-discipline', 'step': 'Fetch the locked graph', 'source': 'ci.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'ci.yml', 'job': 'windows-gates', 'step': 'Set up Python and fetch the locked graph', 'source': 'ci.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'ci.yml', 'job': 'windows-gates-extra', 'step': 'Set up Python and fetch the locked graph', 'source': 'ci.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'ci.yml', 'job': 'windows-gates-consolidate', 'step': 'Set up Python and fetch the locked graph', 'source': 'ci.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'ci.yml', 'job': 'windows-gates-invariants', 'step': 'Set up Python and fetch the locked graph', 'source': 'ci.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'release.yml', 'job': 'verify-provenance', 'step': 'Fetch the locked graph', 'source': 'release.yml', 'command': 'cargo fetch --locked', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'ci.yml', 'job': 'fmt', 'step': 'Check formatting', 'source': 'ci.yml', 'command': 'cargo fmt --all -- --check', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
+    {'workflow': 'ci.yml', 'job': 'windows-gates', 'step': 'Check formatting on a Windows checkout', 'source': 'ci.yml', 'command': 'cargo fmt --all -- --check', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'vendored-wasm.yml', 'job': 'stellar-cli-25', 'step': 'Build from a git archive of the tag', 'source': 'vendored-wasm.yml', 'command': 'cargo install --locked --path cmd/stellar-cli --root "$RUNNER_TEMP/stellar-cli-25"', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'publish.yml', 'job': 'verify-install', 'step': 'Verify registry installs', 'source': '.github/scripts/release/verify-install.sh', 'command': 'cargo install --locked --version "$V" "$package" --root "$RUNNER_TEMP/verify-install"', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},
     {'workflow': 'vendored-wasm.yml', 'job': 'stellar-cli-28', 'step': 'Build the crates.io package', 'source': 'vendored-wasm.yml', 'command': 'cargo install --locked stellar-cli --version "$CLI_VERSION" --root "$RUNNER_TEMP/stellar-cli-28"', 'relied_on': 'not relied on', 'selection': [], 'features': [], 'edges': None, 'target': None},

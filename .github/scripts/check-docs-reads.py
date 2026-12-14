@@ -336,7 +336,7 @@ def include_path(tokens, index, file_dir, package_dir):
 class Package:
     def __init__(self, root, directory):
         self.root, self.dir = root, directory
-        manifest = tomllib.loads((root / directory / "Cargo.toml").read_text())
+        manifest = tomllib.loads((root / directory / "Cargo.toml").read_text(encoding="utf-8"))
         self.name = manifest["package"]["name"]
         self.rel = directory.as_posix()
         base = root / directory
@@ -402,7 +402,7 @@ class Walker:
     def tokens(self, rel):
         if rel not in self.cache:
             path = self.root / self.package.rel / rel
-            self.cache[rel] = tokenize(path.read_text(errors="replace")) if path.is_file() else None
+            self.cache[rel] = tokenize(path.read_text(encoding="utf-8", errors="replace")) if path.is_file() else None
         return self.cache[rel]
 
     def walk(self, rel, modpath, in_test, module_dir):
@@ -552,7 +552,7 @@ class Walker:
 
 
 def workspace_members(root):
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     members = []
     for pattern in manifest.get("workspace", {}).get("members", []):
         members.extend(sorted(p.relative_to(root) for p in root.glob(pattern) if (p / "Cargo.toml").is_file()))
@@ -595,7 +595,7 @@ def reaching_tests(read, holders):
 def load_registry(path):
     rows, problems = [], []
     seen, pending = set(), None
-    for number, raw in enumerate(path.read_text().splitlines(), 1):
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         marker = raw.strip().startswith("# manual")
         if pending is not None and (marker or not raw.strip() or raw.lstrip().startswith("#")):
             problems.append(f"{path.name}:{pending}: orphan manual declaration")

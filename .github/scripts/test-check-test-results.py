@@ -29,12 +29,13 @@ class TestResults(unittest.TestCase):
     def check(self, log, status=0, options=None, message=None):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "results.log"
-            path.write_text(log, encoding="utf-8")
+            path.write_text(log, encoding="utf-8", newline="\n")
             process = subprocess.run([sys.executable, str(SCRIPT), str(path),
                                       *(options or ["--results", "1", "--expect", "demo=lib",
                                                     "--require-prefix", "demo=lib=first::",
                                                     "--require-prefix", "demo=lib=second::"])],
-                                     capture_output=True, text=True)
+                                     capture_output=True, text=True, encoding="utf-8",
+                                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         self.assertEqual(process.returncode, status, process.stdout + process.stderr)
         if message:
             self.assertIn(message, process.stdout + process.stderr)
@@ -73,7 +74,7 @@ class TestResults(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "results.log"
-            path.write_text(result(tests=("first::café", "second::works")), encoding="utf-8")
+            path.write_text(result(tests=("first::café", "second::works")), encoding="utf-8", newline="\n")
             with patch.object(Path, "read_text", read_log), patch.object(sys, "argv", [
                     str(SCRIPT), str(path), "--results", "1", "--expect", "demo=lib",
                     "--require-prefix", "demo=lib=first::café"]):
@@ -220,21 +221,22 @@ class TestResults(unittest.TestCase):
                     binary = root / "bin"
                     binary.mkdir()
                     cargo = binary / "cargo"
-                    cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write({log!r})\nsys.exit({cargo_status})\n")
+                    cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stderr.write({log!r})\nsys.exit({cargo_status})\n", encoding="utf-8", newline="\n")
                     cargo.chmod(0o755)
                     timeout = binary / "timeout"
                     timeout.write_text(f"#!{sys.executable}\nimport subprocess,sys\n" +
                                        (f"sys.stderr.write({log!r})\nsys.exit(124)\n" if mode == "timeout" else
-                                        "sys.exit(subprocess.run(sys.argv[2:]).returncode)\n"))
+                                        "sys.exit(subprocess.run(sys.argv[2:]).returncode)\n"), encoding="utf-8", newline="\n")
                     timeout.chmod(0o755)
-                    process = subprocess.run(["bash", "-c", block], cwd=root, capture_output=True, text=True,
+                    process = subprocess.run(["bash", "-c", block], cwd=root, capture_output=True, text=True, encoding="utf-8",
                                              env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]})
                     self.assertEqual(process.returncode, expected_status, process.stdout + process.stderr)
 
     @staticmethod
     def windows_jobs():
         source = (ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
-        return dict(re.findall(r"^  (windows-[a-z]+):\n(.*?)(?=^  [a-z]|\Z)", source, re.M | re.S))
+        return {name: body for name, body in re.findall(r"^  (windows-[a-z]+):\n(.*?)(?=^  [a-z]|\Z)", source, re.M | re.S)
+                if name != "windows-gates"}
 
     def test_windows_lane_inventory(self):
         """Each Windows job times its own commands after prebuilding their configuration."""
@@ -284,13 +286,13 @@ class TestResults(unittest.TestCase):
                     binary = root / "bin"
                     binary.mkdir()
                     cargo = binary / "cargo"
-                    cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({log!r})\nsys.exit({status})\n")
+                    cargo.write_text(f"#!{sys.executable}\nimport sys\nsys.stdout.write({log!r})\nsys.exit({status})\n", encoding="utf-8", newline="\n")
                     cargo.chmod(0o755)
                     timeout = binary / "timeout"
                     timeout.write_text(f"#!{sys.executable}\nimport subprocess,sys\n"
-                                       "sys.exit(subprocess.run(sys.argv[2:]).returncode)\n")
+                                       "sys.exit(subprocess.run(sys.argv[2:]).returncode)\n", encoding="utf-8", newline="\n")
                     timeout.chmod(0o755)
-                    process = subprocess.run(["bash", "-c", block], cwd=root, capture_output=True, text=True,
+                    process = subprocess.run(["bash", "-c", block], cwd=root, capture_output=True, text=True, encoding="utf-8",
                                              env={**os.environ, "PATH": str(binary) + os.pathsep + os.environ["PATH"]})
                     self.assertEqual(process.returncode, status, process.stdout + process.stderr)
 

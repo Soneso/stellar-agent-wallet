@@ -1166,6 +1166,10 @@ RUST_INPUT_CONDITION = " && needs.changes.outputs.rust_inputs != 'false'"
 DOCS_TESTS_JOB = "docs-tests"
 DOCS_TESTS_CONDITION = ("!cancelled() && (needs.changes.outputs.docs_only == 'true'"
                         " || needs.changes.outputs.rust_inputs == 'false')")
+WINDOWS_GATES_JOBS = frozenset({
+    "windows-gates", "windows-gates-extra", "windows-gates-consolidate", "windows-gates-invariants",
+})
+WINDOWS_GATES_CONDITION = "!cancelled() && needs.changes.outputs.windows_gates != 'false'"
 DOCS_TESTS_COMMANDS = (
     "python3 .github/scripts/run-docs-tests.py --no-default-features "
     "--features test-helpers,test-hooks,test-loopback,verifier-registry",
@@ -1356,7 +1360,7 @@ INSTALL_STEPS = {('ci.yml', 'clippy'): {'name': 'Install libudev (Linux hidapi)'
                                    'run': 'bash .github/scripts/install-packages.sh libudev-dev pkg-config '
                                           'libnss3-tools gnome-keyring dbus'}}
 INSTALL_BODY_SHA256 = '6b7a022df6dca7ae6cd15e56092cf456273d2933a572c345e91b76e0c43ca98e'
-PRODUCTION_BODY_SHA256 = '2b805f150aec5f0f13b0aad9840bdc89ff76c770f8db0514d46c0029674108fb'
+PRODUCTION_BODY_SHA256 = 'c967374e085e1742339f5e56b04a97791095331517e7334add87ec792c4c70a0'
 RELEASE_SHAPE_CACHE = {'uses': 'Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0',
  'with': {'prefix-key': 'release-shape',
           'shared-key': 'release-shape',
@@ -1734,7 +1738,7 @@ class Checker:
     def load(self, relative):
         path = self.root / relative
         try:
-            with open(path) as handle:
+            with open(path, encoding="utf-8") as handle:
                 return yaml.safe_load(handle)
         except (OSError, yaml.YAMLError) as err:
             self.report(str(relative), "unreadable", str(err))
@@ -1913,7 +1917,7 @@ class Checker:
             if path.is_dir():
                 self.check_composite_use(where, relative, seen)
             elif path.is_file():
-                content = path.read_text(errors="replace")
+                content = path.read_text(encoding="utf-8", errors="replace")
                 self.check_shell(f"{where} -> {relative}", content)
                 self.check_referenced_files(where, content, seen)
             else:
@@ -1942,7 +1946,7 @@ class Checker:
             relative = action_dir / path.name
             if path.is_file() and path.suffix in (".sh", ".py") and relative not in seen:
                 seen.add(relative)
-                content = path.read_text(errors="replace")
+                content = path.read_text(encoding="utf-8", errors="replace")
                 self.check_shell(f"{where} -> {relative}", content)
                 self.check_referenced_files(where, content, seen)
 
@@ -2577,7 +2581,7 @@ class Checker:
 
     def read_script(self, relative, rule):
         try:
-            return (self.root / relative).read_text(errors="replace")
+            return (self.root / relative).read_text(encoding="utf-8", errors="replace")
         except OSError as err:
             self.report(str(relative), rule, f"cannot be read: {err}")
             return None
@@ -3095,7 +3099,7 @@ class Checker:
         """Every wallet gate installs the repository's exact Rust version."""
         rule = "wallet-toolchain"
         try:
-            toolchain = tomllib.loads((self.root / "rust-toolchain.toml").read_text())
+            toolchain = tomllib.loads((self.root / "rust-toolchain.toml").read_text(encoding="utf-8"))
             channel = (toolchain.get("toolchain") or {}).get("channel")
         except (OSError, tomllib.TOMLDecodeError) as err:
             self.report("rust-toolchain.toml", rule, str(err))
@@ -3311,7 +3315,7 @@ class Checker:
         self.check_credential_expressions(f"{workflow}:preflight", {"jobs": {"preflight": scanned}, **inherited}, rule)
 
     def check_ci_feature_jobs(self):
-        profile = self.read_script(pathlib.Path(".config/nextest.toml"), "ci-feature-jobs")
+        profile = self.read_script(pathlib.PurePosixPath(".config/nextest.toml"), "ci-feature-jobs")
         if profile is not None and profile != NEXTEST_PROFILE:
             self.report(".config/nextest.toml", "ci-feature-jobs", "nextest profile differs")
         for name in ("feature-on-clippy", "feature-on-doc"):
@@ -3474,6 +3478,10 @@ class Checker:
                 if condition != DOCS_ONLY_CONDITION + RUST_INPUT_CONDITION:
                     self.report(workflow, rule, f"{name} must gate Rust inputs")
                 continue
+            if name in WINDOWS_GATES_JOBS:
+                if condition != WINDOWS_GATES_CONDITION:
+                    self.report(workflow, rule, f"{name} must gate Windows inputs")
+                continue
             if name != DOCS_TESTS_JOB and "rust_inputs" in condition:
                 self.report(workflow, rule, f"{name} must not gate Rust inputs")
                 continue
@@ -3519,7 +3527,8 @@ class Checker:
         if (len(checks) != 1 or len(checkouts) != 1 or not 0 < checkouts[0] < checks[0][0]
                 or checks[0][1].get("env") != {"NEEDS_JSON": "${{ toJSON(needs) }}",
                                               "DOCS_ONLY": "${{ needs.changes.outputs.docs_only }}",
-                                              "RUST_INPUTS": "${{ needs.changes.outputs.rust_inputs }}"}):
+                                              "RUST_INPUTS": "${{ needs.changes.outputs.rust_inputs }}",
+                                              "WINDOWS_GATES": "${{ needs.changes.outputs.windows_gates }}"}):
             self.report(workflow, rule, "checkout must precede the result script with its exact environment")
 
     def check_docs_classifier(self):
@@ -3555,6 +3564,7 @@ class Checker:
             if workflow == "ci.yml":
                 outputs["rust_inputs"] = "${{ steps.classify.outputs.rust_inputs }}"
                 outputs["deploy_macos"] = "${{ steps.classify.outputs.deploy_macos }}"
+                outputs["windows_gates"] = "${{ steps.classify.outputs.windows_gates }}"
                 command += '\npython3 .github/scripts/classify-self-tests.py >> "$GITHUB_OUTPUT"'
                 outputs.update({f"selftest_{group}": "${{ steps.classify.outputs.selftest_" + group + " }}"
                                 for group in SELFTEST_GROUPS})
@@ -3752,7 +3762,8 @@ class Checker:
     def check_windows_lanes(self):
         """Check the three Windows jobs: identity, setup, debuginfo and the command union."""
         jobs = (self.docs.get("ci.yml") or {}).get("jobs") or {}
-        windows = {name for name, job in jobs.items() if str(job.get("runs-on", "")).startswith("windows")}
+        windows = {name for name, job in jobs.items()
+                   if name not in WINDOWS_GATES_JOBS and str(job.get("runs-on", "")).startswith("windows")}
         if windows != set(WINDOWS_LANES):
             self.report("ci.yml", "windows-three-lanes",
                         f"Windows jobs are {sorted(windows)}, expected {sorted(WINDOWS_LANES)}")

@@ -164,7 +164,7 @@ def changelog_behavior(root, label):
     """Exercise shell failure behavior with read-only command doubles."""
     import yaml
     problems = []
-    doc = yaml.safe_load((root / CHANGELOG).read_text())
+    doc = yaml.safe_load((root / CHANGELOG).read_text(encoding="utf-8"))
     steps = doc["jobs"]["changelog"]["steps"]
     guard = next(step for step in steps if step.get("name") == "Protect integration changelog")
     if label == "W15 main-only changelog changes pass":
@@ -209,7 +209,7 @@ python3() {
                 if "if" in next(step for step in steps if step.get("name") == step_name):
                     problems.append("fragment validation must run for every event")
     if label == "W18":
-        release_doc = yaml.safe_load((root / RELEASE).read_text())
+        release_doc = yaml.safe_load((root / RELEASE).read_text(encoding="utf-8"))
         step = next(s for s in release_doc["jobs"]["preflight"]["steps"] if s.get("name") == "Verify no pending changelog fragments")
         for pending, expected in (("", 0), ("entry.added.md", 1), (".hidden", 1), ("nested", 1)):
             fake = 'find() { printf "%s" "$ENTRIES"; }; ENTRIES=' + repr(pending) + '; '
@@ -695,7 +695,7 @@ SIGNING_FIRST_CLEAN_BLOCK = (
 
 def live_text(relative, pattern, purpose):
     """Returns the unique live fixture so shape drift fails before mutation cases run."""
-    matches = list(pattern.finditer((ROOT / relative).read_text()))
+    matches = list(pattern.finditer((ROOT / relative).read_text(encoding="utf-8")))
     if len(matches) != 1:
         raise SystemExit(f"{relative}: {purpose}: found {len(matches)} matches, expected 1")
     return matches[0].group(0)
@@ -2255,7 +2255,8 @@ CI_RESULT_NAME = "    name: ci-result (${{ github.base_ref || github.ref_name }}
 CI_RESULT_NEEDS = ("    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, "
                    "feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, "
                    "sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, "
-                   "platform-keyring, deploy-scripts, machete, deny]\n")
+                   "platform-keyring, deploy-scripts, machete, windows-gates, windows-gates-extra, "
+                   "windows-gates-consolidate, windows-gates-invariants, deny]\n")
 CI_RESULT_CHECK = "      - name: Check every CI result\n        if: always()\n"
 CI_RESULT_FIRST_CANCEL = ("      - name: Reject a cancelled run\n"
                           "        if: always() && cancelled()\n        run: exit 1\n")
@@ -2286,6 +2287,26 @@ CASES.extend([
         (CI, "      rust_inputs: ${{ steps.classify.outputs.rust_inputs }}\n", "", 1)]),
     ("Rust environment missing", "ci-result", "exact environment", [
         (CI, "          RUST_INPUTS: ${{ needs.changes.outputs.rust_inputs }}\n", "", 1)]),
+    ("Windows gates output missing", "docs-classifier", "shared environment", [
+        (CI, "      windows_gates: ${{ steps.classify.outputs.windows_gates }}\n", "", 1)]),
+    ("Windows gates environment missing", "ci-result", "exact environment", [
+        (CI, "          WINDOWS_GATES: ${{ needs.changes.outputs.windows_gates }}\n", "", 1)]),
+    ("Windows gates condition differs", "ci-result", "windows-gates must gate Windows inputs", [
+        (CI, "  windows-gates:\n    name: windows-gates\n    needs: changes\n"
+             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
+         "  windows-gates:\n    name: windows-gates\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
+    ("Windows gates extra condition differs", "ci-result", "windows-gates-extra must gate Windows inputs", [
+        (CI, "  windows-gates-extra:\n    name: windows-gates-extra\n    needs: changes\n"
+             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
+         "  windows-gates-extra:\n    name: windows-gates-extra\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
+    ("Windows gates consolidation condition differs", "ci-result", "windows-gates-consolidate must gate Windows inputs", [
+        (CI, "  windows-gates-consolidate:\n    name: windows-gates-consolidate\n    needs: changes\n"
+             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
+         "  windows-gates-consolidate:\n    name: windows-gates-consolidate\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
+    ("Windows gates invariants condition differs", "ci-result", "windows-gates-invariants must gate Windows inputs", [
+        (CI, "  windows-gates-invariants:\n    name: windows-gates-invariants\n    needs: changes\n"
+             "    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}\n",
+         "  windows-gates-invariants:\n    name: windows-gates-invariants\n    needs: changes\n    if: ${{ !cancelled() }}\n", 1)]),
     ("ci-result missing need", "ci-result", "needs must include every other", [
         (CI, CI_RESULT_NEEDS, CI_RESULT_NEEDS.replace(", deny]", "]"), 1)]),
     ("ci-result wrong name", "ci-result", "name must identify the base", [
@@ -2699,7 +2720,7 @@ PASSING.append(("S28 unknown registry group rejected", []))
 
 COSIGN_INSTALLER = "sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab"
 for job in ("sign", "verify-provenance"):
-    text = (ROOT / RELEASE).read_text()
+    text = (ROOT / RELEASE).read_text(encoding="utf-8")
     block = re.search(
         rf"(?ms)^  {job}:\n.*?(?=^  [a-z][a-z-]*:|\Z)", text).group()
     for label, old, new, message in (
@@ -2709,7 +2730,7 @@ for job in ("sign", "verify-provenance"):
             (RELEASE, block, block.replace(old, new), 1)]))
 
 VERSION_STEP = re.search(r"(?ms)^      - name: Read workspace version\n.*?(?=^      - name:|\Z)",
-                         (ROOT / REHEARSAL).read_text()).group()
+                         (ROOT / REHEARSAL).read_text(encoding="utf-8")).group()
 CASES.extend([
     ("signature upload tolerates missing files", "release-signatures", "signature upload requires if-no-files-found: error", [
         (RELEASE, "name: signatures\n          if-no-files-found: error", "name: signatures\n          if-no-files-found: warn", 1)]),
@@ -3667,9 +3688,9 @@ def evidence_inherited_problems(script, label):
     """Check this rule alone because other jobs also reject inherited credentials."""
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
-    instance.docs["publish.yml"] = yaml.safe_load((ROOT / PUBLISH).read_text())
+    instance.docs["publish.yml"] = yaml.safe_load((ROOT / PUBLISH).read_text(encoding="utf-8"))
     instance.docs["publish.yml"].update(EVIDENCE_INHERITED[label][0])
     instance.check_publish_release_evidence()
     case = next(case for case in CASES if case[0] == label)
@@ -3680,7 +3701,7 @@ def registry_group_problems(script):
     """A registry typo must fail even when the step selects the same unknown group."""
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
     for workflow in ("ci.yml", "install-surface.yml"):
         instance.docs[workflow] = instance.load(pathlib.Path(".github/workflows") / workflow)
@@ -3985,15 +4006,16 @@ def copy_tree(destination):
     shutil.copy2(ROOT / "rust-toolchain.toml", destination / "rust-toolchain.toml")
     # A dispatch-only .yaml workflow that the cache-save-if cases edit; the
     # checker reads it as every other workflow outside WORKFLOWS.
-    (destination / CACHE_FIXTURE).write_text(CACHE_FIXTURE_TEXT)
+    (destination / CACHE_FIXTURE).write_text(CACHE_FIXTURE_TEXT, encoding="utf-8", newline="\n")
     action = destination / ACTION_TOOLCHAIN_FIXTURE
     action.parent.mkdir(parents=True)
-    action.write_text(ACTION_TOOLCHAIN_TEXT)
+    action.write_text(ACTION_TOOLCHAIN_TEXT, encoding="utf-8", newline="\n")
 
 
 def run_check(root, script=SCRIPT):
     result = subprocess.run([sys.executable, "-B", str(script), str(root)],
-                            capture_output=True, text=True, check=False)
+                            capture_output=True, text=True, encoding="utf-8",
+                            env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
     return result.returncode, result.stdout + result.stderr
 
 
@@ -4038,7 +4060,7 @@ def changelog_group(label, script):
     import types
     import yaml
     from unittest.mock import patch
-    source = script.read_text()
+    source = script.read_text(encoding="utf-8")
     ast.parse(source)
     checker = types.ModuleType("workflow_checker")
     exec(compile(source, str(script), "exec", dont_inherit=True), checker.__dict__)
@@ -4058,7 +4080,7 @@ def changelog_group(label, script):
         texts = {}
         for relative, old, new, expected in edits:
             path = ROOT / relative
-            text = texts.get(path, original(path))
+            text = texts.get(path, original(path, encoding="utf-8"))
             if text.count(old) != expected:
                 problems.append(f"{label}: replacement count differs for {old!r}")
                 continue
@@ -4092,7 +4114,7 @@ def mutation_failures(tmp, name, selected):
     fail them, and against the restored copy, which must pass them."""
     lines = []
     failures = []
-    source = SCRIPT.read_text()
+    source = SCRIPT.read_text(encoding="utf-8")
     path = pathlib.Path(tmp) / "mutant-check-workflow-invariants.py"
     needle, replacement, labels = MUTATIONS[name]
     labels = [label for label in labels if not selected or label in selected]
@@ -4101,7 +4123,7 @@ def mutation_failures(tmp, name, selected):
         return lines, failures
     for phase, text in (("mutation", source.replace(needle, replacement, 1)), ("control", source)):
         ast.parse(text)
-        path.write_text(text)
+        path.write_text(text, encoding="utf-8", newline="\n")
         path.touch()
         if phase == "control":
             assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), "restore differs"
@@ -4138,14 +4160,14 @@ def apply_edits(root, edits):
             elif new is None:
                 path.unlink()
             else:
-                path.write_text(new)
+                path.write_text(new, encoding="utf-8", newline="\n")
             continue
-        text = path.read_text()
+        text = path.read_text(encoding="utf-8")
         count = text.count(old)
         if count != expected:
             problems.append(f"{relative}: replacement text found {count} times, expected {expected}")
             continue
-        path.write_text(text.replace(old, new))
+        path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
     return problems
 
 
@@ -4232,7 +4254,7 @@ MUTATIONS["coverage-complete-triggers"] = (
 def coverage_behavior():
     """Evaluate the actual expressions against an independent event table."""
     import yaml
-    doc = yaml.safe_load((ROOT / COVERAGE).read_text())
+    doc = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))
     problems = []
     compiled = {}
 
@@ -4313,7 +4335,7 @@ def coverage_behavior():
 
 def coverage_decision(case=None, tmp=None):
     """Run the actual decision shell with every result tuple, without actions."""
-    step = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"][0]
+    step = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))["jobs"]["coverage"]["steps"][0]
     problems = []
     modes = {"deferred": "false", "docs": "false", "measured": "true", "invalid": "unexpected"}
     for label, measure in modes.items():
@@ -4326,7 +4348,7 @@ def coverage_decision(case=None, tmp=None):
                 result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
                     env={**os.environ, "MEASURE": measure, "CHANGES": changes, "OFF": off, "ON": on,
                          "SKIP_MESSAGE": skip_message, "GITHUB_STEP_SUMMARY": summary.name,
-                         "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, check=False)
+                         "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, encoding="utf-8", check=False)
                 measured_output = output.read().decode()
                 summary_output = summary.read().decode()
             wanted = "skipped" if measure == "false" else "success"
@@ -4349,7 +4371,7 @@ def coverage_decision(case=None, tmp=None):
                     problems.append(f"{identity}: failed decision log/output/summary differs: "
                                     f"{result.stdout!r}, {measured_output!r}, {summary_output!r}")
     if case in (None, "measured"):
-        steps = yaml.safe_load((ROOT / COVERAGE).read_text())["jobs"]["coverage"]["steps"]
+        steps = yaml.safe_load((ROOT / COVERAGE).read_text(encoding="utf-8"))["jobs"]["coverage"]["steps"]
         with tempfile.TemporaryDirectory(dir=tmp) as directory:
             for configuration in ("feature-off", "feature-on"):
                 command = next(shlex.split(step["run"]) for step in steps
@@ -4357,7 +4379,8 @@ def coverage_decision(case=None, tmp=None):
                 command[0] = sys.executable
                 command[1] = str(ROOT / command[1])
                 command[2] = str(pathlib.Path(directory) / command[2])
-                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, check=False)
+                result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+                                        env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
                 if result.returncode == 0 or "No such file or directory" not in result.stderr:
                     problems.append(f"{configuration}: missing required report did not fail: {result}")
     return problems
@@ -4769,7 +4792,7 @@ PASSING.extend((label, []) for label in LOADER_CASES)
 def loader_problems(script, label):
     import types
     checker = types.ModuleType("workflow_checker")
-    exec(compile(script.read_text(), str(script), "exec", dont_inherit=True), checker.__dict__)
+    exec(compile(script.read_text(encoding="utf-8"), str(script), "exec", dont_inherit=True), checker.__dict__)
     instance = checker.Checker(ROOT)
     if label == "toolchain workflow paths use POSIX":
         from unittest.mock import patch
