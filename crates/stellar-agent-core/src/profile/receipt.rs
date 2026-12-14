@@ -1256,16 +1256,13 @@ impl SubmissionReceipt {
                 .ok()
                 .map(EnvelopeIdentity::Unsigned);
         }
-        let signed = self
-            .signed_envelope_sha256
-            .as_deref()
-            .unwrap_or(&self.envelope_hash);
-        if signed != self.envelope_hash {
-            return None;
-        }
-        crate::hex::decode_hex32(signed)
-            .ok()
-            .map(EnvelopeIdentity::LegacySigned)
+        // The key's letter case is the caller's; identity is the 32 bytes it names.
+        let key = crate::hex::decode_hex32(&self.envelope_hash).ok()?;
+        let signed = match &self.signed_envelope_sha256 {
+            Some(signed) => crate::hex::decode_hex32(signed).ok()?,
+            None => key,
+        };
+        (signed == key).then_some(EnvelopeIdentity::LegacySigned(key))
     }
 
     /// Whether this receipt still excludes its source and sequence under `policy`.
@@ -4857,6 +4854,126 @@ mod tests {
                 matches!(outcome, BeginSubmissionOutcome::DuplicateSequence(_)),
                 "{label}: malformed identity must never release: {outcome:?}"
             );
+        }
+    }
+
+    /// A legacy signed identity is the key's 32 bytes, whatever the key's
+    /// letter case, for receipts from the store API, built directly, or read
+    /// from disk. Mismatched or malformed keys and digests release nothing.
+    #[test]
+    fn legacy_signed_identity_ignores_key_letter_case() {
+        struct Releases(Option<EnvelopeIdentity>);
+        impl SequenceReleases for Releases {
+            fn sequence_released(&self, _: &AttemptRef) -> bool {
+                false
+            }
+            fn pair_released(
+                &self,
+                source: &str,
+                sequence: i64,
+                identity: EnvelopeIdentity,
+            ) -> bool {
+                source == SOURCE_A && sequence == SEQ_A && self.0 == Some(identity)
+            }
+        }
+        const LOWER: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        const UPPER: &str = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF";
+        const MIXED: &str = "0123456789aBcDeF0123456789AbCdEf0123456789abcdef0123456789ABCDEF";
+        let bytes = crate::hex::decode_hex32(LOWER).unwrap();
+        let identity = EnvelopeIdentity::LegacySigned(bytes);
+        let other = EnvelopeIdentity::LegacySigned(crate::hex::decode_hex32(HASH_B).unwrap());
+        let assert_released_only_by_its_evidence = |receipt: &SubmissionReceipt, label: &str| {
+            assert_eq!(receipt.envelope_identity(), Some(identity), "{label}");
+            assert!(
+                !receipt.excludes_pair(PairExclusionPolicy::Checked, &Releases(Some(identity))),
+                "{label}: matching evidence must release the pair"
+            );
+            for releases in [Releases(None), Releases(Some(other))] {
+                assert!(
+                    receipt.excludes_pair(PairExclusionPolicy::Checked, &releases),
+                    "{label}: missing or other evidence must hold the pair"
+                );
+            }
+        };
+        for key in [LOWER, UPPER, MIXED] {
+            let (dir, store) = open_temp_store();
+            store
+                .try_begin(key, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+                .unwrap();
+            let api = store.get(key).unwrap().unwrap();
+            assert_eq!(api.signed_envelope_sha256.as_deref(), Some(LOWER), "{key}");
+            assert_released_only_by_its_evidence(&api, key);
+            let reopened = ReceiptStore::open_at(dir.path(), "test")
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                reopened.signed_envelope_sha256.as_deref(),
+                Some(LOWER),
+                "{key}"
+            );
+            assert_released_only_by_its_evidence(&reopened, key);
+
+            let direct = SubmissionReceipt {
+                envelope_hash: key.to_owned(),
+                signed_envelope_sha256: Some(LOWER.to_owned()),
+                ..api.clone()
+            };
+            assert_released_only_by_its_evidence(&direct, key);
+
+            let (dir, _) = open_temp_store();
+            let stored = HashMap::from([(key.to_owned(), direct)]);
+            std::fs::write(
+                dir.path().join("test.json"),
+                serde_json::to_string(&stored).unwrap(),
+            )
+            .unwrap();
+            let from_disk = ReceiptStore::open_at(dir.path(), "test")
+                .unwrap()
+                .get(key)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                from_disk.signed_envelope_sha256.as_deref(),
+                Some(LOWER),
+                "{key}"
+            );
+            assert_released_only_by_its_evidence(&from_disk, key);
+        }
+
+        let (_dir, store) = open_temp_store();
+        store
+            .try_begin(LOWER, TX_HASH_A, SOURCE_A, SEQ_A, 1, 100)
+            .unwrap();
+        let base = store.get(LOWER).unwrap().unwrap();
+        for (label, key, signed) in [
+            ("different bytes", UPPER, HASH_B),
+            ("short key", &UPPER[..62], LOWER),
+            (
+                "nonhex key",
+                "G123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+                LOWER,
+            ),
+            ("short digest", UPPER, &LOWER[..62]),
+            (
+                "nonhex digest",
+                UPPER,
+                "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            let receipt = SubmissionReceipt {
+                envelope_hash: key.to_owned(),
+                signed_envelope_sha256: Some(signed.to_owned()),
+                ..base.clone()
+            };
+            assert_eq!(receipt.envelope_identity(), None, "{label}");
+            for evidence in [identity, other] {
+                assert!(
+                    receipt.excludes_pair(PairExclusionPolicy::Checked, &Releases(Some(evidence))),
+                    "{label}: no identity must release nothing"
+                );
+            }
         }
     }
 
