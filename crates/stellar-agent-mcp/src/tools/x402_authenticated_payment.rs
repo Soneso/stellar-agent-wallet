@@ -457,7 +457,7 @@ impl WalletServer {
         };
         use stellar_agent_network::keyring::enrolled_keyring_signer;
         use stellar_agent_x402::exact::{
-            create_payment_with_pre_sign_and_timeout, validate_requirements,
+            create_payment_with_pre_sign_timeout_and_ledger, validate_requirements,
         };
         use stellar_agent_x402::wire::encode_payment_signature;
 
@@ -809,7 +809,7 @@ impl WalletServer {
         // 6. Primary identity, W-payee protocol, and operational readiness
         //    BEFORE SEP-10 and BEFORE shared-window admission.
         let entry_deadline = early_deadline.get();
-        if let Err(result) = crate::tools::common::check_x402_entry_ready(
+        let entry_report = match crate::tools::common::check_x402_entry_ready(
             self,
             client,
             &requirements.pay_to,
@@ -817,8 +817,9 @@ impl WalletServer {
         )
         .await
         {
-            return Ok(result);
-        }
+            Ok(report) => report,
+            Err(result) => return Ok(result),
+        };
 
         // 7. SEP-10 counterparty-identity gate (ABORT on failure before
         //    admission and before create_payment).
@@ -890,7 +891,7 @@ impl WalletServer {
         // profile submit timeout); `submit_timeout` bounds the post-sign phase.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
         let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
-        let created = create_payment_with_pre_sign_and_timeout(
+        let created = create_payment_with_pre_sign_timeout_and_ledger(
             &requirements,
             signer.as_ref(),
             client,
@@ -898,6 +899,7 @@ impl WalletServer {
             network_passphrase,
             prep_deadline,
             submit_timeout,
+            Some(entry_report.latest_ledger),
             x402_approval_callback(self, &approval_proof, &approval_refusal),
             |authorization| audit.before_transmit(authorization),
         )
@@ -1330,7 +1332,7 @@ impl WalletServer {
             Err(error) => return Ok(endpoint_refusal_result(&error)),
         };
         let entry_deadline = early_deadline.get();
-        if let Err(result) = crate::tools::common::check_x402_entry_ready(
+        let entry_report = match crate::tools::common::check_x402_entry_ready(
             self,
             client,
             &requirements.pay_to,
@@ -1338,8 +1340,9 @@ impl WalletServer {
         )
         .await
         {
-            return Ok(result);
-        }
+            Ok(report) => report,
+            Err(result) => return Ok(result),
+        };
         let store = self.window_store.clone();
         let intent = stellar_agent_network::mainnet::resolve::SorobanIntent {
             consumer: MainnetConsumer::X402Authenticated,
@@ -1418,7 +1421,8 @@ impl WalletServer {
             readiness,
             &store,
         )
-        .with_authenticated(receipt);
+        .with_authenticated(receipt)
+        .with_observed_ledger(entry_report.latest_ledger);
         let proofs = match steps.link() {
             Some(link) => proofs.with_operation(link),
             None => proofs,

@@ -428,6 +428,21 @@ fn soroban_subject(
     crate::mainnet::digest::soroban_intent_digest(&network_id, bound.expected_root)
 }
 
+/// Outcome of a bound Soroban witness check together with the oracle's
+/// observed ledger, when an oracle was queried.
+///
+/// For [`CrossCheckOutcome::Passed`], `oracle_ledger` is the witness's oracle
+/// ledger. For [`CrossCheckOutcome::NotRequired`] on a protected profile,
+/// `oracle_ledger` is the sequence returned by the oracle's `getLatestLedger`
+/// bound check. Otherwise it is `None`.
+#[derive(Debug, Clone)]
+pub struct BoundSorobanOutcome {
+    /// The cross-check outcome for audit and operator views.
+    pub outcome: CrossCheckOutcome,
+    /// The ledger reported by the oracle, when an oracle was queried.
+    pub oracle_ledger: Option<u32>,
+}
+
 /// Applies the requirement rule under `thresholds` and has the oracle
 /// simulate the payment, as [`SorobanCrossCheck`] does, after checking that
 /// the simulation authorizes exactly the payer for exactly `expected_root`.
@@ -462,6 +477,25 @@ pub async fn obtain_soroban_witness_bound(
     bound: &BoundSorobanInputs<'_>,
     tool: &'static str,
 ) -> Result<CrossCheckOutcome, WalletError> {
+    obtain_soroban_witness_bound_with_ledger(profile, context, value, thresholds, bound, tool)
+        .await
+        .map(|result| result.outcome)
+}
+
+/// Like [`obtain_soroban_witness_bound`], also returning the oracle's observed
+/// ledger when an oracle was queried, including below-threshold protected
+/// payments that run the oracle latest-ledger bound.
+///
+/// # Errors
+/// Same as [`obtain_soroban_witness_bound`].
+pub async fn obtain_soroban_witness_bound_with_ledger(
+    profile: &Profile,
+    context: &NetworkContext,
+    value: CrossCheckValue<'_>,
+    thresholds: &ThresholdSet<'_>,
+    bound: &BoundSorobanInputs<'_>,
+    tool: &'static str,
+) -> Result<BoundSorobanOutcome, WalletError> {
     obtain_soroban_witness_bound_with_timing(
         profile,
         context,
@@ -477,7 +511,7 @@ pub async fn obtain_soroban_witness_bound(
     .await
 }
 
-/// [`obtain_soroban_witness_bound`] under the given timing.
+/// [`obtain_soroban_witness_bound_with_ledger`] under the given timing.
 async fn obtain_soroban_witness_bound_with_timing(
     profile: &Profile,
     context: &NetworkContext,
@@ -486,7 +520,7 @@ async fn obtain_soroban_witness_bound_with_timing(
     bound: &BoundSorobanInputs<'_>,
     tool: &'static str,
     timing: WitnessTiming,
-) -> Result<CrossCheckOutcome, WalletError> {
+) -> Result<BoundSorobanOutcome, WalletError> {
     let subject = soroban_subject(bound, context.network_passphrase())?;
     let requirements = profile.protection_requirements();
     super::guard_mainnet_write_evidence(requirements)?;
@@ -499,15 +533,26 @@ async fn obtain_soroban_witness_bound_with_timing(
         false,
     )? {
         CrossCheckRequirement::NotRequired => {
-            if requirements.is_protected() {
+            let oracle_ledger = if requirements.is_protected() {
                 let oracle = super::required_oracle(profile, context, tool)?;
-                super::oracle_ledger_bound(&oracle, context, bound.inputs, timing, tool).await?;
-            }
-            return Ok(CrossCheckOutcome::NotRequired);
+                Some(
+                    super::oracle_ledger_bound(&oracle, context, bound.inputs, timing, tool)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            return Ok(BoundSorobanOutcome {
+                outcome: CrossCheckOutcome::NotRequired,
+                oracle_ledger,
+            });
         }
         CrossCheckRequirement::Skipped(reason) => {
             warn_skipped(tool, reason);
-            return Ok(CrossCheckOutcome::Skipped(reason));
+            return Ok(BoundSorobanOutcome {
+                outcome: CrossCheckOutcome::Skipped(reason),
+                oracle_ledger: None,
+            });
         }
         CrossCheckRequirement::Required => SorobanCrossCheck::Required {
             oracle: super::required_oracle(profile, context, tool)?,
@@ -515,9 +560,16 @@ async fn obtain_soroban_witness_bound_with_timing(
             tool,
         },
     };
-    prepared
+    let outcome = prepared
         .witness_with_subject(*bound.inputs, timing, Some(subject))
-        .await
+        .await?;
+    let oracle_ledger = outcome
+        .witness()
+        .map(super::CrossCheckWitness::oracle_ledger);
+    Ok(BoundSorobanOutcome {
+        outcome,
+        oracle_ledger,
+    })
 }
 
 #[cfg(test)]
@@ -1258,7 +1310,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let CrossCheckOutcome::Passed(witness) = outcome else {
+        let CrossCheckOutcome::Passed(witness) = outcome.outcome else {
             panic!("expected a passed witness, got {outcome:?}");
         };
         assert_eq!(witness.subject(), Some(expected_intent(&expected_root)));
@@ -2554,6 +2606,72 @@ mod tests {
                 assert_eq!(below.unwrap_err().code(), "simulation.divergence");
                 assert_eq!(above.unwrap_err().code(), "simulation.divergence");
             }
+        }
+
+        // `obtain_soroban_witness_bound_with_ledger` surfaces the oracle's ledger
+        // both for a required simulation and for a below-threshold protected read.
+        {
+            let srv = MockServer::start().await;
+            let oracle_seq = 1007u32;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getNetwork"})))
+                .respond_with(EchoIdResponder::new(network_json(TESTNET_PASSPHRASE, 29)))
+                .mount(&srv)
+                .await;
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "getLatestLedger"})))
+                .respond_with(EchoIdResponder::new(json!({
+                    "id": "ledger-hash",
+                    "protocolVersion": 29,
+                    "sequence": oracle_seq,
+                })))
+                .mount(&srv)
+                .await;
+            let mut sim_val = simulation(&[auth_entry(5, 10)]);
+            sim_val["latestLedger"] = json!(oracle_seq);
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"method": "simulateTransaction"})))
+                .respond_with(EchoIdResponder::new(sim_val))
+                .mount(&srv)
+                .await;
+            let ctx = NetworkContext::from_profile(&profile)
+                .with_test_transport_routes(&[("oracle.example", &srv.uri())]);
+            let soroban_in = SorobanWitnessInputs {
+                envelope: &soroban_env,
+                primary: &soroban_pri,
+                expiration_ledger: 1012,
+                resource_fee_ceiling: 10_000_000,
+            };
+            let bound = BoundSorobanInputs {
+                inputs: &soroban_in,
+                expected_root: &expected_root,
+                payer: &payer,
+            };
+            let below = obtain_soroban_witness_bound_with_ledger(
+                &profile,
+                &ctx,
+                below_xlm,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(below.outcome, CrossCheckOutcome::NotRequired));
+            assert_eq!(below.oracle_ledger, Some(oracle_seq));
+
+            let above = obtain_soroban_witness_bound_with_ledger(
+                &profile,
+                &ctx,
+                CrossCheckValue::Unvalued,
+                &thresholds,
+                &bound,
+                "test",
+            )
+            .await
+            .unwrap();
+            assert!(matches!(above.outcome, CrossCheckOutcome::Passed(_)));
+            assert_eq!(above.oracle_ledger, Some(oracle_seq));
         }
     }
 

@@ -297,7 +297,7 @@ impl WalletServer {
         };
         use stellar_agent_network::keyring::enrolled_keyring_signer;
         use stellar_agent_x402::exact::{
-            create_payment_with_pre_sign_and_timeout, validate_requirements,
+            create_payment_with_pre_sign_timeout_and_ledger, validate_requirements,
         };
 
         if self.context.chain_id.is_mainnet() {
@@ -581,7 +581,7 @@ impl WalletServer {
         // BEFORE shared-window admission so an unready or incompatible endpoint
         // records no authorization and spends no window budget.
         let entry_deadline = early_deadline.get();
-        if let Err(result) = crate::tools::common::check_x402_entry_ready(
+        let entry_report = match crate::tools::common::check_x402_entry_ready(
             self,
             client,
             &requirements.pay_to,
@@ -589,8 +589,9 @@ impl WalletServer {
         )
         .await
         {
-            return Ok(result);
-        }
+            Ok(report) => report,
+            Err(result) => return Ok(result),
+        };
 
         let payer_address = account.to_owned();
 
@@ -636,7 +637,7 @@ impl WalletServer {
         // profile submit timeout); `submit_timeout` bounds the post-sign phase.
         let prep_deadline = stellar_agent_network::operational::readiness_deadline();
         let submit_timeout = crate::tools::common::submit_timeout(&self.profile);
-        let created = create_payment_with_pre_sign_and_timeout(
+        let created = create_payment_with_pre_sign_timeout_and_ledger(
             &requirements,
             signer.as_ref(),
             client,
@@ -644,6 +645,7 @@ impl WalletServer {
             profile_passphrase,
             prep_deadline,
             submit_timeout,
+            Some(entry_report.latest_ledger),
             x402_approval_callback(self, &approval_proof, &approval_refusal),
             |authorization| audit.before_transmit(authorization),
         )

@@ -125,6 +125,7 @@ pub(crate) struct X402Rpc {
     log_path: PathBuf,
     first: FirstSimulate,
     simulation_ledger: u32,
+    first_health_ledger: Option<u32>,
     health_ledger: u32,
     health_unhealthy: bool,
     stale_close_age_secs: u64,
@@ -152,6 +153,7 @@ impl X402Rpc {
             log_path,
             first: FirstSimulate::Ok,
             simulation_ledger: LEDGER,
+            first_health_ledger: None,
             health_ledger: LEDGER,
             health_unhealthy: false,
             stale_close_age_secs: 2,
@@ -285,11 +287,24 @@ impl Respond for X402Rpc {
                 } else {
                     "healthy"
                 };
+                let health_calls = self
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .methods
+                    .iter()
+                    .filter(|m| *m == "getHealth")
+                    .count();
+                let ledger = if health_calls == 1 {
+                    self.first_health_ledger.unwrap_or(self.health_ledger)
+                } else {
+                    self.health_ledger
+                };
                 return simulate_result(
                     req_id,
                     serde_json::json!({
                         "status": status,
-                        "latestLedger": self.health_ledger,
+                        "latestLedger": ledger,
                         "oldestLedger": 1,
                         "ledgerRetentionWindow": 17_280,
                     }),
@@ -5051,4 +5066,56 @@ async fn the_repair_after_the_authorized_row_lets_both_x402_payments_complete() 
             "{tool:?}: the repair anchored the authorized row"
         );
     }
+}
+
+/// The pre-SEP-10 readiness ledger bounds MCP authenticated testnet payments.
+/// When `check_x402_entry_ready` reports ledger `LEDGER + 1` and every
+/// post-SEP-10 read lags at `LEDGER`, a 5-second timeout (`expiration =
+/// LEDGER + 1`) refuses before signing with the simulation refusal.
+#[tokio::test]
+#[serial]
+async fn pre_sep10_readiness_ledger_refuses_expired_testnet_authenticated_payment() {
+    let fixture = fixture("x402-pre-sep10-ledger", [0x8d; 32], |rpc| {
+        rpc.first_health_ledger = Some(LEDGER + 1);
+        rpc.health_ledger = LEDGER;
+        rpc.simulation_ledger = LEDGER;
+    })
+    .await;
+    let short_req = serde_json::json!({
+        "scheme": "exact", "network": "stellar:testnet", "asset": ASSET,
+        "amount": "10000000", "payTo": PAY_TO, "maxTimeoutSeconds": 5,
+        "extra": { "areFeesSponsored": true }
+    })
+    .to_string();
+    let result = fixture
+        .server
+        .call_stellar_x402_authenticated_payment(X402AuthenticatedPaymentArgs {
+            chain_id: "stellar:testnet".into(),
+            address: None,
+            approval_nonce: None,
+            approval_attestation: None,
+            home_domain: "merchant.example".into(),
+            payment_required: short_req,
+            business_id: None,
+        })
+        .await
+        .expect("no protocol error");
+    let (code, message, text) = crate::common::assert_business_envelope(&result);
+    assert_eq!(code, "x402.payment_build_failed", "{text}");
+    assert!(
+        message
+            .contains("the endpoint's health ledger has reached the signature expiration ledger"),
+        "{text}"
+    );
+    assert!(!text.contains("paymentSignature"), "{text}");
+    assert_eq!(
+        fixture.rpc.observed.lock().unwrap().signed,
+        [false],
+        "only the unsigned simulation ran; nothing signed"
+    );
+    let (authorized, withheld) = verified_x402_rows(&fixture.profile);
+    assert!(
+        authorized.is_empty() && withheld.is_empty(),
+        "no x402 audit row written on pre-sign refusal"
+    );
 }
