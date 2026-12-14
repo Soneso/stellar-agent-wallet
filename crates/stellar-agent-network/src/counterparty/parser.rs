@@ -133,7 +133,7 @@ pub struct MinimalSep1 {
 /// Parses a `stellar.toml` body and returns the minimal SEP-1 projection.
 ///
 /// Accepts bodies up to [`MAX_BODY_BYTES`], including the limit.
-/// A non-array `ACCOUNTS` value produces an empty vector.
+/// An absent `ACCOUNTS` field produces an empty vector.
 /// `CURRENCIES` accepts arrays of tables or inline tables; unsupported shapes
 /// produce an empty vector, and non-table inline-array entries are skipped.
 /// Account strings and currency issuers are not checked as G-strkeys.
@@ -141,7 +141,7 @@ pub struct MinimalSep1 {
 /// # Errors
 ///
 /// [`CounterpartyError::TomlInvalid`] covers oversized bodies, invalid TOML syntax,
-/// and non-string members of an `ACCOUNTS` array.
+/// an `ACCOUNTS` value that is not an array, and non-string members of an `ACCOUNTS` array.
 /// Present `NETWORK_PASSPHRASE`, URL and public-key fields must be strings.
 /// `SIGNING_KEY` and `URI_REQUEST_SIGNING_KEY` must be Stellar ed25519 G-strkeys.
 ///
@@ -251,8 +251,15 @@ pub fn parse_minimal_sep1(body: &str) -> Result<MinimalSep1, CounterpartyError> 
         }
     }
 
-    // Refuse malformed array members so account evidence cannot be partially accepted.
-    let accounts = if let Some(v) = doc.get("ACCOUNTS").and_then(|v| v.as_array()) {
+    // Refuse a wrong type or malformed members so account evidence cannot be partially accepted.
+    let accounts = if let Some(item) = doc.get("ACCOUNTS") {
+        let Some(v) = item.as_array() else {
+            return Err(CounterpartyError::TomlInvalid {
+                detail: "ACCOUNTS: is not an array; stellar.toml ACCOUNTS must be an array of \
+                         G-strkeys"
+                    .to_owned(),
+            });
+        };
         let mut result = Vec::with_capacity(v.len());
         for (i, item) in v.iter().enumerate() {
             match item.as_str() {
@@ -1128,6 +1135,39 @@ CURRENCIES = [
         assert!(
             matches!(err, CounterpartyError::TomlInvalid { ref detail } if detail.contains("ACCOUNTS[")),
             "non-string ACCOUNTS error must include array index, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn accounts_must_be_an_array_of_strings() {
+        for body in [
+            "ACCOUNTS = 42",
+            r#"ACCOUNTS = "GABC""#,
+            "ACCOUNTS = true",
+            r#"ACCOUNTS = { key = "GABC" }"#,
+            "[ACCOUNTS]\nkey = \"GABC\"",
+            "[[ACCOUNTS]]\nkey = \"GABC\"",
+        ] {
+            let err = parse_minimal_sep1(body).unwrap_err();
+            assert!(
+                matches!(err, CounterpartyError::TomlInvalid { ref detail } if detail.starts_with("ACCOUNTS:")),
+                "{body:?} must be refused for ACCOUNTS, got: {err:?}"
+            );
+        }
+
+        for (body, expected) in [
+            ("", vec![]),
+            ("ACCOUNTS = []", vec![]),
+            (r#"ACCOUNTS = ["GABC", "GDEF"]"#, vec!["GABC", "GDEF"]),
+        ] {
+            let parsed = parse_minimal_sep1(body).unwrap();
+            assert_eq!(parsed.accounts, expected, "{body:?}");
+        }
+
+        let err = parse_minimal_sep1(r#"ACCOUNTS = ["GABC", 42]"#).unwrap_err();
+        assert!(
+            matches!(err, CounterpartyError::TomlInvalid { ref detail } if detail.starts_with("ACCOUNTS[1]:")),
+            "a non-string member must be refused by index, got: {err:?}"
         );
     }
 
