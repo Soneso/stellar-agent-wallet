@@ -461,6 +461,15 @@ static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// `None` (no panic) when `attempt >= 64`; the result saturates to `u64::MAX`
 /// and is immediately capped by `max_delay` via `saturating_mul` + `min`.
 /// This function never panics regardless of `attempt` value.
+/// Nanoseconds in a `Duration`, saturated at `u64::MAX`.
+///
+/// `Duration` holds up to `u64::MAX` seconds, which is far more than `u64::MAX`
+/// nanoseconds, so a plain `as u64` cast wraps: a 584-year duration became a
+/// zero cap and jitter answered `Duration::ZERO` for every call.
+fn saturating_nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Duration {
     // Compute the exponential cap: base × 2^attempt, saturating at max_delay.
     // Overflow is handled at every step:
@@ -473,9 +482,9 @@ fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Dura
         // u64::checked_shl returns None when attempt >= 64; in that case the
         // cap is already >> max_delay so we saturate to u64::MAX.
         let multiplier = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
-        let base_ns = base_delay.as_nanos() as u64; // base_delay fits in u64 (reasonable bounds)
+        let base_ns = saturating_nanos(base_delay);
         let cap_ns = base_ns.saturating_mul(multiplier);
-        let max_ns = max_delay.as_nanos() as u64;
+        let max_ns = saturating_nanos(max_delay);
         Duration::from_nanos(cap_ns.min(max_ns))
     };
 
@@ -1320,6 +1329,53 @@ mod tests {
             distinct > 10,
             "expected high diversity in jitter samples, got {distinct} distinct out of 20"
         );
+    }
+
+    /// A duration past `u64::MAX` nanoseconds saturates instead of wrapping.
+    ///
+    /// `2^64` ns cast to `u64` is 0, so the cap became zero and every sample was
+    /// `Duration::ZERO`; the cap must now be the saturated maximum.
+    #[test]
+    fn jitter_delay_saturates_durations_past_u64_nanoseconds() {
+        // 2^64 ns: exactly one past the largest u64 nanosecond count.
+        let past = Duration::from_nanos(u64::MAX) + Duration::from_nanos(1);
+        let normal = Duration::from_millis(150);
+        let saturated = Duration::from_nanos(u64::MAX);
+
+        for (base, max) in [(past, past), (past, normal), (normal, past)] {
+            for attempt in [0u32, 64, u32::MAX] {
+                let samples: Vec<Duration> =
+                    (0..32).map(|_| jitter_delay(attempt, base, max)).collect();
+                for sample in &samples {
+                    assert!(
+                        *sample <= saturated,
+                        "jitter_delay({attempt}, {base:?}, {max:?}) = {sample:?} is past the saturated cap"
+                    );
+                }
+                assert!(
+                    samples.iter().any(|sample| !sample.is_zero()),
+                    "jitter_delay({attempt}, {base:?}, {max:?}) returned only zeros"
+                );
+            }
+        }
+    }
+
+    /// A zero cap stays zero, and no attempt value panics.
+    #[test]
+    fn jitter_delay_returns_zero_for_a_zero_cap() {
+        let normal = Duration::from_millis(150);
+        for attempt in [0u32, 64, u32::MAX] {
+            assert_eq!(
+                jitter_delay(attempt, Duration::ZERO, normal),
+                Duration::ZERO,
+                "zero base must give a zero cap"
+            );
+            assert_eq!(
+                jitter_delay(attempt, normal, Duration::ZERO),
+                Duration::ZERO,
+                "zero max must give a zero cap"
+            );
+        }
     }
 
     /// A hanging attempt ends at the shared five-second deadline.

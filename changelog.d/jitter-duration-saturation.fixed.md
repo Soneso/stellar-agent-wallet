@@ -1,0 +1,1 @@
+- Saturate a retry delay built from a duration longer than `u64` nanoseconds instead of wrapping it to zero.
