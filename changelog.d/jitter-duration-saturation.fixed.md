@@ -1,1 +1,1 @@
-- The network crate's retry policy caps a jitter delay at `u64::MAX` nanoseconds when a delay setting is longer than that. Thanks to @Beehtrix.
+- Harden the network crate's internal retry jitter for delay settings longer than `u64::MAX` nanoseconds; public retry behavior is unchanged. Thanks to @Beehtrix.
