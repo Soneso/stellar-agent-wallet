@@ -1,0 +1,1 @@
+- Refuse a counterparty cache file larger than a full header and a 64 KiB body, or with a body over 64 KiB, before authenticating it; `stellar-agent counterparty list` skips such entries.
