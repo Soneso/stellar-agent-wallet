@@ -1,0 +1,1 @@
+- Keep transaction recovery pending when an RPC answer reports an inclusion ledger outside the positive 32-bit range. Thanks to @norman-bodis.

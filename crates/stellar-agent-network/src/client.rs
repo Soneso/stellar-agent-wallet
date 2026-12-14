@@ -1455,7 +1455,7 @@ pub(crate) fn unexpected_status(
 /// One endpoint's `getTransaction` answer as received, with its coverage.
 ///
 /// Built by [`StellarRpcClient::recovery_transaction`]. A field the
-/// answer omits, or holds in another JSON type, is `None`. Coverage ledgers
+/// answer omits, or holds in another JSON type, is `None`. All ledgers
 /// are positive 32-bit ledger numbers or `None`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ObservedTransaction {
@@ -1498,8 +1498,8 @@ impl ObservedTransaction {
                 .get(name)
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|value| u32::try_from(value).ok())
+                .filter(|value| *value > 0)
         };
-        let coverage = |name: &str| ledger(name).filter(|value| *value > 0);
         Some(Self {
             status: text("status"),
             ledger: ledger("ledger"),
@@ -1510,8 +1510,8 @@ impl ObservedTransaction {
             tx_hash: text("txHash"),
             envelope_xdr: text("envelopeXdr"),
             result_xdr: text("resultXdr"),
-            latest_ledger: coverage("latestLedger"),
-            oldest_ledger: coverage("oldestLedger"),
+            latest_ledger: ledger("latestLedger"),
+            oldest_ledger: ledger("oldestLedger"),
             latest_ledger_close_time: object.get("latestLedgerCloseTime").cloned(),
             oldest_ledger_close_time: object.get("oldestLedgerCloseTime").cloned(),
         })
@@ -2129,8 +2129,30 @@ mod tests {
             "latestLedger": 0,
         }))
         .unwrap();
-        assert_eq!(zero_ledger.ledger, Some(0));
+        assert_eq!(zero_ledger.ledger, None);
         assert_eq!(zero_ledger.latest_ledger, None);
+    }
+
+    #[test]
+    fn inclusion_ledgers_survive_only_as_positive_u32() {
+        for (body, expected) in [
+            (serde_json::json!({}), None),
+            (serde_json::json!({"ledger": null}), None),
+            (serde_json::json!({"ledger": 0}), None),
+            (serde_json::json!({"ledger": -1}), None),
+            (serde_json::json!({"ledger": 1.5}), None),
+            (serde_json::json!({"ledger": "1"}), None),
+            (serde_json::json!({"ledger": 4_294_967_296_u64}), None),
+            (serde_json::json!({"ledger": 1}), Some(1)),
+            (serde_json::json!({"ledger": 120}), Some(120)),
+            (serde_json::json!({"ledger": u32::MAX}), Some(u32::MAX)),
+        ] {
+            assert_eq!(
+                ObservedTransaction::from_json(&body).unwrap().ledger,
+                expected,
+                "{body}"
+            );
+        }
     }
 
     fn unreachable_parts(err: NetworkError) -> (String, String) {

@@ -4214,6 +4214,176 @@ mod tests {
         );
     }
 
+    #[test]
+    #[serial_test::serial(mainnet_clock)]
+    #[serial_test::serial]
+    fn zero_inclusion_ledger_keeps_recovery_pending() {
+        use super::super::ledger::{DomainBinding, NativeReservation};
+        use super::super::operations::{
+            AttemptAuthorization, AttemptEnvelope, AttemptRequest, BusinessId, IntentSlot,
+            OpenRequest, OperationKind, OperationTool, ReleaseBound, ReleaseClass,
+            TransitionEvidence,
+        };
+        let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
+        let _storage_home =
+            stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
+        let max_time = NOW / 1_000 + 60;
+        let (source, unsigned, unsigned_sha, signed_sha, tx_hash, signed) =
+            build_classic_pair([0x68; 32], 7, max_time, CAP);
+        for (status, success, state) in [
+            ("SUCCESS", true, OperationState::Succeeded),
+            ("FAILED", false, OperationState::Failed),
+        ] {
+            for ledger in [0, 120, 121] {
+                let mut fx = Fx::new();
+                let handle = fx.open_new(&OpenRequest {
+                    business_id: Some(BusinessId::parse("zero-inclusion-ledger").unwrap()),
+                    tool: OperationTool::CliPay,
+                    kind: OperationKind::Pay,
+                    intent: IntentSlot::Envelope {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        intent_digest: unsigned_sha,
+                        max_time,
+                    },
+                    envelope_xdr: Some(unsigned.clone()),
+                    prepared_decision: Some(json!({"decision": "allow"})),
+                    rule_ttl_ms: None,
+                });
+                let mut mint = fx.operation_mint_request(
+                    &handle,
+                    DomainBinding::Transaction {
+                        unsigned_envelope_sha256: unsigned_sha,
+                        tx_hash,
+                        source: source.clone(),
+                        sequence: 7,
+                        max_time: Some(max_time),
+                    },
+                    fx.policy(),
+                    vec![],
+                );
+                mint.native_reservation = Some(NativeReservation {
+                    debit_stroops: 25,
+                    fee_stroops: 100,
+                });
+                let started = fx
+                    .recorder()
+                    .begin_attempt(
+                        &handle,
+                        &AttemptRequest {
+                            envelope: Some(AttemptEnvelope {
+                                xdr: unsigned.clone(),
+                                unsigned_envelope_sha256: unsigned_sha,
+                            }),
+                            authorization: AttemptAuthorization::Mint(Box::new(mint.clone())),
+                            send_by_ms: max_time * 1_000,
+                        },
+                    )
+                    .unwrap();
+                fx.claim(&mint, started.minted.as_ref().unwrap());
+                fx.recorder()
+                    .expose(
+                        handle.id(),
+                        1,
+                        &ExposureIdentity::Classic {
+                            envelope_sha256: signed_sha,
+                            tx_hash,
+                            sequence: 7,
+                            max_time,
+                            receipt: stellar_agent_core::hex::encode(&signed_sha),
+                        },
+                        Some(10),
+                    )
+                    .unwrap();
+                fx.recorder()
+                    .transition(
+                        handle.id(),
+                        Some(1),
+                        OperationState::SentOutcomeUnknown,
+                        &TransitionEvidence::default(),
+                    )
+                    .unwrap();
+                let attempt = OperationStatus::new(&fx.store, &fx.profile)
+                    .outcome_snapshot(None)
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let body = json!({
+                    "status": status,
+                    "ledger": ledger,
+                    "createdAt": NOW / 1_000,
+                    "txHash": stellar_agent_core::hex::encode(&tx_hash),
+                    "envelopeXdr": signed,
+                    "resultXdr": result_text(success, 50),
+                    "latestLedger": 130,
+                    "oldestLedger": 1,
+                });
+                let answers =
+                    std::array::from_fn(|_| OutcomeAnswer::from_observed(&observed(body.clone())));
+                if ledger == 0 {
+                    assert_eq!(
+                        classify_outcome(&attempt, &answers),
+                        OutcomeClass::Pending("missing_field"),
+                        "{status}"
+                    );
+                }
+                let evaluated = evaluate_outcome(
+                    &attempt,
+                    Some(answers),
+                    (None, None),
+                    None,
+                    (Some(130), Some(130)),
+                    NOW,
+                    "pending",
+                    None,
+                )
+                .unwrap();
+                if ledger == 0 {
+                    fx.recorder()
+                        .record_evidence(handle.id(), 1, &evaluated.input)
+                        .unwrap();
+                    assert!(evaluated.decision.is_none(), "{status}");
+                    assert!(evaluated.input.sequence_released.is_none(), "{status}");
+                    assert_eq!(
+                        evaluated.input.recovery.unwrap().diagnostic.as_deref(),
+                        Some("missing_field"),
+                        "{status}"
+                    );
+                } else {
+                    let (transition, digest, ledgers) = evaluated.decision.unwrap();
+                    let decision = CheckedRecoveryDecision::new(
+                        &attempt,
+                        digest,
+                        ledgers,
+                        transition,
+                        evaluated.input.recovery.unwrap(),
+                    )
+                    .unwrap();
+                    fx.recorder().commit_decision(&decision).unwrap();
+                }
+                let record = fx.record(handle.id());
+                let release = fx
+                    .wire()
+                    .authorizations
+                    .into_iter()
+                    .find(|auth| auth.id == started.authorization_id)
+                    .unwrap()
+                    .native_release;
+                if ledger == 0 {
+                    assert_eq!(record.state, OperationState::SentOutcomeUnknown);
+                    assert!(record.attempts[0].decision.is_none());
+                    assert_eq!(record.result.and_then(|result| result.ledger), None);
+                    assert!(release.is_none());
+                } else {
+                    assert_eq!(record.state, state);
+                    assert_eq!(record.result.unwrap().ledger, Some(ledger));
+                    let release = release.unwrap();
+                    assert_eq!(release.class, ReleaseClass::Settled);
+                    assert_eq!(release.bound, ReleaseBound::Ledger(ledger));
+                }
+            }
+        }
+    }
+
     /// Malformed XDR, a status its result contradicts, and fees outside
     /// zero and the cap never settle; zero and the cap themselves settle.
     #[test]
