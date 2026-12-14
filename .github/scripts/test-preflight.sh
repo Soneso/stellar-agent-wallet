@@ -78,6 +78,7 @@ skill-source-stale skill-source-cr skill-source-link skill-source-symlink skill-
 skill-source-missing skill-source-file skill-source-thumbs skill-source-macosx
 skill-source-many-junk skill-archive-junk skill-archive-list-failed shell-exit-sentinels package-skill-script"
 CASES+=" welcome-mutations changelog-invariants changelog-test-invariants production-helper install-helper results-helper helper-self-tests"
+CASES+=" changelog-only-script"
 CASES+=" maintenance-inputs sentinel-inputs serial-inputs take-inputs take-tools release-notes-inputs"
 CASES+=" no-suites-workspace no-suites-full no-suites-quick no-suites-libraries no-suites-features no-suites-no-library"
 CASES+=" no-suites-usage no-suites-featureless drift-doctest"
@@ -1275,6 +1276,24 @@ case_welcome_mutations() {
 }
 
 case_changelog_invariants() { case_changelog_selection; }
+
+# Only changelog.yml names this script, so its workflow must select invariants.
+case_changelog_only_script() {
+  copy_fixture "$FIXTURE"
+  printf '# Changelog-only fixture script.\n' >.github/scripts/changelog-only-fixture.py
+  cat >>.github/workflows/changelog.yml <<'EOF'
+      - name: Run changelog-only fixture
+        run: python3 .github/scripts/changelog-only-fixture.py
+EOF
+  git add .github/workflows/changelog.yml .github/scripts/changelog-only-fixture.py
+  git commit -q -m "add changelog-only script fixture"
+  git checkout -q -b case
+  edit .github/scripts/changelog-only-fixture.py
+  expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
+    consolidation self-test:test-check-consolidation.py serial-order \
+    self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations \
+    workflow-invariants self-test:test-check-workflow-invariants.py
+}
 
 case_changelog_test_invariants() {
   start_case
@@ -3021,7 +3040,7 @@ MUTATION_CONTROLS="nextest-config changelog-fragments changelog-workflow changel
 MUTATION_CONTROLS+=" remote-web remote-web-deleted remote-non-web build-path build-workspace build-renamed target-build-path target-build-workspace target-build-renamed quick-selection quick-return quick-order quick-base quick-changed quick-full-conflict quick-base-conflict feature-discipline-fetch"
 MUTATION_CONTROLS+=" build-renamed-direct build-renamed-inherited target-build-renamed-direct target-build-renamed-inherited quick-stderr quick-base-main-conflict quick-full-first-conflict"
 MUTATION_CONTROLS+=" skill-source-selection skill-plugin-selection skill-archive-selection"
-MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants changelog-test-invariants"
+MUTATION_CONTROLS+=" welcome-mutations welcome-shim changelog-invariants"
 MUTATION_CONTROLS+=" production-helper install-helper results-helper production-proof-selection"
 MUTATION_CONTROLS+=" maintenance-selection serial-source-selection serial-normal-selection serial-mutation-selection sentinel-selection sentinel-deleted-marker sentinel-deleted-wasm take-normal-selection take-mutation-selection take-self-selection"
 MUTATION_CONTROLS+=" archive-list-status"
@@ -3062,8 +3081,7 @@ mutation_case() {
     take-self-selection) echo 'take-inputs maintenance input .github/scripts/test-take-workflow.py must select self-test:test-take-workflow.py-mutations exactly once' ;;
     welcome-mutations) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 0'" ;;
     welcome-shim) echo "welcome-mutations the run printed no line '- \`python3 .github/scripts/test-welcome-workflow.py --mutations\`: exit 1'" ;;
-    changelog-invariants) echo "changelog-invariants $differs" ;;
-    changelog-test-invariants) echo "changelog-test-invariants $differs" ;;
+    changelog-invariants) echo "changelog-only-script $differs" ;;
     production-helper | install-helper | results-helper) echo "$1 $differs" ;;
     production-proof-selection) echo "production-helper $differs" ;;
     skill-source-selection | skill-archive-selection) echo "skill $differs" ;;
@@ -3190,7 +3208,7 @@ apply_mutation() {
     welcome-mutations)
       replace_line "$file" '        select_gate self-test:test-welcome-workflow.py-mutations' '        :' ;;
     welcome-shim) : ;;
-    changelog-invariants | changelog-test-invariants)
+    changelog-invariants)
       replace_line "$file" 'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take changelog"' \
         'INVARIANT_WORKFLOWS="release publish notarize-smoke labels stale triage triage-review triage-sweep welcome coverage release-rehearsal ci vendored-wasm testnet install-surface take"' ;;
     production-helper)
@@ -3468,7 +3486,6 @@ main() {
     elif [ "$#" -eq 2 ] && mutation_case "$2" >/dev/null; then
       case "$2" in
         welcome-mutations) run_mutations welcome-mutations welcome-shim ;;
-        changelog-invariants) run_mutations changelog-invariants changelog-test-invariants ;;
         *) run_mutations "$2" ;;
       esac
     else
