@@ -442,6 +442,11 @@ pub(crate) fn is_retryable_poll_error(e: &stellar_rpc_client::Error) -> bool {
 /// reduce correlated delays. Random input also separates independent processes.
 static CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// Returns the duration in nanoseconds, saturated at `u64::MAX`.
+fn saturating_nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
+}
+
 /// Samples a full-jitter delay for the given `attempt` (0-indexed).
 ///
 /// `cap = min(max_delay, base_delay × 2^attempt)`
@@ -473,9 +478,9 @@ fn jitter_delay(attempt: u32, base_delay: Duration, max_delay: Duration) -> Dura
         // u64::checked_shl returns None when attempt >= 64; in that case the
         // cap is already >> max_delay so we saturate to u64::MAX.
         let multiplier = 1u64.checked_shl(attempt).unwrap_or(u64::MAX);
-        let base_ns = base_delay.as_nanos() as u64; // base_delay fits in u64 (reasonable bounds)
+        let base_ns = saturating_nanos(base_delay);
         let cap_ns = base_ns.saturating_mul(multiplier);
-        let max_ns = max_delay.as_nanos() as u64;
+        let max_ns = saturating_nanos(max_delay);
         Duration::from_nanos(cap_ns.min(max_ns))
     };
 
@@ -1320,6 +1325,62 @@ mod tests {
             distinct > 10,
             "expected high diversity in jitter samples, got {distinct} distinct out of 20"
         );
+    }
+
+    /// `saturating_nanos` is exact up to `u64::MAX` nanoseconds and saturates past it.
+    #[test]
+    fn saturating_nanos_is_exact_below_and_saturates_past_u64_max() {
+        assert_eq!(saturating_nanos(Duration::new(1, 5)), 1_000_000_005);
+        assert_eq!(saturating_nanos(Duration::from_nanos(u64::MAX)), u64::MAX);
+        let two_pow_64 = Duration::from_nanos(u64::MAX) + Duration::from_nanos(1);
+        assert_eq!(saturating_nanos(two_pow_64), u64::MAX);
+        assert_eq!(saturating_nanos(Duration::MAX), u64::MAX);
+    }
+
+    /// Every jitter sample stays within `min(base * 2^attempt, max_delay, u64::MAX ns)`
+    /// and a non-zero cap yields non-zero samples, also for durations past `u64::MAX` ns.
+    #[test]
+    fn jitter_delay_stays_within_the_real_cap_at_duration_boundaries() {
+        // 2^64 ns: one past the largest u64 nanosecond count.
+        let past = Duration::from_nanos(u64::MAX) + Duration::from_nanos(1);
+        let normal = Duration::from_millis(150);
+        let zero = Duration::ZERO;
+
+        // The cap in u128 nanoseconds, computed without the production helpers.
+        let expected_cap = |attempt: u32, base: Duration, max: Duration| -> u128 {
+            let base_ns = base.as_nanos();
+            let exponential = match 2u128.checked_pow(attempt) {
+                Some(factor) => base_ns.saturating_mul(factor),
+                None if base_ns == 0 => 0,
+                None => u128::MAX,
+            };
+            exponential.min(max.as_nanos()).min(u128::from(u64::MAX))
+        };
+
+        for (base, max) in [(past, past), (past, normal), (normal, past), (zero, zero)] {
+            for attempt in [0u32, 64, u32::MAX] {
+                let cap = expected_cap(attempt, base, max);
+                let samples: Vec<Duration> =
+                    (0..32).map(|_| jitter_delay(attempt, base, max)).collect();
+                for sample in &samples {
+                    assert!(
+                        sample.as_nanos() <= cap,
+                        "jitter_delay({attempt}, {base:?}, {max:?}) = {sample:?} exceeds the cap of {cap} ns"
+                    );
+                }
+                if cap == 0 {
+                    assert!(
+                        samples.iter().all(Duration::is_zero),
+                        "jitter_delay({attempt}, {base:?}, {max:?}) must be zero for a zero cap"
+                    );
+                } else {
+                    assert!(
+                        samples.iter().any(|sample| !sample.is_zero()),
+                        "jitter_delay({attempt}, {base:?}, {max:?}) returned only zeros for a cap of {cap} ns"
+                    );
+                }
+            }
+        }
     }
 
     /// A hanging attempt ends at the shared five-second deadline.
