@@ -1,3 +1,6 @@
+# rustfmt and the gate scripts expect LF line endings on every OS.
+* text=auto eol=lf
+
 crates/stellar-agent-core/tests/fixtures/** -text
 # The Windows build legs run the .sh scripts here with the bash of Git for
 # Windows, which reads a carriage return as part of a command.

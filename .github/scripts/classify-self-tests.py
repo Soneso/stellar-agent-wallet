@@ -29,6 +29,7 @@ GROUPS = {
 }
 DEPLOY_INPUTS = ("scripts/deploy/**", ".github/workflows/ci.yml",
                  ".github/scripts/classify-self-tests.py", ".github/scripts/changed_paths.py")
+WINDOWS_GATES_INPUTS = (".github/scripts/**", ".gitattributes", "rustfmt.toml", ".github/workflows/ci.yml")
 
 
 def deploy_macos(environ, files, deleted):
@@ -39,29 +40,39 @@ def deploy_macos(environ, files, deleted):
                for path in files + deleted for pattern in DEPLOY_INPUTS)
 
 
+def windows_gates(files, deleted):
+    """Run Windows preflight gates when their inputs change or the diff is uncertain."""
+    if files is None or deleted is None:
+        return True
+    return any(fnmatch.fnmatchcase(path, pattern)
+               for path in files + deleted for pattern in WINDOWS_GATES_INPUTS)
+
+
 def classify(environ):
     files, reason = collect(environ)
     if files is None:
-        return dict.fromkeys(GROUPS, True), reason, True
+        return dict.fromkeys(GROUPS, True), reason, True, True
     deleted, deleted_reason = collect(environ, deleted=True)
     macos = deploy_macos(environ, files, deleted)
+    windows = windows_gates(files, deleted)
     if deleted is None:
-        return dict.fromkeys(GROUPS, True), deleted_reason, macos
+        return dict.fromkeys(GROUPS, True), deleted_reason, macos, windows
     selected = {
         group: any(fnmatch.fnmatchcase(path, pattern)
                    for path in files for pattern in BASE + extra)
         or (group == "scripts" and bool(deleted))
         for group, extra in GROUPS.items()
     }
-    return selected, "selected self-tests from changed inputs", macos
+    return selected, "selected self-tests from changed inputs", macos, windows
 
 
 def main():
-    selected, reason, macos = classify(os.environ)
+    selected, reason, macos, windows = classify(os.environ)
     print(f"classify-self-tests: {reason}", file=sys.stderr)
     for group, enabled in selected.items():
         print(f"selftest_{group}={'true' if enabled else 'false'}")
     print(f"deploy_macos={'true' if macos else 'false'}")
+    print(f"windows_gates={'true' if windows else 'false'}")
     return 0
 
 

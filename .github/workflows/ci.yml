@@ -43,7 +43,7 @@ env:
 jobs:
   ci-result:
     name: ci-result (${{ github.base_ref || github.ref_name }})
-    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, deny]
+    needs: [changes, fmt, clippy, doc, test, test-extra, feature-on-clippy, feature-on-doc, feature-on-test, feature-on-test-extra, docs-tests, feature-discipline, release-shape, inbox-js, mpp-interop, sdk-v17-interop, release-contracts, workflow-selftests, windows-storage, windows-libraries, windows-console, platform-keyring, deploy-scripts, machete, windows-gates, windows-gates-extra, windows-gates-consolidate, windows-gates-invariants, deny]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -63,6 +63,7 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
           DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
           RUST_INPUTS: ${{ needs.changes.outputs.rust_inputs }}
+          WINDOWS_GATES: ${{ needs.changes.outputs.windows_gates }}
         run: python3 .github/scripts/ci-result.py
       - name: Reject a run cancelled during result checks
         if: always() && cancelled()
@@ -82,6 +83,7 @@ jobs:
       selftest_docs: ${{ steps.classify.outputs.selftest_docs }}
       selftest_preflight: ${{ steps.classify.outputs.selftest_preflight }}
       deploy_macos: ${{ steps.classify.outputs.deploy_macos }}
+      windows_gates: ${{ steps.classify.outputs.windows_gates }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1189,3 +1191,247 @@ jobs:
       # deny.toml.
       - name: Check licenses and advisories
         run: cargo deny check
+
+  # Runs the no-build Python preflight rows and rustfmt across four parallel
+  # Windows jobs (windows-gates, windows-gates-extra,
+  # windows-gates-consolidate, and windows-gates-invariants) with default Git
+  # line-ending settings and without PYTHONUTF8, catching CRLF, cp1252, and
+  # backslash regressions.
+  #
+  # Preflight Python rows omitted on Windows:
+  # - proof-matrix, proof-matrix:feature-on: run `cargo test --no-run` across
+  #   the workspace (require a Rust build).
+  # - production-surface: runs `cargo build` and `rustc` (requires a Rust build).
+  # - coverage-floors, coverage-floors:feature-on: read coverage JSON reports
+  #   from `cargo llvm-cov nextest` (require a Rust build).
+  # - self-test:test-install-packages.py: writes extensionless `#!<python>`
+  #   stubs (`sudo`, `timeout`, `apt-get`, `sleep`) on PATH invoked via Python
+  #   `subprocess.run` (Windows CreateProcess cannot execute extensionless
+  #   shebang scripts).
+  # - self-test:test-check-production-surface.py: writes extensionless
+  #   `#!<python>` `cargo`/`rustc` stubs on PATH invoked via Python
+  #   `subprocess.run` and asserts POSIX `"File exists"` and `/` path joins.
+  # - self-test:test-check-test-results.py: writes extensionless `#!<python>`
+  #   `cargo`/`timeout` stubs on PATH and invokes `cargo` via Python
+  #   `subprocess.run`.
+  # - self-test:test-publish-release-evidence.py: asserts
+  #   `not os.access(path, os.X_OK)` (always True for existing files on Windows)
+  #   and writes extensionless `#!<python>` stubs (`gh`, `curl`, `sha256sum`,
+  #   `slsa-verifier`) under `bash` and `jq`.
+  # - self-test:test-sync-labels.py: writes an extensionless `#!<python>` `gh`
+  #   stub on PATH invoked via Python `subprocess.run` in `sync-labels.py`.
+  # - self-test:test-shell-exit-sentinels.py: writes extensionless `#!<bash>`
+  #   stubs (Git Bash's path contains spaces and backslashes on Windows) to
+  #   probe POSIX shell EXIT traps.
+  # - self-test:test-take-workflow.py, self-test:test-take-workflow.py-mutations,
+  #   self-test:test-triage-workflow.py, self-test:test-welcome-workflow.py,
+  #   self-test:test-welcome-workflow.py-mutations: run `bash -c` with a minimal
+  #   `env` dict omitting `SYSTEMROOT` and an extensionless `#!<python>` `gh`
+  #   stub on PATH (plus `jq`).
+  # - self-test:test-validate-unsigned-archive.py: asserts POSIX
+  #   `st_mode & 0o777 == 0o755` on extracted Mach-O binaries (Windows has no
+  #   POSIX execute permission bits).
+  windows-gates:
+    name: windows-gates
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      # Keep the runner's default line-ending settings so .gitattributes
+      # enforces LF, and full history so check-consolidation.py can inspect the
+      # commit range.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          components: rustfmt
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      # Install hash-pinned PyYAML into a virtual environment like
+      # release-contracts does, and fetch the locked crate graph for
+      # cargo metadata without compiling Rust targets.
+      - name: Set up Python and fetch the locked graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python -m venv "$RUNNER_TEMP/workflow-check"
+          "$RUNNER_TEMP/workflow-check/Scripts/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary :all: \
+            -r .github/scripts/workflow-check-requirements.txt
+      - name: Check formatting on a Windows checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+      - name: Run no-build preflight checks on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/check-docs-style.py
+          "$PY" .github/scripts/check-install-surface.py
+          "$PY" .github/scripts/check-docs-reads.py
+          "$PY" .github/scripts/changelog.py check
+          "$PY" .github/scripts/check-feature-discipline.py
+          "$PY" .github/scripts/check-serial-order.py
+          "$PY" .github/scripts/check-workflow-invariants.py
+      - name: Run no-build preflight self-tests on Windows (part 1)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/test-changelog.py
+          "$PY" .github/scripts/test-check-feature-discipline.py --mutations
+          "$PY" .github/scripts/test-check-provenance.py --mutations
+          "$PY" .github/scripts/test-check-serial-order.py
+          "$PY" .github/scripts/test-check-serial-order.py --mutations
+          "$PY" .github/scripts/test-check-coverage.py
+          "$PY" .github/scripts/test-check-docs-reads.py
+          "$PY" .github/scripts/test-maintenance-docs.py
+          "$PY" .github/scripts/test-check-proof-matrix.py
+          "$PY" .github/scripts/test-classify-docs-only.py
+          "$PY" .github/scripts/test-classify-self-tests.py
+          "$PY" .github/scripts/test-ci-result.py
+          "$PY" .github/scripts/test-ci-result.py --mutations
+          "$PY" .github/scripts/test-compare-crate-sums.py
+
+  # Second parallel Windows job for run-evidence, docs-style, and
+  # install-surface self-tests, sharing the exact setup of windows-gates.
+  windows-gates-extra:
+    name: windows-gates-extra
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          components: rustfmt
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Set up Python and fetch the locked graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python -m venv "$RUNNER_TEMP/workflow-check"
+          "$RUNNER_TEMP/workflow-check/Scripts/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary :all: \
+            -r .github/scripts/workflow-check-requirements.txt
+      - name: Check the consolidation inventory on Windows
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          REF: ${{ github.ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+          FORCED: ${{ github.event.forced }}
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/check-consolidation.py event
+      - name: Run no-build preflight self-tests on Windows (part 2)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/test-check-run-evidence.py --mutations
+          "$PY" .github/scripts/test-check-docs-style.py
+          "$PY" .github/scripts/test-check-docs-style.py --mutations
+          "$PY" .github/scripts/test-check-install-surface.py
+          "$PY" .github/scripts/test-check-install-surface.py --mutations
+
+  # Dedicated parallel Windows job for test-check-consolidation.py --mutations,
+  # sharing the exact setup of windows-gates.
+  windows-gates-consolidate:
+    name: windows-gates-consolidate
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 36
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          components: rustfmt
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Set up Python and fetch the locked graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python -m venv "$RUNNER_TEMP/workflow-check"
+          "$RUNNER_TEMP/workflow-check/Scripts/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary :all: \
+            -r .github/scripts/workflow-check-requirements.txt
+      - name: Run consolidation self-test on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/test-check-consolidation.py --mutations
+
+  # Dedicated parallel Windows job for test-check-workflow-invariants.py,
+  # sharing the exact setup of windows-gates.
+  windows-gates-invariants:
+    name: windows-gates-invariants
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
+    runs-on: windows-2025
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          components: rustfmt
+          toolchain: "1.100.0"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Set up Python and fetch the locked graph
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          python -m venv "$RUNNER_TEMP/workflow-check"
+          "$RUNNER_TEMP/workflow-check/Scripts/pip" install --quiet --disable-pip-version-check \
+            --require-hashes --only-binary :all: \
+            -r .github/scripts/workflow-check-requirements.txt
+      - name: Run workflow-invariants self-test on Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$RUNNER_TEMP/workflow-check/Scripts/python"
+          "$PY" .github/scripts/test-check-workflow-invariants.py

@@ -2857,7 +2857,6 @@ fn platform_concurrent_workers_keep_distinct_ownership() {
                             "platform_worker_composes_cleanup_and_offline_evidence",
                             "--exact",
                         ])
-                        .env_remove("TMPDIR")
                         .env("OFFLINE_WORKER_NAMES", &path);
                     let output = platform::execute_owned(
                         &mut command,

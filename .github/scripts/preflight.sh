@@ -114,14 +114,14 @@ import glob
 import pathlib
 import tomllib
 import sys
-root = tomllib.loads(pathlib.Path("Cargo.toml").read_text())
+root = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
 features = set()
 for pattern in root["workspace"]["members"]:
     for member in glob.glob(pattern):
         path = pathlib.Path(member) / "Cargo.toml"
         if path.exists():
             try:
-                features.update(tomllib.loads(path.read_text()).get("features", {}))
+                features.update(tomllib.loads(path.read_text(encoding="utf-8")).get("features", {}))
             except (OSError, ValueError) as error:
                 print(f"preflight: cannot read {path}: {error}", file=sys.stderr)
                 raise SystemExit(2)

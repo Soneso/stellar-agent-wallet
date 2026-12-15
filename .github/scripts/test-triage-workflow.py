@@ -72,7 +72,7 @@ with open(state_path, encoding="utf-8") as handle:
 
 
 def save():
-    with open(state_path, "w", encoding="utf-8") as handle:
+    with open(state_path, "w", encoding="utf-8", newline="\n") as handle:
         json.dump(state, handle)
 
 
@@ -622,9 +622,9 @@ def run_case(case, scripts, bindir):
                        COMMENT_BODY=case.body)
         state = {"issues": issues, "pages": pages, "responses": responses, "calls": [],
                  "fail": getattr(case, "fail", ()), "malformed": getattr(case, "malformed", ())}
-        state_path.write_text(json.dumps(state), encoding="utf-8")
+        state_path.write_text(json.dumps(state), encoding="utf-8", newline="\n")
         result = subprocess.run(["bash", "-c", script], env=env, cwd=tmp, capture_output=True,
-                                text=True, stdin=subprocess.DEVNULL, timeout=30)
+                                text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
         final = json.loads(state_path.read_text(encoding="utf-8"))
         problems = []
         for name, got, want in (
@@ -664,7 +664,7 @@ def run_suite(root, selected=None):
             raise AssertionError("mutation names an unknown case")
     with tempfile.TemporaryDirectory() as bindir:
         stub = pathlib.Path(bindir) / "gh"
-        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8")
+        stub.write_text(STUB.replace("#!PYTHON", f"#!{sys.executable}", 1), encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         for case in cases:
             problems = run_case(case, scripts, bindir)
@@ -792,12 +792,13 @@ def mutation_controls(root):
             for path, text in sources.items():
                 target = scratch / path
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text, encoding="utf-8")
-            (scratch / workflow).write_text(source.replace(old, new, 1), encoding="utf-8")
+                target.write_text(text, encoding="utf-8", newline="\n")
+            (scratch / workflow).write_text(source.replace(old, new, 1), encoding="utf-8", newline="\n")
             command = [sys.executable, str(pathlib.Path(__file__).resolve()), str(scratch)]
             for case in cases:
                 command += ["--case", case]
-            result = subprocess.run(command, capture_output=True, text=True,
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                                     stdin=subprocess.DEVNULL, timeout=60)
             detected = result.returncode == 1 and all(f"FAIL  {case}\n" in result.stdout
                         or f"FAIL  {case}:" in result.stdout for case in cases)

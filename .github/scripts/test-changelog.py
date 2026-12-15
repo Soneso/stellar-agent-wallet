@@ -145,7 +145,7 @@ def sync_history():
 
 def document_texts():
     for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md", "docs/maintainers/releasing.md"):
-        text = (SCRIPT.resolve().parents[2] / path).read_text()
+        text = (SCRIPT.resolve().parents[2] / path).read_text(encoding="utf-8")
         yield " ".join(text.split())
 
 
@@ -1014,7 +1014,7 @@ def cases(mod):
 
     def d01():
         for path in scenarios("CONTRIBUTING.md", "changelog.d/README.md"):
-            text = (SCRIPT.resolve().parents[2] / path).read_text()
+            text = (SCRIPT.resolve().parents[2] / path).read_text(encoding="utf-8")
             require("Lowercase it and replace every character outside `a-z`, `0-9`, and `-` with `-`." in text,
                     "slug instructions must match the accepted character grammar")
             require("`fix/Login_v2.1` becomes `fix-login-v2-1`" in text,
@@ -1044,12 +1044,12 @@ def cases(mod):
                     "sync instructions must assign conflicts to a maintainer")
 
     def d05():
-        text = " ".join((SCRIPT.resolve().parents[2] / "docs/maintainers/releasing.md").read_text().split())
+        text = " ".join((SCRIPT.resolve().parents[2] / "docs/maintainers/releasing.md").read_text(encoding="utf-8").split())
         require("Only release preparation pull requests to `main` change the compiled changelog; reviewers enforce this policy on `main`." in text,
                 "release instructions must state the review policy for main pull requests")
 
     def d06():
-        text = (SCRIPT.resolve().parents[2] / "CONTRIBUTING.md").read_text()
+        text = (SCRIPT.resolve().parents[2] / "CONTRIBUTING.md").read_text(encoding="utf-8")
         section = text.split("## Changelog entries\n", 1)[1].split("\n## ", 1)[0]
         require(all(len(line) <= 80 for line in section.splitlines()),
                 "contributor changelog instructions must wrap within 80 columns")
@@ -1211,7 +1211,7 @@ def check_mutation(task):
 
 
 def main(argv):
-    source = SCRIPT.read_text()
+    source = SCRIPT.read_text(encoding="utf-8")
     selected = None
     all_cases = cases(module(source))
     if argv[:1] == ["--case"] and len(argv) == 2 and argv[1] in all_cases:

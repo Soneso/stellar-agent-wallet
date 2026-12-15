@@ -30,6 +30,7 @@ if sys.version_info < (3, 11):
     sys.exit(2)
 
 import importlib.util
+import os
 import pathlib
 import shutil
 import subprocess
@@ -116,19 +117,19 @@ def replace(tree: pathlib.Path, relative: str, old: str, new: str) -> None:
         raise AssertionError(
             f"injection into {relative} expected one match of {old!r}, found {count}"
         )
-    path.write_text(text.replace(old, new), encoding="utf-8")
+    path.write_text(text.replace(old, new), encoding="utf-8", newline="\n")
 
 
 def append(tree: pathlib.Path, relative: str, addition: str) -> None:
     path = tree / relative
     text = path.read_text(encoding="utf-8")
-    path.write_text(text.rstrip("\n") + "\n\n" + addition, encoding="utf-8")
+    path.write_text(text.rstrip("\n") + "\n\n" + addition, encoding="utf-8", newline="\n")
 
 
 def add_tracked(tree: pathlib.Path, relative: str, text: str) -> None:
     path = tree / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     subprocess.run(["git", "add", "--", relative], cwd=tree, check=True)
 
 
@@ -138,7 +139,7 @@ def remove_binstall(tree: pathlib.Path, relative: str) -> None:
     text = path.read_text(encoding="utf-8")
     start = text.index("[package.metadata.binstall]")
     end = text.index("[dependencies]", start)
-    path.write_text(text[:start] + text[end:], encoding="utf-8")
+    path.write_text(text[:start] + text[end:], encoding="utf-8", newline="\n")
 
 
 def implicit_executable(tree: pathlib.Path, relative: str) -> None:
@@ -147,7 +148,7 @@ def implicit_executable(tree: pathlib.Path, relative: str) -> None:
     replace(tree, MCP_MANIFEST, "autobins = false\n", "")
     path = tree / pathlib.PurePosixPath(MCP_MANIFEST).parent / relative
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("fn main() {}\n", encoding="utf-8")
+    path.write_text("fn main() {}\n", encoding="utf-8", newline="\n")
 
 
 def fenced(language: str, body: str) -> str:
@@ -170,6 +171,8 @@ def run_check(
         [sys.executable, str(checker), str(tree)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
         check=False,
     )
 
@@ -1103,7 +1106,7 @@ def run_control(name: str, pristine: pathlib.Path, scratch: str, version: str):
     try:
         source = CHECK.read_text(encoding="utf-8")
         mutant_path = pathlib.Path(scratch) / f"check-{name}.py"
-        mutant_path.write_text(mutant_source(source, name), encoding="utf-8")
+        mutant_path.write_text(mutant_source(source, name), encoding="utf-8", newline="\n")
     except (OSError, ValueError) as error:
         return False, [f"FAIL  control {name}: {error}"]
     tree = pathlib.Path(scratch) / f"control-{name}-mutant"

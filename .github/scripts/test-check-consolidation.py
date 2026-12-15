@@ -13,6 +13,7 @@ import contextlib
 import hashlib
 import importlib.util
 import json
+import ntpath
 import os
 import pathlib
 import shutil
@@ -97,7 +98,7 @@ class Fixture:
     def git(self, *args):
         return subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',
                                '-c', 'commit.gpgsign=false', *args], cwd=self.root, check=True,
-                              capture_output=True, text=True).stdout.strip()
+                              capture_output=True, text=True, encoding='utf-8').stdout.strip()
 
     def write(self, files):
         for path, text in files.items():
@@ -106,7 +107,7 @@ class Fixture:
                 target.unlink()
             else:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(text)
+                target.write_text(text, encoding='utf-8', newline='\n')
 
     def counts(self):
         with inside(self.root):
@@ -189,7 +190,8 @@ class Fixture:
                   'm.BASELINE_LITERALS = json.loads(sys.argv[2])\n'
                   'sys.exit(m.main(sys.argv[2:]))\n')
         result = subprocess.run([sys.executable, '-c', runner, self.m.__file__, json.dumps(self.m.BASELINE_LITERALS),
-                                 *argv], cwd=self.root, text=True, capture_output=True, env={**os.environ, **env})
+                                 *argv], cwd=self.root, text=True, encoding='utf-8', capture_output=True,
+                                env={**os.environ, 'PYTHONIOENCODING': 'utf-8', **env})
         return result.returncode, result.stderr
 
 
@@ -293,6 +295,40 @@ def case_test_sites(m, tmp):
                      ('src/lib.rs', 11): False, ('src/lib.rs', 18): True, ('src/declared.rs', 1): True,
                      ('src/elsewhere.rs', 1): True, ('src/included.rs', 1): True,
                      ('src/helpers.rs', 1): False, ('tests/suite.rs', 1): True}, f'test-sites: {found}'
+
+
+@unit('windows-path-routes')
+def case_windows_path_routes(m, tmp):
+    win_rel = str(pathlib.PureWindowsPath('sub', 'win.rs'))
+    win_manifest = str(pathlib.PureWindowsPath('tests', 'sub', 'custom.rs'))
+    source = (SOURCE + '#[cfg(test)]\n#[path = "elsewhere.rs"]\nmod renamed;\n'
+              f'#[cfg(test)]\n#[path = {q(win_rel)}]\nmod win_mod;\n'
+              '#[cfg(test)]\nmod included {\n    include!("included.rs");\n}\n')
+    fixture = Fixture(m, tmp, source)
+    gate = FEATURE + '\npub fn g() {}\n'
+    fixture.commit({
+        'crates/a/Cargo.toml': (f'[package]\nname = "{A}"\nversion = "0.0.0"\n'
+                                f'[[test]]\nname = "custom"\npath = {q(win_manifest)}\n'),
+        'crates/a/tests/sub/custom.rs': gate,
+        'crates/a/src/elsewhere.rs': gate,
+        'crates/a/src/sub/win.rs': gate,
+        'crates/a/src/included.rs': gate,
+    })
+    with inside(fixture.root):
+        tree = m.Tree()
+        original = m.os.path
+        m.os.path = ntpath
+        try:
+            test_files = tree.routes()[0]
+        finally:
+            m.os.path = original
+        found = {(s['path'].split('crates/a/')[1], s['line']): s['test']
+                 for s in tree.sites()[0] if s['path'] != LIB}
+    expected = {'crates/a/tests/sub/custom.rs', 'crates/a/src/elsewhere.rs',
+                'crates/a/src/sub/win.rs', 'crates/a/src/included.rs'}
+    assert test_files == expected, f'windows-path-routes: {test_files}'
+    assert found == {('tests/sub/custom.rs', 1): True, ('src/elsewhere.rs', 1): True,
+                     ('src/sub/win.rs', 1): True, ('src/included.rs', 1): True}, f'windows-path-routes: {found}'
 
 
 @unit('required-features')
@@ -1911,9 +1947,15 @@ MUTATIONS = {
                    'module-form-rows-invalid class must be test or production:'),
     'lib-and-main': ('route-lib-and-main', "parts in (['src', 'lib.rs'], ['src', 'main.rs'], ['build.rs'])",
                      "parts in (['src', 'lib.rs'], ['build.rs'])", 'route-lib-and-main:'),
-    'path-mod-rs': ('route-path-parent-child', "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]",
-                    "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, False)]",
+    'path-mod-rs': ('route-path-parent-child', "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, True)]",
+                    "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, False)]",
                     'route-path-parent-child:'),
+    'windows-manifest-path': ('windows-path-routes', "root(posixpath.normpath(f'{directory}/{entry[\"path\"]}'.replace('\\\\', '/')), kind not in ('lib', 'bin'))",
+                              "root(os.path.normpath(f'{directory}/{entry[\"path\"]}'), kind not in ('lib', 'bin'))",
+                              'windows-path-routes:'),
+    'windows-route-path': ('windows-path-routes', "found = [(posixpath.normpath(posixpath.join(posixpath.dirname(path), value.replace('\\\\', '/'))), test, True)]",
+                           "found = [(os.path.normpath(os.path.join(os.path.dirname(path), value)), test, True)]",
+                           'windows-path-routes:'),
     'spaced-hash': ('candidate-spellings', "TOKEN = re.compile(r'#\\s*!?\\s*\\[|", "TOKEN = re.compile(r'#!?\\[|",
                     'candidate-spellings'),
     'raw-ident': ('candidate-spellings', "r'(mod)\\s+(?:r#)?(\\w+)\\s*$'", "r'(mod)\\s+(\\w+)\\s*$'", 'candidate-spellings'),
@@ -2173,24 +2215,25 @@ MUTATIONS.update({f'defines-{kind}': ('definition-forms', DEFINES_LINE,
 
 def run_case(script, checker, case):
     return subprocess.run([sys.executable, str(script), '--case', case, '--checker', str(checker)],
-                          text=True, capture_output=True)
+                          text=True, encoding='utf-8', capture_output=True,
+                          env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
 
 
 def named_mutations(checker, directory):
-    source = checker.read_text()
+    source = checker.read_text(encoding='utf-8')
     shutil.copy(checker.parent / 'check-feature-discipline.py', directory / 'check-feature-discipline.py')
     assert set(UNITS) <= {case for case, *_ in MUTATIONS.values()}, \
         f'cases without a mutation: {sorted(set(UNITS) - {case for case, *_ in MUTATIONS.values()})}'
     for name, (case, needle, replacement, diagnostic) in MUTATIONS.items():
         assert source.count(needle) == 1, f'{name}: mutation target differs'
         path = directory / 'check-consolidation.py'
-        path.write_text(source.replace(needle, replacement, 1))
+        path.write_text(source.replace(needle, replacement, 1), encoding='utf-8', newline='\n')
         path.touch()
         result = run_case(pathlib.Path(__file__), path, case)
         assert result.returncode == 1 and 'FAIL ' + diagnostic in result.stderr, \
             f'{name}: expected assertion does not fail: {result.stdout}\n{result.stderr}'
         print(f'ok mutation-{name}: {result.stderr.strip().splitlines()[-1][:160]}')
-        path.write_text(source)
+        path.write_text(source, encoding='utf-8', newline='\n')
         assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest(), 'restore differs'
         path.touch()
         result = run_case(pathlib.Path(__file__), path, case)

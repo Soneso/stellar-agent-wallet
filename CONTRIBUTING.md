@@ -101,6 +101,7 @@ For example, `changelog.d/account-timeouts.fixed.md` contains:
 - Retry an account lookup after a network timeout.
 ```
 
+End the entry with `Thanks to @<your-login>.` unless you are a maintainer.
 Keep `CHANGELOG.md` and `changelog.d/README.md` unchanged in branch history.
 Never edit an existing fragment. Add a new file for a further entry.
 Each fragment file belongs to one pull request and is never reused.

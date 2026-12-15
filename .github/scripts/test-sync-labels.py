@@ -41,7 +41,7 @@ STUB = '''import json
 import os
 import sys
 
-with open(os.environ["LABEL_TEST_LOG"], "a", encoding="utf-8") as handle:
+with open(os.environ["LABEL_TEST_LOG"], "a", encoding="utf-8", newline="\\n") as handle:
     handle.write(json.dumps(sys.argv[1:]) + "\\n")
 if os.environ.get("GH_TOKEN") != "label-test-token":
     sys.exit(19)
@@ -65,9 +65,9 @@ def arguments(entries, repo=None):
 def check_codeowners():
     tracked = set(subprocess.run(
         ["git", "ls-files", "-z"], cwd=ROOT, check=True, capture_output=True,
-        text=True).stdout.split("\0"))
+        text=True, encoding="utf-8").stdout.split("\0"))
     patterns = set()
-    for line in (ROOT / ".github/CODEOWNERS").read_text().splitlines():
+    for line in (ROOT / ".github/CODEOWNERS").read_text(encoding="utf-8").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         pattern, owner = line.split()
@@ -101,7 +101,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="label-tests-") as directory:
         scratch = pathlib.Path(directory)
         stub = scratch / "gh"
-        stub.write_text(f"#!{sys.executable}\n" + STUB)
+        stub.write_text(f"#!{sys.executable}\n" + STUB, encoding="utf-8", newline="\n")
         stub.chmod(0o755)
         log = scratch / "calls.jsonl"
         fixture = scratch / "labels.yml"
@@ -110,7 +110,7 @@ def main():
 
         def run(raw=None, errors=(), check=False, repo=None, fail=None, rc=0,
                 calls=(), missing=False, no_gh=False, prefix=None):
-            log.write_text("")
+            log.write_text("", encoding="utf-8", newline="\n")
             command = [sys.executable, str(SCRIPT)]
             if raw is not None:
                 fixture.write_bytes(raw if isinstance(raw, bytes) else raw.encode("utf-8"))
@@ -121,13 +121,13 @@ def main():
                 command.append("--check")
             if repo is not None:
                 command.extend(["--repo", repo])
-            call_env = dict(env, LABEL_TEST_FAIL=fail or "")
+            call_env = dict(env, LABEL_TEST_FAIL=fail or "", PYTHONIOENCODING="utf-8")
             if no_gh:
                 empty = scratch / "empty-path"
                 empty.mkdir(exist_ok=True)
                 call_env["PATH"] = str(empty)
             result = subprocess.run(command, env=call_env, cwd=ROOT,
-                                    capture_output=True, text=True, check=False)
+                                    capture_output=True, text=True, encoding="utf-8", check=False)
             assert result.returncode == rc, (
                 f"exit {result.returncode}, expected {rc}: {result.stderr.strip()}")
             synced = "".join(f"synced {call[2]}\n" for call in calls if call[2] != fail)
@@ -137,15 +137,15 @@ def main():
                 assert len(lines) == 1 and lines[0].startswith(prefix), lines
             else:
                 assert lines == list(errors), f"errors {lines!r}, expected {errors!r}"
-            recorded = [json.loads(line) for line in log.read_text().splitlines()]
+            recorded = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
             assert recorded == list(calls), f"calls {recorded!r}, expected {calls!r}"
-            assert "label-test-token" not in result.stdout + result.stderr + log.read_text()
+            assert "label-test-token" not in result.stdout + result.stderr + log.read_text(encoding="utf-8")
 
         def invalid(name, document, errors):
             case(name, lambda: run(json.dumps(document), errors=errors, rc=1))
 
         def honest_file():
-            document = yaml.safe_load((ROOT / ".github/labels.yml").read_text())
+            document = yaml.safe_load((ROOT / ".github/labels.yml").read_text(encoding="utf-8"))
             assert document == HONEST, "label file differs from the required table"
             run(check=True)
 

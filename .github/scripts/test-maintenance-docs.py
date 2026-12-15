@@ -71,7 +71,7 @@ def missing(text, patterns):
 
 def main():
     for path, patterns in CHECKS.items():
-        text = section(path, (ROOT / path).read_text())
+        text = section(path, (ROOT / path).read_text(encoding='utf-8'))
         assert not missing(text, patterns), f'{path}: missing {missing(text, patterns)}'
         print(f'ok {path}: {len(patterns)} anchors')
         for name, old, new in NEGATIVE_CASES.get(path, ()):

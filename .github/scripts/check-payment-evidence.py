@@ -53,7 +53,7 @@ def main():
         share, total_shares = map(int, (args.share or "1/1").split("/"))
         if share > total_shares:
             parser.error("--share must be k/N with 1 <= k <= N")
-        driver = Path(__file__).with_name("run-testnet-acceptance.sh").read_text()
+        driver = Path(__file__).with_name("run-testnet-acceptance.sh").read_text(encoding="utf-8")
         registry = re.search(r"^SUITES=\(\n(.*?)^\)", driver, re.M | re.S)
         require(registry is not None, "the acceptance driver registry is missing")
         suites = shlex.split(registry.group(1), comments=True)
@@ -70,7 +70,7 @@ def main():
     total = 0
     observed_tests = set()
     for path in files:
-        rows = [json.loads(line) for line in path.read_text().splitlines() if line]
+        rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
         if not rows:
             raise ValueError(f"{path.name}: zero cases executed")
         cases = set()

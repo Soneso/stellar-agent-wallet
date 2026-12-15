@@ -129,7 +129,7 @@ def main():
     parser.add_argument('--run-attempt')
     args = parser.parse_args()
     try:
-        check(json.loads(args.bundle.read_text()), args.sums.read_text(), args.sha,
+        check(json.loads(args.bundle.read_text(encoding='utf-8')), args.sums.read_text(encoding='utf-8'), args.sha,
               args.repository, args.ref, args.run_id, args.run_attempt)
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(f'provenance: {error}', file=sys.stderr)

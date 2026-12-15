@@ -171,7 +171,7 @@ def preview(root):
 def replace_changelog(root, text):
     temporary = root / f".CHANGELOG.{uuid.uuid4().hex}.tmp"
     try:
-        with temporary.open("x", encoding="utf-8", newline="") as stream:
+        with temporary.open("x", encoding="utf-8", newline="\n") as stream:
             stream.write(text)
         temporary.replace(root / "CHANGELOG.md")
     except OSError as error:

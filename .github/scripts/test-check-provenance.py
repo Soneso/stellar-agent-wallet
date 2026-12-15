@@ -15,6 +15,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -264,7 +265,7 @@ def configuration(module, checker, document, sums, sha, repository, ref):
 
 def named_mutations(checker):
     """Each mutation fails its named assertion; the restored copy passes."""
-    source = checker.read_text()
+    source = checker.read_text(encoding='utf-8')
     (ROOT / 'target/tmp').mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / 'target/tmp') as scratch:
         for name, mutation in MUTATIONS.items():
@@ -272,12 +273,14 @@ def named_mutations(checker):
             assert source.count(needle) == 1, f'{name}: mutation target differs'
             path = pathlib.Path(scratch) / (name + '.py')
             for phase, text in (('mutation', source.replace(needle, replacement, 1)), ('control', source)):
-                path.write_text(text)
+                path.write_text(text, encoding='utf-8', newline='\n')
                 path.touch()
                 if phase == 'control':
                     assert hashlib.md5(path.read_bytes()).digest() == hashlib.md5(source.encode()).digest()
                 result = subprocess.run([sys.executable, '-B', str(pathlib.Path(__file__).resolve()),
-                                         '--checker', str(path)] + (['--case', case[0]] if case else []), text=True, capture_output=True)
+                                         '--checker', str(path)] + (['--case', case[0]] if case else []),
+                                        text=True, encoding='utf-8',
+                                        env={**os.environ, 'PYTHONIOENCODING': 'utf-8'}, capture_output=True)
                 if phase == 'mutation':
                     assert result.returncode == 1 and 'FAIL ' + assertion in result.stderr, \
                         f'{name}: expected assertion does not fail: {result.stdout}\n{result.stderr}'
@@ -288,8 +291,8 @@ def named_mutations(checker):
 
 
 def assertions(module, checker, selected=None):
-    document = json.loads(FIXTURE.read_text())
-    sums = (HERE / 'fixtures/SHA256SUMS').read_text()
+    document = json.loads(FIXTURE.read_text(encoding='utf-8'))
+    sums = (HERE / 'fixtures/SHA256SUMS').read_text(encoding='utf-8')
     envelope = document['dsseEnvelope']
     statement = json.loads(base64.b64decode(envelope['payload']))
     source = statement['predicate']['invocation']['configSource']

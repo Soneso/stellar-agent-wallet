@@ -18,7 +18,7 @@ class PackageInstallation(unittest.TestCase):
     def run_helper(self, failures=(), packages=("libudev-dev", "pkg-config")):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            (root / "failures.json").write_text(json.dumps(failures))
+            (root / "failures.json").write_text(json.dumps(failures), encoding="utf-8", newline="\n")
             for name in ("sudo", "timeout", "apt-get", "sleep"):
                 tool = root / name
                 tool.write_text(f'''#!{sys.executable}
@@ -36,12 +36,12 @@ if name == "sudo":
     sys.exit(subprocess.run(sys.argv[1:]).returncode)
 if name == "timeout":
     sys.exit(subprocess.run(sys.argv[4:]).returncode)
-''')
+''', encoding="utf-8", newline="\n")
                 tool.chmod(0o755)
-            result = subprocess.run(["bash", str(SCRIPT), *packages], capture_output=True, text=True,
+            result = subprocess.run(["bash", str(SCRIPT), *packages], capture_output=True, text=True, encoding="utf-8",
                                     env={**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]})
             log = root / "calls.jsonl"
-            calls = [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            calls = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()] if log.exists() else []
         return result, calls
 
     def test_success_and_privilege(self):
@@ -98,7 +98,7 @@ if name == "timeout":
                     "release-rehearsal.yml": 2, "publish.yml": 2, "testnet.yml": 8}
         for filename, count in expected.items():
             with self.subTest(workflow=filename):
-                source = (ROOT / ".github/workflows" / filename).read_text()
+                source = (ROOT / ".github/workflows" / filename).read_text(encoding="utf-8")
                 lines = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
                 self.assertFalse(any("apt-get" in line for line in lines), filename)
                 calls = [(index, line) for index, line in enumerate(lines) if "run: bash " in line and "install-packages.sh" in line]

@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import io
 import itertools
+import os
 from pathlib import Path
 import runpy
 import shutil
@@ -30,7 +31,7 @@ def fixture(checker, files, refusal=False):
         for path, text in {'Cargo.toml': '[package]\nname="fixture"\nversion="0.0.0"\n', **files}.items():
             target = root / path
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text)
+            target.write_text(text, encoding='utf-8', newline='\n')
         errors = checker['check'](root)
         assert bool(errors) == refusal, (files, errors, refusal)
         return errors
@@ -127,7 +128,7 @@ def mint_presence(checker):
         for absent in ('file', *names, None):
             if absent != 'file':
                 target.write_text('\n'.join('#[test] #[serial(mainnet_clock)] fn ' + name + '() {}'
-                                            for name in names if name != absent))
+                                            for name in names if name != absent), encoding='utf-8', newline='\n')
             output = io.StringIO()
             with patch.object(sys, 'argv', ['check-serial-order.py', '--root', str(root)]), \
                     contextlib.redirect_stdout(output):
@@ -180,12 +181,13 @@ def main():
             target = directory / 'check-serial-order.py'
             for name, (case_name, old, new) in MUTATIONS.items():
                 assert original.decode().count(old) == 1, name
-                target.write_text(original.decode().replace(old, new, 1))
+                target.write_text(original.decode().replace(old, new, 1), encoding='utf-8', newline='\n')
                 command = [sys.executable, __file__, '--checker', str(target), '--case', case_name]
-                result = subprocess.run(command, capture_output=True, text=True)
+                env = {**os.environ, 'PYTHONIOENCODING': 'utf-8'}
+                result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', env=env)
                 assert result.returncode != 0 and 'AssertionError' in result.stderr, (name, result)
                 target.write_bytes(original)
-                result = subprocess.run(command, capture_output=True, text=True)
+                result = subprocess.run(command, capture_output=True, text=True, encoding='utf-8', env=env)
                 assert result.returncode == 0, (name, result)
                 print(f'ok mutation {name}: red, restored behavior green')
 

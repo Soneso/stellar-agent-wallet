@@ -326,7 +326,7 @@ def main(argv=None):
             if not output_path:
                 raise Failure("GITHUB_OUTPUT is unset or empty in release mode")
             run_id, attempt = evidence.release()
-            with open(output_path, "a", encoding="utf-8") as output:
+            with open(output_path, "a", encoding="utf-8", newline="\n") as output:
                 output.write(f"run_id={run_id}\nrun_attempt={attempt}\n")
             print(f"check-run-evidence: release.yml: accepted run {run_id} attempt {attempt} (push)")
             return 0

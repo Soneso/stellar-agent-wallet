@@ -37,7 +37,7 @@ RESULT = re.compile(r"^test result: (\w+)\. (\d+) passed; (\d+) failed; (\d+) ig
 def load_registry(path):
     """Returns {package: {target: [names]}} in registry order."""
     plan = {}
-    for number, raw in enumerate(path.read_text().splitlines(), 1):
+    for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.split("#", 1)[0].rstrip()
         if not line.strip():
             continue
@@ -53,11 +53,11 @@ def load_registry(path):
 
 def package_features(root):
     """Returns {package name: declared feature names} for the workspace members."""
-    manifest = tomllib.loads((root / "Cargo.toml").read_text())
+    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
     features = {}
     for pattern in manifest["workspace"]["members"]:
         for directory in sorted(root.glob(pattern)):
-            member = tomllib.loads((directory / "Cargo.toml").read_text())
+            member = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
             features[member["package"]["name"]] = set(member.get("features", {}))
     return features
 
@@ -85,7 +85,7 @@ def run(command, dry_run):
     if dry_run:
         return 0, ""
     result = subprocess.run(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                            check=False)
+                            encoding="utf-8", check=False)
     sys.stdout.write(result.stdout)
     return result.returncode, result.stdout
 
