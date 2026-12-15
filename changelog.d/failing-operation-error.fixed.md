@@ -1,0 +1,1 @@
+- Report the first failed operation of a failed transaction, such as `ledger.insufficient_balance` for an underfunded payment after a successful one, instead of the first operation's result; idempotent receipts record the same code. Thanks to @ifaizk5.

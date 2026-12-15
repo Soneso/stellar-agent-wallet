@@ -2799,6 +2799,9 @@ pub(crate) fn map_failed_record(record: &TransactionRecord) -> WalletError {
 /// `TxFeeBumpInnerFailed` returns [`SubmissionError::FeeBumpInnerRejected`],
 /// carrying only the inner variant name and a first-eight/last-eight hash.
 /// `TxFeeBumpInnerSuccess` in a FAILED response maps to [`LedgerError::OpFailed`].
+/// `TxFailed` maps the first operation result that is not a success, in
+/// transaction order; with none, it maps to [`LedgerError::OpFailed`] with op
+/// `unknown`.
 ///
 /// Ordinary confirmation and idempotent polling or recovery use `map_failed_record`.
 /// Authorized confirmation supplies a validated oracle result directly.
@@ -2826,14 +2829,19 @@ pub(crate) fn map_failed_result(result: Option<&TransactionResult>) -> WalletErr
             WalletError::Submission(SubmissionError::SequenceNumberStale)
         }
         TransactionResultResult::TxFailed(ops) => {
-            // Inspect the first operation result using typed enum matching.
-            // Avoids fragile Debug-string inspection.
-            if let Some(first_op) = ops.first() {
-                map_operation_result(first_op)
+            // A failed transaction can hold successful results before the
+            // operation that failed it, so report the first failure.
+            if let Some(failed_op) = ops.iter().find(|op| !operation_succeeded(op)) {
+                map_operation_result(failed_op)
             } else {
                 WalletError::Ledger(LedgerError::OpFailed {
                     op: "unknown".to_owned(),
-                    result_code: "TxFailed (no op results)".to_owned(),
+                    result_code: if ops.is_empty() {
+                        "TxFailed (no op results)"
+                    } else {
+                        "TxFailed (no failed op result)"
+                    }
+                    .to_owned(),
                 })
             }
         }
@@ -2912,6 +2920,46 @@ fn inner_result_code_name(result: &InnerTransactionResultResult) -> String {
     .to_owned()
 }
 
+/// Whether an operation result reports success.
+///
+/// Every operation's result code is 0 on success, so this covers all
+/// operation types without matching their success payloads.
+fn operation_succeeded(op: &OperationResult) -> bool {
+    let OperationResult::OpInner(result) = op else {
+        return false;
+    };
+    let code = match result {
+        OperationResultTr::CreateAccount(r) => i32::from(r.discriminant()),
+        OperationResultTr::Payment(r) => i32::from(r.discriminant()),
+        OperationResultTr::PathPaymentStrictReceive(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageSellOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::CreatePassiveSellOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::SetOptions(r) => i32::from(r.discriminant()),
+        OperationResultTr::ChangeTrust(r) => i32::from(r.discriminant()),
+        OperationResultTr::AllowTrust(r) => i32::from(r.discriminant()),
+        OperationResultTr::AccountMerge(r) => i32::from(r.discriminant()),
+        OperationResultTr::Inflation(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageData(r) => i32::from(r.discriminant()),
+        OperationResultTr::BumpSequence(r) => i32::from(r.discriminant()),
+        OperationResultTr::ManageBuyOffer(r) => i32::from(r.discriminant()),
+        OperationResultTr::PathPaymentStrictSend(r) => i32::from(r.discriminant()),
+        OperationResultTr::CreateClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::ClaimClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::BeginSponsoringFutureReserves(r) => i32::from(r.discriminant()),
+        OperationResultTr::EndSponsoringFutureReserves(r) => i32::from(r.discriminant()),
+        OperationResultTr::RevokeSponsorship(r) => i32::from(r.discriminant()),
+        OperationResultTr::Clawback(r) => i32::from(r.discriminant()),
+        OperationResultTr::ClawbackClaimableBalance(r) => i32::from(r.discriminant()),
+        OperationResultTr::SetTrustLineFlags(r) => i32::from(r.discriminant()),
+        OperationResultTr::LiquidityPoolDeposit(r) => i32::from(r.discriminant()),
+        OperationResultTr::LiquidityPoolWithdraw(r) => i32::from(r.discriminant()),
+        OperationResultTr::InvokeHostFunction(r) => i32::from(r.discriminant()),
+        OperationResultTr::ExtendFootprintTtl(r) => i32::from(r.discriminant()),
+        OperationResultTr::RestoreFootprint(r) => i32::from(r.discriminant()),
+    };
+    code == 0
+}
+
 /// Maps a single [`OperationResult`] to a typed [`WalletError`] ledger error.
 ///
 /// Uses typed enum matching on `OperationResultTr::Payment(PaymentResult::*)`
@@ -2964,6 +3012,88 @@ fn map_operation_result(op: &OperationResult) -> WalletError {
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
 // ─────────────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod failed_result_tests {
+    #![allow(
+        clippy::unwrap_used,
+        reason = "test-only; unwrap on fixed fixtures is idiomatic in unit tests"
+    )]
+
+    use stellar_xdr::{ChangeTrustResult, CreateAccountResult, TransactionResultExt, VecM};
+
+    use super::*;
+
+    fn payment(result: PaymentResult) -> OperationResult {
+        OperationResult::OpInner(OperationResultTr::Payment(result))
+    }
+
+    /// The error a `TxFailed` result with `ops` maps to.
+    fn tx_failed(ops: Vec<OperationResult>) -> WalletError {
+        let ops: VecM<OperationResult> = ops.try_into().unwrap();
+        map_failed_result(Some(&TransactionResult {
+            fee_charged: 100,
+            result: TransactionResultResult::TxFailed(ops),
+            ext: TransactionResultExt::V0,
+        }))
+    }
+
+    #[test]
+    fn a_payment_failing_after_successful_payments_sets_the_code() {
+        let second = tx_failed(vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(second.code(), "ledger.insufficient_balance");
+
+        let third = tx_failed(vec![
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Success),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(third.code(), "ledger.insufficient_balance");
+    }
+
+    #[test]
+    fn successful_operations_of_other_types_are_skipped_and_the_first_failure_wins() {
+        let after_change_trust = tx_failed(vec![
+            OperationResult::OpInner(OperationResultTr::ChangeTrust(ChangeTrustResult::Success)),
+            payment(PaymentResult::NoTrust),
+        ]);
+        assert_eq!(after_change_trust.code(), "ledger.trustline_missing");
+
+        let two_failures = tx_failed(vec![
+            OperationResult::OpInner(OperationResultTr::CreateAccount(
+                CreateAccountResult::Success,
+            )),
+            payment(PaymentResult::NoTrust),
+            payment(PaymentResult::Underfunded),
+        ]);
+        assert_eq!(two_failures.code(), "ledger.trustline_missing");
+    }
+
+    #[test]
+    fn without_a_failed_operation_the_failure_is_generic() {
+        for ops in [
+            vec![],
+            vec![
+                payment(PaymentResult::Success),
+                OperationResult::OpInner(OperationResultTr::ChangeTrust(
+                    ChangeTrustResult::Success,
+                )),
+            ],
+        ] {
+            let error = tx_failed(ops.clone());
+            assert!(
+                matches!(
+                    &error,
+                    WalletError::Ledger(LedgerError::OpFailed { op, .. }) if op == "unknown"
+                ),
+                "{ops:?}: {error:?}"
+            );
+        }
+    }
+}
 
 #[cfg(test)]
 #[path = "submit_shared_tests.rs"]
