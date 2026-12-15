@@ -24,6 +24,8 @@
 //!
 //! The test builds and signs a 1,000-stroop native payment through library
 //! APIs, submits it, and checks a 64-character hash and positive ledger.
+//! `live_payment_uses_the_next_sequence_number` checks the same construction
+//! offline and runs with the ordinary suite.
 
 #![allow(
     clippy::unwrap_used,
@@ -43,6 +45,59 @@ use stellar_agent_network::{StellarRpcClient, fetch_account, submit_transaction_
 
 const TESTNET_RPC_URL: &str = "https://soroban-testnet.stellar.org";
 const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+
+/// The live test's native payment amount: 0.0001 XLM.
+const PAYMENT_STROOPS: i64 = 1_000;
+
+/// Builds the live test's payment from the source account's current
+/// sequence number. `ClassicOpBuilder` adds one, so the transaction takes
+/// the next sequence number.
+fn live_payment(source: &str, current_sequence: i64, destination: &str) -> ClassicOpBuilder {
+    let mut builder = ClassicOpBuilder::new(source, current_sequence, TESTNET_PASSPHRASE, 100);
+    builder
+        .payment(
+            destination,
+            StellarAmount::from_stroops(PAYMENT_STROOPS),
+            &Asset::Native,
+        )
+        .expect("payment op");
+    builder
+}
+
+/// The live payment consumes the sequence number after the fetched one and
+/// carries the intended payment.
+#[test]
+fn live_payment_uses_the_next_sequence_number() {
+    use stellar_xdr::{
+        Limits, MuxedAccount, OperationBody, PaymentOp, ReadXdr, TransactionEnvelope, Uint256,
+    };
+
+    const SOURCE: &str = "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY";
+    const DESTINATION: &str = "GBPXXOA5N4JYPESHAADMQKBPWZWQDQ64ZV6ZL2S3LAGW4SY7NTCMWIVL";
+
+    let xdr = live_payment(SOURCE, 100, DESTINATION)
+        .build()
+        .expect("build must succeed");
+    let TransactionEnvelope::Tx(envelope) =
+        TransactionEnvelope::from_xdr_base64(&xdr, Limits::none()).expect("valid envelope")
+    else {
+        panic!("expected a V1 envelope");
+    };
+    let tx = envelope.tx;
+    assert_eq!(tx.seq_num.0, 101);
+    let [operation] = tx.operations.as_slice() else {
+        panic!("expected one operation: {:?}", tx.operations);
+    };
+    let destination = stellar_strkey::ed25519::PublicKey::from_string(DESTINATION).unwrap();
+    assert_eq!(
+        operation.body,
+        OperationBody::Payment(PaymentOp {
+            destination: MuxedAccount::Ed25519(Uint256(destination.0)),
+            asset: stellar_xdr::Asset::Native,
+            amount: PAYMENT_STROOPS,
+        })
+    );
+}
 
 /// Live testnet payment round-trip.
 ///
@@ -74,18 +129,7 @@ async fn live_payment_round_trip() {
         .await
         .expect("source account must exist on testnet");
 
-    let amount = StellarAmount::from_stroops(1_000); // 0.0001 XLM
-    let mut builder = ClassicOpBuilder::new(
-        &source_gstrkey,
-        account.sequence_number + 1,
-        TESTNET_PASSPHRASE,
-        100,
-    );
-    builder
-        .payment(&dest_gstrkey, amount, &Asset::Native)
-        .expect("payment op");
-
-    let signed_xdr = builder
+    let signed_xdr = live_payment(&source_gstrkey, account.sequence_number, &dest_gstrkey)
         .build_and_sign(&signer)
         .await
         .expect("sign must succeed");
