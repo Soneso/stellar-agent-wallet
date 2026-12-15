@@ -583,7 +583,8 @@ two doctest rows, which need `--no-suites`.
    - `test-check-crates-exist.sh`: `check-crates-exist.sh`
    - `test-install-packages.py`: `install-packages.sh`, or any workflow that calls it
    - `test-check-production-surface.py`: `check-production-surface.py`
-   - `test-check-test-results.py`: `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
+   - `test-check-test-results.py` and its separate `--mutations` row:
+     `check-test-results.py`, `ci.yml`, or `release-rehearsal.yml`
    - `test-check-docs-reads.py`: `check-docs-reads.py` or `docs_paths.py`
    - `test-maintenance-docs.py`: `README.md`, this guide, `docs/mcp.md`, the skill's
      `troubleshooting.md` and `mcp-tools.md`, and `CHANGELOG.md`.

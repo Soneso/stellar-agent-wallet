@@ -944,6 +944,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-install-packages.py": "scripts",
         "python3 .github/scripts/test-check-production-surface.py": "scripts",
         "python3 .github/scripts/test-check-test-results.py": "scripts",
+        "python3 .github/scripts/test-check-test-results.py --mutations": "scripts",
 
         ".github/scripts/test-publish-crates-check.sh": "scripts",
         "bash .github/scripts/test-release-notes.sh": "scripts",

@@ -152,6 +152,7 @@ self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exis
 self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py	-	ci.yml	release-contracts	Self-test the package installation
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py	-	ci.yml	release-contracts	Self-test the production surface check
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py	-	ci.yml	release-contracts	Self-test the test result check
+self-test:test-check-test-results.py-mutations	python3 .github/scripts/test-check-test-results.py --mutations	-	ci.yml	release-contracts	Self-test the test result check
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py	-	ci.yml	release-contracts	Self-test the documentation read check
 self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py	-	ci.yml	release-contracts	Self-test maintenance documentation
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py	-	install-surface.yml	install-surface	Self-test Python checks on Python 3.13
@@ -387,7 +388,10 @@ select_self_tests() {
     .github/scripts/check-crates-exist.sh) select_gate self-test:test-check-crates-exist.sh ;;
     .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;
     .github/scripts/check-production-surface.py) select_gate self-test:test-check-production-surface.py ;;
-    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;
+    .github/scripts/check-test-results.py)
+      select_gate self-test:test-check-test-results.py
+      select_gate self-test:test-check-test-results.py-mutations
+      ;;
     .github/scripts/check-docs-reads.py) select_gate self-test:test-check-docs-reads.py ;;
     .github/scripts/check-docs-style.py)
       select_gate self-test:test-check-docs-style.py
@@ -463,6 +467,12 @@ select_self_tests() {
       if [ -f "$1" ]; then
         select_gate self-test:test-check-docs-style.py
         select_gate self-test:test-check-docs-style.py-mutations
+      fi
+      ;;
+    .github/scripts/test-check-test-results.py)
+      if [ -f "$1" ]; then
+        select_gate self-test:test-check-test-results.py
+        select_gate self-test:test-check-test-results.py-mutations
       fi
       ;;
     .github/scripts/test-check-install-surface.py)
@@ -550,7 +560,10 @@ select_for_path() {
     .github/workflows/ci.yml | .github/workflows/coverage.yml | .github/workflows/release.yml | .github/workflows/release-rehearsal.yml | .github/workflows/publish.yml | .github/workflows/testnet.yml) select_gate self-test:test-install-packages.py ;;
   esac
   case "$path" in
-    .github/workflows/ci.yml | .github/workflows/release-rehearsal.yml) select_gate self-test:test-check-test-results.py ;;
+    .github/workflows/ci.yml | .github/workflows/release-rehearsal.yml)
+      select_gate self-test:test-check-test-results.py
+      select_gate self-test:test-check-test-results.py-mutations
+      ;;
   esac
   select_self_tests "$path"
   case "$path" in

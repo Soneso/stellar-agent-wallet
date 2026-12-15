@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise Cargo result identities and filter families through the public checker."""
 
+import contextlib
+import io
 from pathlib import Path
 import os
 import re
@@ -16,6 +18,7 @@ import importlib.util
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/check-test-results.py"
+VALID_OUTPUT = "test results: 1 named targets passed every required filter family\n"
 
 
 def result(binary="demo", target="lib", tests=("first::works", "second::works"), passed=2):
@@ -25,17 +28,21 @@ def result(binary="demo", target="lib", tests=("first::works", "second::works"),
             + f"test result: ok. {passed} passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n")
 
 
+def run_checker(log, options=None):
+    with tempfile.TemporaryDirectory() as temporary:
+        path = Path(temporary) / "results.log"
+        path.write_text(log, encoding="utf-8", newline="\n")
+        return subprocess.run([sys.executable, str(SCRIPT), str(path),
+                               *(options or ["--results", "1", "--expect", "demo=lib",
+                                             "--require-prefix", "demo=lib=first::",
+                                             "--require-prefix", "demo=lib=second::"])],
+                              capture_output=True, text=True, encoding="utf-8",
+                              env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+
+
 class TestResults(unittest.TestCase):
     def check(self, log, status=0, options=None, message=None):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "results.log"
-            path.write_text(log, encoding="utf-8", newline="\n")
-            process = subprocess.run([sys.executable, str(SCRIPT), str(path),
-                                      *(options or ["--results", "1", "--expect", "demo=lib",
-                                                    "--require-prefix", "demo=lib=first::",
-                                                    "--require-prefix", "demo=lib=second::"])],
-                                     capture_output=True, text=True, encoding="utf-8",
-                                     env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+        process = run_checker(log, options)
         self.assertEqual(process.returncode, status, process.stdout + process.stderr)
         if message:
             self.assertIn(message, process.stdout + process.stderr)
@@ -297,5 +304,78 @@ class TestResults(unittest.TestCase):
                     self.assertEqual(process.returncode, status, process.stdout + process.stderr)
 
 
+# Each control names the TestResults test that must fail when the replacement weakens the checker.
+MUTATIONS = {
+    "library-header": ("test_library_requires_unittests",
+                       'header[1] and source == "src/lib.rs"', 'source == "src/lib.rs"'),
+    "duplicate": ("test_duplicate", "if current in seen:", "if False:"),
+    "zero-passed": ("test_zero", " or int(summary[2]) <= 0", ""),
+    "failed-count": ("test_failed_count", " or int(summary[3]) != 0", ""),
+    "missing-family": ("test_missing_family", "not any(name.startswith(prefix) for name in tests)", "False"),
+}
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def require_valid_accepted(checker):
+    process = run_checker(result())
+    require((process.returncode, process.stdout) == (0, VALID_OUTPUT),
+            f"{checker} does not accept the valid log: {process.stdout}{process.stderr}")
+
+
+def run_mutations(mutations):
+    """Run each control on a scratch checker. Return 1 at the first failed control, else 0."""
+    original = SCRIPT.read_bytes()
+    with tempfile.TemporaryDirectory() as temporary:
+        scratch = Path(temporary) / SCRIPT.name
+        scratch.write_bytes(original)
+        with patch.dict(globals(), SCRIPT=scratch):
+            try:
+                require_valid_accepted("the original checker")
+                for name, (test, old, new) in mutations.items():
+                    count = original.count(old.encode())
+                    require(count == 1, f"{name}: the anchor occurs {count} times, expected once")
+                    scratch.write_bytes(original.replace(old.encode(), new.encode()))
+                    require_valid_accepted(f"{name}: the mutant")
+                    mutant = TestResults(test).run()
+                    require(mutant.failures and not mutant.errors,
+                            f"{name}: {test} has no assertion failure against the mutant")
+                    scratch.write_bytes(original)
+                    require(TestResults(test).run().wasSuccessful(),
+                            f"{name}: {test} fails against the restored checker")
+                    print(f"ok mutation {name}: red, restored behavior green")
+            except ValueError as error:
+                print(f"mutation controls: {error}", file=sys.stderr)
+                return 1
+    return 0
+
+
+class MutationRunner(unittest.TestCase):
+    def check_refused(self, mutation, message):
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            self.assertEqual(run_mutations({"control": mutation}), 1)
+        self.assertIn(message, errors.getvalue())
+
+    def test_surviving_mutant(self):
+        self.check_refused(("test_zero", " or int(summary[3]) != 0", ""), "no assertion failure against the mutant")
+
+    def test_anchor_must_occur_once(self):
+        self.check_refused(("test_zero", "absent anchor", ""), "the anchor occurs 0 times")
+        self.check_refused(("test_zero", "seen", ""), "times, expected once")
+
+    def test_broken_mutant(self):
+        self.check_refused(("test_zero", "import argparse", "import absent_module"), "does not accept the valid log")
+
+    def test_failed_restored_control(self):
+        with patch.object(TestResults, "test_zero", lambda test: test.fail()):
+            self.check_refused(MUTATIONS["zero-passed"], "fails against the restored checker")
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--mutations"]:
+        sys.exit(run_mutations(MUTATIONS))
     unittest.main()
