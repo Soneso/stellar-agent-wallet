@@ -401,6 +401,7 @@ for label, source, fragment in (
 
 # control: (case that the original checker refuses, checker source, replacement that disables the check).
 MUTATIONS = {
+    # The registry row check still refuses a non-manual row for an absent package, so only a manual row exits 0.
     "workspace-member": ("manual retains package validation", "if package not in names:", "if False:"),
     "crate-doc-row": ("crate-doc include without a doc row", "if not covered:", "if False:"),
     "production-read": ("production include with a row for its package",
@@ -429,27 +430,34 @@ def run_case(tmp, case, checker):
 
 def control_failure(name):
     label, original, replacement = MUTATIONS[name]
-    case = next(case for case in CASES if case[0] == label)
-    source = SCRIPT.read_text(encoding="utf-8")
-    count = source.count(original)
-    if count != 1:
-        return f"the replaced source occurs {count} times, expected once"
-    with scratch_directory("check-docs-reads-mutation-") as tmp:
-        checker = Path(tmp) / SCRIPT.name
-        shutil.copy(SCRIPT.with_name("docs_paths.py"), tmp)
-        shutil.copy(SCRIPT, checker)
-        _, failure = run_case(tmp, case, checker)
-        if failure:
-            return f"the original checker fails {failure}"
-        checker.write_text(source.replace(original, replacement), encoding="utf-8", newline="\n")
-        rc, failure = run_case(tmp, case, checker)
-        if rc != 0:
-            return f"the mutant exits {rc}, expected 0: {failure or f'it still refuses {label}'}"
+    case = next((case for case in CASES if case[0] == label), None)
+    if case is None:
+        return f"no case is labelled {label}"
+    try:
+        source = SCRIPT.read_text(encoding="utf-8")
+        count = source.count(original)
+        if count != 1:
+            return f"the replaced source occurs {count} times, expected once"
+        with scratch_directory("check-docs-reads-mutation-") as tmp:
+            checker = Path(tmp) / SCRIPT.name
+            shutil.copy(SCRIPT.with_name("docs_paths.py"), tmp)
+            shutil.copy(SCRIPT, checker)
+            _, failure = run_case(tmp, case, checker)
+            if failure:
+                return f"the original checker fails {failure}"
+            checker.write_text(source.replace(original, replacement), encoding="utf-8", newline="\n")
+            rc, failure = run_case(tmp, case, checker)
+            if rc != 0:
+                return f"the mutant exits {rc}, expected 0: {failure or f'it still refuses {label}'}"
+            if failure is None:
+                return f"the mutant passes {label}, so the case does not prove the check"
+    except OSError as err:
+        return f"setup failed: {err}"
     return None
 
 
 def run_mutations(selected):
-    names = list(MUTATIONS) if selected == "all" else [selected]
+    names = [selected] if isinstance(selected, str) else list(selected)
     failed = 0
     for name in names:
         failure = control_failure(name)
@@ -500,7 +508,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--case", metavar="LABEL")
-    mode.add_argument("--mutations", nargs="?", const="all", choices=["all", *MUTATIONS], metavar="CONTROL")
+    mode.add_argument("--mutations", nargs="?", const=tuple(MUTATIONS), choices=list(MUTATIONS), metavar="CONTROL")
     args = parser.parse_args()
     return run_mutations(args.mutations) if args.mutations else run_default(args.case)
 
