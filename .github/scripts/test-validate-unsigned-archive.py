@@ -6,6 +6,7 @@ runs the validator, and checks the exit status, the message, and the files
 it writes. Runs on Linux and macOS with Python 3.9 or later.
 """
 
+import importlib.util
 import io
 import os
 import pathlib
@@ -106,6 +107,47 @@ def run(tar_path, out_dir, arch):
     )
 
 
+def test_member_size_limit(tmp):
+    """A member at the size cap passes and one byte more is refused.
+
+    The real cap is 512 MiB, so the validator is loaded as a module and the cap
+    lowered. Returns the failure messages.
+    """
+    dont_write_bytecode = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec = importlib.util.spec_from_file_location("validate_unsigned_archive", SCRIPT)
+        validator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(validator)
+    finally:
+        sys.dont_write_bytecode = dont_write_bytecode
+
+    cap = 64  # at least 33: a valid binary needs its 32-byte header
+    real_cap = validator.MAX_MEMBER_BYTES
+    validator.MAX_MEMBER_BYTES = cap
+    failures = []
+    try:
+        for size, refused in ((cap - 1, False), (cap, False), (cap + 1, True)):
+            label = f"member of {size} bytes with a {cap}-byte cap"
+            binary = macho(body=b"b" * (size - 32))
+            tar_path = tmp / f"size{size}.tar"
+            write_tar(tar_path, both(binary, binary))
+            try:
+                validator.validate(tar_path, tmp / f"size{size}", "arm64")
+                outcome = None
+            except validator.Refusal as err:
+                outcome = str(err)
+            if refused and (outcome is None or f"{size} bytes exceeds {cap}" not in outcome):
+                failures.append(f"{label}: expected the size refusal, got {outcome!r}")
+            elif not refused and outcome is not None:
+                failures.append(f"{label}: refused: {outcome}")
+            else:
+                print(f"ok   {label}")
+    finally:
+        validator.MAX_MEMBER_BYTES = real_cap
+    return failures
+
+
 def main():
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -167,6 +209,8 @@ def main():
             failures.append(f"{label}: exit {result.returncode}: {output.strip()}")
         else:
             print(f"ok   {label}")
+
+        failures += test_member_size_limit(tmp)
 
     if failures:
         for failure in failures:
