@@ -20,6 +20,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use stellar_agent_core::error::{NetworkError, ValidationError, WalletError};
+use stellar_agent_core::http_body::{CappedBodyError, ChunkSource, read_capped};
 
 use crate::account::fetch_account;
 use crate::client::StellarRpcClient;
@@ -225,15 +226,16 @@ async fn friendbot_request(
         .await
 }
 
-/// Upper bound, in bytes, on how much of a Friendbot error body is read to
-/// classify the failure.
+/// Upper bound, in bytes, on a Friendbot response body.
 ///
-/// Friendbot's "already funded" detail sits in a short JSON problem document;
-/// 64 KiB holds it with room to spare while bounding what a misbehaving
-/// endpoint can make the wallet buffer.
-const FRIENDBOT_ERROR_BODY_LIMIT: usize = 64 * 1024;
+/// Friendbot answers with short JSON documents: the funding transaction on
+/// success, a problem document with the "already funded" detail on failure.
+/// 64 KiB holds either with room to spare while bounding what a misbehaving
+/// endpoint can make the wallet buffer. A longer success body is refused; a
+/// longer error body is read up to the limit to classify the failure.
+const FRIENDBOT_BODY_LIMIT: usize = 64 * 1024;
 
-/// Reads at most [`FRIENDBOT_ERROR_BODY_LIMIT`] bytes of an error response's
+/// Reads at most [`FRIENDBOT_BODY_LIMIT`] bytes of an error response's
 /// body as lossy UTF-8.
 ///
 /// A body that misses the request deadline, or breaks off, yields what was
@@ -241,10 +243,10 @@ const FRIENDBOT_ERROR_BODY_LIMIT: usize = 64 * 1024;
 /// has, and an unread body classifies as no detail.
 async fn read_error_body(mut response: reqwest::Response) -> String {
     let mut body = Vec::new();
-    while body.len() < FRIENDBOT_ERROR_BODY_LIMIT {
+    while body.len() < FRIENDBOT_BODY_LIMIT {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                let room = FRIENDBOT_ERROR_BODY_LIMIT - body.len();
+                let room = FRIENDBOT_BODY_LIMIT - body.len();
                 body.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
             Ok(None) => break,
@@ -258,6 +260,17 @@ async fn read_error_body(mut response: reqwest::Response) -> String {
         }
     }
     String::from_utf8_lossy(&body).into_owned()
+}
+
+/// Lends a response to each chunk read through [`ChunkSource`].
+struct ResponseChunks(reqwest::Response);
+
+impl ChunkSource for ResponseChunks {
+    type Error = reqwest::Error;
+
+    async fn next_chunk(&mut self) -> Result<Option<impl AsRef<[u8]>>, Self::Error> {
+        self.0.chunk().await
+    }
 }
 
 /// Whether the body contains `already funded` or `createAccountAlreadyExist`,
@@ -437,8 +450,20 @@ async fn send_friendbot_request(
         }));
     }
 
+    let body = read_capped(FRIENDBOT_BODY_LIMIT, &mut ResponseChunks(response))
+        .await
+        .map_err(|e| match e {
+            CappedBodyError::TooLarge { .. } => {
+                WalletError::Network(NetworkError::RpcUnreachable {
+                    url: redact_url_authority(friendbot_url),
+                    reason: format!("Friendbot {e}"),
+                })
+            }
+            CappedBodyError::Read(e) => transport_error(e),
+        })?;
+
     // Parse the Friendbot JSON response; only the `hash` field is used.
-    let body: serde_json::Value = response.json().await.map_err(|e| {
+    let body: serde_json::Value = serde_json::from_slice(&body).map_err(|e| {
         WalletError::Network(NetworkError::RpcUnreachable {
             url: redact_url_authority(friendbot_url),
             // redact_rpc_error applied for defence-in-depth.
@@ -525,8 +550,9 @@ async fn fund_with_friendbot_inner(
 /// Makes a single async HTTP GET to `friendbot_url` via `reqwest`. The request
 /// keeps the URL's path and its query pairs other than `addr`, drops its
 /// fragment, and ends with one `addr={account_id}` pair.
-/// A successful response must contain a string `hash` of exactly 64 ASCII
-/// hexadecimal characters before account verification begins.
+/// A successful response must be at most 64 KiB and contain a string `hash`
+/// of exactly 64 ASCII hexadecimal characters before account verification
+/// begins.
 /// A successful account read confirms existence on the queried RPC;
 /// it does not establish a balance increase or the funding transaction's finality.
 /// Serialized [`FriendbotResult`] includes `funding_confirmed_after_ms`: elapsed
@@ -552,8 +578,8 @@ async fn fund_with_friendbot_inner(
 ///   the Friendbot HTTP endpoint is unreachable or returns any other error
 ///   status.
 /// - [`WalletError::Network`] wrapping [`NetworkError::RpcUnreachable`] if
-///   the Friendbot response cannot be parsed, lacks a string `hash` field, or
-///   has an invalid hash shape as described above.
+///   the Friendbot response is longer than 64 KiB, cannot be parsed, lacks a
+///   string `hash` field, or has an invalid hash shape as described above.
 /// - RPC client-construction errors return before verification polling.
 ///   Verification retries every failed account read, up to ten polls.
 ///   If the final read returns [`NetworkError::AccountNotFound`], the call returns
@@ -1036,7 +1062,7 @@ mod tests {
 
     /// Accepts one request, answers with `headers`, then stalls forever.
     async fn stalled_friendbot(headers: &'static [u8]) -> (String, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://funding-user:funding-secret@{}/private-funding-path?addr=private-account",
@@ -1044,17 +1070,146 @@ mod tests {
         );
         let server = tokio::spawn(async move {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                let mut chunk = [0; 1024];
-                let count = socket.read(&mut chunk).await.unwrap();
-                assert!(count > 0 && request.len() + count <= 4096);
-                request.extend_from_slice(&chunk[..count]);
-            }
+            read_request_head(&mut socket).await;
             socket.write_all(headers).await.unwrap();
             std::future::pending::<()>().await;
         });
         (url, server)
+    }
+
+    /// Reads one HTTP request head from `socket`.
+    async fn read_request_head(socket: &mut tokio::net::TcpStream) {
+        use tokio::io::AsyncReadExt as _;
+        let mut request = Vec::new();
+        while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+            let mut chunk = [0; 1024];
+            let count = socket.read(&mut chunk).await.unwrap();
+            assert!(count > 0 && request.len() + count <= 4096);
+            request.extend_from_slice(&chunk[..count]);
+        }
+    }
+
+    /// Answers one request on loopback with `body` in chunked transfer
+    /// encoding, which declares no length, then closes the connection.
+    async fn chunked_friendbot(body: &str) -> String {
+        use tokio::io::AsyncWriteExt as _;
+        let mut response =
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_vec();
+        for chunk in body.as_bytes().chunks(4096) {
+            response.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+            response.extend_from_slice(chunk);
+            response.extend_from_slice(b"\r\n");
+        }
+        response.extend_from_slice(b"0\r\n\r\n");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_head(&mut socket).await;
+            // The client hangs up once it refuses the body, which can fail
+            // this write; the test asserts on the client's side.
+            socket.write_all(&response).await.ok();
+        });
+        url
+    }
+
+    /// The transaction hash in the padded Friendbot answers.
+    const SUCCESS_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A successful Friendbot answer carrying [`SUCCESS_HASH`], padded to
+    /// exactly `len` bytes of JSON.
+    fn padded_success_body(len: usize) -> String {
+        let head = format!("{{\"hash\":\"{SUCCESS_HASH}\",\"pad\":\"");
+        let tail = "\"}";
+        let body = format!("{head}{}{tail}", "a".repeat(len - head.len() - tail.len()));
+        assert_eq!(body.len(), len);
+        body
+    }
+
+    /// A success body one byte over the limit is refused before funding is
+    /// verified, whether its length is declared or it arrives chunked.
+    #[tokio::test]
+    async fn success_body_over_64_kib_returns_rpc_unreachable() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+
+        let body = padded_success_body(FRIENDBOT_BODY_LIMIT + 1);
+        let declared = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(200).set_body_string(body.clone()))
+            .mount(&declared)
+            .await;
+        let chunked = chunked_friendbot(&body).await;
+
+        for friendbot_url in [declared.uri(), chunked] {
+            let rpc = MockServer::start().await;
+            Mock::given(any())
+                .respond_with(ResponseTemplate::new(200))
+                .expect(0)
+                .mount(&rpc)
+                .await;
+
+            let error = fund_with_friendbot_allowing_loopback(
+                &friendbot_url,
+                FUNDED_ACCOUNT,
+                TESTNET_PASSPHRASE_FOR_TESTS,
+                &rpc.uri(),
+            )
+            .await
+            .expect_err("a body over the limit must fail");
+
+            let WalletError::Network(NetworkError::RpcUnreachable { reason, .. }) = error else {
+                unreachable!("expected RpcUnreachable: {error:?}");
+            };
+            assert_eq!(
+                reason,
+                "Friendbot response body exceeds the limit of 65536 bytes"
+            );
+            rpc.verify().await;
+        }
+    }
+
+    /// A success body of exactly the limit funds the account.
+    #[tokio::test]
+    async fn success_body_at_64_kib_preserves_funding_result() {
+        use stellar_agent_test_support::EchoIdResponder;
+        use stellar_agent_test_support::xdr_fixtures::{account_entry_xdr, account_ledger_key_xdr};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(padded_success_body(FRIENDBOT_BODY_LIMIT)),
+            )
+            .expect(1)
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(EchoIdResponder::new(serde_json::json!({
+                "entries": [{
+                    "key": account_ledger_key_xdr(FUNDED_ACCOUNT),
+                    "xdr": account_entry_xdr(FUNDED_ACCOUNT, 100_000_000_000, 0),
+                    "lastModifiedLedgerSeq": 100
+                }],
+                "latestLedger": 100
+            })))
+            .mount(&mock)
+            .await;
+
+        let funded = fund_with_friendbot_allowing_loopback(
+            &mock.uri(),
+            FUNDED_ACCOUNT,
+            TESTNET_PASSPHRASE_FOR_TESTS,
+            &mock.uri(),
+        )
+        .await
+        .expect("a body at the limit must fund the account");
+        assert_eq!(funded.tx_hash, SUCCESS_HASH);
+        assert_eq!(funded.account_id, FUNDED_ACCOUNT);
+        mock.verify().await;
     }
 
     /// Bounds each deadline assertion from the outside, so a request that
@@ -1388,10 +1543,7 @@ mod tests {
     /// past the bound is not read.
     #[tokio::test]
     async fn a_detail_past_the_body_bound_is_not_read() {
-        let body = format!(
-            "{}account already funded",
-            " ".repeat(FRIENDBOT_ERROR_BODY_LIMIT)
-        );
+        let body = format!("{}account already funded", " ".repeat(FRIENDBOT_BODY_LIMIT));
         let error = fund_against(400, body).await;
         assert_eq!(error.code(), "network.rpc_unreachable");
     }
