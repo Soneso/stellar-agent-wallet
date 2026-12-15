@@ -1122,7 +1122,22 @@ CI_TEST_JOBS = {'test': {'name': 'test (${{ matrix.shard }}/3)',
                                       'run': 'python3 .github/scripts/check-proof-matrix.py --configuration '
                                              'feature-on --workspace'}]}}
 
-NEXTEST_PROFILE = "[profile.ci]\nfail-fast = false\nretries = 0\n\n[test-groups]\n# Tests that share a file path or a port across processes join a group with\n# max-threads = 1. The maintainer adds members from a measured run.\n"
+NEXTEST_PROFILE = """[profile.ci]
+fail-fast = false
+retries = 0
+
+[test-groups]
+# Tests that share a file path or a port across processes join a group with
+# max-threads = 1. The maintainer adds members from a measured run.
+
+# trybuild shares a manifest and its heartbeat lock can expire under load.
+[test-groups.network-trybuild]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(=stellar-agent-network) & (binary(=classic_resolve_context) | binary(=submit_capability))'
+test-group = "network-trybuild"
+"""
 
 CI_FEATURE_JOBS = {
     "clippy": (
