@@ -818,7 +818,7 @@ submission whose policy produced window entries therefore keeps its hold open
 after a reported success. `tx status` then answers `chain_status: SUCCESS`
 with `record.reservation_open: true`. Close the hold with
 `stellar-agent tx receipt clear <ENVELOPE_HASH> --acknowledge --acknowledge-unbounded`.
-A submission that reserved no spending holds nothing and answers
+With a retained receipt, a submission that reserved no spending answers
 `record.reservation_open: false`.
 
 | Flag / arg | Meaning | Required | Default |
@@ -940,7 +940,9 @@ The `result` discriminator and its fields share the entry's level.
 `refusal` is null or an object containing `code` and `state_unavailable`.
 
 A detached `subject` identifies a wallet-owned mainnet transaction without a
-retained operation through `tx_hash`, its flattened result and `sequence_released`.
+reportable exposed attempt.
+It carries `tx_hash`, its flattened result and `sequence_released`.
+It can appear even when the operation is retained.
 Its optional `settlement_commit_id`, `class` and `earliest_retry_ms` fields are
 omitted when absent.
 
@@ -1036,8 +1038,9 @@ The JSON output carries `tx_hash`, `chain_status`, `ledger`, `record` and
 per payment operation, when the receipt holds them. The MCP
 `stellar_transaction_status` record carries no destination. `reservation`
 names a hold that remains after
-reconciliation, `{envelope_hash, operator_required}`. Absent fields are
-omitted.
+reconciliation, `{envelope_hash, operator_required}`. The CLI omits some absent optional fields.
+Absent `operation` and optional recovery attempt fields print `null`.
+Without a receipt, the CLI omits `record` and MCP returns `record: null`.
 
 Receipt output includes `settlement_evidence: unavailable` and an optional
 `settlement_decision_id`. These display fields do not authenticate settlement.

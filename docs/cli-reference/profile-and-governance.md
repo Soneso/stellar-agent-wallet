@@ -372,7 +372,7 @@ Exits `1` on refusal:
 - `enroll_owner_key.expected_address_mismatch`: `--expected-address` does not match.
 - `enroll_owner_key.entry_exists`: an owner key exists without `--force`.
 - `enroll_owner_key.rotation_statement_required`: the installed policy lacks a valid previous-owner statement or a signature from the key being enrolled. The message names the cause (`policy.owner_rotation_required`, `policy.owner_rotation_invalid`, or `policy.owner_signature_invalid`).
-- `policy.pin_absent`: the installation holds a mainnet enablement nonce or a policy pin, but its policy-state lock file or its pin is missing. The message names which one. A command that builds the V1 policy engine recreates the lock file of the configured window key; a pin under another window key needs that key configured again. For a missing pin, follow the recovery under [`profile enable-mainnet`](#profile-enable-mainnet).
+- `policy.pin_absent`: the installation holds a mainnet enablement nonce or a policy pin, but its policy-state lock file or its pin is missing. The message names which one. Directory and lock restoration depend on successful earlier checks; see [Policy-state restoration](#policy-state-restoration) for the conditions and pin advancement. A pin under another window key needs that key configured again. For a missing pin, follow the recovery under [`profile enable-mainnet`](#profile-enable-mainnet).
 - `profile.mainnet_enablement_invalid`: the enablement nonce cannot be read.
 - `policy.state_lock_busy`, `policy.state_lock_io`, `policy.pin_unusable`, and the verified-load codes such as `policy.sequence_rollback` or `policy.policy_file_load_failed` keep their own codes.
 - A keyring error: the platform keyring is unavailable.
@@ -835,8 +835,10 @@ mainnet writes stay refused until then. That enablement trusts the installed
 signed policy and its owner, as the first enablement of a new installation
 does, so review the installed policy and the enrolled owner key first.
 When only the policy-state lock file is missing and the pin entry exists,
-the refusal names the lock file instead: a command that builds the V1 policy
-engine, such as starting the MCP server, recreates it, and the nonce stays.
+the refusal names the lock file. Restoration depends on reaching lock
+acquisition successfully; restoring only the lock preserves the existing nonce.
+See [Policy-state restoration](#policy-state-restoration) for directory and
+lock restoration conditions and conditional pin advancement.
 
 `--state` reports installation nonce presence, independent of policy validity.
 It requires an explicit, nondefault protected profile and the platform
@@ -860,33 +862,39 @@ remains `enabled`. A failed check never means the nonce is absent.
 Sign the bound policy, then require a passing `--check`.
 
 `--check` reports every check with the status `passed`, `failed`, or
-`not_evaluated` and a detail, and exits `1` when any check failed. The checks
+`not_evaluated` and an optional detail.
+It exits `1` when any check failed. The checks
 are the preconditions, `verified_policy`, `pin`, `enablement`, every minimum
 restriction in either build, `oracle_provider_url`, and `total_budget_usage`.
-A policy without approval credentials fails `verified_policy` with
-`requirement=approval_credentials`, and its `approval_credentials` check fails.
+A protected testnet profile also reports `runtime_writes` as `not_evaluated`
+with `profile.protected_writes_unavailable`.
+When the signed policy is read, missing approval credentials fail the
+`approval_credentials` check.
+`verified_policy` can report another policy error first.
+Fix the failed checks and rerun `--check`.
 The `oracle_provider_url` check fails when
 the profile names no oracle, and its detail names what is missing. `--check`
 reads the prerequisite state, keyring entries included, and writes no nonce,
 pin, policy change, or audit row.
 The restrictions are evaluated on the signed
-document the load read, also when the verified load then fails. Without a
-`[mainnet]` table the fee cap and every table restriction fail. When the
+document the load read, also when the verified load then fails. Without either
+a `[protections]` or `[mainnet]` table, the fee cap and every table restriction fail. When the
 verified load fails, `enablement` is `not_evaluated`. When no signed policy
-was read, the restrictions are `not_evaluated`, except a failed
-`approval_credentials`. The `enablement` check
+was read, every restriction is `not_evaluated`. The `enablement` check
 fails with `profile.mainnet_enablement_invalid` and the name of the binding
 that does not match, such as `on_disk_host`, `merged_oracle_host`, or
 `nonce_digest`. The `pin`
 check passes with the pinned sequence, or with `absent (first use)` when
-neither a pin entry nor an enablement nonce exists. A pin entry without its
+neither a pin entry nor an enablement nonce exists.
+If `pin` is `not_evaluated`, fix the owner-key or policy error reported before
+the pin comparison and rerun `--check`.
+After those checks pass, a pin entry without its
 policy-state lock file or window-state directory fails with
 `policy.pin_absent` and names the lock file. `verified_policy` fails with the
 same code while the lock file is missing, so no earlier signed file passes.
-A command that builds the V1 policy engine, such as starting the MCP server,
-restores both: it creates the directory, and its load creates the lock file
-and compares the pin, also when that load then refuses.
-`profile sign-policy` also recreates both before it reads the owner seed.
+Directory and lock restoration require successful earlier checks; see
+[Policy-state restoration](#policy-state-restoration) for the loading order,
+conditional pin advancement, and `profile sign-policy` behavior.
 An enablement nonce with no pin refuses with `policy.pin_absent`.
 It fails when the pin cannot be read or
 the comparison refuses, with `policy.sequence_rollback`,
@@ -899,13 +907,51 @@ Exits `1` on refusal:
 
 - `profile.enable_mainnet_profile_flag_required`: supply `--profile`.
 - `profile.enable_mainnet_default_refused`: select a dedicated profile.
-- `profile.enable_mainnet_not_mainnet`: the selected chain is testnet.
+- `profile.enable_mainnet_not_mainnet`: the selected profile is unprotected.
 - `network.mainnet_keyring_backend_unsupported`: `STELLAR_AGENT_KEYRING_BACKEND` is set to any value.
 - `profile.enable_mainnet_precondition`: a precondition or effect failed. The message names the failed check with its accepted form or cause, or carries the underlying error text.
 - `profile.enable_mainnet_nonce_exists`: rerun with `--rotate` to replace the nonce.
 - `policy.pin_absent`: the installation holds a nonce but no pin; see the recovery above.
 - `policy.pin_unusable`: the pin cannot be read or is malformed, and nothing is written. Rerun once the keyring is reachable if it was unavailable. No command repairs a malformed pin in this release, since a replacement could lower its recorded sequence; create a profile under a new name.
 - Strict audit errors retain their own codes.
+
+#### Policy-state restoration
+
+The V1 engine loads window state before creating its directory.
+A missing state file counts as empty history only when its keyring generation
+counter is absent. With an existing counter, loading refuses before directory
+creation: protected profiles report `policy.window_state_unverifiable` in the
+detail; standard profiles report a generation mismatch.
+The error code depends on the command.
+`pay`, `claim`, `accounts create`, `vault`, `trade`, and `smart-account multicall`
+report `policy.engine_unavailable`.
+`trustline` reports `trustline.policy_engine_unavailable`.
+`mpp charge authorize` reports `mpp.state_unavailable`.
+The MCP server refuses to start.
+Restoring a directory or lock does not recover missing spending history.
+If loading refuses because spending history is missing, create a profile under a new name.
+
+After directory creation, the loader validates the policy signature and body,
+then acquires the shared lock, creating its file if missing, and compares the pin.
+If advancement is needed, it acquires the exclusive lock, compares again,
+and advances the pin only if still needed. Earlier failures prevent later
+restoration steps; a refusal before lock acquisition does not recreate the lock file.
+
+The no-op engine skips policy-file rules.
+It refuses destructive mainnet tools.
+Configure V1 for mainnet writes.
+With an enrolled owner, it follows
+the same window-state and verified-policy loading steps.
+Without an enrolled owner, it skips window-state and verified-policy loading.
+When a keyring store is registered, an existing pin or a failed pin lookup
+refuses MCP startup and CLI commands that build the policy engine.
+Resolve the reported owner-key or keyring error before retrying.
+
+`profile sign-policy` reads the publication pin during preparation, before
+owner seed access. With an existing pin, reaching this operation successfully
+recreates a missing directory and lock. When both pin and directory are absent,
+it creates neither. During publication, it conditionally advances an existing
+pin under the exclusive lock before replacing the policy file.
 
 ### Key-rotation subcommands
 
