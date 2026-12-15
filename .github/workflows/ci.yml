@@ -1405,7 +1405,7 @@ jobs:
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.windows_gates != 'false' }}
     runs-on: windows-2025
-    timeout-minutes: 35
+    timeout-minutes: 50
     permissions:
       contents: read
     steps:

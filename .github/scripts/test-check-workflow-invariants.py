@@ -38,6 +38,9 @@ import threading
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / ".github/scripts/check-workflow-invariants.py"
+BASH = shutil.which("bash")
+if BASH is None:
+    sys.exit("test-check-workflow-invariants.py: bash not found on PATH")
 RELEASE = ".github/workflows/release.yml"
 PUBLISH = ".github/workflows/publish.yml"
 SMOKE = ".github/workflows/notarize-smoke.yml"
@@ -193,7 +196,7 @@ python3() {
 }
 '''
             fake += f'PRESENT={present}; PROBE={probe}; SHOW={show}; STATUS={status}; BASE_SHA=base; HEAD_SHA=head;\n'
-            result = subprocess.run(["bash", "-c", fake + guard["run"]], capture_output=True, check=False)
+            result = subprocess.run([BASH, "-c", fake + guard["run"]], capture_output=True, check=False)
             if result.returncode != status:
                 problems.append(f"base script selection: {present}, {probe}, {show}: exit {result.returncode}, expected {status}")
     if label == "W17":
@@ -213,7 +216,7 @@ python3() {
         step = next(s for s in release_doc["jobs"]["preflight"]["steps"] if s.get("name") == "Verify no pending changelog fragments")
         for pending, expected in (("", 0), ("entry.added.md", 1), (".hidden", 1), ("nested", 1)):
             fake = 'find() { printf "%s" "$ENTRIES"; }; ENTRIES=' + repr(pending) + '; '
-            result = subprocess.run(["bash", "-c", fake + step["run"]], capture_output=True, check=False)
+            result = subprocess.run([BASH, "-c", fake + step["run"]], capture_output=True, check=False)
             if result.returncode != expected:
                 problems.append(f"pending entries: exit {result.returncode}, expected {expected}")
     return problems
@@ -4345,7 +4348,7 @@ def coverage_decision(case=None, tmp=None):
                         if label == "deferred" else "The change is docs-only; nothing was measured.")
         for changes, off, on in itertools.product(("success", "skipped", "failure", "cancelled", ""), repeat=3):
             with tempfile.NamedTemporaryFile(dir=tmp) as output, tempfile.NamedTemporaryFile(dir=tmp) as summary:
-                result = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
+                result = subprocess.run([BASH, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
                     env={**os.environ, "MEASURE": measure, "CHANGES": changes, "OFF": off, "ON": on,
                          "SKIP_MESSAGE": skip_message, "GITHUB_STEP_SUMMARY": summary.name,
                          "GITHUB_OUTPUT": output.name}, capture_output=True, text=True, encoding="utf-8", check=False)
