@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Run check-docs-reads.py against scratch workspaces and check each verdict."""
+"""Run check-docs-reads.py against scratch workspaces and check each verdict.
 
+With --mutations, run the controls instead: each disables one check in a scratch
+copy, which must then accept a case that the original checker refuses.
+"""
+
+import argparse
 import subprocess
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -225,11 +231,11 @@ def workspace(tmp, lib_extra="", tests=None, files=None):
     return root
 
 
-def run(root, registry):
+def run(root, registry, checker):
     path = root / "registry.tsv"
     path.write_text(registry if isinstance(registry, str) else
                     "".join("\t".join(row) + "\n" for row in registry), encoding="utf-8", newline="\n")
-    result = subprocess.run([sys.executable, str(SCRIPT.resolve()), "--root", str(root), "--registry", str(path)],
+    result = subprocess.run([sys.executable, str(checker.resolve()), "--root", str(root), "--registry", str(path)],
                             capture_output=True, text=True, encoding="utf-8",
                             env={**os.environ, "PYTHONIOENCODING": "utf-8"}, check=False)
     return result.returncode, result.stdout + result.stderr
@@ -393,10 +399,70 @@ for label, source, fragment in (
                    "a/b/Cargo.toml": PACKAGE.format(name="alpha"),
                    "a/b/src/lib.rs": source}, [], 1, [fragment, "1 uncovered read(s)"]))
 
+# control: (case that the original checker refuses, checker source, replacement that disables the check).
+MUTATIONS = {
+    "workspace-member": ("manual retains package validation", "if package not in names:", "if False:"),
+    "crate-doc-row": ("crate-doc include without a doc row", "if not covered:", "if False:"),
+    "production-read": ("production include with a row for its package",
+                        """            uncovered.append(f"{where}: {kind} of {path} outside test code; a documentation change must "
+                             f"never change a built artifact (packages: {packages})")
+""", ""),
+    "test-row": ("uncovered read", "if covered:", "if True:"),
+}
 
-def main():
+
+def scratch_directory(prefix):
     scratch = Path(os.environ.get("TMPDIR") or SCRIPT.resolve().parents[2] / "target" / "tmp")
     scratch.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=scratch)
+
+
+def run_case(tmp, case, checker):
+    """Run one case. Return the exit status and the failure, or None when the case passes."""
+    label, lib_extra, tests, files, registry, expected, fragments = case
+    rc, output = run(workspace(tmp, lib_extra, tests, files), registry, checker)
+    missing = [fragment for fragment in fragments if fragment not in output]
+    if rc != expected or missing:
+        return rc, f"{label}: exit {rc}, expected {expected}; missing {missing}; output:\n{output}"
+    return rc, None
+
+
+def control_failure(name):
+    label, original, replacement = MUTATIONS[name]
+    case = next(case for case in CASES if case[0] == label)
+    source = SCRIPT.read_text(encoding="utf-8")
+    count = source.count(original)
+    if count != 1:
+        return f"the replaced source occurs {count} times, expected once"
+    with scratch_directory("check-docs-reads-mutation-") as tmp:
+        checker = Path(tmp) / SCRIPT.name
+        shutil.copy(SCRIPT.with_name("docs_paths.py"), tmp)
+        shutil.copy(SCRIPT, checker)
+        _, failure = run_case(tmp, case, checker)
+        if failure:
+            return f"the original checker fails {failure}"
+        checker.write_text(source.replace(original, replacement), encoding="utf-8", newline="\n")
+        rc, failure = run_case(tmp, case, checker)
+        if rc != 0:
+            return f"the mutant exits {rc}, expected 0: {failure or f'it still refuses {label}'}"
+    return None
+
+
+def run_mutations(selected):
+    names = list(MUTATIONS) if selected == "all" else [selected]
+    failed = 0
+    for name in names:
+        failure = control_failure(name)
+        if failure:
+            failed += 1
+            print(f"FAIL {name}: {failure}", file=sys.stderr)
+        else:
+            print(f"ok   {name}")
+    print(f"documentation read mutation controls: {len(names) - failed} of {len(names)} passed")
+    return 1 if failed else 0
+
+
+def run_default(selected):
     failures = []
     for name, predicate in (("check-docs-reads.py", is_documentation),
                             ("classify-docs-only.py", is_docs_only_path)):
@@ -413,23 +479,30 @@ def main():
                            (".github/PULL_REQUEST_TEMPLATE.md", False)]:
         if is_documentation(path) != expected:
             failures.append(f"shared documentation rule: {path}")
-    with tempfile.TemporaryDirectory(prefix="check-docs-reads-", dir=scratch) as tmp:
-        for label, lib_extra, tests, files, registry, expected, fragments in CASES:
-            if len(sys.argv) == 3 and sys.argv[1] == "--case" and label != sys.argv[2]:
+    with scratch_directory("check-docs-reads-") as tmp:
+        for case in CASES:
+            if selected is not None and case[0] != selected:
                 continue
-            root = workspace(tmp, lib_extra, tests, files)
-            rc, output = run(root, registry)
-            missing = [fragment for fragment in fragments if fragment not in output]
-            if rc != expected or missing:
-                failures.append(f"{label}: exit {rc}, expected {expected}; missing {missing}; output:\n{output}")
+            _, failure = run_case(tmp, case, SCRIPT)
+            if failure:
+                failures.append(failure)
             else:
-                print(f"ok   {label}")
+                print(f"ok   {case[0]}")
     for failure in failures:
         print(f"FAIL {failure}", file=sys.stderr)
     if failures:
         return 1
     print("documentation read check tests passed")
     return 0
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--case", metavar="LABEL")
+    mode.add_argument("--mutations", nargs="?", const="all", choices=["all", *MUTATIONS], metavar="CONTROL")
+    args = parser.parse_args()
+    return run_mutations(args.mutations) if args.mutations else run_default(args.case)
 
 
 if __name__ == "__main__":

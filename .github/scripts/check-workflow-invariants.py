@@ -964,6 +964,7 @@ SELFTESTS = {
         "python3 .github/scripts/test-ci-result.py --mutations": "scripts",
         "python3 .github/scripts/test-check-run-evidence.py --mutations": "scripts",
         "python3 .github/scripts/test-check-docs-reads.py": "scripts",
+        "python3 .github/scripts/test-check-docs-reads.py --mutations": "scripts",
         "python3 .github/scripts/test-validate-unsigned-archive.py": "scripts",
     },
     "ci.yml:workflow-selftests": {

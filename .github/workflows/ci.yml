@@ -685,7 +685,9 @@ jobs:
         run: python3 .github/scripts/check-docs-reads.py
       - name: Self-test the documentation read check
         if: needs.changes.outputs.selftest_scripts != 'false'
-        run: python3 .github/scripts/test-check-docs-reads.py
+        run: |
+          python3 .github/scripts/test-check-docs-reads.py
+          python3 .github/scripts/test-check-docs-reads.py --mutations
       - name: Self-test maintenance documentation
         if: needs.changes.outputs.selftest_docs != 'false'
         run: python3 .github/scripts/test-maintenance-docs.py
