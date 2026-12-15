@@ -112,8 +112,20 @@ An eligible sync merge has exactly two parents and brings new ancestry from
 `main` through its second parent.
 Its `CHANGELOG.md` equals the clean three-way merge over the parents' merge
 base, preserving both sides' lines.
+The result includes any deletions from that clean merge.
 The guard refuses conflicts; a maintainer resolves and merges them.
 The guard never accepts hand-resolved changelog bytes.
+Move branch-authored changelog entries into new fragments and remove direct
+edits from branch history; a later revert is insufficient.
+If resolution is necessary, ask a maintainer to resolve the conflict on
+`main` before a two-parent sync merge into `next` with a clean changelog result.
+When merging updates from `next`, use a two-parent merge with the exact clean
+`CHANGELOG.md` result.
+Leave `changelog.d/README.md` unchanged on your branch and take its incoming
+version in the merge.
+Deleting that README fails the guard.
+See the [release guide](docs/maintainers/releasing.md#cut-a-release-tag) for the
+guard's checks.
 Run `python3 .github/scripts/changelog.py check`; reviewers enforce scope.
 See [fragment format][fragments] for syntax and guard details.
 

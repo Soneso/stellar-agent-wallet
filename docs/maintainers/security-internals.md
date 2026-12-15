@@ -666,7 +666,9 @@ With `settle == true`, `recovery.refusal.code` names the writer refusal, such as
 `audit.chain_key_unavailable` for a writer another process holds.
 With `settle == false`, refused acquisition during receipt repair leaves `recovery.refusal` null.
 `record.reservation_open` is true only when a retained reservation matches the
-receipt; a missing receipt or no remaining hold gives false.
+receipt.
+With a receipt and no remaining hold, it is false.
+Without a receipt, the CLI omits `record` and MCP returns `record: null`.
 Where the profile has an audit writer, `tx receipt clear` keeps the receipt
 when writer acquisition or history verification fails.
 A broken chain detected during acquisition returns `audit.chain_key_unavailable`;

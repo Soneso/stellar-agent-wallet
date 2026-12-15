@@ -89,14 +89,21 @@ same script with `--warn`, annotates the run with one warning per missing
 member, and the release proceeds.
 
 The changelog guard checks pull requests into `next`.
-Remove direct `CHANGELOG.md` edits from branch history; a later revert still fails the guard.
+Move branch-authored changelog entries into new fragments and remove direct
+`CHANGELOG.md` edits from branch history; a later revert still fails the guard.
 An eligible sync merge there has exactly two parents and brings new ancestry
 from `main` through its second parent.
 Its `CHANGELOG.md` equals the clean three-way merge over the parents' merge
 base, preserving both sides' lines.
+The result includes any deletions from that clean merge.
 The guard refuses conflicts; a maintainer resolves and merges them.
 The guard never accepts hand-resolved changelog bytes.
-It protects every `changelog.d/` path present at the PR merge base and paths
+The merge must have one merge base.
+Keep `CHANGELOG.md` at mode `100644` in both parents, the merge base, and the result.
+If resolution is necessary, land the resolved commit on `main` before
+importing it into `next` through a two-parent sync merge with a clean changelog result.
+Commits already reachable from `main` are outside the inspected range.
+The guard protects every `changelog.d/` path present at the PR merge base and paths
 imported from `main` by eligible sync merges, in descendants of those merges.
 A PR may revise a fragment it adds itself before such an import.
 In sync and update merges, the fragment README must equal the incoming
