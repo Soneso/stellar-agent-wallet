@@ -2610,8 +2610,8 @@ case_table() {
     fail "the table differs"
   fi
   rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 20 ]; then
-    fail "the table holds $rows rows, expected 20"
+  if [ "$rows" -ne 21 ]; then
+    fail "the table holds $rows rows, expected 21"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
