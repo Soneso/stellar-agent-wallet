@@ -876,3 +876,102 @@ async fn winner_path_unexpected_get_transaction_status_returns_rpc_error() {
         "error must contain the unexpected status or 'unexpected'; got: {err_str}"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Winner path: FAILED answer with a successful operation before the failure
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// A FAILED answer whose first payment succeeded and second was underfunded
+/// stores a `Failed` receipt with the underfunded payment's code, the same
+/// code the returned error carries.
+#[tokio::test]
+async fn winner_path_failed_after_successful_payment_stores_insufficient_balance() {
+    use stellar_xdr::{
+        Limits, OperationResult, OperationResultTr, PaymentResult, TransactionResult,
+        TransactionResultExt, TransactionResultResult, VecM, WriteXdr,
+    };
+
+    let envelope = build_signed_envelope();
+    let signed_xdr = envelope.envelope_xdr();
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(&dir, "winner-failed-second-op");
+
+    let ops: VecM<OperationResult> = vec![
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Success)),
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded)),
+    ]
+    .try_into()
+    .unwrap();
+    let result_xdr_b64 = TransactionResult {
+        fee_charged: 100,
+        result: TransactionResultResult::TxFailed(ops),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+
+    let server = MockServer::start().await;
+    mount_probe_and_signers(&server, &envelope).await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "sendTransaction"})))
+        .respond_with(EchoIdResponder::new(json!({
+            "hash": envelope.tx_hash_hex(),
+            "status": "PENDING",
+            "latestLedger": 1001,
+            "latestLedgerCloseTime": "1699999999"
+        })))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getTransaction"})))
+        .respond_with(EchoIdResponder::new(json!({
+            "status": "FAILED",
+            "txHash": envelope.tx_hash_hex(),
+            "ledger": null,
+            "createdAt": "1700000000",
+            "envelopeXdr": null,
+            "resultXdr": result_xdr_b64,
+            "resultMetaXdr": null
+        })))
+        .up_to_n_times(5)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .and(body_partial_json(json!({"method": "getHealth"})))
+        .respond_with(EchoIdResponder::new(json!({
+            "status": "healthy",
+            "latestLedger": 1010,
+            "oldestLedger": 50,
+            "ledgerRetentionWindow": 960
+        })))
+        .up_to_n_times(5)
+        .mount(&server)
+        .await;
+
+    let client = StellarRpcClient::new(&server.uri()).unwrap();
+    let err = submit_transaction_idempotent(
+        &client,
+        signed_xdr,
+        Duration::from_secs(30),
+        TESTNET_PASSPHRASE,
+        &store,
+        RECORDED_AT_LEDGER,
+    )
+    .await
+    .expect_err("a FAILED answer must return an error");
+    assert_eq!(err.code(), "ledger.insufficient_balance", "{err:?}");
+
+    let receipt = store
+        .get(&envelope_hash_for(signed_xdr))
+        .unwrap()
+        .expect("the failure must be recorded");
+    assert!(
+        matches!(&receipt.status, ReceiptStatus::Failed { code } if code == "ledger.insufficient_balance"),
+        "{:?}",
+        receipt.status
+    );
+}

@@ -816,3 +816,33 @@ async fn get_failed_non_payment_op_inner_maps_to_op_failed_unknown() {
     );
     assert_eq!(err.code(), "ledger.op_failed");
 }
+
+/// A failed transaction whose first payment succeeded and second was
+/// underfunded reports the underfunded payment, not the first result.
+#[tokio::test]
+async fn get_failed_after_successful_payment_maps_to_insufficient_balance() {
+    use stellar_xdr::{
+        Limits, OperationResult, OperationResultTr, PaymentResult, TransactionResult,
+        TransactionResultExt, TransactionResultResult, VecM, WriteXdr,
+    };
+
+    let envelope = build_signed_envelope(6005);
+
+    let ops: VecM<OperationResult> = vec![
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Success)),
+        OperationResult::OpInner(OperationResultTr::Payment(PaymentResult::Underfunded)),
+    ]
+    .try_into()
+    .unwrap();
+    let xdr_b64 = TransactionResult {
+        fee_charged: 100,
+        result: TransactionResultResult::TxFailed(ops),
+        ext: TransactionResultExt::V0,
+    }
+    .to_xdr_base64(Limits::none())
+    .unwrap();
+
+    let err = failed_result_error(&envelope, xdr_b64).await;
+
+    assert_eq!(err.code(), "ledger.insufficient_balance", "{err:?}");
+}
