@@ -121,6 +121,7 @@ self-test:test-check-crates-exist.sh	bash .github/scripts/test-check-crates-exis
 self-test:test-install-packages.py	python3 .github/scripts/test-install-packages.py
 self-test:test-check-production-surface.py	python3 .github/scripts/test-check-production-surface.py
 self-test:test-check-test-results.py	python3 .github/scripts/test-check-test-results.py
+self-test:test-check-test-results.py-mutations	python3 .github/scripts/test-check-test-results.py --mutations
 self-test:test-check-docs-reads.py	python3 .github/scripts/test-check-docs-reads.py
 self-test:test-maintenance-docs.py	python3 .github/scripts/test-maintenance-docs.py
 self-test:test-check-docs-style.py	python3 .github/scripts/test-check-docs-style.py
@@ -400,7 +401,7 @@ expect_list() {
       extra+=(self-test:test-install-packages.py) ;;
   esac
   case "$CASE_NAME" in
-    ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py) ;;
+    ci-yml-only | release-rehearsal-workflow) extra+=(self-test:test-check-test-results.py self-test:test-check-test-results.py-mutations) ;;
   esac
   case "$CASE_NAME" in
     build-path | build-workspace | build-renamed | target-build-path | target-build-workspace | target-build-renamed | \
@@ -1304,14 +1305,18 @@ case_changelog_test_invariants() {
 }
 
 case_helper_self_tests() {
-  local script
+  local script extra
   for script in test-install-packages.py test-check-production-surface.py test-check-test-results.py; do
+    extra=()
+    if [ "$script" = test-check-test-results.py ]; then
+      extra=(self-test:test-check-test-results.py-mutations)
+    fi
     CASE_NAME="helper-self-tests-$script"
     start_case
     edit ".github/scripts/$script"
     expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
       consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations workflow-invariants \
-      self-test:test-check-workflow-invariants.py "self-test:$script"
+      self-test:test-check-workflow-invariants.py "self-test:$script" ${extra[@]+"${extra[@]}"}
   done
 }
 
@@ -1337,7 +1342,8 @@ case_results_helper() {
   edit .github/scripts/check-test-results.py
   expect_list "${ALWAYS[@]}" feature-discipline self-test:test-check-feature-discipline.py \
     consolidation self-test:test-check-consolidation.py serial-order self-test:test-check-serial-order.py self-test:test-check-serial-order.py-mutations workflow-invariants \
-    self-test:test-check-workflow-invariants.py self-test:test-check-test-results.py
+    self-test:test-check-workflow-invariants.py self-test:test-check-test-results.py \
+    self-test:test-check-test-results.py-mutations
 }
 
 case_triage_workflow() {
@@ -2156,13 +2162,14 @@ case_full() {
       changelog | self-test:test-changelog.py | self-test:test-classify-self-tests.py | consolidation | \
         self-test:test-check-consolidation.py | skill-source | serial-order | self-test:test-check-serial-order.py | \
         self-test:test-check-serial-order.py-mutations | self-test:test-maintenance-docs.py | \
-        self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations) added=$((added + 1)) ;;
+        self-test:test-shell-exit-sentinels.py | self-test:test-take-workflow.py-mutations | \
+        self-test:test-check-test-results.py-mutations) added=$((added + 1)) ;;
       *) original=$((original + 1)) ;;
     esac
     ids+=("$id")
   done <<<"$EXPECTED_REGISTRY"
-  if [ "$original" -ne 76 ] || [ "$added" -ne 12 ]; then
-    fail "the expected registry requires 88 rows besides the doctest rows (76 original plus 12 added)"
+  if [ "$original" -ne 76 ] || [ "$added" -ne 13 ]; then
+    fail "the expected registry requires 89 rows besides the doctest rows (76 original plus 13 added)"
   fi
   expect_list --full "${ids[@]}"
 }
@@ -2181,7 +2188,7 @@ case_no_suites_full() {
       *) ids+=("$id") ;;
     esac
   done <<<"$EXPECTED_REGISTRY"
-  [ "${#ids[@]}" -eq 83 ] || fail "the --full --no-suites selection requires 83 rows, not ${#ids[@]}"
+  [ "${#ids[@]}" -eq 84 ] || fail "the --full --no-suites selection requires 84 rows, not ${#ids[@]}"
   expect_list --full --no-suites "${ids[@]}"
 }
 
@@ -2472,7 +2479,7 @@ case_unavailable_tool() {
   version=$(sed -n 's/.*actionlint_\([0-9][0-9.]*\)_linux_amd64.*/\1/p' .github/workflows/install-surface.yml)
   [ -n "$version" ] || fail "install-surface.yml pins no actionlint archive"
   expect_line "- \`actionlint\`: unavailable (actionlint: brew install actionlint, or the $version release archive for your platform (actionlint_${version}_<os>_<arch>.tar.gz))"
-  expect_end 1 "preflight: 13 gates run, 0 failed, 3 unavailable"
+  expect_end 1 "preflight: 14 gates run, 0 failed, 3 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" \
     "python3 .github/scripts/check-consolidation.py base main" \
@@ -2482,6 +2489,7 @@ case_unavailable_tool() {
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
     "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
   assert_clean_calls
 }
@@ -2500,7 +2508,7 @@ case_missing_pyyaml() {
   hint='python3 -m venv .venv && .venv/bin/python -m pip install --require-hashes -r .github/scripts/workflow-check-requirements.txt && export PATH=$PWD/.venv/bin:$PATH'
   expect_line "- \`python3 .github/scripts/check-workflow-invariants.py\`: unavailable (yaml: $hint)"
   expect_line "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: unavailable (yaml: $hint)"
-  expect_end 1 "preflight: 12 gates run, 0 failed, 4 unavailable"
+  expect_end 1 "preflight: 13 gates run, 0 failed, 4 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
@@ -2508,7 +2516,8 @@ case_missing_pyyaml() {
     "python3 .github/scripts/check-serial-order.py" \
     "python3 .github/scripts/test-check-serial-order.py" \
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
-    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py"
+    "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations"
   assert_clean_calls
 }
 
@@ -2543,7 +2552,7 @@ case_gate_count_pinning() {
 case_exit_aggregation() {
   run_exit_aggregation
   expect_line "- \`actionlint\`: exit 3"
-  expect_end 1 "preflight: 16 gates run, 1 failed, 2 unavailable"
+  expect_end 1 "preflight: 17 gates run, 1 failed, 2 unavailable"
   expect_calls "python3 .github/scripts/check-docs-style.py" "python3 .github/scripts/check-install-surface.py" \
     "bash .github/scripts/check-gate-tool-versions.sh" "python3 .github/scripts/check-docs-reads.py" "actionlint" \
     "python3 .github/scripts/check-consolidation.py base main" \
@@ -2553,6 +2562,7 @@ case_exit_aggregation() {
     "python3 .github/scripts/test-check-serial-order.py --mutations" \
     "python3 .github/scripts/check-workflow-invariants.py" \
     "python3 .github/scripts/test-install-packages.py" "python3 .github/scripts/test-check-test-results.py" \
+    "python3 .github/scripts/test-check-test-results.py --mutations" \
     "python3 .github/scripts/test-check-docs-style.py" \
     "python3 .github/scripts/test-check-docs-style.py --mutations" \
     "python3 .github/scripts/test-check-workflow-invariants.py"
@@ -2588,19 +2598,20 @@ case_table() {
       "- \`python3 .github/scripts/check-workflow-invariants.py\`: exit 0" \
       "- \`python3 .github/scripts/test-install-packages.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-test-results.py\`: exit 0" \
+      "- \`python3 .github/scripts/test-check-test-results.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py\`: exit 0" \
       "- \`python3 .github/scripts/test-check-docs-style.py --mutations\`: exit 0" \
       "- \`python3 .github/scripts/test-check-workflow-invariants.py\`: exit 0" \
       "- \`.github/scripts/test-mpp-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
       "- \`.github/scripts/test-sdk-v17-interop.sh\`: not run (--full; needs Node $node and Corepack)" \
-      "preflight: 16 gates run, 1 failed, 2 unavailable"
+      "preflight: 17 gates run, 1 failed, 2 unavailable"
   } >"$CASE_DIR.expected-table"
   if ! diff -u "$CASE_DIR.expected-table" "$CASE_DIR.table" >&2; then
     fail "the table differs"
   fi
   rows=$(grep -c '^- ' "$CASE_DIR.table" || true)
-  if [ "$rows" -ne 20 ]; then
-    fail "the table holds $rows rows, expected 20"
+  if [ "$rows" -ne 21 ]; then
+    fail "the table holds $rows rows, expected 21"
   fi
   # shellcheck disable=SC2016 # The backticks are literal row characters.
   if grep '^- ' "$CASE_DIR.table" |
@@ -3113,8 +3124,8 @@ mutation_case() {
     dev-dependencies) echo "dev-dependency-edge $differs" ;;
     target-dependencies) echo "target-specific-edge $differs" ;;
     unique-gates) echo "duplicate-triggers $differs" ;;
-    failed-gate) echo "exit-aggregation $end1 16 gates run, 1 failed, 2 unavailable'" ;;
-    unavailable-gate) echo "unavailable-tool $end 13 gates run, 0 failed, 3 unavailable'" ;;
+    failed-gate) echo "exit-aggregation $end1 17 gates run, 1 failed, 2 unavailable'" ;;
+    unavailable-gate) echo "unavailable-tool $end 14 gates run, 0 failed, 3 unavailable'" ;;
     fresh-coverage)
       floors=$(registry_row coverage-floors | cut -f 2)
       echo "coverage-suppression the run printed no line '- \`$floors\`:" \
@@ -3218,8 +3229,7 @@ apply_mutation() {
       replace_line "$file" '    .github/scripts/install-packages.sh) select_gate self-test:test-install-packages.py ;;' \
         '    .github/scripts/install-packages.sh) : ;;' ;;
     results-helper)
-      replace_line "$file" '    .github/scripts/check-test-results.py) select_gate self-test:test-check-test-results.py ;;' \
-        '    .github/scripts/check-test-results.py) : ;;' ;;
+      replace_line "$file" '    .github/scripts/check-test-results.py)' '    .github/scripts/absent.py)' ;;
     production-proof-selection)
       replace_line "$file" '    .github/scripts/check-production-surface.py) select_gate production-surface ;;' \
         '    .github/scripts/check-production-surface.py) : ;;' ;;

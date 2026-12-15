@@ -697,7 +697,9 @@ jobs:
         run: python3 .github/scripts/test-check-production-surface.py
       - name: Self-test the test result check
         if: needs.changes.outputs.selftest_scripts != 'false'
-        run: python3 .github/scripts/test-check-test-results.py
+        run: |
+          python3 .github/scripts/test-check-test-results.py
+          python3 .github/scripts/test-check-test-results.py --mutations
       - name: Self-test the unsigned archive validation
         if: needs.changes.outputs.selftest_scripts != 'false'
         run: python3 .github/scripts/test-validate-unsigned-archive.py
@@ -1213,7 +1215,7 @@ jobs:
   #   `subprocess.run` and asserts POSIX `"File exists"` and `/` path joins.
   # - self-test:test-check-test-results.py: writes extensionless `#!<python>`
   #   `cargo`/`timeout` stubs on PATH and invokes `cargo` via Python
-  #   `subprocess.run`.
+  #   `subprocess.run`. Its -mutations row runs with it in release-contracts.
   # - self-test:test-publish-release-evidence.py: asserts
   #   `not os.access(path, os.X_OK)` (always True for existing files on Windows)
   #   and writes extensionless `#!<python>` stubs (`gh`, `curl`, `sha256sum`,
