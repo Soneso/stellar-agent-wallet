@@ -17,6 +17,8 @@
 //! 7. **Raw cache format**: a freshly written file matches the
 //!    [cache format](stellar_agent_network::counterparty::cache#cache-file-format-v2).
 //! 8. **Stale fallback**: tests cover the opt-in grace bound and permanent-error refusal.
+//! 9. **Dot and hyphen domains**: `my-bank.com` and `my.bank.com` keep separate
+//!    entries through refresh and stale fallback.
 //!
 //! # Test isolation and serialization
 //!
@@ -64,6 +66,23 @@ FEDERATION_SERVER = "https://fed.example.com/federation"
 WEB_AUTH_ENDPOINT = "https://auth.example.com"
 ACCOUNTS = ["GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY"]
 "#;
+
+/// Two domains that differ only in a dot and a hyphen, each with its own account.
+const SIMILAR_DOMAINS: [(&str, &str); 2] = [
+    (
+        "my-bank.com",
+        "GAQAA5L65LSYH7CQ3VTJ7F3HHLGCL3DSLAR2Y47263D56MNNGHSQSTVY",
+    ),
+    (
+        "my.bank.com",
+        "GBBD47IF6LWK7P7MDEVSCWR7DPUWV3NY3DTQEVFL4NAT4AQH3ZLLFLA5",
+    ),
+];
+
+/// A minimal `stellar.toml` listing `account`.
+fn toml_with_account(account: &str) -> String {
+    format!("VERSION = \"2.0.0\"\nACCOUNTS = [\"{account}\"]\n")
+}
 
 /// A fake domain name; the resolver validates it before fetching. The actual
 /// network request is routed to the wiremock server via `test_base_url`.
@@ -538,6 +557,93 @@ async fn stale_if_error_refuses_permanent_fetch_failure() {
             ..
         })
     ));
+}
+
+/// Each of two similar domains falls back to its own expired entry.
+#[tokio::test]
+#[serial]
+async fn stale_if_error_returns_each_similar_domains_own_entry() {
+    keyring_mock::install().expect("mock keyring init");
+    let dir = TempDir::new().expect("tmpdir");
+    let profile = unique_profile("stale-similar-domains");
+    for (domain, account) in SIMILAR_DOMAINS {
+        plant_cache_entry(
+            &profile,
+            dir.path(),
+            domain,
+            &toml_with_account(account),
+            Duration::from_secs(5400),
+        );
+    }
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(2)
+        .mount(&mock_server)
+        .await;
+    let resolver = build_test_resolver(
+        &profile,
+        dir.path(),
+        Duration::from_secs(3600),
+        &mock_server.uri(),
+    )
+    .with_stale_if_error(true);
+
+    for (domain, account) in SIMILAR_DOMAINS {
+        let binding = resolver
+            .refresh(domain)
+            .await
+            .expect("bounded stale fallback");
+        assert!(binding.stale);
+        assert_eq!(binding.home_domain, domain);
+        assert_eq!(binding.accounts, [account]);
+    }
+}
+
+/// Refreshing two similar domains, in either order, keeps both entries, and a
+/// further refresh of one leaves the other's file unchanged.
+#[tokio::test]
+#[serial]
+async fn refreshing_similar_domains_keeps_both_entries() {
+    let [first, second] = SIMILAR_DOMAINS;
+    for order in [[first, second], [second, first]] {
+        keyring_mock::install().expect("mock keyring init");
+        let dir = TempDir::new().expect("tmpdir");
+        let profile = unique_profile("refresh-similar-domains");
+        let mut resolvers = Vec::new();
+        let mut servers = Vec::new();
+        for (domain, account) in order {
+            let server = MockServer::start().await;
+            mount_stellar_toml_mock(&server, &toml_with_account(account)).await;
+            let resolver = build_test_resolver(
+                &profile,
+                dir.path(),
+                Duration::from_secs(3600),
+                &server.uri(),
+            );
+            resolver.refresh(domain).await.expect("refresh");
+            resolvers.push(resolver);
+            servers.push(server);
+        }
+
+        let mut listed: Vec<_> = resolvers[0]
+            .list_cached()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|binding| (binding.home_domain, binding.accounts))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            listed,
+            SIMILAR_DOMAINS.map(|(domain, account)| (domain.to_owned(), vec![account.to_owned()]))
+        );
+
+        let other_path = cache_file_path(dir.path(), order[1].0);
+        let before = std::fs::read(&other_path).unwrap();
+        resolvers[0].refresh(order[0].0).await.expect("refresh");
+        assert_eq!(std::fs::read(&other_path).unwrap(), before);
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

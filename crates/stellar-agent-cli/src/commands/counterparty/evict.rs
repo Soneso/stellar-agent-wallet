@@ -116,6 +116,43 @@ mod tests {
         assert_eq!(parsed.args.profile.as_deref(), Some("alice"));
     }
 
+    /// Evicting one of two similar domains removes only its own cache file.
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn evict_preserves_a_similar_domains_entry() {
+        use stellar_agent_core::profile::{loader::save_to_dir, schema::Profile};
+
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        let name = "evict-similar";
+        let profile =
+            Profile::builder_testnet_named(name, "signer", "account", "nonce", "account").build();
+        save_to_dir(name, &profile, &fixture.sandbox.path().join("profiles")).unwrap();
+        let cache_dir = counterparty_cache_dir(name).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        for (evicted, kept) in [
+            ("my-bank.com", "my.bank.com"),
+            ("my.bank.com", "my-bank.com"),
+        ] {
+            for domain in [evicted, kept] {
+                std::fs::write(cache_file_path(&cache_dir, domain), domain).unwrap();
+            }
+
+            let code = run(&EvictArgs {
+                home_domain: evicted.to_owned(),
+                profile: Some(name.to_owned()),
+            })
+            .await;
+
+            assert_eq!(code, 0);
+            assert!(!cache_file_path(&cache_dir, evicted).exists());
+            assert_eq!(
+                std::fs::read_to_string(cache_file_path(&cache_dir, kept)).unwrap(),
+                kept
+            );
+        }
+    }
+
     #[test]
     fn evict_envelope_shape() {
         let env = evict_envelope("alice", "circle.com", true);
