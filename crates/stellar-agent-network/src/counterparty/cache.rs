@@ -51,10 +51,11 @@
 //! See [profile key coordinates](https://github.com/Soneso/stellar-agent-wallet/blob/next/docs/profiles.md#migrate-first)
 //! for configuration.
 //!
-//! The **filename** is a sanitized form of the home domain used only for
-//! locating the file on disk.  The filename is **non-canonical**; the canonical
-//! home domain is recovered from the length-prefixed field inside the HMAC-
-//! protected header. Different domains can map to the same filename.
+//! The **filename** is the home domain with dots replaced by underscores, so
+//! each valid domain has its own file. It only locates the file on disk; the
+//! canonical home domain is recovered from the length-prefixed field inside the
+//! HMAC-protected header. Listing and the stale-if-error fallback refuse an
+//! entry stored under another domain's filename.
 //!
 //! # Threat model boundary
 //!
@@ -126,7 +127,7 @@ const CACHE_FILE_EXT: &str = ".toml.cache";
 /// <cache_dir>/
 ///   .lock                          ← per-profile advisory flock file
 ///   circle_com.toml.cache          ← cache entry
-///   stellar_org.toml.cache
+///   my-bank_com.toml.cache
 ///   ...
 /// ```
 ///
@@ -485,9 +486,17 @@ impl CounterpartyResolver for StellarTomlResolver {
                 continue;
             }
 
-            // The authenticated header identifies the domain; filenames can collide.
+            // The authenticated header identifies the domain.
             match read_and_verify_cache(&path, hmac_key.as_ref()) {
                 Ok((home_domain, body, fetched_at)) => {
+                    // Refresh and evict never touch an entry under another filename.
+                    if path != cache_file_path(&self.cache_dir, &home_domain) {
+                        tracing::debug!(
+                            file = %file_name,
+                            "counterparty cache entry stored under another filename, skipping"
+                        );
+                        continue;
+                    }
                     let expires_at = cache_expires_at(fetched_at, self.ttl);
                     if is_expired(fetched_at, expires_at, now) {
                         tracing::debug!(
@@ -1047,11 +1056,11 @@ fn fetched_at_from_unix_s(fetched_at_unix_s: u64) -> Result<SystemTime, Counterp
 
 /// Returns the cache file path for a given home domain.
 ///
-/// Replaces dots and hyphens with underscores and appends `.toml.cache`.
-/// Different domains, such as `my-bank.com` and `my.bank.com`, can share a path.
-/// The authenticated header identifies the stored domain.
+/// Replaces dots with underscores and appends `.toml.cache`.
+/// Valid home domains contain no underscore, so distinct domains, such as
+/// `my-bank.com` and `my.bank.com`, have distinct paths.
 pub fn cache_file_path(cache_dir: &Path, home_domain: &str) -> PathBuf {
-    let sanitised = home_domain.replace(['.', '-'], "_");
+    let sanitised = home_domain.replace('.', "_");
     cache_dir.join(format!("{sanitised}{CACHE_FILE_EXT}"))
 }
 
@@ -1816,13 +1825,15 @@ mod tests {
     }
 
     #[test]
-    fn cache_file_path_sanitises_hyphens() {
+    fn cache_file_path_separates_dot_and_hyphen_domains() {
         let dir = PathBuf::from("/tmp");
-        let path = cache_file_path(&dir, "my-bank.com");
         assert_eq!(
-            path.file_name().unwrap().to_str().unwrap(),
-            "my_bank_com.toml.cache",
-            "hyphens sanitised to underscores for filename; domain recoverable from body"
+            cache_file_path(&dir, "my-bank.com"),
+            dir.join("my-bank_com.toml.cache")
+        );
+        assert_eq!(
+            cache_file_path(&dir, "my.bank.com"),
+            dir.join("my_bank_com.toml.cache")
         );
     }
 
@@ -1994,6 +2005,47 @@ mod tests {
             .map(|binding| binding.home_domain)
             .collect();
         assert_eq!(domains, ["circle.com"]);
+    }
+
+    /// Listing skips an authenticated, unexpired entry stored under another
+    /// domain's filename and returns it from its own path.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn listing_skips_an_entry_under_another_domains_filename() {
+        stellar_agent_test_support::keyring_mock::install().expect("mock keyring init");
+        let profile_name = "misplaced-listing";
+        let key = [0x11_u8; HMAC_KEY_LEN];
+        set_cache_key_value(profile_name, &base64_encode_key(&key));
+        let dir = TempDir::new().unwrap();
+        let fetched_at = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        write_entry(
+            dir.path(),
+            "my-bank.com",
+            &key,
+            fetched_at,
+            b"VERSION = \"2.0.0\"\n",
+            0,
+        );
+        let own_path = cache_file_path(dir.path(), "my-bank.com");
+        let other_path = cache_file_path(dir.path(), "my.bank.com");
+        std::fs::rename(&own_path, &other_path).unwrap();
+        let resolver = StellarTomlResolver::new(
+            profile_name,
+            KeyringEntryRef::default_counterparty_key(profile_name),
+            dir.path(),
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        assert!(resolver.list_cached().await.unwrap().is_empty());
+
+        std::fs::rename(&other_path, &own_path).unwrap();
+        let listed = resolver.list_cached().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].home_domain, "my-bank.com");
     }
 
     /// The load branch of the lazy-mint path refuses a cache key equal to the

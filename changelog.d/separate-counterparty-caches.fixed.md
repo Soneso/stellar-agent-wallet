@@ -1,0 +1,1 @@
+- Give each home domain its own counterparty cache file, so refreshing or evicting `my-bank.com` no longer replaces or deletes the entry of `my.bank.com`. Cached entries of domains with a hyphen are no longer listed after upgrading; run `stellar-agent counterparty refresh <domain>` to cache them again. Thanks to @ifaizk5.

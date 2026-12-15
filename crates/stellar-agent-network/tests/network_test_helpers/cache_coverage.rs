@@ -1,7 +1,7 @@
 //! Integration and unit tests for `counterparty/cache.rs`.
 //!
 //! Covers:
-//! - `cache_file_path` sanitization and dot/hyphen filename collisions.
+//! - `cache_file_path` sanitization and distinct dot/hyphen filenames.
 //! - `read_cache_entry` expired TTL, fresh entry recovery, and HMAC mismatch.
 //! - `StellarTomlResolver` constructors and fail-closed `stale_if_error = false`
 //!   behavior.
@@ -63,31 +63,25 @@ fn unique_profile(label: &str) -> String {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// cache_file_path: collision between `my-bank.com` and `my.bank.com`
+// cache_file_path: distinct paths for `my-bank.com` and `my.bank.com`
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Both `my-bank.com` and `my.bank.com` sanitise to `my_bank_com.toml.cache`.
-/// The collision is intentional and documented: the canonical domain is
-/// recovered from the HMAC-protected body, not from the filename.
+/// Only dots become underscores, so `my-bank.com` and `my.bank.com` each have
+/// their own file in the cache directory.
 #[test]
-fn cache_file_path_dot_and_hyphen_domains_collide() {
+fn cache_file_path_dot_and_hyphen_domains_are_distinct() {
     let dir = std::path::PathBuf::from("/tmp");
     let p1 = cache_file_path(&dir, "my-bank.com");
     let p2 = cache_file_path(&dir, "my.bank.com");
     assert_eq!(
-        p1.file_name().unwrap().to_str().unwrap(),
-        "my_bank_com.toml.cache",
-        "hyphen domain must sanitise to underscore"
+        p1,
+        dir.join("my-bank_com.toml.cache"),
+        "hyphens must be kept"
     );
     assert_eq!(
-        p2.file_name().unwrap().to_str().unwrap(),
-        "my_bank_com.toml.cache",
-        "dot domain must sanitise to underscore"
-    );
-    // The two paths are identical: this is the documented collision.
-    assert_eq!(
-        p1, p2,
-        "dot and hyphen domains must collide to the same path"
+        p2,
+        dir.join("my_bank_com.toml.cache"),
+        "dots must become underscores"
     );
 }
 
@@ -369,7 +363,7 @@ async fn stale_if_error_false_ignores_stale_cache_on_failure() {
 // cache_file_path: multi-part domain name sanitisation
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// A domain with multiple dots is sanitised to underscores throughout.
+/// Every dot of a multi-part domain becomes an underscore.
 #[test]
 fn cache_file_path_multi_dot_domain_sanitised() {
     let dir = std::path::PathBuf::from("/tmp");

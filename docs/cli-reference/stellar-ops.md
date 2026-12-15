@@ -705,7 +705,7 @@ Subcommands: `list`, `refresh`, `evict`, `warm-up`, `rotate-hmac-key`.
 
 ### `stellar-agent counterparty list [flags]`
 
-Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
+Lists live cached bindings for a profile: home domain plus fetched and expiry timestamps. Listing reads the local cache and keyring without fetching. An HMAC mismatch logs a warning and skips the file without deleting it. An entry stored under another domain's filename is skipped. A missing cache directory yields an empty listing before the key is read. Missing keys, keyring errors, invalid base64, keys that do not decode to 32 bytes, and owner-key read errors yield an empty listing. A cache key reference using a reserved policy-owner service prefix, or a cache key equal to the owner's public key, is refused. Use `counterparty refresh <domain>` to replace an entry after resolving a key problem.
 
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
