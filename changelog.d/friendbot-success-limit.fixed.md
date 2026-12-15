@@ -1,0 +1,1 @@
+- Refuse a successful Friendbot response longer than 64 KiB with `network.rpc_unreachable` before funding is verified, in `stellar-agent friendbot` and MCP `stellar_friendbot`. Thanks to @ifaizk5.
