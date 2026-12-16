@@ -226,14 +226,7 @@ impl AuditBinding {
         if wire.version != BINDING_WIRE_VERSION {
             return Err(AuditBindingParseError::Version);
         }
-        if !wire
-            .log_path_sha256
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return Err(AuditBindingParseError::PathDigest);
-        }
-        let log_path_sha256 = crate::hex::decode_hex32(&wire.log_path_sha256)
+        let log_path_sha256 = crate::hex::decode_lower_hex32(&wire.log_path_sha256)
             .map_err(|_| AuditBindingParseError::PathDigest)?;
         Ok(Self {
             log_path_sha256,

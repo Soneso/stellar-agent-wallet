@@ -225,7 +225,7 @@ fn parse_mainnet_fields(
         None
     } else {
         let nonce = text("installation_nonce_sha256")?;
-        let digest = crate::hex::decode_hex32_lowercase(&nonce).map_err(|_| {
+        let digest = crate::hex::decode_lower_hex32(&nonce).map_err(|_| {
             parse_error("installation_nonce_sha256 must be 64 lowercase hex characters")
         })?;
         Some((
@@ -1444,7 +1444,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn pin_absent_refuses_a_verified_enablement_in_both_modes() {
+    fn pin_absent_refuses_enablement_and_mainnet_hex_fields_refuse_malformed_values() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -1507,6 +1507,31 @@ mod tests {
                 "policy.pin_absent"
             );
             assert_eq!(f.pin(), PinState::Absent);
+        }
+        for bad in ["AB".repeat(32), "a".repeat(63), "g".repeat(64)] {
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["installation_nonce_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    validate_profile_body(&doc, &f.profile),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail == "installation_nonce_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
+            let mut doc = raw.parse::<DocumentMut>().unwrap();
+            doc["mainnet"]["approval_cert_spki_sha256"] = toml_edit::value(bad.as_str());
+            assert!(
+                matches!(
+                    super::super::approval_origin::parse_fields(
+                        doc["mainnet"].as_table_like().unwrap()
+                    ),
+                    Err(PolicyError::PolicyFileParseFailed { ref detail })
+                        if detail
+                            == "mainnet.approval_cert_spki_sha256 must be 64 lowercase hex characters"
+                ),
+                "{bad}"
+            );
         }
     }
 

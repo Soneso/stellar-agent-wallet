@@ -68,7 +68,7 @@ mod hex32 {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
         let text = String::deserialize(d)?;
-        super::super::presence::decode_lower_hex32(&text).ok_or_else(|| {
+        crate::hex::decode_lower_hex32(&text).map_err(|_| {
             serde::de::Error::custom("a publication digest is 64 lowercase hex characters")
         })
     }

@@ -897,11 +897,13 @@ fn validate_consumed_invariants(
     if matches!(original_kind_name, "Consumed" | "Rejected") {
         return Err("Consumed.original_kind_name must name a nonterminal kind".to_owned());
     }
-    if tx_hash.len() != 64 || !tx_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("Consumed.tx_hash must be 64 hex characters".to_owned());
-    }
-    if tx_hash.bytes().any(|b| b.is_ascii_uppercase()) {
-        return Err("Consumed.tx_hash must be lowercase hex".to_owned());
+    if !crate::hex::is_lower_hex(tx_hash, crate::hex::SHA256_HEX_LEN) {
+        return Err(if crate::hex::decode_hex32(tx_hash).is_ok() {
+            "Consumed.tx_hash must be lowercase hex"
+        } else {
+            "Consumed.tx_hash must be 64 hex characters"
+        }
+        .to_owned());
     }
     ConsumedOutcome::parse(outcome)
 }
@@ -13599,10 +13601,27 @@ is_proposer = true
         std::fs::write(&path, toml_content).unwrap();
 
         let mut store = PendingApprovalStore::open(path).unwrap();
-        let err = store
-            .consume("DDDDDDDDDDDDDDDDDDDDDD", "AB", ConsumedOutcome::Unknown)
-            .expect_err("a malformed transaction hash must be refused");
-        assert!(matches!(err, ApprovalError::InvalidEntry { .. }));
+        for (bad_hash, expected_msg) in [
+            (
+                "AB".to_owned(),
+                "Consumed.tx_hash must be 64 hex characters",
+            ),
+            ("AB".repeat(32), "Consumed.tx_hash must be lowercase hex"),
+            ("g".repeat(64), "Consumed.tx_hash must be 64 hex characters"),
+        ] {
+            let err = store
+                .consume(
+                    "DDDDDDDDDDDDDDDDDDDDDD",
+                    &bad_hash,
+                    ConsumedOutcome::Unknown,
+                )
+                .expect_err("a malformed transaction hash must be refused");
+            assert!(
+                matches!(err, ApprovalError::InvalidEntry { .. })
+                    && err.to_string().contains(expected_msg),
+                "{bad_hash}: {err:?}"
+            );
+        }
     }
 
     /// A tombstone carrying a cross-kind field is refused on open: the wire

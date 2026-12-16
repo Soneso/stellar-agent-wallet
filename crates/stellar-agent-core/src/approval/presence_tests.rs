@@ -2165,14 +2165,27 @@ fn stored_receipt_times_are_bounded() {
         ("uppercase digest", |r| {
             r.policy_digest_hex.make_ascii_uppercase()
         }),
+        ("short digest", |r| {
+            r.policy_digest_hex = "a".repeat(63);
+        }),
+        ("non-hex digest", |r| {
+            r.policy_digest_hex = "g".repeat(64);
+        }),
         ("other origin", |r| {
             "http://localhost:4101".clone_into(&mut r.expected_origin)
         }),
     ] {
         let mut edited = receipt.clone();
         edit(&mut edited);
-        assert!(
-            verify_receipt(&entry, &edited, &binding(), &policy, now_ms()).is_err(),
+        assert_eq!(
+            code(verify_receipt(
+                &entry,
+                &edited,
+                &binding(),
+                &policy,
+                now_ms()
+            )),
+            "approval.presence_invalid",
             "{label}"
         );
     }
@@ -5586,6 +5599,16 @@ fn receipt_version_2_requires_both_identity_fields() {
             let mut wire = signed.clone();
             wire["cert_spki_sha256"] =
                 serde_json::json!(pin.as_str().unwrap().to_ascii_uppercase());
+            wire
+        }),
+        ("short pin", {
+            let mut wire = signed.clone();
+            wire["cert_spki_sha256"] = serde_json::json!("a".repeat(63));
+            wire
+        }),
+        ("non-hex pin", {
+            let mut wire = signed.clone();
+            wire["cert_spki_sha256"] = serde_json::json!("g".repeat(64));
             wire
         }),
         ("a loopback origin with both", {

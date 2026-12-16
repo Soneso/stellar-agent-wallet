@@ -468,20 +468,6 @@ fn is_canonical_uuid_v4(value: &str) -> bool {
         .is_ok_and(|id| id.get_version_num() == 4 && id.hyphenated().to_string() == value)
 }
 
-fn is_lower_hex32(value: &str) -> bool {
-    value.len() == RECEIPT_HEX_MAX_BYTES
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub(super) fn decode_lower_hex32(value: &str) -> Option<[u8; 32]> {
-    if !is_lower_hex32(value) {
-        return None;
-    }
-    crate::hex::decode_hex32(value).ok()
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Errors
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2014,7 +2000,12 @@ impl MainnetPresenceReceipt {
     pub fn is_well_formed(&self) -> bool {
         let identity = match (&self.cert_spki_sha256, &self.listener_policy_digest) {
             (None, None) => false,
-            (Some(pin), Some(digest)) if is_lower_hex32(pin) && is_lower_hex32(digest) => true,
+            (Some(pin), Some(digest))
+                if crate::hex::is_lower_hex(pin, RECEIPT_HEX_MAX_BYTES)
+                    && crate::hex::is_lower_hex(digest, RECEIPT_HEX_MAX_BYTES) =>
+            {
+                true
+            }
             _ => return false,
         };
         let origin = match self.version {
@@ -2035,8 +2026,8 @@ impl MainnetPresenceReceipt {
                 CHALLENGE_RANDOM_BYTES,
             )
             .is_some()
-            && is_lower_hex32(&self.policy_digest_hex)
-            && is_lower_hex32(&self.policy_owner_hex)
+            && crate::hex::is_lower_hex(&self.policy_digest_hex, RECEIPT_HEX_MAX_BYTES)
+            && crate::hex::is_lower_hex(&self.policy_owner_hex, RECEIPT_HEX_MAX_BYTES)
             && is_valid_assertion_shape(&self.assertion)
     }
 
@@ -2051,18 +2042,18 @@ impl MainnetPresenceReceipt {
     }
 
     fn policy_digest(&self) -> Option<[u8; 32]> {
-        decode_lower_hex32(&self.policy_digest_hex)
+        crate::hex::decode_lower_hex32(&self.policy_digest_hex).ok()
     }
 
     fn policy_owner(&self) -> Option<[u8; 32]> {
-        decode_lower_hex32(&self.policy_owner_hex)
+        crate::hex::decode_lower_hex32(&self.policy_owner_hex).ok()
     }
 
     /// The decoded certificate pin and listener policy digest, when present.
     pub(super) fn identity(&self) -> Option<([u8; 32], [u8; 32])> {
         Some((
-            decode_lower_hex32(self.cert_spki_sha256.as_deref()?)?,
-            decode_lower_hex32(self.listener_policy_digest.as_deref()?)?,
+            crate::hex::decode_lower_hex32(self.cert_spki_sha256.as_deref()?).ok()?,
+            crate::hex::decode_lower_hex32(self.listener_policy_digest.as_deref()?).ok()?,
         ))
     }
 

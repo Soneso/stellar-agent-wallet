@@ -289,6 +289,12 @@ fn publication_handoff_canonical_vectors() {
         assert!(!decodes(&|t| {
             t.insert("subject".to_owned(), "AB".repeat(32).into());
         }));
+        assert!(!decodes(&|t| {
+            t.insert("subject".to_owned(), "ab".repeat(31).into());
+        }));
+        assert!(!decodes(&|t| {
+            t.insert("subject".to_owned(), "g".repeat(64).into());
+        }));
         for member in ["v", "sink", "subject", "tag"] {
             assert!(
                 !decodes(&|t| {

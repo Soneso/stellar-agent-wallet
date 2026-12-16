@@ -132,9 +132,6 @@ use crate::profile::schema::KeyringEntryRef;
 /// platform keyring backend.
 const PATH_DIGEST_HEX_LEN: usize = 16;
 
-/// Length in hex characters of a SHA-256 digest.
-const SHA256_HEX_LEN: usize = 64;
-
 /// Schema version tag serialized in the `"v"` field of [`CarrierRecord`].
 const CARRIER_RECORD_VERSION: u64 = 1;
 
@@ -201,9 +198,7 @@ impl TipAnchor {
         if entry_count == 0 {
             return Err(TipAnchorParseError::EmptyAnchor);
         }
-        if hash.len() != SHA256_HEX_LEN
-            || !hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
+        if !crate::hex::is_lower_hex(hash, crate::hex::SHA256_HEX_LEN) {
             return Err(TipAnchorParseError::TipHash);
         }
         let end_offset = parse_decimal_u64(offset).ok_or(TipAnchorParseError::EndOffset)?;

@@ -124,15 +124,6 @@ pub(crate) fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Decodes a 64-char lowercase hex string into exactly 32 bytes.
-pub(crate) fn decode_hex32_lowercase(hex: &str) -> Result<[u8; 32], HexDecodeError> {
-    let out = decode_hex32(hex)?;
-    if let Some(offset) = hex.bytes().position(|b| b.is_ascii_uppercase()) {
-        return Err(HexDecodeError::InvalidChar { offset });
-    }
-    Ok(out)
-}
-
 /// Renders the first 8 bytes of a 32-byte Wasm hash as 16 lowercase hex
 /// characters.
 ///
@@ -239,6 +230,60 @@ mod tests {
     fn decode_hex32_uppercase_accepted() {
         let hex = "FF".repeat(32);
         assert_eq!(decode_hex32(&hex).unwrap(), [0xff_u8; 32]);
+    }
+
+    #[test]
+    fn decode_lower_hex32_vectors() {
+        let valid = "ab".repeat(32);
+        let uppercase = "FF".repeat(32);
+        let short = "a".repeat(63);
+        let long = "a".repeat(65);
+        let non_hex = format!("00g{}", "0".repeat(61));
+        let plus = format!("+{}", "0".repeat(63));
+        for (label, input, expected) in [
+            ("valid", valid.as_str(), Ok([0xab_u8; 32])),
+            (
+                "uppercase",
+                uppercase.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+            (
+                "63 chars",
+                short.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 63,
+                }),
+            ),
+            (
+                "65 chars",
+                long.as_str(),
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 65,
+                }),
+            ),
+            (
+                "empty",
+                "",
+                Err(HexDecodeError::InvalidLength {
+                    expected: 32,
+                    actual: 0,
+                }),
+            ),
+            (
+                "non-hex g",
+                non_hex.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 2 }),
+            ),
+            (
+                "plus sign",
+                plus.as_str(),
+                Err(HexDecodeError::InvalidChar { offset: 0 }),
+            ),
+        ] {
+            assert_eq!(decode_lower_hex32(input), expected, "{label}");
+        }
     }
 
     #[test]
