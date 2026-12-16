@@ -31,6 +31,7 @@ use stellar_agent_mcp_macros::mcp_tool_router;
 use stellar_agent_core::audit_log::writer::{AuditWriter, AuditWriterRegistry};
 use stellar_agent_core::profile::schema::default_audit_log_path_for;
 use stellar_agent_network::NetworkContext;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::read_source::resolve_rule_read_source;
 use stellar_agent_smart_account::managers::rules::{
@@ -47,9 +48,6 @@ use crate::tools::common::redact_rpc_error_detail;
 // ─────────────────────────────────────────────────────────────────────────────
 // Constants
 // ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission-equivalent timeout (simulate only) in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 /// Profile name used for the audit-log path these read-only tools open.
 ///

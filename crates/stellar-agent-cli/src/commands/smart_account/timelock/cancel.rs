@@ -1,4 +1,4 @@
-//! `stellar-agent smart-account timelock cancel` — cancel a pending timelock operation.
+//! `stellar-agent smart-account timelock cancel`: cancel a pending timelock operation.
 //!
 //! Submits a `Timelock::cancel` transaction to the OZ timelock contract and
 //! cross-confirms the `OperationCancelled` event before returning.
@@ -29,7 +29,7 @@
 //! against the emitted on-chain event before the command returns success.
 
 use clap::Args;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use stellar_agent_core::envelope::Envelope;
 use stellar_agent_core::error::WalletError;
 use stellar_agent_core::observability::redact_strkey_first5_last5;
@@ -37,17 +37,10 @@ use stellar_agent_smart_account::timelock::TimelockOperationId;
 use tracing::info;
 use uuid::Uuid;
 
-use crate::commands::smart_account::common::{
-    SignerSourceFlags, emit_sa_error, load_command_profile, map_access_error, open_audit_writer,
-    resolve_signer, signing_secondary_rpc_url,
-};
-use crate::common::network::{
-    EndpointFlags, EndpointUrlFlag, TargetNetwork, mainnet_write_refusal,
-    network_context_for_command,
-};
+use super::{SigningEntry, signing_entry};
+use crate::commands::smart_account::common::{SignerSourceFlags, WriteEntry, emit_sa_error};
+use crate::common::network::{EndpointFlags, EndpointUrlFlag, TargetNetwork};
 use crate::common::render::render_json;
-use crate::common::resolve_profile_name;
-use crate::common::signer_ceremony::record_mlock_degradation;
 
 /// Arguments for `smart-account timelock cancel`.
 #[derive(Debug, Args)]
@@ -101,7 +94,8 @@ pub struct CancelArgs {
 }
 
 /// JSON envelope for a successful `cancel` invocation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
+#[cfg_attr(test, derive(serde::Deserialize))]
 #[non_exhaustive]
 pub struct CancelResult {
     /// Redacted operation identifier (first-8-last-8 hex).
@@ -112,123 +106,58 @@ pub struct CancelResult {
     pub request_id: String,
 }
 
-/// Decodes a 64-char hex string to a `[u8; 32]` array.
-///
-/// Delegates to [`stellar_agent_core::hex::decode_hex32`].
-fn decode_hex32(s: &str) -> Option<[u8; 32]> {
-    stellar_agent_core::hex::decode_hex32(s).ok()
-}
-
 /// Runs `smart-account timelock cancel`.
 ///
 /// Returns exit code `0` on success, `1` on any error.
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: &CancelArgs) -> i32 {
-    let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            let e = map_access_error(&error);
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    // Halt check: before the keyring, the signer and any RPC request.
-    if let Err(e) = stellar_agent_core::profile::halt::ensure_not_halted(&resolved_profile.name) {
-        render_json(&Envelope::<()>::err(&e));
-        return 1;
-    }
-    let context = match network_context_for_command(
-        &profile,
-        &resolved_profile.name,
+    let request_id = Uuid::new_v4().to_string();
+    // The operation id decodes before any network or key access.
+    let (
+        SigningEntry {
+            entry:
+                WriteEntry {
+                    resolved,
+                    profile,
+                    origin,
+                    context,
+                },
+            audit_writer,
+            secondary_rpc_url,
+            signer,
+        },
+        op_bytes,
+    ) = match signing_entry(
+        args.profile.as_deref(),
         EndpointFlags {
             network: args.network,
             rpc_url: args.rpc_url.as_deref(),
             secondary_rpc_url: args.secondary_rpc_url.as_deref(),
         },
-    ) {
-        Ok(context) => context,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    // Structural mainnet pre-reject: refuse before loading any signer key.
-    // The downstream submit_transaction_and_wait passphrase check also
-    // blocks mainnet writes, but rejecting here avoids key access for a
-    // doomed submission and makes the refusal explicit at the CLI layer.
-    if let Some(err) = mainnet_write_refusal(context.chain_id) {
-        let envelope: Envelope<()> = Envelope::err(&err);
-        render_json(&envelope);
-        return 1;
-    }
-
-    let profile_name = resolved_profile.name.clone();
-    let request_id = Uuid::new_v4().to_string();
-
-    // Decode operation_id before hitting the network.
-    let op_bytes = match decode_hex32(&args.operation_id) {
-        Some(b) => b,
-        None => {
-            let wallet_err =
+        &args.signer_source,
+        &request_id,
+        || {
+            stellar_agent_core::hex::decode_hex32(&args.operation_id).map_err(|_| {
                 WalletError::Validation(stellar_agent_core::error::ValidationError::address_check(
                     "--operation-id must be a 64-char lowercase hex string",
-                ));
-            let envelope: Envelope<()> = Envelope::err(&wallet_err);
-            render_json(&envelope);
-            return 1;
-        }
-    };
-    let operation_id = TimelockOperationId::from_bytes(op_bytes);
-
-    let (audit_writer, _audit_log_path) =
-        match open_audit_writer(&profile, origin, &resolved_profile.name) {
-            Ok(opened) => opened,
-            Err(e) => {
-                let envelope: Envelope<()> = Envelope::err(&e);
-                render_json(&envelope);
-                return 1;
-            }
-        };
-
-    // The signature rests on a second endpoint's ledger observation; a command
-    // without one refuses before any key access.
-    let secondary_rpc_url = match signing_secondary_rpc_url(&context) {
-        Ok(url) => url.to_owned(),
-        Err(e) => return emit_sa_error(&e),
-    };
-
-    let (signer, mlock_degradation) = match resolve_signer(
-        &args.signer_source,
-        &profile,
-        &resolved_profile.name,
-        "smart-account-write",
+                ))
+            })
+        },
     )
     .await
     {
-        Ok(pair) => pair,
-        Err(e) => {
-            let envelope: Envelope<()> = Envelope::err(&e);
-            render_json(&envelope);
-            return 1;
-        }
+        Ok(setup) => setup,
+        Err(code) => return code,
     };
-
-    record_mlock_degradation(
-        &audit_writer,
-        mlock_degradation.as_ref(),
-        &profile_name,
-        &request_id,
-    );
+    let profile_name = resolved.name;
+    let operation_id = TimelockOperationId::from_bytes(op_bytes);
 
     tracing::debug!(
         rpc_url = %stellar_agent_core::redact::redact_url_authority(&context.rpc_url),
@@ -376,27 +305,6 @@ mod tests {
                 .await
                 .expect("requests")
                 .is_empty()
-        );
-    }
-
-    #[test]
-    fn decode_hex32_accepts_valid_hex() {
-        let hex = "a".repeat(64);
-        let bytes = decode_hex32(&hex).expect("valid 64-char hex must decode");
-        assert_eq!(bytes, [0xaa; 32]);
-    }
-
-    #[test]
-    fn decode_hex32_rejects_short_hex() {
-        assert!(decode_hex32("aabb").is_none(), "short hex must return None");
-    }
-
-    #[test]
-    fn decode_hex32_rejects_odd_length() {
-        let odd = "a".repeat(63);
-        assert!(
-            decode_hex32(&odd).is_none(),
-            "odd-length hex must return None"
         );
     }
 

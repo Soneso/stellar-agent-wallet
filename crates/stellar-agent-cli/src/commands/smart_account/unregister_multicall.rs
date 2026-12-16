@@ -60,10 +60,10 @@ use stellar_agent_smart_account::verifiers::default_networks_toml_path;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    emit_multicall_registry_error, emit_sa_error, load_command_profile, open_audit_writer,
+    emit_multicall_registry_error, emit_sa_error, open_audit_writer,
 };
 use crate::common::network::{EndpointFlags, TargetNetwork, network_context_for_command};
-use crate::common::profile_access::profile_access_envelope;
+use crate::common::profile_access::{load_profile_or_synthesize_testnet, profile_access_envelope};
 use crate::common::render::render_json;
 use crate::common::resolve_profile_name;
 
@@ -118,13 +118,13 @@ pub struct UnregisterMulticallArgs {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// run — main dispatch
+// run: main dispatch
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Runs the `smart-account unregister-multicall` subcommand.
 ///
 /// Normal path: validates and removes the registry entry, emits
-/// `SaMulticallUnregistered`, saves to disk.
+/// `SaMulticallUnregistered` when an audit writer is open, saves to disk.
 ///
 /// Force path: emits `SaMulticallUnregisteredForce` BEFORE file mutation, then
 /// calls `unregister_force`, saves. Interactive confirmation on TTY or
@@ -134,14 +134,14 @@ pub struct UnregisterMulticallArgs {
 ///
 /// # Errors
 ///
-/// Never returns `Err` — all errors are captured into the envelope and exit code.
+/// Never returns `Err`; all errors are captured into the envelope and exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: &UnregisterMulticallArgs) -> i32 {
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(e) => {
             render_json(&profile_access_envelope(&e));
@@ -166,9 +166,10 @@ pub async fn run(args: &UnregisterMulticallArgs) -> i32 {
     let network_passphrase = context.network_passphrase().to_owned();
     let network_safename = network_safename_from_passphrase(&network_passphrase);
     let request_id = Uuid::new_v4().to_string();
-    let chain_id: Option<String> = None;
 
-    // Open audit writer (non-fatal: log warning and continue on failure).
+    // Open the audit writer best effort: an open failure leaves no writer and
+    // is not logged. The normal path then proceeds without its row; the force
+    // path refuses.
     let audit_writer = open_audit_writer(&profile, origin, &resolved_profile.name).ok();
 
     // Load the registry.
@@ -189,20 +190,16 @@ pub async fn run(args: &UnregisterMulticallArgs) -> i32 {
             &mut registry,
             &network_safename,
             &audit_writer,
-            chain_id,
             &request_id,
         )
-        .await
     } else {
         run_normal(
             &mut registry,
             &network_passphrase,
             &network_safename,
             &audit_writer,
-            chain_id,
             &request_id,
         )
-        .await
     }
 }
 
@@ -210,12 +207,11 @@ pub async fn run(args: &UnregisterMulticallArgs) -> i32 {
 // Normal path
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn run_normal(
+fn run_normal(
     registry: &mut MulticallRegistry,
     network_passphrase: &str,
     network_safename: &str,
     audit_writer: &Option<(std::sync::Arc<std::sync::Mutex<AuditWriter>>, PathBuf)>,
-    chain_id: Option<String>,
     request_id: &str,
 ) -> i32 {
     match registry.unregister(network_passphrase) {
@@ -226,13 +222,13 @@ async fn run_normal(
 
             // Emit audit row BEFORE saving to disk: the normal path mirrors the
             // force-path audit-before-mutation discipline. On emit failure, fail
-            // the unregister — the operator retries.
+            // the unregister; the operator retries.
             let audit_ok = if let Some((writer, _)) = audit_writer {
                 let entry = AuditEntry::new_sa_multicall_unregistered(
                     network_safename,
                     RedactedStrkey::from_already_redacted(&prior_address_redacted),
                     &prior_wasm_sha256,
-                    chain_id,
+                    None::<String>,
                     request_id,
                 );
                 writer
@@ -262,7 +258,8 @@ async fn run_normal(
                 return 1;
             }
 
-            // Audit emitted. Now save to disk.
+            // The unregistered row is written, or no writer is open. Now save
+            // to disk.
             if let Err(e) = registry.save() {
                 return emit_multicall_registry_error(&e, IoSource::MulticallRegistrySave);
             }
@@ -283,12 +280,11 @@ async fn run_normal(
 // Force path
 // ─────────────────────────────────────────────────────────────────────────────
 
-async fn run_force(
+fn run_force(
     args: &UnregisterMulticallArgs,
     registry: &mut MulticallRegistry,
     network_safename: &str,
     audit_writer: &Option<(std::sync::Arc<std::sync::Mutex<AuditWriter>>, PathBuf)>,
-    chain_id: Option<String>,
     request_id: &str,
 ) -> i32 {
     // Sub-agent / non-TTY protection.
@@ -330,7 +326,7 @@ async fn run_force(
     // 1. Remove the entry from the in-memory registry (`unregister_force` is not a disk write).
     // 2. Emit the audit row with the raw values captured from the removed entry.
     // 3. Only then persist to disk (`registry.save()`).
-    // If emission fails: do NOT save — the operator retries after resolving the writer.
+    // If emission fails: do NOT save; the operator retries after resolving the writer.
     match registry.unregister_force(network_safename) {
         Err(e) => emit_sa_error(&e),
         Ok(raw_entry) => {
@@ -341,7 +337,7 @@ async fn run_force(
                     &raw_entry.address,
                     &raw_entry.wasm_sha256,
                     load_warnings,
-                    chain_id,
+                    None::<String>,
                     request_id,
                 );
                 writer
@@ -400,8 +396,6 @@ async fn run_force(
 // ─────────────────────────────────────────────────────────────────────────────
 
 /// Returns `true` when stdin is a TTY (interactive terminal).
-///
-/// Uses `std::io::IsTerminal` (stabilised in Rust 1.70).
 fn is_stdin_a_tty() -> bool {
     use std::io::IsTerminal as _;
     std::io::stdin().is_terminal()
@@ -472,17 +466,15 @@ mod tests {
 
     #[test]
     fn force_refused_on_non_tty_without_yes_flag() {
-        // Construct args with --force but without --yes flag.
-        // We simulate non-TTY by checking the code path directly.
-        // In tests, stdin is a pipe (non-TTY); the flag is absent.
+        // Args with --force but without --yes. The test evaluates a local copy
+        // of the guard's condition (non-TTY and no --yes refuses); it does not
+        // call `run_force`.
         let args = UnregisterMulticallArgs {
             network: Some(TargetNetwork::Testnet),
             force: true,
             yes_i_have_verified_the_prior_values: false,
             profile: None,
         };
-        // On non-TTY without --yes, the guard fires.
-        // We test the logic directly: non-tty + no-yes = refused.
         let stdin_is_tty = false; // simulated
         let refused = !stdin_is_tty && !args.yes_i_have_verified_the_prior_values;
         assert!(refused, "force without yes flag on non-TTY must be refused");
@@ -502,5 +494,56 @@ mod tests {
             !refused,
             "force with yes flag on non-TTY must not be refused"
         );
+    }
+
+    /// Unregisters a planted testnet entry through `run` and returns the audit
+    /// rows of `kind` it wrote.
+    async fn unregister_rows(force: bool, kind: &str) -> Vec<serde_json::Value> {
+        let fixture = crate::common::refusal_fixture::RefusalFixture::new();
+        stellar_agent_core::audit_log::AuditWriterRegistry::remove_for_test("default");
+        let path = fixture.sandbox.path().join("multicall-networks.toml");
+        std::fs::write(
+            &path,
+            format!(
+                "[multicall.test-sdf-network---september-2015]\n\
+                 network_passphrase = \"Test SDF Network ; September 2015\"\n\
+                 address = \"{}\"\nwasm_sha256 = \"{}\"\n",
+                stellar_strkey::Contract([7; 32]),
+                stellar_agent_smart_account::multicall::MULTICALL_WASM_SHA256
+            ),
+        )
+        .unwrap();
+        let _registry = stellar_agent_test_support::env_guard::ScopedEnvVar::new(
+            stellar_agent_smart_account::verifiers::STELLAR_AGENT_NETWORKS_TOML_ENV,
+            Some(path.as_os_str()),
+        );
+        let args = UnregisterMulticallArgs {
+            network: Some(TargetNetwork::Testnet),
+            force,
+            yes_i_have_verified_the_prior_values: true,
+            profile: None,
+        };
+        assert_eq!(run(&args).await, 0);
+        let envelopes = crate::common::render::take_rendered_for_test();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(envelopes[0]["ok"], true, "{envelopes:?}");
+        let (profile, _) = load_profile_or_synthesize_testnet(&resolve_profile_name(None)).unwrap();
+        crate::test_rpc::audit_rows(&profile, kind)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn the_normal_path_row_carries_no_chain_id() {
+        let rows = unregister_rows(false, "sa_multicall_unregistered").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].get("chain_id").is_none(), "{rows:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    #[serial_test::serial]
+    async fn the_force_path_row_carries_no_chain_id() {
+        let rows = unregister_rows(true, "sa_multicall_unregistered_force").await;
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(rows[0].get("chain_id").is_none(), "{rows:?}");
     }
 }

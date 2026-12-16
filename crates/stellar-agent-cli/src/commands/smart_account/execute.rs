@@ -111,36 +111,31 @@ use stellar_agent_core::smart_account::rule_id::ContextRuleId;
 use stellar_agent_network::NetworkContext;
 use stellar_agent_network::signing::Signer;
 use stellar_agent_network::submit::redact_tx_hash;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
+use stellar_agent_smart_account::deployment::failed_invocation_result;
 use stellar_agent_smart_account::error::SaError;
-use stellar_agent_smart_account::managers::rules::parse_c_strkey_to_smart_account;
 use stellar_agent_smart_account::submit::{
     Ed25519RuleSigner, PinCheck, SubmitInvokeArgs, submit_signed_invoke,
 };
-use stellar_xdr::{HostFunction, InvokeContractArgs, Limits, ReadXdr as _, ScSymbol, ScVal, VecM};
+use stellar_agent_xdr_limits::untrusted_decode_limits;
+use stellar_xdr::{HostFunction, InvokeContractArgs, ReadXdr as _, ScSymbol, ScVal, VecM};
 use tracing::info;
 use uuid::Uuid;
 
 use crate::commands::smart_account::common::{
-    SignerSourceFlags, construct_signers_manager_from_fields, load_command_profile,
-    map_access_error, open_audit_writer, open_verifier_registry, signing_secondary_rpc_url,
-    wrap_sa_error,
+    SignerSourceFlags, construct_signers_manager_from_fields, map_access_error, open_audit_writer,
+    open_verifier_registry, parse_contract_flag, signing_secondary_rpc_url, wrap_sa_error,
 };
 use crate::commands::value_audit::write_row_logged;
 use crate::common::network::{
     EndpointFlags, EndpointUrlFlag, TargetNetwork, network_context_for_command,
 };
+use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::render::{render_json, sanitize_for_table};
 use crate::common::resolve_profile_name;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, record_mlock_degradation, require_enrolled_signer,
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Constants
-// ─────────────────────────────────────────────────────────────────────────────
-
-/// Default submission timeout in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // ExecuteArgs
@@ -273,8 +268,7 @@ pub struct ExecuteResult {
     /// Ed25519-verifier contract C-strkey used to authenticate the signer.
     pub verifier_address: String,
     /// Confirmed Stellar transaction hash (64-char hex).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tx_hash: Option<String>,
+    pub tx_hash: String,
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -333,13 +327,7 @@ fn validate_execute_inputs(
     // re-encoded at submission: the value validated is the value sent.
     let mut sc_args: Vec<ScVal> = Vec::with_capacity(args.arg.len());
     for (idx, raw) in args.arg.iter().enumerate() {
-        match ScVal::from_xdr_base64(
-            raw,
-            Limits {
-                depth: 500,
-                len: raw.len(),
-            },
-        ) {
+        match ScVal::from_xdr_base64(raw, untrusted_decode_limits(raw.len())) {
             Ok(v) => {
                 if stellar_agent_core::sc_address::scval_has_muxed_contract(&v) {
                     return Err(WalletError::Validation(
@@ -380,12 +368,12 @@ fn validate_execute_inputs(
             }
         }
     };
-    let verifier_sc_addr = parse_c_strkey("--verifier", &verifier_c_strkey)?;
+    let verifier_sc_addr = parse_contract_flag("--verifier", &verifier_c_strkey)?;
 
     // Parse the target contract and (pre-validate only) the smart-account
     // C-strkeys before any key material is touched.
-    let contract_sc_addr = parse_c_strkey("--contract", &args.contract)?;
-    parse_c_strkey("--account", &args.account)?;
+    let contract_sc_addr = parse_contract_flag("--contract", &args.contract)?;
+    parse_contract_flag("--account", &args.account)?;
 
     let function_name = ScSymbol::try_from(args.function.as_str()).map_err(|()| {
         WalletError::Validation(ValidationError::address_check(
@@ -418,15 +406,15 @@ fn validate_execute_inputs(
 ///
 /// # Errors
 ///
-/// Never returns `Err` — errors are captured into the exit code.
+/// Never returns `Err`; errors are captured into the exit code.
 ///
 /// # Panics
 ///
 /// Never panics.
 pub async fn run(args: &ExecuteArgs) -> i32 {
-    let request_id = new_request_id();
+    let request_id = Uuid::new_v4().to_string();
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
-    let (profile, origin) = match load_command_profile(&resolved_profile) {
+    let (profile, origin) = match load_profile_or_synthesize_testnet(&resolved_profile) {
         Ok(loaded) => loaded,
         Err(error) => {
             let e = map_access_error(&error);
@@ -501,7 +489,6 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
         Ok(manager) => manager,
         Err(e) => return emit_error(&e, args.output, &request_id),
     };
-    let audit_writer = Some(audit_writer);
 
     // ── Rule-signer key ceremony (shared mlock ceremony) ─────────────────────
     // Funded-source verification is SKIPPED: a rule key has no on-chain
@@ -514,11 +501,8 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
         signer: rule_signer,
         mlock_degradation: rule_signer_mlock_degradation,
     } = outcome;
-    let rule_pubkey_hex = hex::encode(rule_pubkey.0);
-    let rule_pubkey_first8 = rule_pubkey_hex
-        .get(..8)
-        .unwrap_or(&rule_pubkey_hex)
-        .to_owned();
+    // The first four key bytes are the first eight hex characters.
+    let rule_pubkey_first8 = hex::encode(&rule_pubkey.0[..4]);
 
     // ── Fee-payer signer ────────────────────────────────────────────────────
     let (fee_payer_signer, fee_payer_mlock_degradation) =
@@ -587,7 +571,7 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
             tool: "stellar_smart_account_execute",
             chain_id,
             effects: None,
-            audit: audit_writer.clone(),
+            audit: Some(Arc::clone(&audit_writer)),
             now_ms,
         },
     ) {
@@ -630,37 +614,33 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
     // from has already been disposed inside the shared ceremony helper.
     drop(rule_signer);
 
-    if let Some(writer) = &audit_writer {
-        record_mlock_degradation(
-            writer,
-            rule_signer_mlock_degradation.as_ref(),
-            &profile_name,
-            &request_id,
-        );
-        record_mlock_degradation(
-            writer,
-            fee_payer_mlock_degradation.as_ref(),
-            &profile_name,
-            &request_id,
-        );
-    }
+    record_mlock_degradation(
+        &audit_writer,
+        rule_signer_mlock_degradation.as_ref(),
+        &profile_name,
+        &request_id,
+    );
+    record_mlock_degradation(
+        &audit_writer,
+        fee_payer_mlock_degradation.as_ref(),
+        &profile_name,
+        &request_id,
+    );
 
     match submit_result {
         Ok(result) => {
-            if let Some(writer) = &audit_writer {
-                write_success_audit_rows(
-                    writer,
-                    &account_redacted,
-                    args,
-                    arg_count,
-                    &auth_rule_ids_display,
-                    &rule_pubkey_first8,
-                    &verifier_c_strkey,
-                    &result.tx_hash,
-                    chain_id,
-                    &request_id,
-                );
-            }
+            write_success_audit_rows(
+                &audit_writer,
+                &account_redacted,
+                args,
+                arg_count,
+                &auth_rule_ids_display,
+                &rule_pubkey_first8,
+                &verifier_c_strkey,
+                &result.tx_hash,
+                chain_id,
+                &request_id,
+            );
             info!(
                 contract = %redact_strkey_first5_last5(&args.contract),
                 function = %args.function,
@@ -675,21 +655,19 @@ pub async fn run(args: &ExecuteArgs) -> i32 {
                 auth_rule_ids: auth_rule_ids_display,
                 rule_signer_pubkey_first8: rule_pubkey_first8,
                 verifier_address: verifier_c_strkey,
-                tx_hash: Some(result.tx_hash),
+                tx_hash: result.tx_hash,
             };
             emit_success(&envelope_result, args.output, &request_id)
         }
         Err(e) => {
-            if let Some(writer) = &audit_writer {
-                write_failure_audit_row(
-                    writer,
-                    &account_redacted,
-                    &e,
-                    auth_rule_ids_display.len() as u32,
-                    chain_id,
-                    &request_id,
-                );
-            }
+            write_failure_audit_row(
+                &audit_writer,
+                &account_redacted,
+                &e,
+                auth_rule_ids_display.len() as u32,
+                chain_id,
+                &request_id,
+            );
             emit_error_sa(&e, args.output, &request_id)
         }
     }
@@ -746,13 +724,11 @@ fn write_success_audit_rows(
 
 /// Writes the `SaRawInvocation` audit row for a failed submission.
 ///
-/// Uses a minimal phase-based classification tailored to
-/// `submit_signed_invoke`'s error surface: `DeploymentFailed` at the
-/// `"submit"` / `"deploy"` / `"upload"` / `"post_deploy_verification"`
+/// The row's result comes from [`failed_invocation_result`]: `DeploymentFailed`
+/// at the `"submit"` / `"deploy"` / `"upload"` / `"post_deploy_verification"`
 /// phases is `OnChainRejected`; every other outcome (including the
 /// `"simulate"`-phase failures that carry the OZ symbolic error codes) is
-/// `PreSubmissionRefused`. Mirrors the phase rule the manager-layer
-/// classifier applies to the same `DeploymentFailed` variant.
+/// `PreSubmissionRefused`.
 fn write_failure_audit_row(
     audit_writer: &Arc<Mutex<AuditWriter>>,
     account_redacted: &str,
@@ -761,7 +737,7 @@ fn write_failure_audit_row(
     chain_id: &str,
     request_id: &str,
 ) {
-    let result = classify_invocation_result(err);
+    let result = failed_invocation_result(err);
     let raw = AuditEntry::new_sa_raw_invocation(
         account_redacted.to_owned(),
         err.wire_code().to_owned(),
@@ -774,38 +750,9 @@ fn write_failure_audit_row(
     write_row_logged(audit_writer, raw, "sa_raw_invocation", request_id);
 }
 
-/// Minimal phase-based `SaError` -> `SaInvocationResult` classifier for the
-/// `execute` verb's audit boundary. See [`write_failure_audit_row`].
-///
-/// A new `SaError` variant that can fail on-chain and is reachable from
-/// `execute` must be added to this match explicitly; otherwise it is
-/// classified as `PreSubmissionRefused` by the wildcard arm below, which
-/// under-counts on-chain failures in the audit log.
-fn classify_invocation_result(err: &SaError) -> SaInvocationResult {
-    match err {
-        SaError::DeploymentFailed {
-            phase: "submit" | "deploy" | "upload" | "post_deploy_verification",
-            ..
-        } => SaInvocationResult::OnChainRejected,
-        _ => SaInvocationResult::PreSubmissionRefused,
-    }
-}
-
-/// Parses a C-strkey via the smart-account crate helper, naming `flag` in
-/// the refusal message on failure.
-fn parse_c_strkey(flag: &str, s: &str) -> Result<stellar_xdr::ScAddress, WalletError> {
-    parse_c_strkey_to_smart_account(s).map_err(|e| {
-        WalletError::Validation(ValidationError::address_check(format!("{flag}: {e}")))
-    })
-}
-
 // ─────────────────────────────────────────────────────────────────────────────
 // Output helpers
 // ─────────────────────────────────────────────────────────────────────────────
-
-fn new_request_id() -> String {
-    Uuid::new_v4().to_string()
-}
 
 fn emit_success(result: &ExecuteResult, output: OutputFormat, request_id: &str) -> i32 {
     let envelope = Envelope::ok_with_request_id(result, request_id.to_owned());
@@ -815,9 +762,7 @@ fn emit_success(result: &ExecuteResult, output: OutputFormat, request_id: &str) 
             {
                 println!(
                     "execute: submitted  contract={}  function={}  tx_hash={}",
-                    result.contract,
-                    result.function,
-                    result.tx_hash.as_deref().unwrap_or("(none)"),
+                    result.contract, result.function, result.tx_hash,
                 );
             }
         }
@@ -955,6 +900,7 @@ mod tests {
     use stellar_agent_core::wallet::{DEFAULT_TTL_SECONDS, MlockRequired, Wallet};
     use stellar_agent_network::signing::wallet::signer_from_wallet;
     use stellar_agent_test_support::StellarAgentHomeGuard;
+    use stellar_xdr::Limits;
     use zeroize::Zeroizing;
 
     use super::*;
@@ -1218,12 +1164,20 @@ mod tests {
             auth_rule_ids: vec![1],
             rule_signer_pubkey_first8: "aabb1122".to_owned(),
             verifier_address: "CVERI...WWWWW".to_owned(),
-            tx_hash: Some("a".repeat(64)),
+            tx_hash: "a".repeat(64),
         };
         let json = serde_json::to_string(&result).unwrap();
         let back: ExecuteResult = serde_json::from_str(&json).unwrap();
         assert_eq!(back.status, "submitted");
         assert_eq!(back.tx_hash, result.tx_hash);
+
+        crate::common::render::take_rendered_for_test();
+        assert_eq!(emit_success(&result, OutputFormat::Json, "req-ok"), 0);
+        let rendered = crate::common::render::take_rendered_for_test();
+        assert_eq!(rendered.len(), 1, "{rendered:?}");
+        assert_eq!(rendered[0]["ok"], true);
+        assert_eq!(rendered[0]["request_id"], "req-ok");
+        assert_eq!(rendered[0]["data"]["tx_hash"], "a".repeat(64));
     }
 
     // ── M3: synthesized SaError renders through the verb's error path ─────
@@ -1245,30 +1199,6 @@ mod tests {
             }
             other => panic!("expected WalletError::SmartAccount, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn classify_invocation_result_maps_submit_phase_on_chain_rejected() {
-        let err = SaError::DeploymentFailed {
-            phase: "submit",
-            redacted_reason: "boom".to_owned(),
-        };
-        assert_eq!(
-            classify_invocation_result(&err),
-            SaInvocationResult::OnChainRejected
-        );
-    }
-
-    #[test]
-    fn classify_invocation_result_maps_simulate_phase_pre_submission_refused() {
-        let err = SaError::DeploymentFailed {
-            phase: "simulate",
-            redacted_reason: "boom".to_owned(),
-        };
-        assert_eq!(
-            classify_invocation_result(&err),
-            SaInvocationResult::PreSubmissionRefused
-        );
     }
 
     // ── Runtime refusals ────────────────────────────────────────────────────

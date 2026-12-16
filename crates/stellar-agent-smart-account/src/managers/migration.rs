@@ -176,6 +176,9 @@ pub struct SignerMigrationStep {
     /// on the smart-account contract. OZ:
     /// `packages/accounts/src/smart_account/mod.rs:374-377` (SHA `a9c4216`).
     pub add_host_function: HostFunction,
+    /// The `key_data` the add restores: the source signer's full key data,
+    /// public on chain.
+    pub key_data: Vec<u8>,
 }
 
 /// Per-rule migration entry within a [`MigrationPlan`].
@@ -824,7 +827,9 @@ fn extract_invoke_args(host_function: &HostFunction) -> Result<(&'static str, Ve
 /// production binaries.
 #[cfg(any(test, feature = "test-helpers"))]
 impl SignerMigrationStep {
-    /// Constructs a `SignerMigrationStep` for testing.
+    /// Constructs a `SignerMigrationStep` for testing. The key data is the
+    /// `Bytes` item of the add argument's `External` signer, empty for any
+    /// other add argument.
     ///
     /// # Panics
     ///
@@ -836,11 +841,21 @@ impl SignerMigrationStep {
         remove_host_function: HostFunction,
         add_host_function: HostFunction,
     ) -> Self {
+        let key_data = match &add_host_function {
+            HostFunction::InvokeContract(invoke) => {
+                match invoke.args.get(1).map(decode_signer_scval_full) {
+                    Some(Ok(DecodedOnChainSigner::External { key_data, .. })) => key_data,
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
         Self {
             signer_id,
             current_hash: WasmHashPin::new(current_hash),
             remove_host_function,
             add_host_function,
+            key_data,
         }
     }
 }
@@ -1447,6 +1462,7 @@ impl<'a> MigrationPlanner<'a> {
                     current_hash: WasmHashPin::new(from_hash),
                     remove_host_function,
                     add_host_function,
+                    key_data: ext.key_data_full,
                 });
             }
 
@@ -1812,6 +1828,7 @@ mod tests {
             current_hash: WasmHashPin::new([0x00; 32]),
             remove_host_function: dummy_hf(),
             add_host_function: dummy_hf(),
+            key_data: Vec::new(),
         };
         let affected_rules = vec![
             RuleMigration {
@@ -2558,6 +2575,7 @@ mod tests {
             current_hash: WasmHashPin::new([0xde; 32]),
             remove_host_function: dummy_hf(),
             add_host_function: dummy_hf(),
+            key_data: Vec::new(),
         };
         let rule = RuleMigration {
             rule_id: 0,

@@ -1,6 +1,7 @@
 //! Read-only inspection of retained smart-account intent charges.
 
-use super::common::{load_command_profile, map_access_error};
+use super::common::map_access_error;
+use crate::common::profile_access::load_profile_or_synthesize_testnet;
 use crate::common::{render::render_json, resolve_profile_name};
 use clap::Args;
 use stellar_agent_core::envelope::{Envelope, OutputFormat};
@@ -28,7 +29,7 @@ pub async fn run(args: &ListIntentsArgs) -> i32 {
         );
     }
     let resolved = resolve_profile_name(args.profile.as_deref());
-    let (profile, _) = match load_command_profile(&resolved) {
+    let (profile, _) = match load_profile_or_synthesize_testnet(&resolved) {
         Ok(profile) => profile,
         Err(error) => {
             render_json(&Envelope::<()>::err(&map_access_error(&error)));

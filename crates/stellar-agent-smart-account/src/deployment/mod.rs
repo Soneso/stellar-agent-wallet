@@ -93,6 +93,24 @@ pub(crate) fn map_budget_elapsed(
     }
 }
 
+/// The audit result of a failed smart-account invocation: on-chain rejected
+/// for an [`SaError::DeploymentFailed`](crate::SaError::DeploymentFailed) at a
+/// phase that reached the network (`upload`, `deploy`, `submit`,
+/// `post_deploy_verification`), refused before submission for any other error.
+#[must_use]
+pub fn failed_invocation_result(
+    err: &crate::SaError,
+) -> stellar_agent_core::audit_log::schema::SaInvocationResult {
+    use stellar_agent_core::audit_log::schema::SaInvocationResult;
+    match err {
+        crate::SaError::DeploymentFailed {
+            phase: "upload" | "deploy" | "submit" | "post_deploy_verification",
+            ..
+        } => SaInvocationResult::OnChainRejected,
+        _ => SaInvocationResult::PreSubmissionRefused,
+    }
+}
+
 /// Canonical inventory of every `SaError::DeploymentFailed::phase` literal
 /// emitted from the `deployment/` module substance code.
 ///

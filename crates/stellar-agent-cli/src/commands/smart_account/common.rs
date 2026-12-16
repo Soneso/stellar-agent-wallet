@@ -1,8 +1,10 @@
 //! Shared setup for `stellar-agent smart-account` write/read handlers.
 //!
 //! Every handler runs the same entry order. It resolves the profile name and
-//! loads the profile once ([`load_command_profile`]). It builds the network
-//! context from the loaded profile and the flags. The write verbs then apply
+//! loads the profile once
+//! ([`load_profile_or_synthesize_testnet`](crate::common::profile_access::load_profile_or_synthesize_testnet)).
+//! It builds the network context from the loaded profile and the flags. The
+//! write verbs then apply
 //! the structural mainnet refusal. Last, the handler opens the audit writer
 //! ([`open_audit_writer`]) and, on a signing verb, resolves the signer
 //! ([`resolve_signer`]).
@@ -16,8 +18,9 @@
 //! [`validate_source_account`], then opens the same audit writer and parses
 //! the smart account, and it resolves no signer.
 //!
-//! Also provides [`emit_sa_error`] — the canonical `SaError → WalletError::SmartAccount`
-//! bridge used by all multicall CLI subcommands.
+//! Also provides the `SaError` to `WalletError` conversions:
+//! [`smart_account_error`], [`wrap_sa_error`], and [`emit_sa_error`], which
+//! renders the converted error with home paths redacted.
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -45,9 +48,7 @@ use uuid::Uuid;
 
 use crate::common::ResolvedProfileName;
 use crate::common::network::{EndpointFlags, TargetNetwork};
-use crate::common::profile_access::{
-    ProfileAccessError, ProfileOrigin, load_profile_or_synthesize_testnet,
-};
+use crate::common::profile_access::{ProfileAccessError, ProfileOrigin};
 use crate::common::render::render_json;
 use crate::common::signer_ceremony::{
     SignerCeremonyOutcome, hardware_signer_after_preflight, record_mlock_degradation,
@@ -77,7 +78,7 @@ pub struct SignerSourceFlags {
 }
 
 impl SignerSourceFlags {
-    fn account_index_or_default(&self) -> u32 {
+    pub(super) fn account_index_or_default(&self) -> u32 {
         self.account_index.unwrap_or(0)
     }
 }
@@ -236,9 +237,7 @@ impl ReadHandlerContext {
         }
         let profile_name = resolved.name;
         let (audit_writer, audit_log_path) = open_audit_writer(&profile, origin, &profile_name)?;
-        let smart_account = parse_c_strkey_to_smart_account(args.account()).map_err(|e| {
-            WalletError::Validation(ValidationError::address_check(format!("--account: {e}")))
-        })?;
+        let smart_account = parse_contract_flag("--account", args.account())?;
         Ok(Self {
             smart_account,
             profile_name,
@@ -312,7 +311,7 @@ pub(crate) fn signing_secondary_rpc_url(context: &NetworkContext) -> Result<&str
 /// Common wallet handler context shared by rules and signers handlers.
 pub struct CommonHandlerContext {
     /// Count admission passed to each signing manager.
-    pub intent_admission: Option<Arc<stellar_agent_network::NoValueAdmission>>,
+    pub intent_admission: Arc<stellar_agent_network::NoValueAdmission>,
     /// Resolved signing implementation.
     pub signer: Box<dyn Signer + Send + Sync>,
     /// Parsed smart-account address.
@@ -345,7 +344,7 @@ impl CommonHandlerContext {
         tool: &'static str,
     ) -> Result<Self, WalletError> {
         let admission = submission_admission(&profile, origin, &resolved.name, tool, context)?;
-        Self::new(args, resolved, profile, origin, context, Some(admission)).await
+        Self::new(args, resolved, profile, origin, context, admission).await
     }
 
     /// Builds a context from common CLI args.
@@ -361,7 +360,7 @@ impl CommonHandlerContext {
         profile: Profile,
         origin: ProfileOrigin,
         context: &NetworkContext,
-        admission: Option<Arc<stellar_agent_network::NoValueAdmission>>,
+        admission: Arc<stellar_agent_network::NoValueAdmission>,
     ) -> Result<Self, WalletError> {
         let profile_name = resolved.name.clone();
         let (audit_writer, audit_log_path) = open_audit_writer(&profile, origin, &profile_name)?;
@@ -375,9 +374,7 @@ impl CommonHandlerContext {
             "smart-account-write",
         )
         .await?;
-        let smart_account = parse_c_strkey_to_smart_account(args.account()).map_err(|e| {
-            WalletError::Validation(ValidationError::address_check(format!("--account: {e}")))
-        })?;
+        let smart_account = parse_contract_flag("--account", args.account())?;
         let timeout = Duration::from_secs(args.timeout_seconds());
 
         record_mlock_degradation(
@@ -415,7 +412,7 @@ impl CommonHandlerContext {
             self.timeout,
             Arc::clone(&self.audit_writer),
             &self.audit_log_path,
-            self.intent_admission.clone(),
+            Some(Arc::clone(&self.intent_admission)),
         )
     }
 
@@ -434,7 +431,7 @@ impl CommonHandlerContext {
             self.timeout,
             Arc::clone(&self.audit_writer),
             &self.audit_log_path,
-            self.intent_admission.clone(),
+            Some(Arc::clone(&self.intent_admission)),
         )
     }
 }
@@ -499,9 +496,9 @@ pub(crate) async fn resolve_signer_for_role(
 /// from [`open_audit_writer`] and pass them here; no I/O is performed inside
 /// this function.
 ///
-/// The argument count (8) mirrors [`SignersManagerConfig::new`] exactly; a
-/// grouping struct would only move the same fields elsewhere without adding
-/// structure.
+/// The manager reads the context's primary endpoint, its secondary endpoint
+/// (the primary when none is set), passphrase, and chain, and carries
+/// `admission` when one is given.
 ///
 /// # Errors
 ///
@@ -652,13 +649,10 @@ pub(crate) const ED25519_VERIFIER_ADDRESS_INVALID: &str = "--signer-ed25519 veri
 /// active profile name through the wire envelope (same class as the
 /// `WalletError::Io.message` path leak handled in [`wallet_io_error`]).
 fn build_sa_error_envelope(e: &SaError) -> WalletError {
-    if let Some(denial) = sa_policy_denial(e) {
-        return denial;
-    }
-    WalletError::SmartAccount {
+    sa_policy_denial(e).unwrap_or_else(|| WalletError::SmartAccount {
         wire_code: e.wire_code(),
         message: redact_path_in_message(&e.to_string()),
-    }
+    })
 }
 
 /// Carries a policy refusal through as the typed denial it is, or `None` for
@@ -678,8 +672,17 @@ fn sa_policy_denial(e: &SaError) -> Option<WalletError> {
 }
 
 /// Maps an [`SaError`] into the `WalletError::SmartAccount { wire_code, message }`
-/// envelope shape, without path redaction. A policy refusal keeps its typed
-/// denial instead.
+/// envelope shape, with the message unredacted and every variant, a policy
+/// refusal included, under its `sa.*` wire code.
+pub(super) fn smart_account_error(err: &SaError) -> WalletError {
+    WalletError::SmartAccount {
+        wire_code: err.wire_code(),
+        message: err.to_string(),
+    }
+}
+
+/// Maps an [`SaError`] as [`smart_account_error`] does, except that a policy
+/// refusal keeps its typed denial.
 ///
 /// Distinct from [`build_sa_error_envelope`]: this is the plain mapping used
 /// by `execute`, `signers`, and `migrate-verifier`'s `emit_error_sa` helpers,
@@ -687,23 +690,15 @@ fn sa_policy_denial(e: &SaError) -> Option<WalletError> {
 /// `Display`. Call sites that do need path redaction use
 /// [`emit_sa_error`]/[`build_sa_error_envelope`] instead.
 pub(crate) fn wrap_sa_error(err: &SaError) -> WalletError {
-    if let Some(denial) = sa_policy_denial(err) {
-        return denial;
-    }
-    WalletError::SmartAccount {
-        wire_code: err.wire_code(),
-        message: err.to_string(),
-    }
+    sa_policy_denial(err).unwrap_or_else(|| smart_account_error(err))
 }
 
-/// Serialises a [`SaError`] into a `WalletError::SmartAccount` envelope and
+/// Serializes a [`SaError`] into a `WalletError::SmartAccount` envelope and
 /// renders it to stdout.
 ///
-/// This is the canonical `SaError → wire-code` bridge for all multicall CLI
-/// subcommands. It preserves the typed `wire_code()` from the smart-account
-/// layer rather than flattening the error into an unrelated `KeyringNotFound`
-/// category. Path redaction in the message field is performed via
-/// [`build_sa_error_envelope`].
+/// It keeps the typed `wire_code()` of the smart-account layer, and a
+/// submission whose outcome is unknown keeps its own code. Path redaction in
+/// the message field is performed via [`build_sa_error_envelope`].
 ///
 /// Returns exit code `1`.
 pub(crate) fn emit_sa_error(e: &SaError) -> i32 {
@@ -747,11 +742,56 @@ pub(crate) fn emit_multicall_registry_error(e: &SaError, source: IoSource) -> i3
     }
 }
 
-/// Loads the selected profile, synthesizing testnet only for an unnamed missing file.
-pub(crate) fn load_command_profile(
-    resolved: &ResolvedProfileName,
-) -> Result<(Profile, ProfileOrigin), ProfileAccessError> {
-    load_profile_or_synthesize_testnet(resolved)
+/// Parses the contract C-strkey `value` that `flag` names.
+///
+/// # Errors
+///
+/// Returns `validation.address_invalid` naming `flag` when `value` is not a
+/// contract strkey.
+pub(super) fn parse_contract_flag(
+    flag: &str,
+    value: &str,
+) -> Result<SmartAccountAddress, WalletError> {
+    parse_c_strkey_to_smart_account(value).map_err(|e| {
+        WalletError::Validation(ValidationError::address_check(format!("{flag}: {e}")))
+    })
+}
+
+/// The loaded profile and network context of a smart-account write verb.
+pub(super) struct WriteEntry {
+    pub(super) resolved: ResolvedProfileName,
+    pub(super) profile: Profile,
+    pub(super) origin: ProfileOrigin,
+    pub(super) context: NetworkContext,
+}
+
+/// Runs the entry of a smart-account write verb in order: profile load, halt
+/// check, network context, and the structural mainnet refusal, all before the
+/// keyring, the signer, and any RPC request.
+///
+/// # Errors
+///
+/// Returns the refusal of the first step that refuses.
+pub(super) fn write_entry(
+    profile: Option<&str>,
+    flags: EndpointFlags<'_>,
+) -> Result<WriteEntry, WalletError> {
+    let resolved = crate::common::resolve_profile_name(profile);
+    let (profile, origin) =
+        crate::common::profile_access::load_profile_or_synthesize_testnet(&resolved)
+            .map_err(|error| map_access_error(&error))?;
+    stellar_agent_core::profile::halt::ensure_not_halted(&resolved.name)?;
+    let context =
+        crate::common::network::network_context_for_command(&profile, &resolved.name, flags)?;
+    if let Some(refusal) = crate::common::network::mainnet_write_refusal(context.chain_id) {
+        return Err(refusal);
+    }
+    Ok(WriteEntry {
+        resolved,
+        profile,
+        origin,
+        context,
+    })
 }
 
 /// Registers a keyring store when no store is registered, so the keyed
@@ -826,8 +866,9 @@ pub(crate) fn open_audit_writer(
 /// Maps a profile-access failure onto the typed error the audit-writer helpers
 /// return.
 ///
-/// `profile.name_mismatch`, `profile.non_overlayable_field`,
-/// `profile.mainnet_requires_explicit_profile`,
+/// `profile.name_mismatch`, `profile.key_scope_conflict`,
+/// `profile.non_overlayable_field` (also for an overlay that loosens a
+/// field), `profile.mainnet_requires_explicit_profile`,
 /// `validation.mainnet_rpc_url_required` (a mainnet profile without
 /// `rpc_url`), and `validation.config_invalid` for an endpoint URL that
 /// breaks the endpoint rule and for a `protections` setting or `version` that
@@ -933,6 +974,7 @@ mod tests {
     use stellar_agent_core::profile::name::ProfileNameSource;
 
     use super::*;
+    use crate::common::profile_access::load_profile_or_synthesize_testnet;
 
     #[tokio::test]
     #[serial_test::serial]
@@ -1013,6 +1055,17 @@ mod tests {
         }
     }
 
+    /// A value that is not a contract strkey refuses under the flag that
+    /// names it; a contract strkey parses.
+    #[test]
+    fn parse_contract_flag_names_the_flag_of_a_refused_value() {
+        let err = parse_contract_flag("--contract", "NOT_A_CONTRACT").expect_err("refused");
+        assert_eq!(err.code(), "validation.address_invalid");
+        assert!(err.to_string().starts_with("--contract: "), "{err}");
+        let contract = format!("{}", stellar_strkey::Contract([7; 32]));
+        assert!(parse_contract_flag("--contract", &contract).is_ok());
+    }
+
     /// A refusal the spending window decided keeps the criterion's own code
     /// through the smart-account bridge, rather than reading as an `sa.*`
     /// failure an agent would answer by rebuilding and re-submitting.
@@ -1086,7 +1139,8 @@ mod tests {
         profile_loader::save_to_dir("gate-test", &profile, &dir.path().join("profiles"))
             .expect("persist profile");
 
-        let (loaded, origin) = load_command_profile(&named("gate-test")).expect("load");
+        let (loaded, origin) =
+            load_profile_or_synthesize_testnet(&named("gate-test")).expect("load");
         let err = open_audit_writer(&loaded, origin, "gate-test")
             .expect_err("a persisted profile without a minted audit key must refuse");
         assert_eq!(err.code(), "audit.chain_key_unavailable");
@@ -1118,7 +1172,7 @@ mod tests {
         let _home = StellarAgentHomeGuard::new(dir.path());
         keyring_mock::install().expect("mock store");
 
-        let err = load_command_profile(&named("gate-absent"))
+        let err = load_profile_or_synthesize_testnet(&named("gate-absent"))
             .expect_err("a named profile with no file must refuse, not synthesize");
         assert!(
             matches!(
@@ -1136,8 +1190,8 @@ mod tests {
     }
 
     /// With NO profile named and no `default.toml`, the zero-config path
-    /// still yields a writer — the sibling of the refusal above, and the
-    /// invariant that keeps the smart-account quickstart working.
+    /// still yields a writer (the sibling of the refusal above), which keeps
+    /// the smart-account quickstart working.
     #[test]
     #[serial_test::serial]
     fn open_audit_writer_synthesizes_when_no_profile_was_named() {
@@ -1156,7 +1210,7 @@ mod tests {
             name: "default".to_owned(),
             source: ProfileNameSource::Default,
         };
-        let (synth, origin) = load_command_profile(&unnamed).expect("synthesis");
+        let (synth, origin) = load_profile_or_synthesize_testnet(&unnamed).expect("synthesis");
         let (_writer, _path) = open_audit_writer(&synth, origin, &unnamed.name)
             .expect("the synthesized zero-config path must still yield a writer");
     }
@@ -1362,7 +1416,7 @@ mod tests {
     }
 
     /// With neither signer-source flag, `resolve_signer` refuses before any key
-    /// access or network call with `validation.signer_source_required` — a
+    /// access or network call with `validation.signer_source_required`, a
     /// missing-input failure, not a keyring condition.
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial]
@@ -1409,7 +1463,7 @@ mod tests {
         }
     }
 
-    /// `SaError::NetworksTomlIo` embeds its path in its Display.
+    /// `SaError::AuditWriterIo` embeds its path in its Display.
     /// `emit_sa_error` (and therefore `build_sa_error_envelope`) must redact
     /// the message before it reaches the wire envelope, the same way
     /// `wallet_io_error` redacts `WalletError::Io` paths.

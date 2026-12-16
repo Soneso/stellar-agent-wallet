@@ -76,6 +76,10 @@ pub use managers::migration::{
 pub use submit::{MulticallCheck, ResolvedFeePerOp};
 pub use verifier_allowlist::{VERIFIER_ALLOWLIST, VerifierAllowlistEntry, VerifierAuditStatus};
 
+/// RPC and submission timeout of a smart-account command, in seconds, when
+/// the caller sets none.
+pub const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
+
 // Full-fidelity OZ `Signer` ScVal decoder, always compiled at `pub` in
 // `managers/signers.rs`; the crate-root re-export is gated here so
 // integration tests compiled with `features = ["test-helpers"]` import it

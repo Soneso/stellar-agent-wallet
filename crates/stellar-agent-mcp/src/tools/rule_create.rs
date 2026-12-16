@@ -86,6 +86,7 @@ use stellar_agent_core::audit_log::writer::AuditWriter;
 use stellar_agent_core::audit_log::{ExecutableRefPin, WasmHashPin};
 use stellar_agent_core::timefmt::now_unix_ms;
 use stellar_agent_network::keyring::enrolled_keyring_signer_sync as enrolled_keyring_signer;
+use stellar_agent_smart_account::DEFAULT_TIMEOUT_SECONDS;
 use stellar_agent_smart_account::error::SaError;
 use stellar_agent_smart_account::managers::credentials::{
     CredentialsManager, webauthn_signer_key_data,
@@ -111,9 +112,6 @@ use stellar_xdr::{Limits, ReadXdr as _, ScVal, WriteXdr as _};
 use crate::server::WalletServer;
 use crate::tools::common::{DispatchOutcome, approval_rejected_error, load_attestation_key};
 use crate::tools::rules::{context_rule_manager_config, signers_manager_config};
-
-/// Default submission-equivalent timeout (simulate + submit) in seconds.
-const DEFAULT_TIMEOUT_SECONDS: u64 = 60;
 
 /// Default `auth_rule_ids` when the caller omits the field: the
 /// constructor-installed bootstrap rule (rule ID `0`) from `accounts

@@ -6188,12 +6188,7 @@ pub(crate) fn sa_error_to_invocation_result(
 ) -> stellar_agent_core::audit_log::schema::SaInvocationResult {
     use stellar_agent_core::audit_log::schema::SaInvocationResult;
     match err {
-        SaError::DeploymentFailed { phase, .. } => match *phase {
-            "submit" | "deploy" | "upload" | "post_deploy_verification" => {
-                SaInvocationResult::OnChainRejected
-            }
-            _ => SaInvocationResult::PreSubmissionRefused,
-        },
+        SaError::DeploymentFailed { .. } => crate::deployment::failed_invocation_result(err),
         SaError::AuthEntryConstructionFailed { .. }
         | SaError::RuleIdMismatch { .. }
         | SaError::SimulationDivergence { .. }

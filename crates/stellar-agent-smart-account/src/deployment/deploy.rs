@@ -367,18 +367,14 @@ pub(crate) fn caip2_chain_id_for_passphrase(passphrase: &str) -> String {
 /// - `Ok(_)` → `Success`.
 ///
 /// Extracted as a named helper so the mapping is unit-tested independently of the async
-/// emission path (the phase literals here must stay a subset of
-/// `crate::deployment::ON_CHAIN_REJECTED_PHASES`).
+/// emission path (the phase literals of [`super::failed_invocation_result`] must stay a
+/// subset of `crate::deployment::ON_CHAIN_REJECTED_PHASES`).
 pub(crate) fn map_sa_invocation_result(
     outcome: &Result<DeploymentResult, SaError>,
 ) -> SaInvocationResult {
     match outcome {
         Ok(_) => SaInvocationResult::Success,
-        Err(SaError::DeploymentFailed {
-            phase: "upload" | "deploy" | "submit" | "post_deploy_verification",
-            ..
-        }) => SaInvocationResult::OnChainRejected,
-        Err(_) => SaInvocationResult::PreSubmissionRefused,
+        Err(e) => super::failed_invocation_result(e),
     }
 }
 

@@ -609,6 +609,9 @@ async fn plan_total_tx_count_two_per_signer_step() {
             "rule {}: 2 signers -> 4 transactions",
             rule.rule_id
         );
+        for step in &rule.signer_steps {
+            assert_eq!(step.key_data, key_data, "rule {}", rule.rule_id);
+        }
     }
     assert_eq!(
         plan.total_transaction_count(),
