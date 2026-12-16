@@ -7,6 +7,9 @@
 
 use std::fs::{File, Metadata, TryLockError};
 
+/// POSIX owner-only read/write file creation mode (`rw-------`, `0o600`).
+pub const OWNER_READ_WRITE_MODE: u32 = 0o600;
+
 /// Stable identity of an open file on a supported platform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileIdentity {
@@ -62,6 +65,39 @@ impl FileIdentity {
             return Err(invalid());
         }
         Ok(identity)
+    }
+
+    /// Reads the platform identity of an open file handle, independently of its path.
+    ///
+    /// # Errors
+    /// Returns an error when the platform cannot identify the file.
+    pub(crate) fn of_file(file: &File) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = file.metadata()?;
+            Ok(Self::Unix {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            })
+        }
+        #[cfg(windows)]
+        {
+            let (volume_serial, file_index) = stellar_agent_windows_identity::file_identity(file)
+                .map_err(std::io::Error::other)?;
+            Ok(Self::Windows {
+                volume_serial,
+                file_index,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = file;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "file identity unavailable",
+            ))
+        }
     }
 }
 
@@ -130,30 +166,7 @@ impl HeldFileLock {
     /// # Errors
     /// Returns an error when the platform cannot identify the file.
     pub fn identity(&self) -> std::io::Result<FileIdentity> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            let metadata = self.file.metadata()?;
-            Ok(FileIdentity::Unix {
-                dev: metadata.dev(),
-                ino: metadata.ino(),
-            })
-        }
-        #[cfg(windows)]
-        {
-            let (volume_serial, file_index) =
-                stellar_agent_windows_identity::file_identity(&self.file)
-                    .map_err(std::io::Error::other)?;
-            Ok(FileIdentity::Windows {
-                volume_serial,
-                file_index,
-            })
-        }
-        #[cfg(not(any(unix, windows)))]
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file identity unavailable",
-        ))
+        FileIdentity::of_file(&self.file)
     }
 
     /// Duplicates the file descriptor for tests of lock lifetime.

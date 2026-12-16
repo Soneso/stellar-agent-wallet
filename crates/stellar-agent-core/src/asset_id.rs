@@ -24,7 +24,7 @@ pub(crate) enum ClassicAssetPayload {
     AlphaNum12(AlphaNum12),
 }
 
-fn validate_classic_code(code: &str) -> Result<(), AssetIdError> {
+pub(crate) fn validate_classic_code(code: &str) -> Result<(), AssetIdError> {
     if code.is_empty()
         || code.len() > MAX_CLASSIC_ASSET_CODE_LEN
         || !code.bytes().all(|b| b.is_ascii_alphanumeric())

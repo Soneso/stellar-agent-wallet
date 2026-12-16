@@ -138,7 +138,8 @@ pub fn owner_key_fingerprint(key: &[u8; 32]) -> String {
 pub fn encode_owner_public_key(key: &[u8; 32]) -> String {
     stellar_strkey::ed25519::PublicKey(*key)
         .to_string()
-        .to_string()
+        .as_str()
+        .to_owned()
 }
 
 /// Refuses a symmetric-key coordinate in the owner key namespace.

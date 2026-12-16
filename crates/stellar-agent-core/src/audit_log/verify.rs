@@ -1,6 +1,6 @@
 //! Chain-walk verification algorithm for the hash-chained audit log.
 //!
-//! Provides [`verify_log`] — walks the chain of log files (oldest rotated
+//! Provides [`verify_log`], which walks the chain of log files (oldest rotated
 //! first, then the active file) and verifies that:
 //!
 //! 1. Every entry's `previous_entry_hash` matches the hash computed from the
@@ -72,7 +72,8 @@ use super::{
     schema::{EntryTagsRekeyCause, EventKind},
     tip_anchor::{PriorAnchoring, TipAnchor},
     writer::{
-        MAX_ROTATED_FILES, hmac_sidecar_path, is_rotated_sibling, prune_marker_path,
+        MAX_ROTATED_FILES, basename_lossy_path, collect_sorted_rotated_siblings, hmac_sidecar_path,
+        is_rotated_sibling, prune_marker_path, strip_line_terminator,
         wait_out_transient_rotation_window,
     },
 };
@@ -275,9 +276,9 @@ pub enum VerifyWarning {
 ///
 /// # Arguments
 ///
-/// - `log_path` — path to the active log file (e.g.
+/// - `log_path`: path to the active log file (e.g.
 ///   `~/.local/share/stellar-agent/audit/default.jsonl`).
-/// - `hmac_key` — optional 32-byte key for verifying the chain-root HMAC tag
+/// - `hmac_key`: optional 32-byte key for verifying the chain-root HMAC tag
 ///   on each file and the entry tags.  If `None`, HMAC verification is skipped
 ///   (the hash chain is still verified) and no entry tag is checked.  If
 ///   `Some` and the sidecar is missing, returns
@@ -424,7 +425,6 @@ fn verify_walk(
     active_limit: Option<u64>,
     mut collect: Option<&mut WalkedRows>,
 ) -> Result<VerifyOk, VerifyError> {
-    let hmac_key = sidecar_key;
     let mut tag_walk = EntryTagWalk::new(tag_key);
     let mut total_entries = 0usize;
     let mut files_walked = 0usize;
@@ -438,19 +438,19 @@ fn verify_walk(
     // log is not actually empty. When that happens and rotated siblings are
     // present, re-scan a small bounded number of times while the writer's
     // sidecar lock is observably held by a live writer before concluding the
-    // file is genuinely missing — see `reader`'s "Reader consistency
+    // file is genuinely missing (see `reader`'s "Reader consistency
     // posture" docs, which this mirrors for the writer-independent
-    // entrypoint.
-    let file_chain = collect_file_chain(log_path)?;
-    let file_chain = if file_chain.len() > 1 && !file_chain.last().is_some_and(|p| p.exists()) {
+    // entrypoint).
+    let (rotated, active) = collect_nonempty_chain(log_path)?;
+    let (rotated, active) = if !rotated.is_empty() && !active.exists() {
         wait_out_transient_rotation_window(
             log_path,
-            file_chain,
-            |chain: &Vec<PathBuf>| !chain.last().is_some_and(|p| p.exists()),
-            || collect_file_chain(log_path),
+            (rotated, active),
+            |(_, active)| !active.exists(),
+            || collect_nonempty_chain(log_path),
         )?
     } else {
-        file_chain
+        (rotated, active)
     };
     let active_stem = log_path
         .file_name()
@@ -460,37 +460,35 @@ fn verify_walk(
         })?;
 
     let marker = read_prune_marker(log_path)?;
-    if let (Some(marker), Some(key)) = (&marker, hmac_key)
+    if let (Some(marker), Some(key)) = (&marker, sidecar_key)
         && !marker.verify_tag(key)
     {
         return Err(VerifyError::HmacMismatch {
-            file: basename_lossy(&prune_marker_path(log_path)),
+            file: basename_lossy_path(&prune_marker_path(log_path)),
         });
     }
-    let first_file = file_chain.first().map(|path| basename_lossy(path));
+    let first_path = rotated.first().unwrap_or(&active);
+    let first_file = basename_lossy_path(first_path);
     // The first file chains from the start the prune reads too; every later
     // bridge uses the walk's tip. A first file that does not exist is reported
     // by the walk.
-    let mut expected_prev_hash = match first_file
-        .as_deref()
-        .map(|file| oldest_retained_seed(marker.as_ref(), file))
-    {
-        Some(Ok(seed)) => Some(seed.to_owned()),
-        Some(Err(MarkerNamesNoBoundary)) if file_chain.first().is_some_and(|p| p.exists()) => {
+    let mut expected_prev_hash = match oldest_retained_seed(marker.as_ref(), &first_file) {
+        Ok(seed) => Some(seed.to_owned()),
+        Err(MarkerNamesNoBoundary) if first_path.exists() => {
             return Err(VerifyError::ChainBroken {
                 line: 1,
-                file: first_file.unwrap_or_default(),
+                file: first_file,
                 reason: MARKER_NAMES_NO_BOUNDARY_REASON,
             });
         }
-        Some(Err(MarkerNamesNoBoundary)) | None => None,
+        Err(MarkerNamesNoBoundary) => None,
     };
     let mut previous_timestamp: Option<(String, u64)> = None;
     let mut warnings = Vec::new();
     if expected_prev_hash
         .as_deref()
         .is_some_and(|seed| seed != ZERO_BLOCK_HASH)
-        && let (Some(marker), Some(first_file)) = (&marker, first_file)
+        && let Some(marker) = &marker
     {
         warnings.push(VerifyWarning::PrunedPrefix {
             first_file,
@@ -498,24 +496,22 @@ fn verify_walk(
         });
     }
     let mut per_file = Vec::new();
-    // Tracks whether every per-file `SingleFileResult.sidecar_verified` was
-    // true. AND-combined into `VerifyOk.hmac_verified` on success.
-    let mut all_sidecars_verified = true;
     // Chain tip of the last file walked, for tip-anchor comparison.
     let mut active_tip: Option<VerifiedTip> = None;
     // Whether the handoff the next file chains from carries `entry_tags`.
     let mut seed_handoff_entry_tags = false;
 
-    for (file_idx, path) in file_chain.iter().enumerate() {
+    let total_files = rotated.len() + 1;
+    for (file_idx, path) in rotated.iter().chain(std::iter::once(&active)).enumerate() {
         if !path.exists() {
             if file_idx == 0 {
                 // The primary (oldest / only) file must exist. A missing primary
                 // log is a user-actionable condition (nothing logged yet, or a
-                // wrong path), not an ambient I/O failure — surface it via the
+                // wrong path), not an ambient I/O failure; surface it via the
                 // dedicated `LogNotFound` variant so it classifies distinctly.
                 return Err(VerifyError::LogNotFound);
             }
-            // A rotated file referenced by the chain does not exist.
+            // A later chain member (rotated archive or active file) does not exist.
             let basename = path
                 .file_name()
                 .and_then(|s| s.to_str())
@@ -528,21 +524,19 @@ fn verify_walk(
         // basename for handoff validation.  The handoff entry records the archive
         // name of the file it is written into (not the new active file).  For the
         // active (last) file, no handoff is expected, so pass `None`.
-        let current_file_basename: Option<&str> = if file_idx + 1 < file_chain.len() {
-            // This is a rotated file; pass its own basename for handoff check.
-            path.file_name().and_then(|s| s.to_str())
-        } else {
-            // This is the active (last) file; no handoff expected.
+        let is_last_file = file_idx + 1 == total_files;
+        let expected_handoff_archive_name: Option<&str> = if is_last_file {
             None
+        } else {
+            path.file_name().and_then(|s| s.to_str())
         };
 
-        let is_last_file = file_idx + 1 == file_chain.len();
         let result = verify_single_file(
             VerifySingleFileContext {
                 path,
-                hmac_key,
+                hmac_key: sidecar_key,
                 expected_initial_prev_hash: expected_prev_hash.as_deref(),
-                next_file_basename: current_file_basename,
+                expected_handoff_archive_name,
                 is_last_file,
                 active_stem,
                 file_index: file_idx,
@@ -558,7 +552,6 @@ fn verify_walk(
             last_hash,
             last_timestamp,
             warnings: file_warnings,
-            sidecar_verified,
             end_offset,
             holds_anchoring_row,
             handoff_entry_tags,
@@ -580,13 +573,8 @@ fn verify_walk(
         per_file.push(FileVerifyResult {
             path: path.clone(),
             entries_verified: entries as u64,
-            hmac_verified: hmac_key.map(|_| sidecar_verified),
+            hmac_verified: sidecar_key.map(|_| true),
         });
-        // AND-combine: every per-file `sidecar_verified` must be true for the
-        // top-level `hmac_verified` to be true. Reaching here at all already
-        // implies success (sidecar failures return `Err` early), but threading
-        // the boolean explicitly documents the invariant against future drift.
-        all_sidecars_verified &= sidecar_verified;
 
         // Thread the last_hash into the next file's expected initial hash.
         expected_prev_hash = Some(last_hash);
@@ -610,29 +598,25 @@ fn verify_walk(
         files_walked,
         per_file,
         warnings,
-        hmac_verified: hmac_key.is_some() && all_sidecars_verified,
+        hmac_verified: sidecar_key.is_some(),
         active_tip,
         entry_tags_verified: tag_walk.checks_tags() && tag_walk.in_force(),
         entry_tags_boundary: tag_walk.boundary().cloned(),
     })
 }
 
-/// Verify a hash-chained audit log and additionally report the session-level
-/// audit-writer health.
+/// Verifies a hash-chained audit log, checks the optional tip anchor, and
+/// reports whether the session's audit writer health is degraded.
 ///
-/// This is an additive variant of [`verify_log`] — it calls `verify_log`
-/// unchanged and extends the result with `audit_writer_degraded: bool` from
-/// the supplied health handle.
-///
-/// Callers that do NOT need the health field should continue using
-/// [`verify_log`] directly; this function's signature must not change
-/// `verify_log`'s signature.
+/// Runs [`verify_log`], checks `anchor` against the walked tip with
+/// [`check_anchor_against_walk`] when one is given, and records
+/// `health.is_degraded()` in `VerifyOkWithHealth::audit_writer_degraded`.
 ///
 /// # Arguments
 ///
-/// - `log_path` — same as [`verify_log`].
-/// - `hmac_key` — same as [`verify_log`].
-/// - `anchor` — the keyring-held [`TipAnchor`] for this log PATH, when the
+/// - `log_path`: same as [`verify_log`].
+/// - `hmac_key`: same as [`verify_log`].
+/// - `anchor`: the keyring-held [`TipAnchor`] for this log PATH, when the
 ///   caller could establish that the path it was asked to verify is the one the
 ///   anchor names. `Some` applies [`check_anchor_against_walk`]: the walk fails
 ///   with [`VerifyError::TipAnchorMismatch`] unless the anchored entry is
@@ -640,7 +624,7 @@ fn verify_walk(
 ///   which is what catches a restored older copy or a truncation that the
 ///   chain walk alone accepts. Entries past the anchor are decided by the
 ///   entry-tag walk. `None` verifies the chain and the tags only.
-/// - `health` — a live handle to the session-level
+/// - `health`: a live handle to the session-level
 ///   [`crate::audit_log::health::AuditWriterHealthHandle`].
 ///
 /// # Errors
@@ -878,7 +862,7 @@ pub struct VerifyOkWithHealth {
     /// MCP server session.  A degraded writer means at least one audit row
     /// was dropped since server start.
     ///
-    /// This field is informational — it does NOT cause verification to fail
+    /// This field is informational; it does NOT cause verification to fail
     /// because the health state is a session property, not a log-file property.
     /// When `true`, the operator should restart the server and investigate the
     /// poison cause.
@@ -896,18 +880,12 @@ struct SingleFileResult {
     handoff_entry_tags: bool,
     /// Hash of the last entry in this file (used for cross-file chain bridging).
     last_hash: String,
-    /// Byte offset just past the last entry in this file — the length of the
-    /// verified prefix, which the tip anchor records.
+    /// Byte offset just past the last entry in this file, which is the length of
+    /// the verified prefix that the tip anchor records.
     end_offset: u64,
     /// Last parsed timestamp in this file, if the file contained any entries.
     last_timestamp: Option<(String, u64)>,
     warnings: Vec<VerifyWarning>,
-    /// `true` iff this file had its HMAC sidecar successfully verified end-to-end.
-    /// `false` when no HMAC key was supplied (sidecar verification skipped).
-    /// On sidecar mismatch or missing-sidecar, `verify_single_file` returns an
-    /// error rather than `false`, so this field documents only the
-    /// supplied-key-and-verified case explicitly.
-    sidecar_verified: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -915,7 +893,7 @@ struct VerifySingleFileContext<'a> {
     path: &'a Path,
     hmac_key: Option<&'a [u8; 32]>,
     expected_initial_prev_hash: Option<&'a str>,
-    next_file_basename: Option<&'a str>,
+    expected_handoff_archive_name: Option<&'a str>,
     is_last_file: bool,
     active_stem: &'a str,
     file_index: usize,
@@ -926,7 +904,7 @@ struct VerifySingleFileContext<'a> {
 
 /// Collects the ordered list of files to verify.
 ///
-/// Uses [`is_rotated_sibling`] for strict glob matching — prevents `.lock`
+/// Uses [`is_rotated_sibling`] for strict matching, preventing `.lock`
 /// and `.root_hmac` sidecars from being included as log files.
 ///
 /// The active file is placed last; rotated files are sorted oldest-first by
@@ -942,6 +920,12 @@ struct VerifySingleFileContext<'a> {
 /// unusable", rather than conflating it into `audit.io_error`
 /// (which covers permission-denied, ENOSPC, etc.).
 pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, VerifyError> {
+    let (mut chain, active) = collect_nonempty_chain(log_path)?;
+    chain.push(active);
+    Ok(chain)
+}
+
+fn collect_nonempty_chain(log_path: &Path) -> Result<(Vec<PathBuf>, PathBuf), VerifyError> {
     let dir = log_path.parent().ok_or_else(|| VerifyError::PathContract {
         detail: "audit log path must have a parent directory component \
                  (e.g. /path/to/audit/default.jsonl, not a bare filename)"
@@ -952,59 +936,56 @@ pub(super) fn collect_file_chain(log_path: &Path) -> Result<Vec<PathBuf>, Verify
         .and_then(|s| s.to_str())
         .unwrap_or("audit.jsonl");
 
-    let mut rotated = Vec::new();
-    if dir.exists() {
-        for entry in fs::read_dir(dir).map_err(VerifyError::Io)? {
-            let Ok(path) = entry.map(|entry| entry.path()) else {
-                continue;
-            };
-            let is_rotated = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|name| is_rotated_sibling(stem, name))
-                .unwrap_or(false);
-            if !is_rotated {
-                continue;
-            }
+    let rotated = if dir.exists() {
+        let entries = fs::read_dir(dir)
+            .map_err(VerifyError::Io)?
+            .map(|entry| entry.map(|e| e.path()));
+        collect_rotated_siblings_for_verify(entries, stem)?
+    } else {
+        Vec::new()
+    };
 
-            rotated.push(path);
-            if rotated.len() > ROTATED_FILE_CHAIN_CAP {
-                return Err(VerifyError::TooManyRotatedFiles {
-                    found: rotated.len(),
-                    cap: ROTATED_FILE_CHAIN_CAP,
-                });
-            }
-        }
-    }
+    Ok((rotated, log_path.to_path_buf()))
+}
 
-    // Sort rotated files oldest-first (lexicographic timestamp order).
-    rotated.sort();
-
-    // Verification order: rotated files (oldest first), then active.
-    let mut chain = rotated;
-    chain.push(log_path.to_path_buf());
-    Ok(chain)
+fn collect_rotated_siblings_for_verify(
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    stem: &str,
+) -> Result<Vec<PathBuf>, VerifyError> {
+    collect_sorted_rotated_siblings(
+        entries,
+        stem,
+        |_| Ok(()),
+        Some((ROTATED_FILE_CHAIN_CAP, |found, cap| {
+            VerifyError::TooManyRotatedFiles { found, cap }
+        })),
+    )
 }
 
 /// Verifies a single log file.
 ///
 /// # Arguments
 ///
-/// - `path` — path to the log file.
-/// - `hmac_key` — optional HMAC key for chain-root verification.
-/// - `expected_initial_prev_hash` — the expected `previous_entry_hash` of the
-///   first entry in this file.  `None` means this is the very first file in
-///   the chain — use [`ZERO_BLOCK_HASH`].
-/// - `next_file_basename` — if `Some`, the expected value of the
-///   `AuditRotationHandoff.next_file_name` in this file's last handoff entry.
-///   The handoff entry names the **rotated archive name** of the current file
-///   (i.e. what this file will be / has been renamed to), NOT the new active
-///   file that follows.  We verify that the basename in the handoff matches the
-///   actual current file's basename — this detects substitution (renaming the
-///   rotated file to a different timestamp).  `None` for the last (active) file
-///   in the chain.
-/// - `is_last_file` — whether this file is the active file. Active files must
-///   not contain rotation handoff entries.
+/// - `ctx`: per-file verification inputs:
+///   - `path`: path to the log file.
+///   - `hmac_key`: optional HMAC key for chain-root sidecar verification.
+///   - `expected_initial_prev_hash`: expected `previous_entry_hash` of the
+///     first entry (prune seed or prior file's last hash), falling back to
+///     [`ZERO_BLOCK_HASH`] when `None`.
+///   - `expected_handoff_archive_name`: for rotated files, the archive basename
+///     that the file's last `AuditRotationHandoff.next_file_name` must match;
+///     `None` for the active (last) file.
+///   - `is_last_file`: whether this file is the active file (which must not
+///     contain rotation handoff entries).
+///   - `active_stem`: active log file stem used to sanitize malformed handoff
+///     names in error diagnostics.
+///   - `file_index`: zero-based file index in verification order.
+///   - `previous_timestamp`: last parsed `(raw, epoch_ms)` timestamp from the
+///     preceding file, for cross-file backward-jump warnings.
+///   - `byte_limit`: optional byte offset cap on reads from the active file.
+/// - `tag_walk`: entry-tag verification state carried across files.
+/// - `collect`: optional collector receiving settlement rows for the reader
+///   index.
 ///
 /// # Errors
 ///
@@ -1015,7 +996,7 @@ fn verify_single_file(
     mut collect: Option<&mut WalkedRows>,
 ) -> Result<SingleFileResult, VerifyError> {
     let path = ctx.path;
-    let file_basename = basename_lossy(path);
+    let file_basename = basename_lossy_path(path);
     #[cfg(test)]
     super::reader::row_file_visits::record_open(
         &file_basename,
@@ -1024,8 +1005,8 @@ fn verify_single_file(
     let file = open_regular_file(path)?;
     let mut reader = BufReader::new(file.take(ctx.byte_limit.unwrap_or(u64::MAX)));
 
-    // For the very first file, the initial expected prev hash is ZERO_BLOCK_HASH.
-    // For subsequent files, it is the last_hash of the preceding file.
+    // Use the caller-supplied seed (prune boundary or prior file's last hash),
+    // falling back to ZERO_BLOCK_HASH when none is supplied.
     let initial_prev_hash = ctx.expected_initial_prev_hash.unwrap_or(ZERO_BLOCK_HASH);
     let mut prev_hash = initial_prev_hash.to_owned();
     if let Some(collect) = collect.as_deref_mut() {
@@ -1092,7 +1073,6 @@ fn verify_single_file(
         #[cfg(test)]
         super::reader::row_file_visits::record_row();
 
-        // Parse the entry.
         let entry: AuditEntry =
             serde_json::from_str(line).map_err(|e| VerifyError::ParseError {
                 line: line_number,
@@ -1124,16 +1104,11 @@ fn verify_single_file(
         if entry.previous_entry_hash != prev_hash {
             return Err(VerifyError::ChainBroken {
                 line: line_number,
-                file: path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("")
-                    .to_owned(),
+                file: file_basename.clone(),
                 reason: "previous_entry_hash_mismatch",
             });
         }
 
-        // Compute canonical body and hash.
         let body = entry
             .canonical_json_body()
             .map_err(|e| VerifyError::ParseError {
@@ -1170,45 +1145,27 @@ fn verify_single_file(
         let row = directives.len();
         directives.push(directive);
 
-        // Track rotation handoff entries for cross-file validation.
+        // Inspect event kinds for verification warnings and rotation-handoff tracking.
         // `EventKind` is `#[non_exhaustive]` but we are in the same crate, so
         // this match IS exhaustive without a wildcard arm.  If a new variant is
         // added to `EventKind`, the compiler will force this match to be updated,
         // ensuring `verify_single_file` is always aware of every event kind.
         match &entry.event_kind {
-            EventKind::ToolInvocation => {}
-            EventKind::PluginInvoked { .. } => {}
-            EventKind::WalletMlockFailed { .. } => {}
-            EventKind::SaRawInvocation { .. } => {
-                // No rotation-handoff tracking needed for this variant.
-            }
-            EventKind::SmartAccountDeployed { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaContextRuleCreated { .. }
+            EventKind::ToolInvocation
+            | EventKind::PluginInvoked { .. }
+            | EventKind::WalletMlockFailed { .. }
+            | EventKind::SaRawInvocation { .. }
+            | EventKind::SmartAccountDeployed { .. }
+            | EventKind::SaContextRuleCreated { .. }
             | EventKind::SaContextRuleCreatedV2 { .. }
             | EventKind::SaContextRulePinsUpdated { .. }
             | EventKind::SaContextRulePinsUpdatedV2 { .. }
-            | EventKind::SaContextRuleDeleted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaContextRuleNameUpdated { .. }
-            | EventKind::SaContextRuleValidUntilUpdated { .. } => {
-                // Metadata-update forensic rows emitted alongside SaRawInvocation.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::PasskeyRegistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::PasskeyAssertion { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaSignerAdded { .. }
+            | EventKind::SaContextRuleDeleted { .. }
+            | EventKind::SaContextRuleNameUpdated { .. }
+            | EventKind::SaContextRuleValidUntilUpdated { .. }
+            | EventKind::PasskeyRegistered { .. }
+            | EventKind::PasskeyAssertion { .. }
+            | EventKind::SaSignerAdded { .. }
             | EventKind::SaSignerRemoved { .. }
             | EventKind::SaThresholdChanged { .. }
             | EventKind::SaSignerSetDiverged { .. }
@@ -1216,126 +1173,41 @@ fn verify_single_file(
             | EventKind::SaSignerSetBaselinedV2 { .. }
             | EventKind::SaSignerAddedV2 { .. }
             | EventKind::SaSignerRemovedV2 { .. }
-            | EventKind::SaThresholdChangedV2 { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierHashDrift { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyHashDrift { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMutableContractOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaUnknownContractOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierMigrated { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierDiversificationOverride { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaVerifierAllowlistAdvisory { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyAdded { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaPolicyRemoved { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaSpendingLimitRetuned { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaWeightedThresholdChanged { .. }
-            | EventKind::SaSignerWeightChanged { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallBundleSubmitted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallInnerExecuted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallBundleDenied { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallRegistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallRegistrationRefused { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallUnregistered { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaMulticallUnregisteredForce { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockScheduled { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockCancelled { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockExecuted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaTimelockDivergencePostSubmit { .. } => {
-                // Timelock cross-RPC divergence post-submit event.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SaExternalExecuteSubmitted { .. } => {
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::ChannelPoolInitialised { .. }
+            | EventKind::SaThresholdChangedV2 { .. }
+            | EventKind::SaVerifierHashDrift { .. }
+            | EventKind::SaPolicyHashDrift { .. }
+            | EventKind::SaMutableContractOverride { .. }
+            | EventKind::SaUnknownContractOverride { .. }
+            | EventKind::SaVerifierMigrated { .. }
+            | EventKind::SaVerifierDiversificationOverride { .. }
+            | EventKind::SaVerifierAllowlistAdvisory { .. }
+            | EventKind::SaPolicyAdded { .. }
+            | EventKind::SaPolicyRemoved { .. }
+            | EventKind::SaSpendingLimitRetuned { .. }
+            | EventKind::SaWeightedThresholdChanged { .. }
+            | EventKind::SaSignerWeightChanged { .. }
+            | EventKind::SaMulticallBundleSubmitted { .. }
+            | EventKind::SaMulticallInnerExecuted { .. }
+            | EventKind::SaMulticallBundleDenied { .. }
+            | EventKind::SaMulticallRegistered { .. }
+            | EventKind::SaMulticallRegistrationRefused { .. }
+            | EventKind::SaMulticallUnregistered { .. }
+            | EventKind::SaMulticallUnregisteredForce { .. }
+            | EventKind::SaTimelockScheduled { .. }
+            | EventKind::SaTimelockCancelled { .. }
+            | EventKind::SaTimelockExecuted { .. }
+            | EventKind::SaTimelockDivergencePostSubmit { .. }
+            | EventKind::SaExternalExecuteSubmitted { .. }
+            | EventKind::ChannelPoolInitialised { .. }
             | EventKind::ChannelAcquired { .. }
-            | EventKind::ChannelReleased { .. } => {
-                // Channel-account pool events.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::SubmissionAuthMismatch { .. } => {
-                // Simulation-audit mismatch event.
-                // No rotation-handoff tracking needed; the hash-chain is
-                // maintained by the surrounding hash check.
-            }
-            EventKind::ApprovalAttested { .. }
+            | EventKind::ChannelReleased { .. }
+            | EventKind::SubmissionAuthMismatch { .. }
+            | EventKind::ApprovalAttested { .. }
             | EventKind::ApprovalRejected { .. }
             | EventKind::ApprovalRevoked { .. }
             | EventKind::ApprovalAttestedRemote { .. }
-            | EventKind::ApprovalRejectedRemote { .. } => {
-                // Approval lifecycle events. No rotation-handoff tracking
-                // needed; the hash-chain is maintained by the surrounding
-                // hash check.
-            }
-            EventKind::ValueActionSubmitted { .. }
+            | EventKind::ApprovalRejectedRemote { .. }
+            | EventKind::ValueActionSubmitted { .. }
             | EventKind::ValueActionPending { .. }
             | EventKind::ValueActionFailed { .. }
             | EventKind::SubmissionAccountingExpired { .. }
@@ -1358,22 +1230,14 @@ fn verify_single_file(
             | EventKind::ProfileHalted { .. }
             | EventKind::ProfileResumed { .. }
             | EventKind::AuditCarriersBound { .. }
-            | EventKind::AuditTipAnchored { .. } => {
-                // Value-action, key-write, window-state-reset, halt, and
-                // tip-anchor forensic rows. No rotation-handoff tracking needed; the
-                // hash-chain is maintained by the surrounding hash check.
-            }
+            | EventKind::AuditTipAnchored { .. } => {}
             EventKind::AuditOutboxLossAcknowledged {
                 expected_rows,
                 found_rows,
                 ..
             } => {
                 warnings.push(VerifyWarning::OutboxLossAcknowledged {
-                    file: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
+                    file: file_basename.clone(),
                     line: line_number,
                     expected_rows: *expected_rows,
                     found_rows: *found_rows,
@@ -1421,11 +1285,7 @@ fn verify_single_file(
                 if ctx.is_last_file {
                     return Err(VerifyError::ChainBroken {
                         line: line_number,
-                        file: path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_owned(),
+                        file: file_basename.clone(),
                         reason: "rotation_handoff_in_active_file",
                     });
                 }
@@ -1486,7 +1346,7 @@ fn verify_single_file(
     // the actual filename of the file we just read, we detect substitution attacks
     // where an attacker swaps one rotated file for another.
     //
-    if let Some(this_file_basename) = ctx.next_file_basename {
+    if let Some(this_file_basename) = ctx.expected_handoff_archive_name {
         match last_handoff_next_file {
             Some(ref actual) if actual == this_file_basename => {}
             Some(ref actual) => {
@@ -1496,12 +1356,11 @@ fn verify_single_file(
                 });
             }
             None => {
-                // No handoff entry found but this is a rotated file — it must
+                // No handoff entry found, yet this is a rotated file; it must
                 // have a handoff entry or the chain integrity cannot be confirmed.
                 return Err(VerifyError::RotationGap {
                     file: format!(
-                        "no handoff entry in '{}' (expected archive name '{this_file_basename}')",
-                        path.file_name().and_then(|s| s.to_str()).unwrap_or("")
+                        "no handoff entry in '{file_basename}' (expected archive name '{this_file_basename}')",
                     ),
                 });
             }
@@ -1516,13 +1375,6 @@ fn verify_single_file(
         end_offset,
         last_timestamp: previous_timestamp,
         warnings,
-        // Reaching this point with `ctx.hmac_key.is_some()` implies every
-        // chunk's sidecar verified successfully — the only paths that produce
-        // a sidecar failure return `Err` early (HmacSidecarMissing /
-        // HmacMismatch upstream). Capture the boolean explicitly so callers
-        // don't have to re-derive it from `hmac_key.is_some()` (avoids a class
-        // of drift if a future change introduces a non-fatal sidecar-skip path).
-        sidecar_verified: ctx.hmac_key.is_some(),
     })
 }
 
@@ -1779,16 +1631,17 @@ impl EntryTagWalk {
         match row.class {
             TagRowClass::KeyedStart { kind } => {
                 self.in_force = true;
-                if row.check == EntryTagCheck::Valid {
-                    self.open_run = None;
-                    self.recorded = None;
-                    self.boundary = Some(EntryTagsBoundary {
-                        file: self.held_file.clone(),
-                        line: row.line,
-                        kind: kind.to_owned(),
-                    });
-                } else {
-                    self.open(row);
+                match row.check.failure_reason() {
+                    None => {
+                        self.open_run = None;
+                        self.recorded = None;
+                        self.boundary = Some(EntryTagsBoundary {
+                            file: self.held_file.clone(),
+                            line: row.line,
+                            kind: kind.to_owned(),
+                        });
+                    }
+                    Some(reason) => self.open(row.line, reason),
                 }
                 return;
             }
@@ -1797,19 +1650,18 @@ impl EntryTagWalk {
             | TagRowClass::Quarantine { .. }
             | TagRowClass::Other => {}
         }
-        if row.check == EntryTagCheck::Valid {
-            self.close_run();
-        } else {
-            self.open(row);
+        match row.check.failure_reason() {
+            None => self.close_run(),
+            Some(reason) => self.open(row.line, reason),
         }
     }
 
-    fn open(&mut self, row: CheckedRow) {
+    fn open(&mut self, line: usize, reason: &'static str) {
         if self.open_run.is_none() {
             self.open_run = Some(TagFailure {
                 file: self.held_file.clone(),
-                line: row.line,
-                reason: row.check.failure_reason().unwrap_or("missing"),
+                line,
+                reason,
             });
         }
     }
@@ -1950,25 +1802,6 @@ pub(super) fn open_regular_file(path: &Path) -> Result<File, VerifyError> {
     Ok(file)
 }
 
-/// Strips a trailing `\n`, and a `\r` before it, from a raw line.
-fn strip_line_terminator(raw: &[u8]) -> &[u8] {
-    let mut line = raw;
-    if line.last() == Some(&b'\n') {
-        line = &line[..line.len() - 1];
-    }
-    if line.last() == Some(&b'\r') {
-        line = &line[..line.len() - 1];
-    }
-    line
-}
-
-fn basename_lossy(path: &Path) -> String {
-    path.file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("<non-utf8>")
-        .to_owned()
-}
-
 fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
     if ts.len() != 24
         || ts.as_bytes().get(4) != Some(&b'-')
@@ -1982,10 +1815,8 @@ fn parse_audit_timestamp_ms(ts: &str) -> Result<u64, String> {
         return Err("timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ".to_owned());
     }
     let seconds = parse_utc_date_time_seconds(ts)?;
-    let millis = parse_decimal_u32(ts, 20, 23, "millisecond")?;
-    if millis > 999 {
-        return Err("timestamp component out of supported range".to_owned());
-    }
+    let millis = crate::timefmt::parse_ascii_decimal(&ts.as_bytes()[20..23], "millisecond")
+        .map_err(format_calendar_parse_error)?;
     Ok(seconds * 1_000 + u64::from(millis))
 }
 
@@ -2016,59 +1847,21 @@ pub(crate) fn parse_rfc3339_utc_seconds(ts: &str) -> Result<u64, String> {
 /// Parses the `YYYY-MM-DDTHH:MM:SS` prefix of a timestamp whose separators
 /// the caller has checked, to Unix seconds.
 fn parse_utc_date_time_seconds(ts: &str) -> Result<u64, String> {
-    let year = parse_decimal_u32(ts, 0, 4, "year")?;
-    let month = parse_decimal_u32(ts, 5, 7, "month")?;
-    let day = parse_decimal_u32(ts, 8, 10, "day")?;
-    let hour = parse_decimal_u32(ts, 11, 13, "hour")?;
-    let minute = parse_decimal_u32(ts, 14, 16, "minute")?;
-    let second = parse_decimal_u32(ts, 17, 19, "second")?;
-
-    if !(1970..=2099).contains(&year)
-        || !(1..=12).contains(&month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return Err("timestamp component out of supported range".to_owned());
-    }
-    let month_days = days_in_month(year, month);
-    if day == 0 || day > month_days {
-        return Err("timestamp day out of range for month".to_owned());
-    }
-
-    let mut days = 0u64;
-    for y in 1970..year {
-        days += u64::from(if is_leap_year_u32(y) { 366u32 } else { 365u32 });
-    }
-    for m in 1..month {
-        days += u64::from(days_in_month(year, m));
-    }
-    days += u64::from(day - 1);
-
-    Ok(days * 86_400 + u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second))
+    crate::timefmt::parse_utc_datetime_prefix(ts, 2099).map_err(format_calendar_parse_error)
 }
 
-fn parse_decimal_u32(ts: &str, start: usize, end: usize, field: &str) -> Result<u32, String> {
-    let s = &ts[start..end];
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(format!("timestamp {field} contains non-decimal digits"));
+fn format_calendar_parse_error(error: crate::timefmt::CalendarParseError) -> String {
+    match error {
+        crate::timefmt::CalendarParseError::NonDecimal(field) => {
+            format!("timestamp {field} contains non-decimal digits")
+        }
+        crate::timefmt::CalendarParseError::ComponentOutOfRange => {
+            "timestamp component out of supported range".to_owned()
+        }
+        crate::timefmt::CalendarParseError::DayOutOfRange => {
+            "timestamp day out of range for month".to_owned()
+        }
     }
-    s.parse::<u32>()
-        .map_err(|_| format!("timestamp {field} is out of range"))
-}
-
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        4 | 6 | 9 | 11 => 30,
-        2 if is_leap_year_u32(year) => 29,
-        2 => 28,
-        _ => 0,
-    }
-}
-
-fn is_leap_year_u32(year: u32) -> bool {
-    (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400)
 }
 
 fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> String {
@@ -2094,8 +1887,6 @@ fn sanitize_handoff_next_file_name(active_stem: &str, next_file_name: &str) -> S
 ///
 /// # Recovery
 ///
-/// The writer surfaces this as an error and requires operator intervention;
-/// it does NOT auto-recover.  Silent recovery could mask a tamper attempt.
 /// See the audit-log recovery runbook for per-variant guidance.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -2113,8 +1904,8 @@ pub enum PartialRotationState {
     /// Full paths are retained in the structured fields for programmatic recovery.
     #[error(
         "orphan sidecar: {} exists without matching log file {}",
-        basename_lossy(sidecar_path),
-        basename_lossy(expected_log_path)
+        basename_lossy_path(sidecar_path),
+        basename_lossy_path(expected_log_path)
     )]
     OrphanSidecar {
         /// Path to the orphaned `.root_hmac` sidecar file.
@@ -2137,7 +1928,7 @@ pub enum PartialRotationState {
     /// Full paths are retained in the structured fields for programmatic recovery.
     #[error(
         "mid-rename tmp file: {} (size {size_bytes} bytes)",
-        basename_lossy(tmp_path)
+        basename_lossy_path(tmp_path)
     )]
     MidRename {
         /// Path to the unexpected `.tmp` file.
@@ -2161,7 +1952,7 @@ pub enum PartialRotationState {
     #[error(
         "partial handoff write: last entry in {} is unparseable \
          (file size {file_size_bytes} bytes, partial entry starts at byte {partial_entry_offset})",
-        basename_lossy(log_path)
+        basename_lossy_path(log_path)
     )]
     PartialHandoffWrite {
         /// Path to the active log file containing the truncated entry.
@@ -2278,7 +2069,7 @@ pub enum VerifyError {
     /// The primary (oldest / only) audit-log file does not exist.
     ///
     /// Distinct from [`VerifyError::Io`]: a missing primary log is not an
-    /// ambient I/O failure but a user-actionable condition — either nothing has
+    /// ambient I/O failure but a user-actionable condition: either nothing has
     /// been written to the audit log yet, or the supplied path is wrong. The
     /// dedicated variant lets callers classify it as validation-class rather
     /// than an internal invariant violation.
@@ -3593,6 +3384,22 @@ mod tests {
             ),
             "expected TooManyRotatedFiles for rotated-file flood, got {err:?}"
         );
+
+        let first = dir.path().join("test.jsonl.20260513T000000001");
+        let second = dir.path().join("test.jsonl.20260513T000000002");
+        let skipped = collect_rotated_siblings_for_verify(
+            [
+                Ok(second.clone()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entry read error",
+                )),
+                Ok(first.clone()),
+            ],
+            "test.jsonl",
+        )
+        .expect("verifier policy must skip directory-entry I/O errors");
+        assert_eq!(skipped, vec![first, second]);
     }
 
     #[test]
@@ -4186,10 +3993,8 @@ mod tests {
             matches!(err, VerifyError::TipAnchorMismatch { .. }),
             "restoring the pair to an earlier moment must be refused: {err:?}"
         );
-        // And the pre-rotation-generation anchor is not a way back in either:
-        // it names the archive's handoff, which is the legitimate freshly
-        // rotated state, so it is accepted — the guard that matters is that the
-        // anchor cannot go BACKWARD once it has moved on.
+        // The old handoff anchor accepts the freshly rotated state; rollback
+        // detection depends on retaining the newer current anchor.
         assert!(verify_with_anchor(&path, &handoff).is_ok());
     }
 
@@ -5325,69 +5130,141 @@ mod tests {
 
     /// `parse_audit_timestamp_ms` rejects wrong lengths, misplaced separators,
     /// non-decimal digits, and out-of-range calendar or clock fields with the
-    /// expected diagnostic substrings.
+    /// expected exact diagnostics and error precedence.
     #[test]
     fn parse_timestamp_rejects_malformed_and_out_of_range_inputs() {
-        const CASES: &[(&str, &str, Option<&str>)] = &[
+        const CASES: &[(&str, &str, &str)] = &[
             (
                 "wrong_length",
                 "2026-05-06T12:00:00.00Z",
-                Some("YYYY-MM-DDTHH"),
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
             ),
             (
                 "wrong_separator_positions",
                 "2026-05-06 12:00:00.000Z",
-                None,
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
             ),
             (
                 "year_1969",
                 "1969-01-01T00:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
+            ),
+            (
+                "year_2100",
+                "2100-01-01T00:00:00.000Z",
+                "timestamp component out of supported range",
             ),
             (
                 "month_zero",
                 "2026-00-01T00:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
             ),
-            ("month_13", "2026-13-01T00:00:00.000Z", None),
+            (
+                "month_13",
+                "2026-13-01T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
             (
                 "day_zero",
                 "2026-01-00T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "day_beyond_month_max",
                 "2026-04-31T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "feb_29_non_leap_year",
                 "2026-02-29T00:00:00.000Z",
-                Some("day out of range"),
+                "timestamp day out of range for month",
             ),
             (
                 "hour_24",
                 "2026-05-06T24:00:00.000Z",
-                Some("out of supported range"),
+                "timestamp component out of supported range",
             ),
-            ("minute_60", "2026-05-06T00:60:00.000Z", None),
-            ("second_60", "2026-05-06T00:00:60.000Z", None),
             (
-                "non_decimal_digits",
+                "minute_60",
+                "2026-05-06T00:60:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "second_60",
+                "2026-05-06T00:00:60.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "non_decimal_year",
                 "202X-05-06T00:00:00.000Z",
-                Some("non-decimal"),
+                "timestamp year contains non-decimal digits",
+            ),
+            (
+                "non_decimal_month",
+                "2026-0X-06T00:00:00.000Z",
+                "timestamp month contains non-decimal digits",
+            ),
+            (
+                "non_decimal_day",
+                "2026-05-0XT00:00:00.000Z",
+                "timestamp day contains non-decimal digits",
+            ),
+            (
+                "non_decimal_hour",
+                "2026-05-06T0X:00:00.000Z",
+                "timestamp hour contains non-decimal digits",
+            ),
+            (
+                "non_decimal_minute",
+                "2026-05-06T00:0X:00.000Z",
+                "timestamp minute contains non-decimal digits",
+            ),
+            (
+                "non_decimal_second",
+                "2026-05-06T00:00:0X.000Z",
+                "timestamp second contains non-decimal digits",
+            ),
+            (
+                "non_decimal_millisecond",
+                "2026-05-06T00:00:00.00XZ",
+                "timestamp millisecond contains non-decimal digits",
+            ),
+            (
+                "precedence_shape_before_fields",
+                "202X-13-99 99:99:99.XXXZ",
+                "timestamp must match YYYY-MM-DDTHH:MM:SS.mmmZ",
+            ),
+            (
+                "precedence_year_before_month_non_decimal",
+                "202X-0X-06T00:00:00.000Z",
+                "timestamp year contains non-decimal digits",
+            ),
+            (
+                "precedence_non_decimal_before_component_range",
+                "1969-13-32T24:60:0X.000Z",
+                "timestamp second contains non-decimal digits",
+            ),
+            (
+                "precedence_component_range_before_day_range",
+                "2026-13-00T00:00:00.000Z",
+                "timestamp component out of supported range",
+            ),
+            (
+                "precedence_component_range_before_millisecond_non_decimal",
+                "2026-13-01T00:00:00.00XZ",
+                "timestamp component out of supported range",
+            ),
+            (
+                "precedence_day_range_before_millisecond_non_decimal",
+                "2026-02-29T00:00:00.00XZ",
+                "timestamp day out of range for month",
             ),
         ];
 
-        for &(case, input, expected_substring) in CASES {
+        for &(case, input, expected) in CASES {
             let err_msg = format!("case {case}: expected error for {input:?}");
             let err = parse_audit_timestamp_ms(input).expect_err(&err_msg);
-            if let Some(needle) = expected_substring {
-                assert!(
-                    err.contains(needle),
-                    "case {case}: expected error containing {needle:?}, got {err:?}"
-                );
-            }
+            assert_eq!(err, expected, "case {case}: input {input:?}");
         }
     }
 
@@ -5417,7 +5294,7 @@ mod tests {
         // require century 1900 or 2100 which are both out of range for the
         // parser. This test documents the constraint: the parser's [1970,2099]
         // range excludes all century-non-leap years, so no additional test case
-        // is possible for this specific path.  Coverage of `is_leap_year_u32`
+        // is possible for this specific path.  Coverage of `timefmt::is_leap_year`
         // for year % 400 is provided by the 2000 test below.
         // The 2100 case is captured by the rejects_year_2100 test above.
         let result = parse_audit_timestamp_ms("2100-02-29T00:00:00.000Z");
@@ -5518,61 +5395,82 @@ mod tests {
     #[test]
     fn days_in_month_31_day_months() {
         for m in [1u32, 3, 5, 7, 8, 10, 12] {
-            assert_eq!(days_in_month(2026, m), 31, "month {m} should have 31 days");
+            let last_valid = format!("2026-{m:02}-31T00:00:00Z");
+            let first_invalid = format!("2026-{m:02}-32T00:00:00Z");
+            assert!(
+                parse_rfc3339_utc_seconds(&last_valid).is_ok(),
+                "month {m} should accept day 31"
+            );
+            assert_eq!(
+                parse_rfc3339_utc_seconds(&first_invalid).unwrap_err(),
+                "timestamp day out of range for month",
+                "month {m} should reject day 32"
+            );
         }
     }
 
     #[test]
     fn days_in_month_30_day_months() {
         for m in [4u32, 6, 9, 11] {
-            assert_eq!(days_in_month(2026, m), 30, "month {m} should have 30 days");
+            let last_valid = format!("2026-{m:02}-30T00:00:00Z");
+            let first_invalid = format!("2026-{m:02}-31T00:00:00Z");
+            assert!(
+                parse_rfc3339_utc_seconds(&last_valid).is_ok(),
+                "month {m} should accept day 30"
+            );
+            assert_eq!(
+                parse_rfc3339_utc_seconds(&first_invalid).unwrap_err(),
+                "timestamp day out of range for month",
+                "month {m} should reject day 31"
+            );
         }
     }
 
     #[test]
     fn days_in_month_february_non_leap() {
         // 2026 is not a leap year.
-        assert_eq!(days_in_month(2026, 2), 28);
+        assert!(parse_rfc3339_utc_seconds("2026-02-28T00:00:00Z").is_ok());
+        assert_eq!(
+            parse_rfc3339_utc_seconds("2026-02-29T00:00:00Z").unwrap_err(),
+            "timestamp day out of range for month"
+        );
     }
 
     #[test]
     fn days_in_month_february_leap() {
         // 2024 is divisible by 4 and not 100 → leap.
-        assert_eq!(days_in_month(2024, 2), 29);
+        assert!(parse_rfc3339_utc_seconds("2024-02-29T00:00:00Z").is_ok());
+        assert_eq!(
+            parse_rfc3339_utc_seconds("2024-02-30T00:00:00Z").unwrap_err(),
+            "timestamp day out of range for month"
+        );
     }
 
-    #[test]
-    fn days_in_month_invalid_month_returns_zero() {
-        // The wildcard arm returns 0 for invalid month values.
-        assert_eq!(days_in_month(2026, 0), 0);
-        assert_eq!(days_in_month(2026, 13), 0);
-    }
-
-    // ── is_leap_year_u32 coverage ─────────────────────────────────────────────
+    // ── is_leap_year coverage ─────────────────────────────────────────────────
 
     #[test]
     fn is_leap_year_divisible_by_4_not_100() {
-        assert!(is_leap_year_u32(2024));
-        assert!(is_leap_year_u32(1984));
+        assert!(crate::timefmt::is_leap_year(2024));
+        assert!(crate::timefmt::is_leap_year(1984));
     }
 
     #[test]
     fn is_leap_year_divisible_by_400() {
         // 2000 is divisible by 400 → leap year.
-        assert!(is_leap_year_u32(2000));
-        assert!(is_leap_year_u32(1600));
+        assert!(crate::timefmt::is_leap_year(2000));
+        assert!(crate::timefmt::is_leap_year(1600));
     }
 
     #[test]
     fn is_not_leap_year_divisible_by_100_not_400() {
         // 1900 is divisible by 100 but not 400 → not leap.
-        assert!(!is_leap_year_u32(1900));
+        assert!(!crate::timefmt::is_leap_year(1900));
     }
 
     #[test]
     fn is_not_leap_year_odd_year() {
-        assert!(!is_leap_year_u32(2025));
-        assert!(!is_leap_year_u32(2027));
+        assert!(!crate::timefmt::is_leap_year(2025));
+        assert!(!crate::timefmt::is_leap_year(2027));
     }
 
     // ── PartialRotationState Display / Error ──────────────────────────────────
@@ -5732,7 +5630,7 @@ mod tests {
         );
     }
 
-    // ── basename_lossy non-UTF-8 path ─────────────────────────────────────────
+    // ── basename_lossy_path non-UTF-8 path ────────────────────────────────────
 
     #[cfg(unix)]
     #[test]
@@ -5743,7 +5641,7 @@ mod tests {
         // A path whose filename component is not valid UTF-8.
         let bad = OsString::from_vec(vec![0xFF, 0xFE]);
         let path = PathBuf::from(bad);
-        let result = basename_lossy(&path);
+        let result = basename_lossy_path(&path);
         assert_eq!(
             result, "<non-utf8>",
             "non-UTF-8 basename must return sentinel"
@@ -5785,6 +5683,7 @@ mod tests {
     fn verify_log_does_not_warn_at_exactly_threshold() {
         // Drift of exactly BACKWARD_TS_WARN_THRESHOLD_MS (60_000 ms) must NOT
         // emit a warning — the condition is `drift_ms > THRESHOLD`.
+        assert_eq!(BACKWARD_TS_WARN_THRESHOLD_MS, 60_000);
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
         // t1 = 00:01:00.000, t2 = 00:00:00.000 → drift = 60_000 ms exactly.
@@ -5803,20 +5702,21 @@ mod tests {
 
     #[test]
     fn verify_log_warns_at_one_ms_above_threshold() {
-        // Drift of BACKWARD_TS_WARN_THRESHOLD_MS + 1 (60_001 ms) MUST emit a warning.
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("test.jsonl");
-        // t1 = 00:01:00.001, t2 = 00:00:00.000 → drift = 60_001 ms.
-        write_entries_with_timestamps(
-            &path,
-            &["2026-05-06T00:01:00.001Z", "2026-05-06T00:00:00.000Z"],
-        );
+        let expected_drift_ms = BACKWARD_TS_WARN_THRESHOLD_MS + 1;
+        let base_secs = parse_rfc3339_utc_seconds("2026-05-06T00:00:00Z").unwrap();
+        let (y, mo, d, h, mi, s) =
+            crate::timefmt::epoch_to_datetime(base_secs + expected_drift_ms / 1_000);
+        let ms = expected_drift_ms % 1_000;
+        let t1 = format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z");
+        write_entries_with_timestamps(&path, &[&t1, "2026-05-06T00:00:00.000Z"]);
 
         let ok = verify_log(&path, None).unwrap();
         assert_eq!(
             ok.warnings.len(),
             1,
-            "drift of 60_001 ms must produce exactly one warning"
+            "drift of {expected_drift_ms} ms must produce exactly one warning"
         );
         let VerifyWarning::BackwardTimestampJump { drift_ms, .. } = &ok.warnings[0] else {
             panic!(
@@ -5824,7 +5724,7 @@ mod tests {
                 ok.warnings[0]
             );
         };
-        assert_eq!(*drift_ms, 60_001);
+        assert_eq!(*drift_ms, expected_drift_ms);
     }
 
     // ── verify_log: missing primary log file returns LogNotFound ──────────────

@@ -1,7 +1,7 @@
 //! Audit-log payload value types for signer-set state tracking.
 //!
 //! Defines [`SignerPubkey`], [`ObservedSignerSet`], [`SignerSetStatePayload`],
-//! and [`BaselineReason`] — the value types shared between the audit-log
+//! and [`BaselineReason`], the value types shared between the audit-log
 //! substrate (this module) and the `SignersManager` smart-account wrappers.
 //!
 //! The version-2 snapshot types [`SignerIdentityV2`], [`SignerEntryV2`],
@@ -128,14 +128,14 @@ pub const DOMAIN_SA_SIGNER_SET_V1: [u8; 16] = {
 /// Mirrors the OZ `Signer` storage enum with truncation for `External` and
 /// `WebAuthn` variants for forensic correlation.  Lossy first-16 comparison is
 /// acceptable for divergence detection because `signer_id: u32` is also part
-/// of the comparison tuple — the combination `(signer_id, pubkey_first16)` is
+/// of the comparison tuple; the combination `(signer_id, pubkey_first16)` is
 /// sufficient to detect a signer-set replacement without leaking full credential
 /// data to the audit log.
 ///
 /// # Debug discipline
 ///
 /// `Debug` is manually implemented to emit only first-8-byte hex projections
-/// of any key material — never the full 32-byte Ed25519 pubkey, the full 16-byte
+/// of any key material, never the full 32-byte Ed25519 pubkey, the full 16-byte
 /// `key_data_first16`, or the full 16-byte `credential_id_first16`.  This
 /// prevents key material from appearing in debug traces or log output.
 ///
@@ -152,7 +152,7 @@ pub const DOMAIN_SA_SIGNER_SET_V1: [u8; 16] = {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SignerPubkey {
-    /// Ed25519 signer — carries the full 32-byte public key.
+    /// Ed25519 signer carrying the full 32-byte public key.
     Ed25519 {
         /// The full 32-byte Ed25519 public key.
         pubkey: [u8; 32],
@@ -190,7 +190,7 @@ pub enum SignerPubkey {
 
 // ── SignerPubkey fmt::Debug ───────────────────────────────────────────────────
 
-// Debug must never emit full pubkey/credential bytes — see Debug discipline above.
+// Debug must never emit full pubkey/credential bytes (see Debug discipline above).
 impl std::fmt::Debug for SignerPubkey {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -276,7 +276,7 @@ pub fn canonical_scaddress(c_strkey: &str) -> Result<Vec<u8>, SignerSetCanonical
 ///
 /// Returns [`SignerSetCanonicalBodyError`] when `verifier_contract` is not a
 /// valid C-strkey. This signals a data integrity problem in the stored
-/// `SignerPubkey::External` value — the verifier_contract field MUST be a
+/// `SignerPubkey::External` value; the verifier_contract field MUST be a
 /// well-formed C-strkey when the value is constructed; callers that surface the
 /// error should propagate it as an audit-log integrity error.
 ///
@@ -402,7 +402,7 @@ impl std::fmt::Display for ObservedSignerSet {
 /// Carries the reconstructed signer-set state AND the SHA-256 of the canonical-
 /// encoded audit row it was reconstructed from. The `row_hash` is bound into
 /// `FrozenChainStateTuple` by the smart-account layer so the signing call commits
-/// to the exact baseline row that was validated — the TOCTOU anchor.
+/// to the exact baseline row that was validated (the TOCTOU anchor).
 ///
 /// `row_hash` is the raw 32-byte SHA-256 of the audit row's canonical JSON body
 /// (the same body used for the hash-chain computation). It is NOT the chain-link
@@ -438,7 +438,7 @@ pub struct SignerSetStatePayload {
 impl SignerSetStatePayload {
     /// Constructs a new `SignerSetStatePayload`.
     ///
-    /// `pub(crate)` — only the audit-log reader path constructs these.
+    /// `pub(crate)`: only the audit-log reader path constructs these.
     /// Callers receive payloads through the `AuditReader` return value only.
     #[must_use]
     pub(crate) fn new(state: ObservedSignerSet, row_hash: [u8; 32]) -> Self {
@@ -558,7 +558,7 @@ impl BaselineReason {
 ///
 /// The canonical length prefix is `u32_be(signer_count)`. After the length-parity
 /// guard, `signer_count == sorted_signer_ids.len() == signer_pubkeys.len()`, so
-/// all three are equivalent — the implementation uses `signer_count.to_be_bytes()`
+/// all three are equivalent; the implementation uses `signer_count.to_be_bytes()`
 /// directly to avoid an `as u32` cast.
 ///
 /// `sorted_signer_ids` is `signer_ids` sorted ascending before serialisation.
@@ -571,12 +571,12 @@ impl BaselineReason {
 ///
 /// # Errors
 ///
-/// - [`SignerSetCanonicalBodyError::MalformedObservedSignerSet`] — when the
+/// - [`SignerSetCanonicalBodyError::MalformedObservedSignerSet`]: when the
 ///   `signer_ids`, `signer_pubkeys`, or `signer_count` fields are mutually
 ///   inconsistent (either `signer_ids.len() != signer_pubkeys.len()` or either
 ///   length disagrees with `signer_count`). Indicates a data-integrity problem
 ///   in the stored `ObservedSignerSet` and fires before any pubkey encoding.
-/// - [`SignerSetCanonicalBodyError::InvalidVerifierContract`] — when any
+/// - [`SignerSetCanonicalBodyError::InvalidVerifierContract`]: when any
 ///   `SignerPubkey::External` variant carries an invalid `verifier_contract`
 ///   C-strkey (propagated from [`signer_pubkey_canonical_body`]).
 ///
@@ -602,12 +602,9 @@ impl BaselineReason {
 pub fn compute_signer_set_digest(
     s: &ObservedSignerSet,
 ) -> Result<[u8; 32], SignerSetCanonicalBodyError> {
-    // Validate length parity before any indexing.
-    // `signer_ids` and `signer_pubkeys` are parallel slices; both must equal
-    // `signer_count`. A mismatch indicates a data-integrity problem in the stored
-    // `ObservedSignerSet` (truncated read, schema drift, or attacker-controlled
-    // deserialization anomaly). Return a typed error rather than panicking (OOB
-    // index) or silently producing a digest with a mismatched length-prefix.
+    // Validate length parity before indexing. `signer_ids` and `signer_pubkeys`
+    // are parallel slices, and both must equal `signer_count`. A mismatch
+    // indicates a data-integrity problem in the stored `ObservedSignerSet`.
     if s.signer_ids.len() != s.signer_pubkeys.len() {
         return Err(SignerSetCanonicalBodyError::MalformedObservedSignerSet {
             reason: "signer_ids.len() != signer_pubkeys.len()",
@@ -634,8 +631,8 @@ pub fn compute_signer_set_digest(
     preimage.extend_from_slice(&DOMAIN_SA_SIGNER_SET_V1);
 
     // u32_be(signer_count) ‖ sorted_signer_ids_concat_be
-    // Both length prefixes use `signer_count.to_be_bytes()` — the three lengths
-    // are equal (verified above) so `signer_count` is the canonical source.
+    // Both length prefixes use `signer_count.to_be_bytes()`, because the three
+    // lengths are equal (verified above) so `signer_count` is the canonical source.
     preimage.extend_from_slice(&s.signer_count.to_be_bytes());
     for &i in &sorted_indices {
         preimage.extend_from_slice(&s.signer_ids[i].to_be_bytes());
@@ -673,7 +670,6 @@ pub fn compute_signer_set_digest(
 #[must_use]
 pub fn format_digest_first8_last8(digest: &[u8; 32]) -> String {
     // Byte offset for the last 8 bytes of a 32-byte digest.
-    // Avoids the magic number `48` in the original hex-string slice index.
     const LAST_8_OFFSET: usize = 24; // 32 - 8
 
     let first8 = crate::hex::encode(&digest[..8]);
@@ -1006,17 +1002,16 @@ impl SignerSetSnapshotV2 {
             });
         }
         for pair in self.signers.windows(2) {
-            if let [previous, next] = pair {
-                if previous.id == next.id {
-                    return Err(SignerSetCanonicalBodyError::MalformedSnapshotV2 {
-                        reason: "duplicate signer id",
-                    });
-                }
-                if previous.id > next.id {
-                    return Err(SignerSetCanonicalBodyError::MalformedSnapshotV2 {
-                        reason: "signer ids are not in ascending order",
-                    });
-                }
+            let (previous, next) = (&pair[0], &pair[1]);
+            if previous.id == next.id {
+                return Err(SignerSetCanonicalBodyError::MalformedSnapshotV2 {
+                    reason: "duplicate signer id",
+                });
+            }
+            if previous.id > next.id {
+                return Err(SignerSetCanonicalBodyError::MalformedSnapshotV2 {
+                    reason: "signer ids are not in ascending order",
+                });
             }
         }
         if self.signers.iter().any(|entry| {
@@ -1322,8 +1317,7 @@ impl SignerSetViewPayload {
 #[cfg(test)]
 mod tests {
     // clippy::panic covers `panic!(...)` calls in structural match arms
-    // (e.g. `other => panic!("expected X, got: {other:?}")`) and
-    // `assert!(tamper_applied, ...)` in the tamper-detection test.
+    // (e.g. `other => panic!("expected X, got: {other:?}")`).
     #![allow(
         clippy::unwrap_used,
         clippy::expect_used,
@@ -1362,7 +1356,7 @@ mod tests {
     #[test]
     fn signer_pubkey_external_round_trip() {
         let pk = SignerPubkey::External {
-            // A syntactically valid C-strkey fixture (32 zero bytes → strkey).
+            // A syntactically valid C-strkey fixture (31 zero bytes followed by 0x01).
             verifier_contract: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
                 .to_owned(),
             key_data_first16: [0xbbu8; 16],
@@ -1399,9 +1393,9 @@ mod tests {
 
     #[test]
     fn canonical_body_external_is_53_bytes_starting_with_0x02() {
-        // C-strkey for a contract. The exact decoded hash is not all-zeros — the
-        // checksum and base32 encoding determine the hash bytes. We verify the
-        // structural layout (tag, XDR discriminant, contract hash, key_data).
+        // C-strkey for a contract whose decoded payload is 31 zero bytes
+        // followed by 0x01. Verify the structural layout (tag, XDR discriminant,
+        // contract hash, key_data).
         let strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
         let pk = SignerPubkey::External {
             verifier_contract: strkey.to_owned(),
@@ -1555,8 +1549,8 @@ mod tests {
         // correct BE implementation, one with a manually LE-encoded preimage,
         // and verify they differ for a threshold != 0 that differs in byte order.
         //
-        // Since threshold = 1 has the same value in LE and BE (0x01000000 vs
-        // 0x00000001), use threshold = 256 (0x00000100 in BE, 0x00010000 in LE).
+        // Use threshold = 256 (0x00000100 in BE, 0x00010000 in LE) so the
+        // big-endian and little-endian encodings differ.
         let s = ObservedSignerSet {
             signer_count: 1,
             threshold: 256,

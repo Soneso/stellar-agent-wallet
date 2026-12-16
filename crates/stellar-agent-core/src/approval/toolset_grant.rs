@@ -818,15 +818,9 @@ pub fn verify_toolset_gate_entry_terms(
     };
     check_grant_destination(capability, destination)
         .map_err(|reason| super::inconsistent(&reason))?;
-    let lower_hex = |value: &str, len: usize| {
-        value.len() == len
-            && value
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    };
-    if !lower_hex(install_id, TOOLSET_INSTALL_ID_HEX_LEN)
+    if !crate::hex::is_lower_hex(install_id, TOOLSET_INSTALL_ID_HEX_LEN)
         || !(1..=TOOLSET_PACKAGE_VERSION_MAX_BYTES).contains(&package_version.len())
-        || !lower_hex(package_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN)
+        || !crate::hex::is_lower_hex(package_shasum, TOOLSET_PACKAGE_SHASUM_HEX_LEN)
     {
         return Err(super::inconsistent(
             "it names no installation; invoke the toolset again to request approval",

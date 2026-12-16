@@ -5,6 +5,12 @@
 //! validation, so prefix-only prose such as `"My account is on hold"` is not
 //! redacted.
 
+// SEP-23 base32-encoded strkey lengths: 35 raw bytes (1 version + 32 payload + 2 CRC16)
+// encode to 56 chars for G, C, and T keys; 43 raw bytes (1 + 32 + 8 id + 2 CRC16) encode
+// to 69 chars for M and W keys.
+const STANDARD_STRKEY_LEN: usize = 56;
+const MUXED_STRKEY_LEN: usize = 69;
+
 /// Replace public, contract, pre-auth-tx, muxed-account, and signed-payload
 /// strkeys with first-5 + `...` + last-5 redaction in `input`.
 ///
@@ -17,7 +23,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
 
     let bytes = input.as_bytes();
     let len = bytes.len();
-    if len < 56 {
+    if len < STANDARD_STRKEY_LEN {
         return (input.to_owned(), false);
     }
 
@@ -25,7 +31,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
     let mut pos = 0usize;
     let mut did_redact = false;
 
-    'scan: while pos < len {
+    'scan: while let Some(ch) = input[pos..].chars().next() {
         let first = bytes[pos];
         if matches!(first, b'G' | b'C' | b'T' | b'M' | b'W' | b'P') {
             for &candidate_len in account_strkey_candidate_lengths(first) {
@@ -39,9 +45,7 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
                 {
                     continue;
                 }
-                let Ok(candidate) = std::str::from_utf8(window) else {
-                    continue;
-                };
+                let candidate = &input[pos..pos + candidate_len];
                 if matches!(
                     Strkey::from_string(candidate),
                     Ok(Strkey::PublicKeyEd25519(_)
@@ -60,27 +64,17 @@ pub(crate) fn redact_account_strkeys_first5_last5(input: &str) -> (String, bool)
                 }
             }
         }
-        if let Some(ch) = input[pos..].chars().next() {
-            output.push(ch);
-            pos += ch.len_utf8();
-        } else {
-            break;
-        }
+        output.push(ch);
+        pos += ch.len_utf8();
     }
 
     (output, did_redact)
 }
 
-/// String-only convenience for callers that do not need the `did_redact` gate.
-#[inline]
-pub(crate) fn redact_account_strkeys_first5_last5_string(input: &str) -> String {
-    redact_account_strkeys_first5_last5(input).0
-}
-
 fn account_strkey_candidate_lengths(first: u8) -> &'static [usize] {
     match first {
-        b'G' | b'C' | b'T' => &[56],
-        b'M' | b'W' => &[69],
+        b'G' | b'C' | b'T' => &[STANDARD_STRKEY_LEN],
+        b'M' | b'W' => &[MUXED_STRKEY_LEN],
         // SignedPayloadEd25519 (`P`) is variable length in stellar-strkey.
         // The on-wire binary form is `1 + 32 + 4 + padded_payload + 2`
         // bytes, where `padded_payload ∈ {4, 8, ..., 64}` (inner payload

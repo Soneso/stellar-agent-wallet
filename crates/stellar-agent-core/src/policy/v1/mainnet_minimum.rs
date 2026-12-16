@@ -50,7 +50,7 @@ pub const MAINNET_CLAIM_TOOLS: &[&str] = &["stellar_claim", "stellar_claim_commi
 const MAX_AUTHORIZATION_TTL_SECONDS: i64 = 120;
 
 /// Maximum `require_approval` rule TTL in seconds for protected profiles (24 hours).
-const MAX_PROTECTED_RULE_TTL_SECONDS: i64 = 86_400;
+pub const MAX_PROTECTED_RULE_TTL_SECONDS: i64 = 86_400;
 
 /// Declares the requirement enum and the public name list from one table, so
 /// a requirement's discriminant is its index in [`REQUIREMENTS`].

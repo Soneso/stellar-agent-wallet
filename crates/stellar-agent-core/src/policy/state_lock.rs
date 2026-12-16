@@ -365,7 +365,7 @@ fn open_lock_file(path: &Path, create: bool) -> Result<std::fs::File, StateLockE
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
     options
         .open(path)
@@ -462,6 +462,12 @@ mod tests {
         let lock_path = dir.path().join(".window.lock");
         let _lock = WindowStoreLock::acquire(&lock_path).unwrap();
         assert!(lock_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 
     #[test]

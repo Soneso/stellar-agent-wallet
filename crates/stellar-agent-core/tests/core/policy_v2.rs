@@ -192,7 +192,13 @@ fn protected_verification_entries(test_owner: bool) {
                     };
                     let raw = protected_body(mainnet, alias);
                     let raw = if invalid {
-                        raw.replace("ttl_secs = 3600", "ttl_secs = 86401")
+                        raw.replace(
+                            "ttl_secs = 3600",
+                            &format!(
+                                "ttl_secs = {}",
+                                mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+                            ),
+                        )
                     } else {
                         raw
                     };
@@ -1705,7 +1711,7 @@ minimum!(minimum_ttl_absent, "rule_ttl", |d: &mut DocumentMut| {
     rule(d).remove("ttl_secs");
 });
 minimum!(minimum_ttl_above_day, "rule_ttl", |d: &mut DocumentMut| {
-    rule(d)["ttl_secs"] = value(86_401);
+    rule(d)["ttl_secs"] = value(mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1);
 });
 #[test]
 #[serial_test::serial]
@@ -2502,7 +2508,13 @@ fn mainnet_configuration_condition() {
         )
         .is_ok()
     );
-    let invalid = FULL.replace("ttl_secs = 3600", "ttl_secs = 86401");
+    let invalid = FULL.replace(
+        "ttl_secs = 3600",
+        &format!(
+            "ttl_secs = {}",
+            mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+        ),
+    );
     assert!(load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly).is_err());
     let legacy_outcome = load(dir.path(), &invalid, &profile, &key, PinMode::CompareOnly);
     let alias_outcome = load(
@@ -2539,7 +2551,13 @@ fn mainnet_configuration_condition() {
     for alias in [false, true] {
         let raw = protected_body(false, alias);
         load(dir.path(), &raw, &protected, &key, PinMode::CompareOnly).unwrap();
-        let invalid = raw.replace("ttl_secs = 3600", "ttl_secs = 86401");
+        let invalid = raw.replace(
+            "ttl_secs = 3600",
+            &format!(
+                "ttl_secs = {}",
+                mainnet_minimum::MAX_PROTECTED_RULE_TTL_SECONDS + 1
+            ),
+        );
         let result = load(dir.path(), &invalid, &protected, &key, PinMode::CompareOnly);
         assert!(
             matches!(

@@ -603,11 +603,7 @@ fn check_g(input: &str, error: IntentError) -> Result<(), IntentError> {
     PublicKey::from_string(input).map(|_| ()).map_err(|_| error)
 }
 fn check_code(code: &str) -> Result<(), IntentError> {
-    if code.is_empty() || code.len() > 12 || !code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        Err(IntentError::InvalidAssetCode)
-    } else {
-        Ok(())
-    }
+    crate::asset_id::validate_classic_code(code).map_err(|_| IntentError::InvalidAssetCode)
 }
 fn check_asset(asset: &IntentAsset) -> Result<(), IntentError> {
     if let IntentAsset::Issued { code, issuer } = asset {

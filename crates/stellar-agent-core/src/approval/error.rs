@@ -238,17 +238,10 @@ pub enum ApprovalError {
 /// A missing start or a start outside a character boundary gives the fixed
 /// diagnostic `TOML parse error`.
 pub(crate) fn toml_error_position(body: &str, start: Option<usize>) -> String {
-    let Some(prefix) = start.and_then(|start| body.get(..start)) else {
-        return "TOML parse error".to_owned();
-    };
-    let line = prefix.matches('\n').count() + 1;
-    let column = prefix
-        .rsplit_once('\n')
-        .map_or(prefix, |(_, tail)| tail)
-        .chars()
-        .count()
-        + 1;
-    format!("TOML parse error at line {line}, column {column}")
+    match crate::profile::toml_diagnostic::toml_error_coordinates(body, start) {
+        Some((line, column)) => format!("TOML parse error at line {line}, column {column}"),
+        None => "TOML parse error".to_owned(),
+    }
 }
 
 impl ApprovalError {

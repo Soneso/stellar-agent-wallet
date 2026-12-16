@@ -3095,7 +3095,7 @@ impl OutboxBatch {
         }
         #[cfg(any(test, feature = "test-helpers"))]
         test_seam::check_sync(&replacement, test_seam::SyncStep::Create)?;
-        let mut file = create_replacement_0600(&replacement)?;
+        let mut file = create_truncated_0600(&replacement)?;
         write_line(&mut file, &replacement, line)?;
         drop(file);
         #[cfg(any(test, feature = "test-helpers"))]
@@ -3636,7 +3636,7 @@ fn sync_evidence_slot(path: &Path) -> Result<(), WriterError> {
 fn write_evidence_slot(path: &Path, bytes: &[u8]) -> Result<(), WriterError> {
     #[cfg(any(test, feature = "test-helpers"))]
     test_seam::check_sync(path, test_seam::SyncStep::Create)?;
-    let mut file = create_replacement_0600(path)?;
+    let mut file = create_truncated_0600(path)?;
     #[cfg(any(test, feature = "test-helpers"))]
     if let Some(count) = test_seam::take_partial_write(path) {
         file.write_all(&bytes[..count.min(bytes.len())])?;
@@ -3922,21 +3922,26 @@ pub fn require_consent_delivered(
     Ok(evidence.time_floor_ms())
 }
 
-/// Returns `<outbox>.next`, the replacement a publication writes.
-fn replacement_path(outbox: &Path) -> PathBuf {
-    let mut name = outbox.as_os_str().to_os_string();
-    name.push(".next");
+/// Appends `suffix` to `path` losslessly on its underlying `OsString`.
+pub(super) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
     PathBuf::from(name)
 }
 
-/// Creates the replacement at `path`, truncated, with mode `0600` on Unix.
-fn create_replacement_0600(path: &Path) -> io::Result<File> {
+/// Returns `<outbox>.next`, the replacement a publication writes.
+fn replacement_path(outbox: &Path) -> PathBuf {
+    append_path_suffix(outbox, ".next")
+}
+
+/// Creates or opens `path` for writing, truncated, with mode `0600` on Unix.
+pub(super) fn create_truncated_0600(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
+        options.mode(crate::file_lock::OWNER_READ_WRITE_MODE);
     }
     options.open(path)
 }
@@ -12759,7 +12764,10 @@ mod tests {
             (owner.g, owner.closed, owner.legacy)
         );
         let first = slots(&path)[0].clone().unwrap();
-        assert_ne!(&first[92..124], &old[92..124]);
+        assert_ne!(
+            &first[consent_evidence::HEADER_TAG_RANGE],
+            &old[consent_evidence::HEADER_TAG_RANGE]
+        );
         assert_ne!(consent_evidence::head(&first), consent_evidence::head(&old));
         drop(writer);
         let mut again = restart_rotation(&path, &store, NEXT_KEY);

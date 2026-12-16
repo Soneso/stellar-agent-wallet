@@ -166,7 +166,7 @@ impl AuditWriterLock {
                 // Do NOT truncate: the lock file is only an advisory-lock
                 // carrier; its content is irrelevant.
                 .truncate(false)
-                .mode(0o600)
+                .mode(crate::file_lock::OWNER_READ_WRITE_MODE)
                 .open(path)?
         };
         #[cfg(windows)]
@@ -477,6 +477,13 @@ mod tests {
         let lock_path = dir.path().join("audit.jsonl.lock");
         let lock = AuditWriterLock::acquire(&lock_path).unwrap();
         assert!(lock_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&lock_path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert_eq!(crate::file_lock::OWNER_READ_WRITE_MODE, 0o600);
         assert!(!format!("{lock:?}").contains("audit.jsonl.lock"));
     }
 

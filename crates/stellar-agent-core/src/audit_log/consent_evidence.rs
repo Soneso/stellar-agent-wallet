@@ -41,6 +41,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -84,7 +85,7 @@ impl EvidenceReservation {
         rule_ttl_ms: u64,
     ) -> Result<u64, super::WriterError> {
         waiting_expires_at_ms
-            .checked_add(rule_ttl_ms.min(900_000))
+            .checked_add(rule_ttl_ms.min(crate::approval::witness::APPROVAL_EXECUTION_MAX_MS))
             .ok_or(super::WriterError::OutboxEvidenceUnusable {
                 reason: "expiry overflow",
             })
@@ -95,6 +96,24 @@ const HEADER_BYTES: usize = 124;
 const RECORD_BYTES: usize = 89;
 const MAGIC: &[u8; 8] = b"SAEV0001";
 const TAG_START: usize = 92;
+
+// Header field byte ranges in the 124-byte slot header.
+const HEADER_MAGIC_RANGE: Range<usize> = 0..8;
+const HEADER_SCOPE_RANGE: Range<usize> = 8..40;
+const HEADER_GENERATION_RANGE: Range<usize> = 40..48;
+const HEADER_FLOOR_MS_RANGE: Range<usize> = 48..56;
+const HEADER_COUNT_RANGE: Range<usize> = 56..60;
+const HEADER_PREDECESSOR_RANGE: Range<usize> = 60..TAG_START;
+#[cfg(test)]
+pub(super) const HEADER_TAG_RANGE: Range<usize> = TAG_START..HEADER_BYTES;
+
+// Record field byte ranges in each 89-byte evidence record.
+const RECORD_IDENTITY_RANGE: Range<usize> = 0..32;
+const RECORD_DIGEST_RANGE: Range<usize> = 32..64;
+const RECORD_EXPIRES_AT_RANGE: Range<usize> = 64..72;
+const RECORD_GENERATION_RANGE: Range<usize> = 72..80;
+const RECORD_SEQUENCE_RANGE: Range<usize> = 80..88;
+const RECORD_STATE_OFFSET: usize = 88;
 
 /// The exact size of one evidence slot.
 pub(crate) const SLOT_BYTES: usize = HEADER_BYTES + RECORD_BYTES * MAX_EVIDENCE_ENTRIES;
@@ -172,21 +191,22 @@ impl EvidenceImage {
     /// The complete tagged slot bytes under `key`.
     pub(crate) fn seal(&self, key: &[u8; 32]) -> Vec<u8> {
         let mut slot = vec![0; SLOT_BYTES];
-        slot[..8].copy_from_slice(MAGIC);
-        slot[8..40].copy_from_slice(&self.scope);
-        slot[40..48].copy_from_slice(&self.generation.to_be_bytes());
-        slot[48..56].copy_from_slice(&self.floor_ms.to_be_bytes());
+        slot[HEADER_MAGIC_RANGE].copy_from_slice(MAGIC);
+        slot[HEADER_SCOPE_RANGE].copy_from_slice(&self.scope);
+        slot[HEADER_GENERATION_RANGE].copy_from_slice(&self.generation.to_be_bytes());
+        slot[HEADER_FLOOR_MS_RANGE].copy_from_slice(&self.floor_ms.to_be_bytes());
         let count = u32::try_from(self.records.len()).unwrap_or(u32::MAX);
-        slot[56..60].copy_from_slice(&count.to_be_bytes());
-        slot[60..TAG_START].copy_from_slice(&self.predecessor);
+        slot[HEADER_COUNT_RANGE].copy_from_slice(&count.to_be_bytes());
+        slot[HEADER_PREDECESSOR_RANGE].copy_from_slice(&self.predecessor);
         for (index, record) in self.records.iter().take(MAX_EVIDENCE_ENTRIES).enumerate() {
             let at = HEADER_BYTES + index * RECORD_BYTES;
-            slot[at..at + 32].copy_from_slice(&record.identity);
-            slot[at + 32..at + 64].copy_from_slice(&record.digest);
-            slot[at + 64..at + 72].copy_from_slice(&record.expires_at_ms.to_be_bytes());
-            slot[at + 72..at + 80].copy_from_slice(&record.generation.to_be_bytes());
-            slot[at + 80..at + 88].copy_from_slice(&record.sequence.to_be_bytes());
-            slot[at + 88] = record.state as u8;
+            let entry = &mut slot[at..at + RECORD_BYTES];
+            entry[RECORD_IDENTITY_RANGE].copy_from_slice(&record.identity);
+            entry[RECORD_DIGEST_RANGE].copy_from_slice(&record.digest);
+            entry[RECORD_EXPIRES_AT_RANGE].copy_from_slice(&record.expires_at_ms.to_be_bytes());
+            entry[RECORD_GENERATION_RANGE].copy_from_slice(&record.generation.to_be_bytes());
+            entry[RECORD_SEQUENCE_RANGE].copy_from_slice(&record.sequence.to_be_bytes());
+            entry[RECORD_STATE_OFFSET] = record.state as u8;
         }
         apply_tag(&mut slot, key);
         slot
@@ -261,10 +281,12 @@ pub(crate) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> 
         return Err("length");
     }
     let layout = "layout";
-    if &slot[..8] != MAGIC {
+    if &slot[HEADER_MAGIC_RANGE] != MAGIC {
         return Err(layout);
     }
-    let count = u32::from_be_bytes([slot[56], slot[57], slot[58], slot[59]]) as usize;
+    let mut count_bytes = [0; 4];
+    count_bytes.copy_from_slice(&slot[HEADER_COUNT_RANGE]);
+    let count = u32::from_be_bytes(count_bytes) as usize;
     if count > MAX_EVIDENCE_ENTRIES {
         return Err(layout);
     }
@@ -275,13 +297,14 @@ pub(crate) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> 
     let mut records: Vec<EvidenceRecord> = Vec::with_capacity(count);
     let mut digests = HashSet::with_capacity(count);
     for at in (HEADER_BYTES..end).step_by(RECORD_BYTES) {
+        let entry = &slot[at..at + RECORD_BYTES];
         let record = EvidenceRecord {
-            identity: hash32(&slot[at..at + 32]),
-            digest: hash32(&slot[at + 32..at + 64]),
-            expires_at_ms: be64(&slot[at + 64..at + 72]),
-            generation: be64(&slot[at + 72..at + 80]),
-            sequence: be64(&slot[at + 80..at + 88]),
-            state: match slot[at + 88] {
+            identity: hash32(&entry[RECORD_IDENTITY_RANGE]),
+            digest: hash32(&entry[RECORD_DIGEST_RANGE]),
+            expires_at_ms: be64(&entry[RECORD_EXPIRES_AT_RANGE]),
+            generation: be64(&entry[RECORD_GENERATION_RANGE]),
+            sequence: be64(&entry[RECORD_SEQUENCE_RANGE]),
+            state: match entry[RECORD_STATE_OFFSET] {
                 0 => RecordState::Reserved,
                 1 => RecordState::Queued,
                 2 => RecordState::Delivered,
@@ -314,10 +337,10 @@ pub(crate) fn decode_layout(slot: &[u8]) -> Result<EvidenceImage, &'static str> 
         records.push(record);
     }
     Ok(EvidenceImage {
-        scope: hash32(&slot[8..40]),
-        generation: be64(&slot[40..48]),
-        floor_ms: be64(&slot[48..56]),
-        predecessor: hash32(&slot[60..TAG_START]),
+        scope: hash32(&slot[HEADER_SCOPE_RANGE]),
+        generation: be64(&slot[HEADER_GENERATION_RANGE]),
+        floor_ms: be64(&slot[HEADER_FLOOR_MS_RANGE]),
+        predecessor: hash32(&slot[HEADER_PREDECESSOR_RANGE]),
         records,
     })
 }
@@ -340,11 +363,7 @@ pub fn evidence_scope(service: &str, account: &str) -> [u8; 32] {
 /// The two slot paths of the log at `log_path`.
 pub(crate) fn slot_paths(log_path: &Path) -> [PathBuf; 2] {
     let outbox = super::outbox::outbox_path(log_path);
-    [".evidence.0", ".evidence.1"].map(|suffix| {
-        let mut name = outbox.as_os_str().to_os_string();
-        name.push(suffix);
-        PathBuf::from(name)
-    })
+    [".evidence.0", ".evidence.1"].map(|suffix| super::outbox::append_path_suffix(&outbox, suffix))
 }
 
 /// Reads at most one byte more than a slot holds. A missing file reads as
@@ -403,21 +422,15 @@ pub(crate) fn select(
         None => Err("missing image"),
         Some(bytes) => decode(bytes, key).map(|image| (image, head(bytes))),
     });
-    let valid: Vec<&(EvidenceImage, [u8; 32])> = decoded.iter().flatten().collect();
-    let newer: Vec<&&(EvidenceImage, [u8; 32])> = valid
+    if let Some((top, top_head)) = decoded
         .iter()
+        .flatten()
         .filter(|(image, _)| image.scope == *scope && image.generation > generation)
-        .collect();
-    if let Some((top, top_head)) = newer
-        .iter()
-        .copied()
-        .copied()
         .max_by_key(|(image, _)| image.generation)
     {
-        if newer
-            .iter()
-            .any(|(image, image_head)| image.generation == top.generation && image_head != top_head)
-        {
+        if decoded.iter().flatten().any(|(image, image_head)| {
+            image.scope == *scope && image.generation == top.generation && image_head != top_head
+        }) {
             return Err("owner rollback");
         }
         return Ok(Selected::Newer {
@@ -425,7 +438,9 @@ pub(crate) fn select(
             head: *top_head,
         });
     }
-    for (image, image_head) in &valid {
+    let mut saw_valid = false;
+    for (image, image_head) in decoded.iter().flatten() {
+        saw_valid = true;
         if image_head == committed && image.generation == generation {
             if image.scope != *scope {
                 return Err("scope");
@@ -433,7 +448,7 @@ pub(crate) fn select(
             return Ok(Selected::Current(image.clone()));
         }
     }
-    if !valid.is_empty() {
+    if saw_valid {
         return Err("head");
     }
     Err(decoded
@@ -702,11 +717,11 @@ pub(crate) mod tests {
             Err("layout")
         );
         let mut state = image(1, vec![delivered(1)]).seal(&KEY);
-        state[124 + 88] = 4;
+        state[HEADER_BYTES + RECORD_STATE_OFFSET] = 4;
         apply_tag(&mut state, &KEY);
         assert_eq!(decode(&state, &KEY), Err("layout"));
         let mut padding = image(1, vec![delivered(1)]).seal(&KEY);
-        padding[124 + 89] = 1;
+        padding[HEADER_BYTES + RECORD_BYTES] = 1;
         apply_tag(&mut padding, &KEY);
         assert_eq!(decode(&padding, &KEY), Err("layout"));
     }
@@ -733,6 +748,13 @@ pub(crate) mod tests {
         assert_eq!(decode(&slot[..SLOT_BYTES - 1], &KEY), Err("length"));
         assert_eq!(read_slot(&dir.path().join("absent")).unwrap(), None);
         assert_eq!(decode(&slot, &KEY).unwrap().records, vec![delivered(1)]);
+        assert_eq!(
+            slot_paths(Path::new("audit.jsonl")),
+            [
+                PathBuf::from("audit.jsonl.outbox.evidence.0"),
+                PathBuf::from("audit.jsonl.outbox.evidence.1"),
+            ]
+        );
     }
 
     #[test]

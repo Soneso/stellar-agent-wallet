@@ -47,10 +47,10 @@
 //!
 //! # Canonical-form contract
 //!
-//! The `previous_entry_hash` field is set to `""` (empty string — NOT JSON
+//! The `previous_entry_hash` field is set to `""` (empty string, NOT JSON
 //! `null`) when computing the hash-input body.  Fields appear in
 //! struct-declaration order.  Strings are passed through as-is (no Unicode
-//! normalisation enforced; operators MUST NOT use mixed-form Unicode in
+//! normalization enforced; operators MUST NOT use mixed-form Unicode in
 //! tool/chain_id/decision_reason).  Numbers are JSON integers only.
 //!
 //! # First-entry-per-file rule
@@ -59,7 +59,7 @@
 //!   `previous_entry_hash = SHA-256([0u8; 32])` (the
 //!   [`crate::audit_log::chain::ZERO_BLOCK_HASH`]).
 //! - **Subsequent files'** first entries chain via the rotation handoff
-//!   entry's hash — NOT the zero-block hash.  The zero-block hash is only
+//!   entry's hash, NOT the zero-block hash.  The zero-block hash is only
 //!   used for the very first file in the chain.
 //!
 //! # Per-rotation hash-chain bridge
@@ -89,8 +89,8 @@
 //! [`AuditWriter::open`] acquires an exclusive advisory lock via
 //! `std::fs::File::try_lock()` (stable Rust 1.89; exclusive by default) on a
 //! **sidecar** lock file (`<profile>.jsonl.lock`), never on the log file
-//! itself — see `audit_log::lock` and the "Single-writer invariant" section of
-//! `writer.rs` for why. A second process attempting to open the same profile
+//! itself (see `audit_log::lock` and the "Single-writer invariant" section of
+//! `writer.rs` for why). A second process attempting to open the same profile
 //! receives [`crate::audit_log::WriterError::FileLocked`]. Because the log
 //! file itself carries no OS lock, readers ([`crate::audit_log::reader::AuditReader`],
 //! [`crate::audit_log::verify::verify_log`]) can scan it freely while a writer is alive, on
@@ -127,7 +127,7 @@
 //! # Reserved event kinds
 //!
 //! `PluginInvoked` is declared in [`EventKind`] but not currently emitted by
-//! this crate; it is recognised by `audit verify` so future additions require
+//! this crate; it is recognized by `audit verify` so future additions require
 //! no retroactive schema change. `AuditRotationHandoff` is emitted at every
 //! rotation; see the "Per-rotation hash-chain bridge" section above.
 //! `WalletMlockFailed` is emitted by the CLI's secret-env signer ceremony

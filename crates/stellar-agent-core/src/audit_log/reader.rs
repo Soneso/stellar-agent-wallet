@@ -1,6 +1,6 @@
 //! Audit-log reader that reconstructs signer-set state from the hash-chained log.
 //!
-//! Provides [`AuditReader`] — a read-side companion to [`AuditWriter`] that
+//! Provides [`AuditReader`], a read-side companion to [`AuditWriter`] that
 //! scans the rotated log-file chain in reverse-chronological order to find the
 //! most-recent signer-set state row for a rule of a smart account, of either
 //! row version.
@@ -48,13 +48,13 @@
 //! Integrity errors (`ChainBroken`, `RotationGap`, `HmacMismatch`,
 //! `HmacSidecarMissing`, `ParseError`) MUST propagate and MUST NOT be
 //! reinterpreted as `Ok(None)`. `Ok(None)` is reserved for "full chain
-//! traversal completed cleanly with no matching row" — it never silently masks
+//! traversal completed cleanly with no matching row"; it never silently masks
 //! integrity violations.
 //!
 //! # Reader consistency posture
 //!
 //! `AuditWriter` places no OS lock on the log file itself (the exclusive lock
-//! lives on a sidecar file — see `writer::lock_sidecar_path` and
+//! lives on a sidecar file; see `writer::lock_sidecar_path` and
 //! `crate::audit_log::lock`), so a reader may observe the log directory
 //! mid-write or mid-rotation, on every platform:
 //!
@@ -82,7 +82,7 @@
 //!   the absence is treated exactly as before: [`AuditLogIntegrityError::RotationGap`]
 //!   for a non-active missing file, or "empty log" for an active file absent
 //!   with no rotated siblings. This bounded tolerance never turns a genuine
-//!   integrity violation into `Ok` — it only delays, by a few milliseconds at
+//!   integrity violation into `Ok`; it only delays, by a few milliseconds at
 //!   most, the point at which a still-absent file is reported as a gap.
 
 use std::{
@@ -104,7 +104,8 @@ use super::{
     signer_set::{ObservedSignerSet, SignerSetSnapshotV2, SignerSetView, SignerSetViewPayload},
     verify::{VerifyError, WalkedRows},
     writer::{
-        AuditWriter, is_rotated_sibling, prune_marker_path, wait_out_transient_rotation_window,
+        AuditWriter, collect_sorted_rotated_siblings, prune_marker_path,
+        wait_out_transient_rotation_window,
     },
 };
 
@@ -498,7 +499,7 @@ pub type AuditLogIntegrityError = VerifyError;
 /// Obtain via [`AuditReader::new`]; then call
 /// [`AuditReader::find_latest_signer_set_view`] to scan the rotated log chain.
 pub struct AuditReader {
-    /// Shared writer mutex — acquired for the full duration of each scan.
+    /// Shared writer mutex, acquired for the full duration of each scan.
     ///
     /// Sharing the writer's mutex eliminates intra-process reader/writer races:
     /// a writer cannot append while the reader traverses the log. Because the
@@ -617,14 +618,14 @@ impl AuditReader {
     ///
     /// # Errors
     ///
-    /// - [`AuditLogIntegrityError::ChainBroken`] — hash chain break at a
+    /// - [`AuditLogIntegrityError::ChainBroken`]: hash chain break at a
     ///   specific line, or a broken bridge or tip (integrity violation, not a
     ///   configuration error).
-    /// - [`AuditLogIntegrityError::RotationGap`] — a rotated file in the chain
+    /// - [`AuditLogIntegrityError::RotationGap`]: a rotated file in the chain
     ///   is missing, or the active file is missing while archives exist.
-    /// - [`AuditLogIntegrityError::HmacMismatch`] — chain-root HMAC tag did
+    /// - [`AuditLogIntegrityError::HmacMismatch`]: chain-root HMAC tag did
     ///   not verify (only when `hmac_key` is `Some`).
-    /// - [`AuditLogIntegrityError::HmacSidecarMissing`] — HMAC key provided
+    /// - [`AuditLogIntegrityError::HmacSidecarMissing`]: HMAC key provided
     ///   but per-file sidecar is absent (integrity violation).
     /// - [`AuditLogIntegrityError::ParseError`]: a log line inside the bound
     ///   could not be parsed as an [`AuditEntry`], or a version-2 state row
@@ -758,11 +759,11 @@ impl AuditReader {
     ///
     /// # Returns
     ///
-    /// - `Ok(ids)` — sorted `Vec<u32>` of rule IDs the audit log believes are
+    /// - `Ok(ids)`: sorted `Vec<u32>` of rule IDs the audit log believes are
     ///   installed. Empty when no matching rows exist or when every
     ///   `SaContextRuleCreated` entry for this address has a corresponding
     ///   `SaContextRuleDeleted` entry.
-    /// - `Err(AuditLogIntegrityError)` — integrity violation or I/O error; MUST
+    /// - `Err(AuditLogIntegrityError)`: integrity violation or I/O error; MUST
     ///   NOT be silently mapped to `Ok(vec![])`.
     ///
     /// # Errors
@@ -800,7 +801,6 @@ impl AuditReader {
                 }
             }
         }
-        // Live = created - deleted.
         let mut live: Vec<u32> = created_ids.difference(&deleted_ids).copied().collect();
         live.sort_unstable();
         Ok(live)
@@ -821,15 +821,15 @@ impl AuditReader {
     ///
     /// # Returns
     ///
-    /// - `Ok(vec)` — a possibly-empty list of `(operation_id_full_hex,
+    /// - `Ok(vec)`: a possibly-empty list of `(operation_id_full_hex,
     ///   scheduled_request_id, timelock_redacted)` tuples for operations that
     ///   do not have a corresponding cancel or execute row.
     ///
     /// # Errors
     ///
-    /// - [`AuditLogIntegrityError::ParseError`] — a log line could not be parsed.
-    /// - [`AuditLogIntegrityError::ChainBroken`] — hash chain break detected.
-    /// - [`AuditLogIntegrityError::Io`] — filesystem or mutex-poison error.
+    /// - [`AuditLogIntegrityError::ParseError`]: a log line could not be parsed.
+    /// - [`AuditLogIntegrityError::ChainBroken`]: hash chain break detected.
+    /// - [`AuditLogIntegrityError::Io`]: filesystem or mutex-poison error.
     pub fn find_pending_timelock_operations(
         &self,
         timelock_contract_redacted: &str,
@@ -877,7 +877,6 @@ impl AuditReader {
                 }
             }
         }
-        // Pending = scheduled - (cancelled ∪ executed).
         let pending: Vec<(String, String, String)> = scheduled_ops
             .into_iter()
             .filter(|(op_id, _)| !cancelled_or_executed.contains(op_id))
@@ -904,11 +903,11 @@ fn all_pin_records(
         let file = file?;
         let mut this_file: std::collections::HashMap<(u32, String), ContextRulePinRecord> =
             std::collections::HashMap::new();
-        for (line, entry) in &file.rows {
+        for (span, entry) in &file.rows {
             if let Some(row) = PinRow::from_event_kind(&entry.event_kind) {
                 this_file.insert(
                     (row.rule_id, row.smart_account.to_owned()),
-                    row.record(*line)?,
+                    row.record(span.line)?,
                 );
             } else if let EventKind::SaContextRuleDeleted {
                 rule_id,
@@ -984,8 +983,8 @@ pub fn scan_all_context_rule_pin_records_unanchored(
 /// present, re-scans the directory a small bounded number of times while the
 /// writer's sidecar lock is observably held by a live writer, tolerating the
 /// microsecond-scale window `AuditWriter::rotate` opens between archiving the
-/// old active file and creating the new one — see the module-level "Reader
-/// consistency posture" section. This never masks a genuine gap: callers
+/// old active file and creating the new one (see the module-level "Reader
+/// consistency posture" section). This never masks a genuine gap: callers
 /// still see the active file missing (and, when siblings are present, still
 /// get `RotationGap`) if it never reappears within the bound.
 pub(super) fn collect_files_newest_first(
@@ -1019,34 +1018,34 @@ fn scan_files_newest_first(log_path: &Path) -> Result<Vec<PathBuf>, AuditLogInte
             detail: "audit log path has no UTF-8 file name".to_owned(),
         })?;
 
-    let mut rotated: Vec<PathBuf> = Vec::new();
-    if dir.exists() {
+    let mut rotated: Vec<PathBuf> = if dir.exists() {
         #[cfg(any(test, feature = "test-helpers"))]
         let entries = read_audit_dir_for_test(dir, || std::fs::read_dir(dir))
             .map_err(AuditLogIntegrityError::Io)?;
         #[cfg(not(any(test, feature = "test-helpers")))]
         let entries = std::fs::read_dir(dir).map_err(AuditLogIntegrityError::Io)?;
-        for entry_result in entries {
-            let path = entry_result.map_err(AuditLogIntegrityError::Io)?.path();
-            let is_rotated = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(|name| is_rotated_sibling(stem, name))
-                .unwrap_or(false);
-            if is_rotated {
-                rotated.push(path);
-            }
-        }
-    }
+        collect_rotated_siblings_for_reader(entries.map(|entry| entry.map(|e| e.path())), stem)?
+    } else {
+        Vec::new()
+    };
 
-    // Sort rotated files oldest-first, then reverse to get newest-first.
-    rotated.sort();
     rotated.reverse();
 
-    // Scan order: active file first, then rotated newest-first.
     let mut chain = vec![log_path.to_path_buf()];
     chain.extend(rotated);
     Ok(chain)
+}
+
+fn collect_rotated_siblings_for_reader(
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    stem: &str,
+) -> Result<Vec<PathBuf>, AuditLogIntegrityError> {
+    collect_sorted_rotated_siblings(
+        entries,
+        stem,
+        |err| Err(AuditLogIntegrityError::Io(err)),
+        None,
+    )
 }
 
 /// Test-only seam that fails [`std::fs::read_dir`] for one audit directory with
@@ -1140,22 +1139,9 @@ struct BoundedFile {
     /// The file's basename.
     name: String,
     /// The file's entries inside the walk's bound, oldest first, with their
-    /// one-based lines, and without the entries an `audit_entries_quarantined`
+    /// line and byte spans, and without the entries an `audit_entries_quarantined`
     /// row covers.
-    rows: Vec<(usize, AuditEntry)>,
-    /// Where every entry of the file lies, quarantined entries included,
-    /// ordered by line.
-    spans: Vec<RowSpan>,
-}
-
-impl BoundedFile {
-    /// Where the entry at one-based `line` lies in the file.
-    fn span(&self, line: usize) -> Option<RowSpan> {
-        self.spans
-            .binary_search_by_key(&line, |span| span.line)
-            .ok()
-            .map(|at| self.spans[at])
-    }
+    rows: Vec<(RowSpan, AuditEntry)>,
 }
 
 /// Where one entry lies in its file: its one-based line, the byte offset of
@@ -1173,6 +1159,16 @@ struct WriterBound {
     end_offset: u64,
     segment_start: String,
     last_hash: String,
+}
+
+impl WriterBound {
+    fn from_writer(writer: &AuditWriter) -> Self {
+        Self {
+            end_offset: writer.end_offset(),
+            segment_start: super::chain::encode_hash(writer.segment_start_hash()),
+            last_hash: writer.last_entry_hash().to_owned(),
+        }
+    }
 }
 
 /// The files of one log, newest first, read and checked one at a time.
@@ -1216,12 +1212,11 @@ fn bounded_files<'k>(
     writer: &AuditWriter,
     hmac_key: Option<&'k [u8; 32]>,
 ) -> Result<BoundedFiles<'k>, AuditLogIntegrityError> {
-    let bound = WriterBound {
-        end_offset: writer.end_offset(),
-        segment_start: super::chain::encode_hash(writer.segment_start_hash()),
-        last_hash: writer.last_entry_hash().to_owned(),
-    };
-    walk_files(writer.path(), Some(bound), hmac_key)
+    walk_files(
+        writer.path(),
+        Some(WriterBound::from_writer(writer)),
+        hmac_key,
+    )
 }
 
 /// The walk of the log at `log_path` without a writer: the whole active file
@@ -1269,11 +1264,7 @@ fn resumed_bounded_files(
         log_path: writer.path().to_path_buf(),
         has_rotated: listing.len() > 1,
         files: uncovered.into_iter(),
-        bound: Some(WriterBound {
-            end_offset: writer.end_offset(),
-            segment_start: super::chain::encode_hash(writer.segment_start_hash()),
-            last_hash: writer.last_entry_hash().to_owned(),
-        }),
+        bound: Some(WriterBound::from_writer(writer)),
         hmac_key: None,
         expected_tip,
         failed: false,
@@ -1347,7 +1338,6 @@ impl BoundedFiles<'_> {
             return Ok(BoundedFile {
                 name,
                 rows: Vec::new(),
-                spans: Vec::new(),
             });
         }
         let limit = self.bound.as_ref().map(|bound| bound.end_offset);
@@ -1368,7 +1358,6 @@ impl BoundedFiles<'_> {
         Ok(BoundedFile {
             name,
             rows: drop_quarantined(read.rows),
-            spans: read.spans,
         })
     }
 
@@ -1390,7 +1379,6 @@ impl BoundedFiles<'_> {
         Ok(BoundedFile {
             name,
             rows: drop_quarantined(read.rows),
-            spans: read.spans,
         })
     }
 }
@@ -1398,9 +1386,7 @@ impl BoundedFiles<'_> {
 /// One file's entries as read, before quarantine filtering.
 #[derive(Debug)]
 struct FileRows {
-    rows: Vec<(usize, AuditEntry)>,
-    /// Where each entry of `rows` lies in the file, in the same order.
-    spans: Vec<RowSpan>,
+    rows: Vec<(RowSpan, AuditEntry)>,
     /// The first entry's `previous_entry_hash`.
     first_prev: Option<String>,
     /// The last entry's chain hash.
@@ -1431,7 +1417,6 @@ fn read_file_rows(
     let file = open_regular_file(path)?;
     let mut reader = BufReader::new(file.take(limit.unwrap_or(u64::MAX)));
     let mut rows = Vec::new();
-    let mut spans = Vec::new();
     let mut expected_prev = first_prev.map(str::to_owned);
     let mut first = None;
     let mut last_hash = None;
@@ -1492,16 +1477,17 @@ fn read_file_rows(
         expected_prev = Some(hash.clone());
         last_hash = Some(hash);
         last_line = line_number;
-        rows.push((line_number, entry));
-        spans.push(RowSpan {
-            line: line_number,
-            offset: start,
-            len: read as u64,
-        });
+        rows.push((
+            RowSpan {
+                line: line_number,
+                offset: start,
+                len: read as u64,
+            },
+            entry,
+        ));
     }
     Ok(FileRows {
         rows,
-        spans,
         first_prev: first,
         last_hash,
         last_line,
@@ -1512,7 +1498,7 @@ fn read_file_rows(
 /// as [`super::verify::quarantine_coverage`] decides it: a quarantine row
 /// covers the entries directly before it only when no later quarantine row
 /// that takes effect covers it.
-fn drop_quarantined(rows: Vec<(usize, AuditEntry)>) -> Vec<(usize, AuditEntry)> {
+fn drop_quarantined(rows: Vec<(RowSpan, AuditEntry)>) -> Vec<(RowSpan, AuditEntry)> {
     let quarantine: Vec<Option<u64>> = rows
         .iter()
         .map(|(_, entry)| match entry.event_kind {
@@ -1552,12 +1538,12 @@ fn latest_signer_set_view(
     key: SignerSetKey<'_>,
 ) -> Result<Option<SignerSetViewPayload>, AuditLogIntegrityError> {
     let mut best = None;
-    for (line, entry) in &file.rows {
+    for (span, entry) in &file.rows {
         if let Some(snapshot) = v2_snapshot(&entry.event_kind)
             && let Err(e) = snapshot.validate()
         {
             return Err(AuditLogIntegrityError::ParseError {
-                line: *line,
+                line: span.line,
                 detail: e.to_string(),
             });
         }
@@ -1566,14 +1552,14 @@ fn latest_signer_set_view(
                 entry
                     .canonical_json_body()
                     .map_err(|e| AuditLogIntegrityError::ParseError {
-                        line: *line,
+                        line: span.line,
                         detail: e.to_string(),
                     })?;
             let row_hash: [u8; 32] = Sha256::digest(&body).into();
             best = Some(SignerSetViewPayload::new(
                 view,
                 row_hash,
-                *line,
+                span.line,
                 file.name.clone(),
             ));
         }
@@ -1589,14 +1575,14 @@ fn latest_pin_record(
     smart_account_redacted: &str,
 ) -> Result<Option<ContextRulePinRecord>, AuditLogIntegrityError> {
     let mut best = None;
-    for (line, entry) in &file.rows {
+    for (span, entry) in &file.rows {
         // The file is read oldest to newest, so the last match is the newest
         // record.
         if let Some(row) = PinRow::from_event_kind(&entry.event_kind)
             && row.rule_id == rule_id
             && row.smart_account == smart_account_redacted
         {
-            best = Some(row.record(*line)?);
+            best = Some(row.record(span.line)?);
         }
     }
     Ok(best)
@@ -1636,7 +1622,7 @@ fn v2_snapshot(kind: &EventKind) -> Option<&SignerSetSnapshotV2> {
 /// state is structurally valid as deserialized: deserialization enforces the
 /// variant tag and field shapes (JSON type correctness). However,
 /// the `External` variant's `verifier_contract` C-strkey is NOT validated as a
-/// well-formed strkey here — that validation happens downstream in
+/// well-formed strkey here; that validation happens downstream in
 /// [`signer_set::signer_pubkey_canonical_body`] when the canonical body is
 /// computed. Consumers that call `signer_pubkey_canonical_body` on values
 /// derived from this function must handle the
@@ -1966,7 +1952,7 @@ impl IndexedTip {
             end_offset: writer.end_offset(),
             last_hash: writer.last_entry_hash().to_owned(),
             segment_start: *writer.segment_start_hash(),
-            active: file_identity(writer.active_file()).ok(),
+            active: FileIdentity::of_file(writer.active_file()).ok(),
         }
     }
 
@@ -1975,40 +1961,10 @@ impl IndexedTip {
     fn names_opened(&self, file: &std::fs::File) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|active| file_identity(file).is_ok_and(|opened| &opened == active))
+            .is_some_and(|active| FileIdentity::of_file(file).is_ok_and(|opened| &opened == active))
             && file
                 .metadata()
                 .is_ok_and(|metadata| metadata.len() >= self.end_offset)
-    }
-}
-
-/// The identity of the open file `file`, independent of any path.
-fn file_identity(file: &std::fs::File) -> std::io::Result<FileIdentity> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = file.metadata()?;
-        Ok(FileIdentity::Unix {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
-    }
-    #[cfg(windows)]
-    {
-        let (volume_serial, file_index) =
-            stellar_agent_windows_identity::file_identity(file).map_err(std::io::Error::other)?;
-        Ok(FileIdentity::Windows {
-            volume_serial,
-            file_index,
-        })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = file;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "file identity unavailable",
-        ))
     }
 }
 
@@ -2038,8 +1994,10 @@ struct IndexedFile {
 /// The settlement facts of a newest-first prefix of one listing.
 #[derive(Debug)]
 struct IndexView {
-    /// The listing the view describes, newest first, the active file first.
-    files: Vec<IndexedFile>,
+    /// The active file, always present as the first file of the listing.
+    active: IndexedFile,
+    /// Rotated archives in the listing, newest first.
+    archives: Vec<IndexedFile>,
     /// How many files, from the newest, the view covers.
     covered: usize,
     /// The hash the next uncovered file must end on, as the walk held it.
@@ -2051,17 +2009,30 @@ struct IndexView {
 }
 
 impl IndexView {
-    fn complete(&self) -> bool {
-        self.covered == self.files.len()
+    fn file_count(&self) -> usize {
+        1 + self.archives.len()
     }
 
-    fn describes(&self, listing: &[PathBuf], tip: &IndexedTip) -> bool {
+    fn file_id(&self, index: usize) -> u64 {
+        if index == 0 {
+            self.active.id
+        } else {
+            self.archives[index - 1].id
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.covered == self.file_count()
+    }
+
+    fn describes(&self, active: &Path, archives: &[PathBuf], tip: &IndexedTip) -> bool {
         self.tip == *tip
-            && self.files.len() == listing.len()
+            && self.active.path == active
+            && self.archives.len() == archives.len()
             && self
-                .files
+                .archives
                 .iter()
-                .zip(listing)
+                .zip(archives)
                 .all(|(file, path)| file.path == *path)
     }
 
@@ -2073,25 +2044,21 @@ impl IndexView {
         file: u64,
         rows: impl DoubleEndedIterator<Item = (&'r RowSettlement, u64, u64)>,
     ) {
-        let mut found = HashMap::new();
         for (settlement, offset, len) in rows.rev() {
             let (hash, kind) = match settlement {
                 RowSettlement::Pending(hash) => (hash, LatestKind::Pending { offset, len }),
                 RowSettlement::Settled(hash) => (hash, LatestKind::Settled),
                 RowSettlement::Quarantine(_) | RowSettlement::Other => continue,
             };
-            if !self.latest.contains_key(hash) {
-                found
-                    .entry(hash.clone())
-                    .or_insert(LatestRow { file, kind });
-            }
+            self.latest
+                .entry(hash.clone())
+                .or_insert(LatestRow { file, kind });
         }
-        self.latest.extend(found);
     }
 
     fn path_of(&self, file: u64) -> Option<&Path> {
-        self.files
-            .iter()
+        std::iter::once(&self.active)
+            .chain(&self.archives)
             .find(|indexed| indexed.id == file)
             .map(|indexed| indexed.path.as_path())
     }
@@ -2103,25 +2070,31 @@ struct IndexState {
     next_id: u64,
 }
 
-impl IndexState {
-    fn fresh_view(&mut self, listing: Vec<PathBuf>, tip: IndexedTip) -> IndexView {
-        let files = listing
-            .into_iter()
-            .map(|path| {
-                self.next_id += 1;
-                IndexedFile {
-                    path,
-                    id: self.next_id,
-                }
-            })
-            .collect();
-        IndexView {
-            files,
-            covered: 0,
-            expected_tip: None,
-            tip,
-            latest: HashMap::new(),
-        }
+fn fresh_view(
+    next_id: &mut u64,
+    active_path: PathBuf,
+    archive_paths: Vec<PathBuf>,
+    tip: IndexedTip,
+) -> IndexView {
+    *next_id += 1;
+    let active = IndexedFile {
+        path: active_path,
+        id: *next_id,
+    };
+    let archives = archive_paths
+        .into_iter()
+        .map(|path| {
+            *next_id += 1;
+            IndexedFile { path, id: *next_id }
+        })
+        .collect();
+    IndexView {
+        active,
+        archives,
+        covered: 0,
+        expected_tip: None,
+        tip,
+        latest: HashMap::new(),
     }
 }
 
@@ -2175,18 +2148,24 @@ impl SettlementIndex {
         let mut state = self.state();
         state.view = None;
         let segment_start = super::chain::encode_hash(&tip.segment_start);
+        let Some((active, archives)) = rows.files.split_last() else {
+            return;
+        };
         let matches = rows.exact
             && walk_tip == Some(tip.last_hash.as_str())
-            && rows.files.last().is_some_and(|active| {
-                active.path == log_path && active.initial_prev_hash == segment_start
-            });
+            && active.path == log_path
+            && active.initial_prev_hash == segment_start;
         if !matches {
             return;
         }
-        let listing = rows.files.iter().rev().map(|file| file.path.clone());
-        let mut view = state.fresh_view(listing.collect(), tip);
+        let archive_paths = archives
+            .iter()
+            .rev()
+            .map(|file| file.path.clone())
+            .collect();
+        let mut view = fresh_view(&mut state.next_id, active.path.clone(), archive_paths, tip);
         for (at, walked) in rows.files.iter().rev().enumerate() {
-            let id = view.files[at].id;
+            let id = view.file_id(at);
             view.absorb(
                 id,
                 walked
@@ -2195,7 +2174,7 @@ impl SettlementIndex {
                     .map(|row| (&row.settlement, row.offset, row.len)),
             );
         }
-        view.covered = view.files.len();
+        view.covered = view.file_count();
         state.view = Some(view);
     }
 
@@ -2218,10 +2197,7 @@ impl SettlementIndex {
             state.view = None;
             return;
         };
-        let Some(active) = view.files.first().map(|file| file.id) else {
-            state.view = None;
-            return;
-        };
+        let active = view.active.id;
         let kind = match settlement {
             RowSettlement::Pending(hash) => Some((hash, LatestKind::Pending { offset, len })),
             RowSettlement::Settled(hash) => Some((hash, LatestKind::Settled)),
@@ -2242,30 +2218,31 @@ impl SettlementIndex {
     /// to `after`.
     pub(super) fn rotated(&self, before: &IndexedTip, archive: &Path, after: IndexedTip) {
         let mut state = self.state();
-        let usable = state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.tip == *before && view.covered > 0);
-        if !usable {
-            state.view = None;
-            return;
+        let IndexState { view, next_id } = &mut *state;
+        match view {
+            Some(view) if view.tip == *before && view.covered > 0 => {
+                *next_id += 1;
+                let id = *next_id;
+                let active_path = view.active.path.clone();
+                let archived = std::mem::replace(
+                    &mut view.active,
+                    IndexedFile {
+                        path: active_path,
+                        id,
+                    },
+                );
+                view.archives.insert(
+                    0,
+                    IndexedFile {
+                        path: archive.to_path_buf(),
+                        id: archived.id,
+                    },
+                );
+                view.covered += 1;
+                view.tip = after;
+            }
+            _ => *view = None,
         }
-        state.next_id += 1;
-        let id = state.next_id;
-        let Some(view) = state.view.as_mut() else {
-            return;
-        };
-        let active_path = view.files[0].path.clone();
-        view.files[0].path = archive.to_path_buf();
-        view.files.insert(
-            0,
-            IndexedFile {
-                path: active_path,
-                id,
-            },
-        );
-        view.covered += 1;
-        view.tip = after;
     }
 
     /// Records the writer's prune of `archive`, the oldest retained file:
@@ -2275,13 +2252,14 @@ impl SettlementIndex {
         let Some(view) = state.view.as_mut() else {
             return;
         };
-        if view.files.last().is_none_or(|file| file.path != archive) || view.files.len() < 2 {
+        if view.archives.last().is_none_or(|file| file.path != archive) {
             state.view = None;
             return;
         }
-        let at = view.files.len() - 1;
-        let removed = view.files.remove(at);
-        if at < view.covered {
+        let at = view.archives.len();
+        if let Some(removed) = view.archives.pop()
+            && at < view.covered
+        {
             view.covered -= 1;
             view.latest.retain(|_, latest| latest.file != removed.id);
         }
@@ -2304,11 +2282,13 @@ impl SettlementIndex {
         // replaced, or shortened active file, so a file that does not open,
         // is not the one the tip names, or is shorter than the tip discards
         // the view, and the walk answers with its own refusal.
-        let opened = listing
-            .first()
-            .and_then(|active| open_regular_file(active).ok())
-            .filter(|opened| tip.names_opened(opened));
-        let Some(_active) = opened else {
+        let opened = listing.split_first().and_then(|(active, archives)| {
+            open_regular_file(active)
+                .ok()
+                .filter(|opened| tip.names_opened(opened))
+                .map(|opened| (active, archives, opened))
+        });
+        let Some((active_path, archive_paths, _active)) = opened else {
             state.view = None;
             drop(state);
             return settlement_walk(writer, envelope_hash);
@@ -2317,16 +2297,15 @@ impl SettlementIndex {
         // answer below; a later change of the path reaches the next lookup.
         #[cfg(test)]
         lookup_hook::run_after_validation();
-        if !state
-            .view
-            .as_ref()
-            .is_some_and(|view| view.describes(&listing, &tip))
-        {
-            let view = state.fresh_view(listing.clone(), tip);
-            state.view = Some(view);
-        }
-        let Some(view) = state.view.as_mut() else {
-            return settlement_walk(writer, envelope_hash);
+        let IndexState { view, next_id } = &mut *state;
+        let view = match view {
+            Some(existing) if existing.describes(active_path, archive_paths, &tip) => existing,
+            slot => slot.insert(fresh_view(
+                next_id,
+                active_path.clone(),
+                archive_paths.to_vec(),
+                tip,
+            )),
         };
         if !view.latest.contains_key(envelope_hash) && !view.complete() {
             extend_view(view, writer, &listing, envelope_hash)?;
@@ -2366,20 +2345,14 @@ fn extend_view(
     let mut walk = resumed_bounded_files(writer, listing, view.covered, view.expected_tip.clone());
     while let Some(file) = walk.next() {
         let file = file?;
-        let id = view.files[view.covered].id;
+        let id = view.file_id(view.covered);
         let mut rows = Vec::with_capacity(file.rows.len());
-        for (line, entry) in &file.rows {
+        for (span, entry) in &file.rows {
             let settlement = RowSettlement::of(entry);
             if matches!(
                 settlement,
                 RowSettlement::Pending(_) | RowSettlement::Settled(_)
             ) {
-                let Some(span) = file.span(*line) else {
-                    return Err(AuditLogIntegrityError::ParseError {
-                        line: *line,
-                        detail: "the settlement index lost a row position".to_owned(),
-                    });
-                };
                 rows.push((settlement, span.offset, span.len));
             }
         }
@@ -3495,7 +3468,6 @@ mod tests {
             PolicyDecision::Allow,
             uuid::Uuid::new_v4().to_string(),
         ));
-        // Replace the ToolInvocation kind with the signer-set kind.
         entry.event_kind = kind;
         writer.write_entry(entry).unwrap();
     }
@@ -6604,7 +6576,7 @@ mod tests {
         let rotated: Vec<String> = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
-            .filter(|name| is_rotated_sibling("audit.jsonl", name))
+            .filter(|name| crate::audit_log::writer::is_rotated_sibling("audit.jsonl", name))
             .collect();
         assert_eq!(rotated.len(), 1, "{rotated:?}");
 
@@ -8231,12 +8203,11 @@ mod tests {
             let view = state.view.as_ref().unwrap();
             view.latest.keys().map(String::len).sum::<usize>()
                 + view.latest.len() * std::mem::size_of::<LatestRow>()
-                + view
-                    .files
-                    .iter()
+                + std::iter::once(&view.active)
+                    .chain(&view.archives)
                     .map(|file| file.path.as_os_str().len())
                     .sum::<usize>()
-                + view.files.len() * std::mem::size_of::<IndexedFile>()
+                + view.file_count() * std::mem::size_of::<IndexedFile>()
         }
 
         /// The index's distinct hashes and listed files.
@@ -8244,7 +8215,7 @@ mod tests {
             let state = writer.settlement_index().state();
             let view = state.view.as_ref().unwrap();
             assert!(view.complete());
-            (view.latest.len(), view.files.len())
+            (view.latest.len(), view.file_count())
         }
 
         /// The index holds one fixed-size entry per distinct hash and one
@@ -8348,6 +8319,27 @@ mod tests {
             scan_files_newest_first(&armed_log)
                 .expect("dropping the last guard must restore directory scan"),
             vec![armed_log]
+        );
+
+        let entry_err = collect_rotated_siblings_for_reader(
+            [
+                Ok(armed_dir.join("log.jsonl.20260513T000000001")),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entry read error",
+                )),
+                Ok(armed_dir.join("log.jsonl.20260513T000000002")),
+            ],
+            "log.jsonl",
+        )
+        .expect_err("reader policy must propagate directory-entry I/O errors");
+        assert!(
+            matches!(
+                entry_err,
+                AuditLogIntegrityError::Io(ref io)
+                    if io.kind() == std::io::ErrorKind::PermissionDenied
+            ),
+            "expected PermissionDenied entry error, got {entry_err:?}"
         );
     }
 }

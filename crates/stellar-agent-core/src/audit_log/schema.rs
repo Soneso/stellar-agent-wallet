@@ -367,7 +367,7 @@ impl ExecutableRefPin {
     /// Audit readers refuse a record holding a pin of any other shape.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        is_lower_hex(&self.ref_key_hex, 64)
+        crate::hex::is_lower_hex(&self.ref_key_hex, 64)
             && bounded_display_fields(&self.tag, &self.owner_redacted)
     }
 }
@@ -426,14 +426,10 @@ impl ExecutableRefPinFirst8 {
     /// owner no longer than the placeholder.
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        is_lower_hex(&self.ref_key_hex, 64)
-            && is_lower_hex(&self.resolved_hash_first8, 16)
+        crate::hex::is_lower_hex(&self.ref_key_hex, 64)
+            && crate::hex::is_lower_hex(&self.resolved_hash_first8, 16)
             && bounded_display_fields(&self.tag, &self.owner_redacted)
     }
-}
-
-fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn bounded_display_fields(tag: &str, owner_redacted: &RedactedStrkey) -> bool {

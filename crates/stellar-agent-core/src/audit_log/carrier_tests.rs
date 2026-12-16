@@ -13,7 +13,7 @@ use crate::audit_log::{lock::Carrier, outbox::OutboxBatch};
 #[test]
 #[serial_test::serial]
 fn concurrent_admission_has_one_winner() {
-    use crate::audit_log::consent_evidence::{RecordState, tests::delivered};
+    use crate::audit_log::consent_evidence::{MAX_EVIDENCE_ENTRIES, RecordState, tests::delivered};
     use std::sync::mpsc;
     let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
     let _storage_home =
@@ -25,9 +25,9 @@ fn concurrent_admission_has_one_winner() {
     let batch = crate::audit_log::outbox::OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
     batch
         .commit_evidence_change(&path, store.as_ref(), &[0x42; 32], false, |image, _| {
-            image.records = (0..4095)
+            image.records = (0..MAX_EVIDENCE_ENTRIES - 1)
                 .map(|n| {
-                    let mut record = delivered(n);
+                    let mut record = delivered(n as u32);
                     record.state = RecordState::Reserved;
                     record.digest = [0; 32];
                     record.generation = 0;
@@ -85,8 +85,8 @@ fn concurrent_admission_has_one_winner() {
     );
     let writer = AuditWriter::open(path, Some(access(&store))).unwrap();
     let evidence = writer.outbox_evidence().unwrap().unwrap();
-    assert_eq!(evidence.records().len(), 4096);
-    for n in 0..4095 {
+    assert_eq!(evidence.records().len(), MAX_EVIDENCE_ENTRIES);
+    for n in 0..MAX_EVIDENCE_ENTRIES - 1 {
         assert_eq!(evidence.records()[n].identity, delivered(n as u32).identity);
     }
 }
@@ -861,6 +861,15 @@ fn owner_stage_refreshes_a_changed_successor_item() {
     replace(&outbox_lock_path(&path));
     let mut binding = AuditWriter::open_for_carrier_binding(path.clone(), access(&store)).unwrap();
     assert!(binding.bind_carriers_with_fault(4).is_err());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(carriers::generation_path(&path, 2))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
     test_seam::arm_stop(&outbox_path(&path), Stop::OwnerStored);
     assert!(matches!(
         binding.deliver_owner_plan(batch, plan, store.as_ref(), false),

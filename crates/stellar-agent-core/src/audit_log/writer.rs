@@ -1,6 +1,6 @@
 //! Hash-chained audit log writer with file locking, O_APPEND, and per-line fsync.
 //!
-//! Provides [`AuditWriter`] — the single-process writer that appends
+//! Provides [`AuditWriter`], the single-process writer that appends
 //! [`AuditEntry`] records to the profile's audit log file.  Each write:
 //! 1. Truncates arg_keys if needed to stay within the 4096-byte limit.
 //! 2. Computes the current entry hash via `SHA-256(canonical_body || prev_hash)`.
@@ -21,11 +21,11 @@
 //! # Single-writer invariant
 //!
 //! An exclusive advisory lock is held on a **sidecar** lock file
-//! (`<log>.lock`, next to the log — see `lock_sidecar_path` and
+//! (`<log>.lock`, next to the log; see `lock_sidecar_path` and
 //! `crate::audit_log::lock::AuditWriterLock`) using
 //! [`std::fs::File::lock`] (stable since Rust 1.89; exclusive by default).
 //! The log file itself is NEVER locked.  The lock is held for the entire
-//! lifetime of the [`AuditWriter`], including across every rotation — it is
+//! lifetime of the [`AuditWriter`], including across every rotation; it is
 //! acquired once in [`AuditWriter::open`] and never re-acquired or released
 //! until the writer drops.  A second process attempting to open the same
 //! profile receives [`WriterError::FileLocked`] immediately (non-blocking
@@ -38,16 +38,13 @@
 //!
 //! `File::try_lock()` maps to `LockFileEx` on Windows, whose exclusivity is
 //! enforced against ALL I/O issued through any OTHER handle to the SAME file
-//! — including reads, and including a second handle opened by the SAME
-//! process for the SAME path (documented Win32 behaviour, "Locking and
+//! (including reads, and including a second handle opened by the SAME
+//! process for the SAME path; documented Win32 behaviour, "Locking and
 //! Unlocking Byte Ranges in Files", Microsoft Learn).  POSIX advisory locks
-//! (OFD/flock) never restrict I/O through a different descriptor, only other
-//! lock requests.  Locking the log file directly therefore made every
-//! concurrent reader — `AuditReader`, `verify_log`, a second in-process
-//! `File::open` — fail on Windows with a lock-violation error while a writer
-//! was alive, even though the same code was harmless on POSIX.  Locking a
-//! sidecar file instead preserves the single-writer invariant without ever
-//! placing an OS lock on data any reader needs to touch, on every platform.
+//! (OFD/flock) restrict only other lock requests, not I/O through another
+//! descriptor.  Locking a sidecar file preserves the single-writer invariant
+//! while allowing concurrent readers (`AuditReader`, `verify_log`, or another
+//! open handle) to read the log file freely on every platform.
 //!
 //! # File-lock implementation note
 //!
@@ -389,9 +386,9 @@ pub struct AuditWriter {
     /// Tracked whether or not an anchor store is attached, so attaching one to
     /// an already-open writer needs no rescan.
     entry_count: u64,
-    /// Byte offset just past the active file's last entry — the file length
-    /// when the file ends on an entry boundary, which it always does after a
-    /// successful [`AuditWriter::write_entry`].
+    /// Byte offset just past the active file's last entry, which equals the file
+    /// length when the file ends on an entry boundary (as it always does after a
+    /// successful [`AuditWriter::write_entry`]).
     end_offset: u64,
     /// Length established by the latest replay or successful append. A replay
     /// can include trailing blank lines beyond the last entry's anchor offset.
@@ -437,7 +434,7 @@ pub struct AuditWriter {
     #[cfg(test)]
     fail_after_entry_before_sidecar: bool,
     /// Test-only fault seam that skips the anchor write while still appending
-    /// and fsyncing the entry — the crash window between the entry's
+    /// and fsyncing the entry, modeling the crash window between the entry's
     /// `sync_data` and the anchor write.
     #[cfg(test)]
     skip_tip_anchor_write: bool,
@@ -524,7 +521,7 @@ pub struct AuditWriter {
     /// from the file, or refuses, before it rotates or chains a row; see
     /// [`AuditWriter::append_rotation_handoff`].
     handoff_unsettled: bool,
-    /// Archive name produced by a failed mid-rotation active-lock acquisition.
+    /// Archive name produced when creating the new active file fails mid-rotation.
     ///
     /// Once set, the writer refuses all future writes. The caller must discard
     /// the instance and reopen after operator inspection.
@@ -856,7 +853,7 @@ enum AnchorOutcome {
     NotAnchored,
     /// No anchor existed and the active file holds no entries. The store is
     /// left empty, which says exactly that; the first append writes the first
-    /// anchor. No row is emitted — there is no tip to record.
+    /// anchor. No row is emitted because there is no tip to record.
     AdoptedEmpty,
     /// No anchor existed and the active file carried entries; its tip was
     /// adopted. The caller emits the `audit_tip_anchored` row.
@@ -905,7 +902,7 @@ struct Reconciled {
 }
 
 impl Reconciled {
-    /// A reconciliation that took nothing in past `anchored_count` entries.
+    /// Constructs a reconciliation outcome with its anchored and absorbed entry counts.
     fn of(outcome: AnchorOutcome, anchored_count: u64, absorbed_count: u64) -> Self {
         Self {
             outcome,
@@ -1050,11 +1047,7 @@ impl std::fmt::Debug for AuditWriter {
         // Truncate last_hash to first-8-last-8 of the hex portion.
         let hash_display = if self.last_hash.starts_with("sha256:") && self.last_hash.len() > 22 {
             let hex = &self.last_hash[7..];
-            if hex.len() >= 16 {
-                format!("sha256:{}...{}", &hex[..8], &hex[hex.len() - 8..])
-            } else {
-                self.last_hash.clone()
-            }
+            format!("sha256:{}...{}", &hex[..8], &hex[hex.len() - 8..])
         } else {
             self.last_hash.clone()
         };
@@ -1115,7 +1108,7 @@ impl AuditWriter {
     /// this path, and the two cannot be separated: a keyed writer's rows are the
     /// ones `audit verify` covers and the ones worth removing, so a key with no
     /// anchor store would leave exactly those rows unguarded. `None` opens
-    /// unkeyed — the chain root is not HMAC-signed (the hash chain is still
+    /// unkeyed: the chain root is not HMAC-signed (the hash chain is still
     /// intact) and no anchor is checked or advanced. There is no third shape.
     ///
     /// A writer opened with an anchor store takes `<log>.drain.lock` and
@@ -1154,11 +1147,11 @@ impl AuditWriter {
         )
     }
 
-    /// Opens a KEYED writer with no anchor store — the shape a production
-    /// caller cannot construct.
+    /// Opens a KEYED writer with no anchor store (a test-only shape that
+    /// production callers cannot construct).
     ///
-    /// Reproduces a log written by a build whose keyed writers maintained no
-    /// anchor, which is what the adoption path has to handle on first keyed use.
+    /// Produces a log with chain-root sidecars and no stored tip anchor,
+    /// matching the unanchored keyed-log fixture the adoption path handles.
     /// Feature-gated: never reachable from a shipped binary.
     ///
     /// # Errors
@@ -1419,9 +1412,9 @@ impl AuditWriter {
         // Acquire the exclusive sidecar lock BEFORE touching the data file at
         // all, so no other process can append between the chain-recovery read
         // and the first write, and a losing opener never even creates the
-        // data file.  The log file itself is never locked — see the
+        // data file.  The log file itself is never locked (see the
         // module-level "Single-writer invariant" and "Why the sidecar, not
-        // the log file" sections.
+        // the log file" sections).
         //
         // A writer with an anchor store also takes the drain lock while it
         // holds the sidecar lock, so an opener that lost the sidecar never
@@ -1490,14 +1483,14 @@ impl AuditWriter {
 
         // Open the data file. No lock is placed on it; see above. This is the
         // single handle used for every subsequent read and write against the
-        // active log file — see the module-level "Single-handle I/O against
-        // the active log file" section.
+        // active log file (see the module-level "Single-handle I/O against
+        // the active log file" section).
         let file = open_append_0600(&path)?;
 
         // Detect partial-rotation state after acquiring the lock, before reading
         // the chain.  Returns IntegrityViolation(VerifyError::PartialRotation)
         // on any anomaly; Ok(()) when the directory is clean.
-        // No auto-recovery — silent recovery could mask a tamper attempt.
+        // No auto-recovery: silent recovery could mask a tamper attempt.
         detect_partial_rotation(&path, &file)?;
 
         // Check if the file is empty (determines chain root vs continuation).
@@ -1739,12 +1732,7 @@ impl AuditWriter {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(WriterError::Io(e)),
         }
-        let body = root
-            .entry
-            .canonical_json_body()
-            .map_err(WriterError::Serialise)?;
-        let tag = sign_chain_root(key.as_ref(), &body)
-            .map_err(|e| WriterError::Io(io::Error::other(format!("HMAC sign failed: {e}"))))?;
+        let tag = sign_root_entry(key, &root.entry)?;
         #[cfg(test)]
         if self.fail_root_sidecar_repair {
             return Err(WriterError::Io(io::Error::other(
@@ -2890,9 +2878,22 @@ impl AuditWriter {
     /// through [`Self::prepare_append`] and [`Self::commit_append`].
     /// [`AuditWriter::write_entry`], [`AuditWriter::write_built`], and
     /// [`AuditWriter::drain_outbox`] append only through these two methods.
-    fn append_checked(&mut self, mut entry: AuditEntry) -> Result<(), WriterError> {
+    fn append_checked(&mut self, entry: AuditEntry) -> Result<(), WriterError> {
+        self.append_with_rotation(entry, true)
+    }
+
+    fn append_with_rotation(
+        &mut self,
+        mut entry: AuditEntry,
+        allow_rotation: bool,
+    ) -> Result<(), WriterError> {
         refuse_oversized_row(&mut entry, self.entry_tag_key.is_some())?;
-        if let Err(refusal) = self.prepare_append() {
+        let prepared = if allow_rotation {
+            self.prepare_append()
+        } else {
+            self.prepare_append_checks()
+        };
+        if let Err(refusal) = prepared {
             return Err(match refusal {
                 AppendRefusal::LogMoved(e) => {
                     self.anchor_owed_row(|_| entry);
@@ -3003,10 +3004,7 @@ impl AuditWriter {
     /// remain best-effort after the row is durable. Call
     /// [`Self::require_anchor_current`] to gate a value action.
     fn commit_append(&mut self, mut entry: AuditEntry) -> Result<(), WriterError> {
-        // Truncate arg_keys if needed.
         entry.truncate_arg_keys_if_needed()?;
-
-        // Set the previous hash on the entry.
         entry.previous_entry_hash = self.last_hash.clone();
 
         // Compute the new entry hash without allocating the canonical body.
@@ -3015,7 +3013,6 @@ impl AuditWriter {
         // chain. A writer without the audit key writes no tag.
         entry.entry_tag = self.entry_tag_for(&current_hash)?;
 
-        // Serialise the entry (with the correct previous_entry_hash set above).
         let json = serde_json::to_vec(&entry).map_err(WriterError::Serialise)?;
         let mut line = json;
         line.push(b'\n');
@@ -3087,12 +3084,7 @@ impl AuditWriter {
         // and write the sidecar AFTER the log entry has been flushed.
         if self.is_new_file {
             if let Some(ref key) = self.hmac_key {
-                let body = entry
-                    .canonical_json_body()
-                    .map_err(WriterError::Serialise)?;
-                let tag = sign_chain_root(key.as_ref(), &body).map_err(|e| {
-                    WriterError::Io(io::Error::other(format!("HMAC sign failed: {e}")))
-                })?;
+                let tag = sign_root_entry(key, entry)?;
                 self.write_root_hmac_sidecar(&tag)?;
             }
             self.is_new_file = false;
@@ -3200,7 +3192,7 @@ impl AuditWriter {
 
     /// Forces a log rotation without waiting for the size threshold.
     ///
-    /// `pub(crate)` and `#[cfg(test)]` — only for unit tests that need to
+    /// `pub(crate)` and `#[cfg(test)]`: only for unit tests that need to
     /// trigger rotation without writing 10 MiB of filler data.
     ///
     /// Directly invokes the internal `rotate()` logic.
@@ -3217,7 +3209,7 @@ impl AuditWriter {
     /// the outgoing file and advances the anchor onto it, stopping before the
     /// renames.
     ///
-    /// `pub(crate)` and `#[cfg(test)]` — lets a test observe the rotation
+    /// `pub(crate)` and `#[cfg(test)]`: lets a test observe the rotation
     /// window, where the path still holds the whole outgoing file and the
     /// rollback guard must still be armed. The writer is left mid-rotation and
     /// must be discarded afterwards.
@@ -3297,7 +3289,7 @@ impl AuditWriter {
     /// # Errors
     ///
     /// - [`WriterError::TipAnchorMismatch`] when the file no longer contains the
-    ///   anchored tip — it was rolled back, truncated, or replaced.
+    ///   anchored tip (it was rolled back, truncated, or replaced).
     /// - [`WriterError::TipAnchorStore`] when the anchor cannot be read or
     ///   written.
     /// - [`WriterError::Io`] / [`WriterError::Serialise`] /
@@ -3433,8 +3425,8 @@ impl AuditWriter {
     }
 
     /// Moves the anchor to the active file's current tip and records the
-    /// repair — the operator-acknowledged way out of a
-    /// [`WriterError::TipAnchorMismatch`].
+    /// repair (the operator-acknowledged way out of a
+    /// [`WriterError::TipAnchorMismatch`]).
     ///
     /// Replays the whole active file first, so a file whose internal chain is
     /// broken is refused rather than blessed. On success the path's monotonic
@@ -3548,10 +3540,13 @@ impl AuditWriter {
         // counts no entry this row covers: its valid tag ends the
         // unauthenticated tail, so no second quarantine row is written.
         if quarantined > 0 {
-            self.append_in_place(AuditEntry::new_audit_entries_quarantined(
-                quarantined,
-                uuid::Uuid::new_v4().to_string(),
-            ))?;
+            self.append_with_rotation(
+                AuditEntry::new_audit_entries_quarantined(
+                    quarantined,
+                    uuid::Uuid::new_v4().to_string(),
+                ),
+                false,
+            )?;
         }
         // The repaired anchor names the tip as it now stands, the quarantine
         // row included. The quarantine append wrote it best-effort already;
@@ -3653,22 +3648,6 @@ impl AuditWriter {
         scan.trailing_unauthenticated
     }
 
-    /// Appends `entry` with every check of an append and no rotation, so it
-    /// lands in the active file directly after its last entry.
-    fn append_in_place(&mut self, mut entry: AuditEntry) -> Result<(), WriterError> {
-        refuse_oversized_row(&mut entry, self.entry_tag_key.is_some())?;
-        if let Err(refusal) = self.prepare_append_checks() {
-            return Err(match refusal {
-                AppendRefusal::LogMoved(e) => {
-                    self.anchor_owed_row(|_| entry);
-                    e
-                }
-                AppendRefusal::Other(e) => e,
-            });
-        }
-        self.commit_append(entry)
-    }
-
     /// Fences the outbox before a key change: publishes a generation line that
     /// no key verifies in place of the drained queue.
     ///
@@ -3718,13 +3697,11 @@ impl AuditWriter {
             .ok_or(WriterError::TipAnchorUnavailable)?;
         self.check_carrier_guards(store.as_ref())?;
         let batch = self.read_outbox(store.as_ref())?;
-        if self.hmac_key.is_none() {
+        let Some(key) = self.hmac_key.as_deref() else {
             super::outbox::read_owner_evidence(&self.path, store.as_ref(), &batch, None)?;
             return batch.check_generation(store.as_ref());
-        }
-        if let Some(key) = self.hmac_key.as_deref() {
-            batch.fence_key_change(&self.path, store.as_ref(), key)?;
-        }
+        };
+        batch.fence_key_change(&self.path, store.as_ref(), key)?;
         self.check_carrier_guards(store.as_ref())?;
         self.read_outbox(store.as_ref())?
             .check_generation(store.as_ref())
@@ -4107,7 +4084,7 @@ impl AuditWriter {
 
         // The anchor may name the PREVIOUS file generation: a rotation leaves it
         // on the outgoing file's handoff entry, and it stays there until the new
-        // file's first append advances it. That state is provable, not guessed —
+        // file's first append advances it. That state is provable, not guessed:
         // the anchored tip must equal the hash of the newest archive's last
         // entry, which `chain_seed` already reads and already requires to be a
         // rotation handoff naming that archive. An attacker cannot manufacture
@@ -4442,7 +4419,7 @@ impl AuditWriter {
     ///
     /// An unkeyed writer has no anchor to protect and no rows worth removing, so
     /// it pays nothing. For an anchored writer this is one identity comparison,
-    /// one `stat` of the path, and — only when the file carries entries — a read
+    /// one `stat` of the path, and (only when the file carries entries) a read
     /// of its last line and one hash. No keyring round trip: the refusal reports
     /// the writer's own counters rather than reloading the anchor to name them.
     ///
@@ -4502,20 +4479,7 @@ impl AuditWriter {
                 (anchor.entry_count, anchor.end_offset)
             });
         let actual_len = fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
-        tracing::warn!(
-            log = %basename_lossy_path(&self.path),
-            expected_count,
-            expected_offset,
-            actual_len,
-            reason,
-            "audit tip anchor mismatch; refusing"
-        );
-        WriterError::TipAnchorMismatch {
-            expected_count,
-            expected_offset,
-            actual_len,
-            reason,
-        }
+        self.warn_and_mismatch(expected_count, expected_offset, actual_len, reason)
     }
 
     /// Builds the refusal for a file that no longer contains the anchored tip.
@@ -4525,17 +4489,27 @@ impl AuditWriter {
         actual_len: u64,
         reason: &'static str,
     ) -> WriterError {
+        self.warn_and_mismatch(anchor.entry_count, anchor.end_offset, actual_len, reason)
+    }
+
+    fn warn_and_mismatch(
+        &self,
+        expected_count: u64,
+        expected_offset: u64,
+        actual_len: u64,
+        reason: &'static str,
+    ) -> WriterError {
         tracing::warn!(
             log = %basename_lossy_path(&self.path),
-            expected_count = anchor.entry_count,
-            expected_offset = anchor.end_offset,
+            expected_count,
+            expected_offset,
             actual_len,
             reason,
             "audit tip anchor mismatch; refusing"
         );
         WriterError::TipAnchorMismatch {
-            expected_count: anchor.entry_count,
-            expected_offset: anchor.end_offset,
+            expected_count,
+            expected_offset,
             actual_len,
             reason,
         }
@@ -4578,7 +4552,7 @@ impl AuditWriter {
     ///
     /// The action the row was going to prove has already committed. A refusal
     /// that lives only in this writer's memory is erased by a restart, and the
-    /// file at the path — an attacker's byte-identical copy included — would
+    /// file at the path (an attacker's byte-identical copy included) would
     /// then satisfy the anchor and be accepted, leaving a committed action with
     /// no row, no refusal and no record anywhere but a log line. Anchoring the
     /// row that was owed puts the obligation in the keyring, outside the log
@@ -4593,7 +4567,7 @@ impl AuditWriter {
     ///
     /// Best-effort, like every other anchor write. If the keyring rejects it the
     /// refusal still stands for this writer and for every caller still holding
-    /// it, but it does not survive the process — which is the state this exists
+    /// it, but it does not survive the process, which is the state this exists
     /// to improve on, not one it can guarantee away.
     fn anchor_the_refused_row(&mut self, entry: &mut AuditEntry) {
         if entry.truncate_arg_keys_if_needed().is_err() {
@@ -4751,7 +4725,7 @@ impl AuditWriter {
     ///
     /// Two intermediate states can occur if the process crashes mid-rotation:
     ///
-    /// **Recoverable — handoff written but `fs::rename` failed:**
+    /// **Recoverable (handoff written, `fs::rename` failed):**
     /// The active file ends with an `AuditRotationHandoff` entry, but the file
     /// has not been renamed.  `audit verify` will not see a gap because the
     /// rotated archive does not exist yet; the handoff names an archive file
@@ -4760,12 +4734,12 @@ impl AuditWriter {
     /// rotation attempt renames the file under that handoff's name without
     /// appending another, so the archive ends on its one handoff.
     ///
-    /// **Potentially unrecoverable — `fs::rename` succeeded but
-    /// `create_new_active_file_after_rotation` failed:**
+    /// **Potentially unrecoverable (`fs::rename` succeeded,
+    /// `create_new_active_file_after_rotation` failed):**
     /// The active file has been archived but the new active path could not be
     /// created.  The writer is left in an inconsistent state (`self.file`
-    /// still refers to the now-archived file, though it holds no lock on it —
-    /// any reader may open it freely) and the current `AuditWriter` instance
+    /// still refers to the now-archived file, though it holds no lock on it,
+    /// so any reader may open it freely) and the current `AuditWriter` instance
     /// cannot be used again.  The next `AuditWriter::open` on the same path
     /// will create a fresh chain, losing the cross-file chain bridge.
     fn rotate(&mut self) -> Result<(), WriterError> {
@@ -4883,8 +4857,8 @@ impl AuditWriter {
     fn append_rotation_handoff(&mut self, rotated_name: &str) -> Result<String, WriterError> {
         // Write the rotation handoff entry to the current file.
         let mut handoff = AuditEntry::new_rotation_handoff(
-            // NOTE: handoff names the *rotated* file — i.e. the archive file,
-            // not the new active file.  `verify_log` uses this to locate the
+            // NOTE: handoff names the *rotated* file (the archive file,
+            // not the new active file).  `verify_log` uses this to locate the
             // archived file by name.  The name here must match the basename
             // of `rotated_path`.
             rotated_name,
@@ -4894,8 +4868,7 @@ impl AuditWriter {
         );
         handoff.previous_entry_hash = self.last_hash.clone();
         // Defensive: truncate arg_keys even though handoff entries always have
-        // an empty arg_keys list — ensures consistency if future code paths
-        // populate arg_keys on handoff entries.
+        // an empty arg_keys list, for consistency across every written row.
         handoff
             .truncate_arg_keys_if_needed()
             .map_err(WriterError::Serialise)?;
@@ -4936,8 +4909,8 @@ impl AuditWriter {
             len,
         );
 
-        // Advance the anchor onto the handoff entry — the outgoing file's true
-        // tip — BEFORE the renames.
+        // Advance the anchor onto the handoff entry (the outgoing file's true
+        // tip) BEFORE the renames.
         //
         // Ordering is load-bearing, and the empty-file anchor is deliberately
         // NOT written here.  The empty-file anchor is offset 0, which is a
@@ -4946,8 +4919,8 @@ impl AuditWriter {
         // Writing it before the renames would leave that window open across the
         // whole rotation, with the path still holding the full outgoing file.
         // Holding the outgoing tip instead keeps the rollback guard armed
-        // throughout, and the crash window it opens — the renames complete but
-        // the new file's anchor write does not — is closed on the next open by
+        // throughout, and the crash window it opens (the renames complete but
+        // the new file's anchor write does not) is closed on the next open by
         // the rotation-completed rule in `reconcile_tip_anchor`, which
         // recognises an anchor naming exactly the newest archive's handoff.
         self.store_tip_anchor_best_effort(&TipAnchor::new(
@@ -5002,8 +4975,9 @@ impl AuditWriter {
         rotated_name: &str,
         handoff_hash: String,
     ) -> Result<(), WriterError> {
-        // The new segment starts at the handoff hash. It is decoded before any
-        // rename or state change, so a decode error leaves the writer whole.
+        // The new segment starts at the handoff hash. Decode it before the
+        // active-file rename and writer-state replacement so a decode error
+        // leaves the active file and writer state unchanged.
         let segment_start_hash = decode_hash(&handoff_hash).map_err(WriterError::Hash)?;
         // The just-rotated archive's boundaries as this writer holds them, taken
         // before the swap replaces them: the prune proves the archive against
@@ -5036,8 +5010,9 @@ impl AuditWriter {
         // Use create_new (O_CREAT|O_EXCL) to defend against a race where an
         // attacker pre-creates the new active path between our fs::rename and
         // this open.  AlreadyExists from a crash-recovery scenario (stale
-        // partial file) is surfaced as Io so the caller can intervene;
-        // the stale file MUST NOT be reused because its chain state is unknown.
+        // partial file) is surfaced as PartialRotation so the caller can
+        // intervene; the stale file MUST NOT be reused because its chain state
+        // is unknown.
         let new_file = match create_new_active_file_after_rotation(&self.path) {
             Ok(file) => file,
             Err(_) => {
@@ -5152,14 +5127,20 @@ impl AuditWriter {
                     return Ok(());
                 }
             };
-        let handoffs =
-            match prove_prune_chain(chain, &start_seed, rotated, self.hmac_key.as_deref()) {
-                Ok(handoffs) => handoffs,
-                Err(stop) => {
-                    self.warn_prune_stopped(&stop);
-                    return Ok(());
-                }
-            };
+        let handoffs = match prove_prune_chain(
+            &chain[0],
+            &chain[1..chain.len() - 1],
+            &chain[chain.len() - 1],
+            &start_seed,
+            rotated,
+            self.hmac_key.as_deref(),
+        ) {
+            Ok(handoffs) => handoffs,
+            Err(stop) => {
+                self.warn_prune_stopped(&stop);
+                return Ok(());
+            }
+        };
 
         let deletions = chain.iter().zip(&chain[1..]).zip(handoffs).take(excess);
         for ((archive, successor), hash) in deletions {
@@ -5184,7 +5165,7 @@ impl AuditWriter {
             let count = marker.as_ref().map_or(0, |m| m.data.pruned_files);
             let mut next = PruneMarker {
                 data: PruneMarkerData {
-                    version: 1,
+                    version: super::rotation::PRUNE_MARKER_VERSION,
                     oldest: PruneSeed {
                         file: basename_lossy_path(successor),
                         initial_prev_hash: hash,
@@ -5251,10 +5232,10 @@ impl AuditWriter {
 ///
 /// A valid rotated sibling has the form `<stem>.<compact-ts>` where
 /// `<compact-ts>` is exactly one of:
-/// - `YYYYMMDDTHHMMSS` — 8 date digits + `T` + 6 time digits (second precision).
-/// - `YYYYMMDDTHHMMSSmmm` — 8 date digits + `T` + 9 time digits (millisecond
+/// - `YYYYMMDDTHHMMSS`: 8 date digits + `T` + 6 time digits (second precision).
+/// - `YYYYMMDDTHHMMSSmmm`: 8 date digits + `T` + 9 time digits (millisecond
 ///   precision, as produced by [`compact_timestamp`]).
-/// - `YYYYMMDDTHHMMSSmmm-N` - millisecond precision plus a decimal counter,
+/// - `YYYYMMDDTHHMMSSmmm-N`: millisecond precision plus a decimal counter,
 ///   which the writer adds when the clock does not place a rotation after the
 ///   newest archive (see [`next_archive_suffix`]). The writer writes six
 ///   digits; any count is read.
@@ -5269,8 +5250,8 @@ impl AuditWriter {
 /// - Unrelated-prefix files  (`other.jsonl.20260428T123456`)
 /// - The active file itself
 ///
-/// The implementation is a simple two-part string split and a digit/`T` scan —
-/// no regex dependency warranted.
+/// The implementation is a simple two-part string split and a digit/`T` scan
+/// with no regex dependency.
 ///
 /// For stem `audit.jsonl`: `audit.jsonl.20260428T123456` (second precision),
 /// `audit.jsonl.20260428T123456789` (millisecond precision), and
@@ -5307,13 +5288,48 @@ pub(crate) fn is_rotated_sibling(stem: &str, name: &str) -> bool {
     // character would panic a `str` slice. Any non-ASCII byte fails the digit
     // or `T` test, so such a name is never a sibling.
     let bytes = base_suffix.as_bytes();
-    let (Some(date), Some(separator), Some(time)) = (bytes.get(..8), bytes.get(8), bytes.get(9..))
-    else {
-        return false;
-    };
     // First 8 bytes must be decimal digits (YYYYMMDD), the ninth `T`, and the
     // rest decimal digits. The length constraint gives either 6 or 9 of them.
-    date.iter().all(u8::is_ascii_digit) && *separator == b'T' && time.iter().all(u8::is_ascii_digit)
+    bytes[..8].iter().all(u8::is_ascii_digit)
+        && bytes[8] == b'T'
+        && bytes[9..].iter().all(u8::is_ascii_digit)
+}
+
+/// Optional limit and error constructor for rotated sibling scans.
+pub(super) type RotatedSiblingCap<E> = (usize, fn(usize, usize) -> E);
+
+/// Collects and sorts (oldest-first) the rotated siblings of `stem` from `entries`.
+pub(super) fn collect_sorted_rotated_siblings<E>(
+    entries: impl IntoIterator<Item = io::Result<PathBuf>>,
+    stem: &str,
+    on_entry_error: impl Fn(io::Error) -> Result<(), E>,
+    cap: Option<RotatedSiblingCap<E>>,
+) -> Result<Vec<PathBuf>, E> {
+    let mut rotated = Vec::new();
+    for entry in entries {
+        let path = match entry {
+            Ok(path) => path,
+            Err(err) => {
+                on_entry_error(err)?;
+                continue;
+            }
+        };
+        let is_rotated = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|name| is_rotated_sibling(stem, name));
+        if !is_rotated {
+            continue;
+        }
+        rotated.push(path);
+        if let Some((limit, over_cap)) = cap
+            && rotated.len() > limit
+        {
+            return Err(over_cap(rotated.len(), limit));
+        }
+    }
+    rotated.sort();
+    Ok(rotated)
 }
 
 /// Matches temporary entries for the active log, its archives, their root
@@ -5332,7 +5348,7 @@ fn is_lineage_tmp(stem: &str, name: &str) -> bool {
 // ── Rotation create-failure test seam ────────────────────────────────────────
 //
 // The sidecar lock (see `lock.rs`) is acquired once in `AuditWriter::open` and
-// held for the writer's entire lifetime, including across rotation — rotation
+// held for the writer's entire lifetime, including across rotation; rotation
 // never acquires or releases any lock. The only failure `rotate()` can hit
 // when establishing the new active file is the CREATE itself (e.g. a stale
 // leftover file from a previous crash). This seam lets a test force that
@@ -5358,7 +5374,7 @@ fn check_forced_rotation_create_failure(path: &Path) -> Result<(), WriterError> 
 }
 
 /// Creates the new active file after a rotation (`O_CREAT | O_EXCL`, mode
-/// 0600 on POSIX). No lock is acquired here — the sidecar lock acquired in
+/// 0600 on POSIX). No lock is acquired here because the sidecar lock acquired in
 /// `AuditWriter::open` already excludes every other writer for the entire
 /// rotation, so there is no race window for a second lock acquisition to
 /// close.
@@ -5421,7 +5437,7 @@ pub(super) fn sidecar_path(log_path: &Path, suffix: &str) -> PathBuf {
 /// For `audit.jsonl` → `audit.jsonl.lock`.
 ///
 /// This path is derived from the ACTIVE log path's stem and is never
-/// recomputed against a rotated archive name — the sidecar lock stays fixed
+/// recomputed against a rotated archive name; the sidecar lock stays fixed
 /// at this path for the writer's entire lifetime, including across rotation
 /// (see the module-level "Single-writer invariant" section).  `.lock` is
 /// already excluded from [`is_rotated_sibling`]'s pattern (see
@@ -5442,7 +5458,7 @@ pub(super) fn lock_sidecar_path(log_path: &Path) -> PathBuf {
 /// which a live writer still holds this lock throughout.
 ///
 /// Returns `false` on any I/O error other than contention (e.g. the parent
-/// directory does not exist) — an ambiguous probe result must never be
+/// directory does not exist), because an ambiguous probe result must never be
 /// treated as "a writer is live", or a genuine integrity violation could be
 /// silently retried away.
 ///
@@ -5452,8 +5468,8 @@ pub(super) fn lock_sidecar_path(log_path: &Path) -> PathBuf {
 /// - The probe CREATES the sidecar file when absent (acquisition opens with
 ///   create), so `verify` against a copied-off audit directory is not
 ///   strictly non-mutating on this path. On a read-only filesystem the
-///   acquisition fails, which degrades to `false` — the correct give-up
-///   direction.
+///   acquisition fails, which degrades to `false` (the correct give-up
+///   direction).
 /// - While a successful probe momentarily holds the lock, a concurrently
 ///   STARTING writer's `open()` can observe spurious contention and refuse
 ///   with `FileLocked`. The window is microseconds, the refusal is
@@ -5477,25 +5493,23 @@ pub(super) fn sidecar_lock_is_held(log_path: &Path) -> bool {
 }
 
 /// Bounded number of re-scan attempts tolerated for the rotation window (see
-/// the `audit_log` module's "Reader consistency posture" docs).
+/// the `audit_log::reader` module's "Reader consistency posture" docs).
 pub(super) const ROTATION_WINDOW_RETRY_ATTEMPTS: u32 = 20;
 
-/// Delay between re-scan attempts. Small enough that the total bound
-/// (`ROTATION_WINDOW_RETRY_ATTEMPTS * ROTATION_WINDOW_RETRY_DELAY` = a
-/// nominal 20ms; coarser OS sleep granularity — Windows timers tick at
-/// ~15.6ms by default — stretches the real elapsed bound accordingly, still
-/// finite and small) is imperceptible to any caller, large enough to give a
-/// concurrent writer's rotation a realistic chance to complete. The waits
-/// are synchronous `thread::sleep`s: callers on an async executor should
-/// reach these reader/verify APIs through `spawn_blocking` (as with any of
-/// this module's file I/O).
+/// Requested sleep delay between re-scan attempts. Across
+/// [`ROTATION_WINDOW_RETRY_ATTEMPTS`] (20) attempts, the loop requests at most
+/// 20 ms of sleep in total, without bounding real elapsed time (OS sleep
+/// granularity, scheduler delay, sidecar-lock probes, and filesystem rescans
+/// add to wall-clock duration). The waits are synchronous `thread::sleep`s:
+/// callers on an async executor should reach these reader/verify APIs through
+/// `spawn_blocking` (as with any of this module's file I/O).
 pub(super) const ROTATION_WINDOW_RETRY_DELAY: std::time::Duration =
     std::time::Duration::from_millis(1);
 
 // Test-only observation point fired once per rotation-window retry iteration,
 // after the sidecar-lock probe and before the sleep + rescan, receiving the
 // 0-based attempt index. It exists so in-crate tests can drive the transient
-// active-file window deterministically on the scanning thread — restoring the
+// active-file window deterministically on the scanning thread, restoring the
 // file from inside the retry loop rather than racing an external restorer
 // thread against the wall clock. Installed only via
 // `install_rotation_window_retry_observer`, which returns an RAII guard that
@@ -5530,12 +5544,12 @@ impl Drop for RotationWindowRetryObserverGuard {
 ///
 /// The observer runs on the scanning thread, once per retry iteration of
 /// [`wait_out_transient_rotation_window`], with the 0-based attempt index. The
-/// returned guard MUST be bound for the observed scope — dropping it
+/// returned guard MUST be bound for the observed scope; dropping it
 /// immediately uninstalls the observer before any scan can run.
 ///
 /// One observer per thread-scope: the guard's drop CLEARS the slot rather
 /// than restoring a previously installed observer, so installs do not nest.
-/// The observer is invoked while the slot's `RefCell` is mutably borrowed —
+/// The observer is invoked while the slot's `RefCell` is mutably borrowed, so
 /// an observer that re-enters a reader/verify scan (and thereby this wait)
 /// panics with a `BorrowMutError` rather than recursing.
 #[cfg(test)]
@@ -5557,10 +5571,10 @@ pub(super) fn install_rotation_window_retry_observer(
 /// file has reappeared, or once the bound is exhausted, or immediately if no
 /// writer holds the lock (an unheld lock means the absence is not a live
 /// rotation in progress, so waiting would only delay a genuine integrity
-/// error for no benefit). Never turns a genuine gap into success — it only
-/// ever delays, by at most `ROTATION_WINDOW_RETRY_ATTEMPTS *
-/// ROTATION_WINDOW_RETRY_DELAY`, the point at which a still-missing file is
-/// reported as one.
+/// error for no benefit). Never turns a genuine gap into success; it retries
+/// up to [`ROTATION_WINDOW_RETRY_ATTEMPTS`] times with a nominal
+/// [`ROTATION_WINDOW_RETRY_DELAY`] sleep per attempt before reporting a
+/// still-missing file as a gap.
 pub(super) fn wait_out_transient_rotation_window<T, E>(
     log_path: &Path,
     mut latest: T,
@@ -5629,6 +5643,14 @@ fn compute_entry_hash_streamed(
     Ok(format!("sha256:{}", crate::hex::encode(&hasher.finalize())))
 }
 
+fn sign_root_entry(key: &[u8; 32], entry: &AuditEntry) -> Result<String, WriterError> {
+    let body = entry
+        .canonical_json_body()
+        .map_err(WriterError::Serialise)?;
+    sign_chain_root(key, &body)
+        .map_err(|e| WriterError::Io(io::Error::other(format!("HMAC sign failed: {e}"))))
+}
+
 // ── Platform-specific file open ───────────────────────────────────────────────
 
 /// Opens (or creates) the file at `path` in `O_APPEND | O_RDWR | O_CREAT`
@@ -5636,9 +5658,9 @@ fn compute_entry_hash_streamed(
 ///
 /// Read access is included (not just append) because this handle also
 /// performs the partial-rotation scan and the chain-recovery read at open
-/// time — see the module-level "Single-handle requirement (Windows)" section
-/// for why those reads must go through this SAME handle rather than a second
-/// open of the same path.
+/// time (see the module-level "Single-handle I/O against the active log file"
+/// section for why those reads go through this SAME handle rather than a
+/// second open of the same path).
 fn open_append_0600(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
@@ -5664,9 +5686,9 @@ fn open_append_0600(path: &Path) -> io::Result<File> {
 /// permissions `0600` on POSIX.
 ///
 /// Returns `Err(io::ErrorKind::AlreadyExists)` if the file already exists.
-/// Used when opening the new active file after a rotation to defend against a
-/// race where an attacker pre-creates the path between `fs::rename` and the
-/// writer's `try_lock`.
+/// Used when opening the new active file after a rotation while the writer's
+/// sidecar lock remains held across `fs::rename` and `create_new`, defending
+/// against a stale or externally created file at the active path.
 ///
 /// # Recovery note
 ///
@@ -6028,28 +6050,27 @@ fn read_and_verify_entry_chain(
     seed_hash: &str,
     tags: Option<&ScanTags<'_>>,
 ) -> Result<ChainScan, WriterError> {
-    scan_entry_chain(file, start_offset, Some(seed_hash), None, tags)
+    scan_entry_chain(file, start_offset, seed_hash, None, tags)
 }
 
 /// The chain replay behind [`read_and_verify_entry_chain`], over `file` from
 /// `start_offset`.
 ///
-/// With `seed_hash` `None` the first entry's own `previous_entry_hash` starts
-/// the chain, and every later entry must chain from the one before it. With a
-/// `budget`, a line or a file past its limit fails with an
-/// [`io::ErrorKind::InvalidData`] error carrying [`ReadBudgetExceeded`]; see
-/// [`scan_entry_reader`] for how the reads are bounded. With `tags`, every row's
-/// entry tag is checked under that key.
+/// Every entry must chain from `seed_hash` (for the first entry) and then from
+/// the entry before it. With a `budget`, a line or a file past its limit fails
+/// with an [`io::ErrorKind::InvalidData`] error carrying [`ReadBudgetExceeded`];
+/// see [`scan_entry_reader`] for how the reads are bounded. With `tags`, every
+/// row's entry tag is checked under that key.
 fn scan_entry_chain(
     file: &File,
     start_offset: u64,
-    seed_hash: Option<&str>,
+    seed_hash: &str,
     budget: Option<ScanBudget>,
     tags: Option<&ScanTags<'_>>,
 ) -> Result<ChainScan, WriterError> {
-    // Reuse the caller's already-open (and already-locked) handle rather than
-    // opening a second one; see the module-level "Single-handle requirement
-    // (Windows)" section.
+    // Reuse the caller's already-open handle rather than opening a second one;
+    // see the module-level "Single-handle I/O against the active log file"
+    // section.
     let mut cursor = file;
     cursor.seek(SeekFrom::Start(start_offset))?;
     scan_entry_reader(cursor, start_offset, seed_hash, budget, tags)
@@ -6069,15 +6090,15 @@ fn scan_entry_chain(
 fn scan_entry_reader(
     source: impl Read,
     start_offset: u64,
-    seed_hash: Option<&str>,
+    seed_hash: &str,
     budget: Option<ScanBudget>,
     tags: Option<&ScanTags<'_>>,
 ) -> Result<ChainScan, WriterError> {
     let source_limit = budget.map_or(u64::MAX, |budget| budget.file.saturating_add(1));
     let mut reader = BufReader::new(source.take(source_limit));
 
-    let mut expected_previous_hash = seed_hash.map(str::to_owned);
-    let mut last_hash = seed_hash.unwrap_or_default().to_owned();
+    let mut expected_previous_hash = seed_hash.to_owned();
+    let mut last_hash = seed_hash.to_owned();
     let mut last_handoff = None;
     let mut first_entry = None;
     let mut entry_idx = 0usize;
@@ -6131,12 +6152,10 @@ fn scan_entry_reader(
 
         entry_idx += 1;
         let entry: AuditEntry = serde_json::from_slice(line).map_err(|e| entry_parse_error(&e))?;
-        let expected =
-            expected_previous_hash.get_or_insert_with(|| entry.previous_entry_hash.clone());
-        if entry.previous_entry_hash != *expected {
+        if entry.previous_entry_hash != expected_previous_hash {
             return Err(WriterError::ChainBrokenAtOpen {
                 entry_idx,
-                expected_hex: expected.clone(),
+                expected_hex: expected_previous_hash,
                 got_hex: entry.previous_entry_hash,
             });
         }
@@ -6161,7 +6180,7 @@ fn scan_entry_reader(
             }
         }
         last_entry_line = line_number;
-        expected_previous_hash = Some(hash.clone());
+        expected_previous_hash.clone_from(&hash);
         last_hash = hash;
         end_offset = consumed;
         if first_entry.is_none() {
@@ -6295,7 +6314,7 @@ fn budget_exceeded(limit: &'static str, bytes: u64) -> WriterError {
 /// Returns the hash the active file's first entry must chain from.
 ///
 /// [`ZERO_BLOCK_HASH`] for the very first file of a chain; the hash of the
-/// newest rotated sibling's last entry — the rotation handoff — once the log has
+/// newest rotated sibling's last entry (the rotation handoff) once the log has
 /// rotated at least once. This is the writer-side counterpart of the cross-file
 /// bridge `verify_log` validates when it walks from one file into the next.
 ///
@@ -6595,42 +6614,36 @@ const PRUNE_BUDGET: ScanBudget = ScanBudget {
 /// keyed writer signed. An unkeyed writer has only the links, so a sequence
 /// re-divided at such a handoff passes its proof.
 fn prove_prune_chain(
-    chain: &[PathBuf],
+    first_older: &Path,
+    rest_older: &[PathBuf],
+    newest: &Path,
     start_seed: &str,
     rotated: &RotatedArchive<'_>,
     key: Option<&[u8; 32]>,
 ) -> Result<Vec<String>, PruneStop> {
-    let Some((newest, older)) = chain.split_last() else {
-        return Ok(Vec::new());
-    };
-    let mut handoffs: Vec<String> = Vec::with_capacity(chain.len());
-    for archive in older {
-        let handoff = match handoffs.last() {
-            Some(predecessor) => scan_archive(archive, predecessor, key)?,
-            None => scan_archive(archive, start_seed, key).map_err(PruneStop::at_start)?,
-        };
+    let mut handoffs: Vec<String> = Vec::with_capacity(rest_older.len() + 2);
+    let mut predecessor =
+        scan_archive(first_older, start_seed, key).map_err(PruneStop::at_start)?;
+    handoffs.push(predecessor.clone());
+    for archive in rest_older {
+        let handoff = scan_archive(archive, &predecessor, key)?;
+        predecessor.clone_from(&handoff);
         handoffs.push(handoff);
     }
-    let predecessor = handoffs.last().map_or(start_seed, String::as_str);
     if predecessor != rotated.seed {
-        let stop = PruneStop::new(
-            newest.clone(),
+        return Err(PruneStop::new(
+            newest.to_path_buf(),
             PruneStopCause::Chain(WriterError::ChainBrokenAtOpen {
                 entry_idx: 1,
-                expected_hex: predecessor.to_owned(),
+                expected_hex: predecessor,
                 got_hex: rotated.seed.clone(),
             }),
-        );
-        return Err(if older.is_empty() {
-            stop.at_start()
-        } else {
-            stop
-        });
+        ));
     }
     let handoff = scan_archive(newest, &rotated.seed, key)?;
     if handoff != rotated.handoff {
         return Err(PruneStop::new(
-            newest.clone(),
+            newest.to_path_buf(),
             PruneStopCause::NotTheRotatedArchive,
         ));
     }
@@ -6654,7 +6667,7 @@ fn scan_archive(archive: &Path, seed: &str, key: Option<&[u8; 32]>) -> Result<St
             bytes: PRUNE_BUDGET.file,
         })));
     }
-    let scan = scan_entry_chain(&file, 0, Some(seed), Some(PRUNE_BUDGET), None)
+    let scan = scan_entry_chain(&file, 0, seed, Some(PRUNE_BUDGET), None)
         .map_err(|e| stop(PruneStopCause::from_scan_error(e)))?;
     if scan.last_handoff.as_deref() != Some(basename_lossy_path(archive).as_str()) {
         return Err(stop(PruneStopCause::NoHandoff));
@@ -6670,8 +6683,11 @@ fn scan_archive(archive: &Path, seed: &str, key: Option<&[u8; 32]>) -> Result<St
     Ok(scan.last_hash)
 }
 
+/// Chunk size in bytes (4 KiB) for backward tail scans of the active audit log.
+const SCAN_CHUNK: u64 = 4096;
+
 /// Strips a trailing `\n`, and a `\r` before it, from a raw line.
-fn strip_line_terminator(raw: &[u8]) -> &[u8] {
+pub(super) fn strip_line_terminator(raw: &[u8]) -> &[u8] {
     let mut line = raw;
     if line.last() == Some(&b'\n') {
         line = &line[..line.len() - 1];
@@ -6696,8 +6712,6 @@ fn strip_line_terminator(raw: &[u8]) -> &[u8] {
 /// scan the writer uses, rather than a second implementation that could drift
 /// from it.
 pub(super) fn read_last_line_before(file: &File, end_offset: u64) -> io::Result<Option<Vec<u8>>> {
-    const SCAN_CHUNK: u64 = 4096;
-
     let mut cursor = file;
     let file_len = cursor.metadata()?.len();
     let mut scan_end = std::cmp::min(end_offset, file_len);
@@ -6748,8 +6762,6 @@ pub(super) fn read_last_line_before(file: &File, end_offset: u64) -> io::Result<
 /// is. Reads backward in
 /// 4 KiB windows, as [`read_last_line_before`] does.
 fn read_line_ending_at(file: &File, end_offset: u64) -> io::Result<Option<Vec<u8>>> {
-    const SCAN_CHUNK: u64 = 4096;
-
     let mut cursor = file;
     if end_offset == 0 || cursor.metadata()?.len() < end_offset {
         return Ok(None);
@@ -6911,7 +6923,7 @@ pub enum WriterError {
     ///
     /// The caller must discard the current writer. Reusing it could append a
     /// second handoff entry to the archived file and corrupt the rotation tail.
-    /// The writer's sidecar lock (see `lock.rs`) remains held throughout —
+    /// The writer's sidecar lock (see `lock.rs`) remains held throughout;
     /// this variant is never caused by a lock conflict, since no lock is
     /// acquired when establishing the new active file.
     #[error(
@@ -7315,7 +7327,7 @@ pub fn audit_log_unusable_detail(e: &WriterError) -> Option<String> {
              this profile, retry the command, then restart the server if needed"
                 .to_owned(),
         ),
-        // These carry their own `audit.*` code at the head of their Display.
+        // Reuse each variant's Display formatting directly.
         WriterError::RotationBridgeUnusable { .. }
         | WriterError::IntegrityViolation(_)
         | WriterError::CarrierRecoveryRequired { .. }
@@ -7474,14 +7486,14 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 /// any suspicious intermediate-state file causes an error rather than silent
 /// continuation.
 ///
-/// `active_file` is the SAME locked handle `AuditWriter::open` just acquired
-/// for `log_path`; the active-file scan (rule 3) reads through it instead of
-/// opening a second handle — see the module-level "Single-handle requirement
-/// (Windows)" section.
+/// `active_file` is the SAME handle `AuditWriter::open` just opened for
+/// `log_path`; the active-file scan (rule 3) reads through it instead of
+/// opening a second handle (see the module-level "Single-handle I/O against
+/// the active log file" section).
 ///
 /// # Detection rules (in precedence order)
 ///
-/// 1. **[`PartialRotationState::OrphanSidecar`]** — a `.root_hmac` sidecar
+/// 1. **[`PartialRotationState::OrphanSidecar`]**: a `.root_hmac` sidecar
 ///    for a rotated archive exists (matching the `<stem>.<ts>.root_hmac`
 ///    pattern) but the corresponding `<stem>.<ts>` log file does not.  Caused
 ///    by the process crashing after the HMAC sidecar rename (step 2) but
@@ -7492,7 +7504,7 @@ pub(super) fn basename_lossy_path(path: &Path) -> String {
 ///    sidecar, or the pruning marker, with `.tmp` appended to its exact name.
 ///    Such an entry indicates an interrupted operation for this log.
 ///
-/// 3. **[`PartialRotationState::PartialHandoffWrite`]** — the active log file
+/// 3. **[`PartialRotationState::PartialHandoffWrite`]**: the active log file
 ///    is non-empty and its last line fails JSON parsing.  Caused by the process
 ///    being killed after writing a partial entry byte sequence (before fsync
 ///    completed).
@@ -7523,7 +7535,7 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
     // Walk the directory once; classify every entry.
     let read_dir = match fs::read_dir(parent) {
         Ok(rd) => rd,
-        Err(_) => return Ok(()), // directory doesn't exist yet; nothing to detect
+        Err(_) => return Ok(()), // skip directory scan when parent cannot be read
     };
 
     for dir_entry in read_dir.filter_map(|e| e.ok()) {
@@ -7641,7 +7653,7 @@ fn detect_partial_rotation(log_path: &Path, active_file: &File) -> Result<(), Wr
 /// be up to 4096 bytes; the JSON envelope adds further overhead).  A fixed
 /// 4 KiB tail window would set `last_line_start_in_tail = 0` when the final
 /// complete entry spans the window boundary, treating the front-partial of
-/// that legitimate entry as the "last line" — JSON parse fails — producing a
+/// that legitimate entry as the "last line" (so JSON parse fails), producing a
 /// false-positive `PartialHandoffWrite` that blocks `AuditWriter::open` on a
 /// clean log.
 ///
@@ -7653,13 +7665,9 @@ fn detect_partial_last_entry(
     file: &File,
     log_path: &Path,
 ) -> Result<Option<super::verify::PartialRotationState>, WriterError> {
-    // Chunk size for the backward scan.  Large enough to hold one typical
-    // entry; small enough to avoid reading the whole file on the hot path.
-    const SCAN_CHUNK: u64 = 4096;
-
-    // Reuse the caller's already-open (and already-locked) handle rather than
-    // opening a second one — see the module-level "Single-handle requirement
-    // (Windows)" section.
+    // Reuse the caller's already-open handle rather than opening a second one;
+    // see the module-level "Single-handle I/O against the active log file"
+    // section.
     let mut file = file;
     let file_size = file.metadata()?.len();
     if file_size == 0 {
@@ -7689,7 +7697,7 @@ fn detect_partial_last_entry(
             buf.pop();
         }
         if buf.is_empty() {
-            // File contains only newlines.
+            // The scanned tail window contains only newlines.
             return Ok(None);
         }
 
@@ -7700,18 +7708,20 @@ fn detect_partial_last_entry(
             //   chunk_start + nl_idx + 1
             // (chunk_start is the offset of the first byte currently in buf).
             let last_line = &buf[nl_idx + 1..];
-            if last_line.is_empty() {
-                return Ok(None);
-            }
             let partial_entry_offset = chunk_start + (nl_idx as u64) + 1;
-            return classify_last_line(last_line, partial_entry_offset, file_size, log_path);
+            return Ok(classify_last_line(
+                last_line,
+                partial_entry_offset,
+                file_size,
+                log_path,
+            ));
         }
 
         // No newline found yet.
         if chunk_start == 0 {
             // Reached the file start: the entire buf IS the last (and only)
             // line.
-            return classify_last_line(&buf, 0, file_size, log_path);
+            return Ok(classify_last_line(&buf, 0, file_size, log_path));
         }
 
         // Continue scanning further back.
@@ -7721,24 +7731,24 @@ fn detect_partial_last_entry(
 
 /// Classifies the last non-empty line extracted by [`detect_partial_last_entry`].
 ///
-/// Returns `Ok(None)` if the line parses as valid JSON (no partial write).
-/// Returns `Ok(Some(PartialHandoffWrite { .. }))` if the line is not valid JSON.
+/// Returns `None` if the line parses as valid JSON (no partial write).
+/// Returns `Some(PartialHandoffWrite { .. })` if the line is not valid JSON.
 #[inline]
 fn classify_last_line(
     last_line: &[u8],
     partial_entry_offset: u64,
     file_size: u64,
     log_path: &Path,
-) -> Result<Option<super::verify::PartialRotationState>, WriterError> {
+) -> Option<super::verify::PartialRotationState> {
     use super::verify::PartialRotationState;
     if serde_json::from_slice::<serde_json::Value>(last_line).is_ok() {
-        Ok(None)
+        None
     } else {
-        Ok(Some(PartialRotationState::PartialHandoffWrite {
+        Some(PartialRotationState::PartialHandoffWrite {
             log_path: log_path.to_path_buf(),
             file_size_bytes: file_size,
             partial_entry_offset,
-        }))
+        })
     }
 }
 
@@ -7774,9 +7784,9 @@ fn classify_last_line(
 ///
 /// The registry is process-global (backed by a `OnceLock`).  It intentionally
 /// does NOT use thread-local storage, because a thread-local registry cannot
-/// enforce the "at most one writer per profile per *process*" invariant — two
-/// threads would each open their own writer for the same file, racing on the
-/// advisory lock.
+/// enforce the "at most one writer per profile per *process*" invariant, since
+/// two threads would each open their own writer for the same file, racing on
+/// the advisory lock.
 ///
 /// # I/O outside the registry lock (double-checked insert)
 ///
@@ -7796,7 +7806,7 @@ fn classify_last_line(
 /// This means the advisory-lock acquisition can race: two threads may both
 /// call `AuditWriter::open` concurrently for the same profile.  The loser
 /// receives [`WriterError::FileLocked`] from the OS and its error is
-/// propagated to the caller — which is the correct behaviour because the
+/// propagated to the caller, which is the correct behaviour because the
 /// registry does not know *a priori* which thread's open will succeed.
 ///
 /// Consequently, callers that need guaranteed deduplication under high
@@ -7812,8 +7822,8 @@ fn classify_last_line(
 ///    If a thread panics while holding this lock, the next call to
 ///    `get_or_open` returns [`WriterError::Io`] wrapping the poison context
 ///    rather than propagating an unexpected `PoisonError` across an API
-///    boundary.  The registry is considered permanently degraded after a poison
-///    — callers must treat the error as fatal for audit-log operations.
+///    boundary.  The registry is considered permanently degraded after a poison,
+///    and callers must treat the error as fatal for audit-log operations.
 ///
 /// 2. **Writer lock** (`Mutex<AuditWriter>`): held only by the *caller* while
 ///    it writes a log entry.  The registry itself never holds this inner lock.
@@ -7888,6 +7898,28 @@ struct RegistryEntry {
     evicted: Option<EvictedWriter>,
 }
 
+impl RegistryEntry {
+    fn validate_request(
+        &self,
+        profile_name: &str,
+        log_path: &Path,
+        incoming_fingerprint: Option<[u8; 32]>,
+    ) -> Result<(), WriterError> {
+        if self.log_path != log_path {
+            return Err(WriterError::PathMismatch {
+                profile_name: profile_name.to_owned(),
+                cached_path: self.log_path.clone(),
+            });
+        }
+        if self.hmac_key_fingerprint != incoming_fingerprint {
+            return Err(WriterError::HmacKeyMismatch {
+                profile_name: profile_name.to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// What a tombstoned [`RegistryEntry`] answers with.
 ///
 /// Carries the anchor coordinates the refusal was made against; the length is
@@ -7950,8 +7982,8 @@ impl AuditWriterRegistry {
     ///
     /// The `log_path` parameter carries the full path to the log file (e.g.
     /// `~/.local/share/stellar-agent/audit/default.jsonl`).  The profile name
-    /// is used only as the registry cache key; path construction — including
-    /// any sanitisation of the profile name into a safe file-stem — is the
+    /// is used only as the registry cache key; path construction (including
+    /// any sanitisation of the profile name into a safe file-stem) is the
     /// caller's responsibility.  See
     /// `stellar_agent_core::profile::schema::default_audit_log_path_for` for
     /// the canonical path derivation.
@@ -8003,7 +8035,8 @@ impl AuditWriterRegistry {
     ///
     /// A refusal naming a log replaced underneath the writer's own handle also
     /// evicts the cached entry, because no re-check can bring that writer back
-    /// into agreement — the file it holds is not the file at the path any more.
+    /// into agreement because the file it holds is not the file at the path any
+    /// more.
     /// The entry becomes a tombstone that answers the replacement until every
     /// holder has dropped the writer, at which point the next acquisition opens
     /// the file now at the path and checks THAT file against the anchor: an
@@ -8134,8 +8167,8 @@ impl AuditWriterRegistry {
     /// window would answer [`WriterError::FileLocked`] and tell the operator to
     /// stop a server that is the one asking. The tombstone answers the
     /// replacement until the writer is unreferenced. A poisoned or uninitialised
-    /// registry is left alone — the acquisition is refused either way, and this
-    /// is the recovery path, not the guard.
+    /// registry is left alone because the acquisition is refused either way, and
+    /// this is the recovery path, not the guard.
     fn evict(profile_name: &str, evicted: EvictedWriter) {
         let Some(registry) = REGISTRY.get() else {
             return;
@@ -8177,19 +8210,7 @@ impl AuditWriterRegistry {
 
             let mut drop_tombstone = false;
             if let Some(entry) = map.get(profile_name) {
-                // Validate log_path matches the cached entry.
-                if entry.log_path != log_path {
-                    return Err(WriterError::PathMismatch {
-                        profile_name: profile_name.to_owned(),
-                        cached_path: entry.log_path.clone(),
-                    });
-                }
-                // Validate HMAC key fingerprint matches the cached entry.
-                if entry.hmac_key_fingerprint != incoming_fingerprint {
-                    return Err(WriterError::HmacKeyMismatch {
-                        profile_name: profile_name.to_owned(),
-                    });
-                }
+                entry.validate_request(profile_name, log_path, incoming_fingerprint)?;
                 match entry.evicted.as_ref() {
                     // A holder still references the evicted writer, so the
                     // sidecar lock is still held and opening the path would
@@ -8216,7 +8237,7 @@ impl AuditWriterRegistry {
             if drop_tombstone {
                 map.remove(profile_name);
             }
-            // Cache miss — release the lock before doing I/O.
+            // Cache miss; release the lock before doing I/O.
         }
 
         // ── Phase 2: open writer outside the lock ───────────────────────────
@@ -8250,17 +8271,7 @@ impl AuditWriterRegistry {
         if let Some(entry) = map.get(profile_name) {
             // A concurrent thread inserted while we held no lock.
             // Validate consistency before returning the winner's handle.
-            if entry.log_path != log_path {
-                return Err(WriterError::PathMismatch {
-                    profile_name: profile_name.to_owned(),
-                    cached_path: entry.log_path.clone(),
-                });
-            }
-            if entry.hmac_key_fingerprint != incoming_fingerprint {
-                return Err(WriterError::HmacKeyMismatch {
-                    profile_name: profile_name.to_owned(),
-                });
-            }
+            entry.validate_request(profile_name, log_path, incoming_fingerprint)?;
             // A tombstone left by a concurrent eviction is superseded: this
             // open took the sidecar lock, which proves the evicted writer is
             // gone. Anything else is a live winner, and our freshly-opened
@@ -10109,8 +10120,15 @@ mod tests {
         let rotated = chain.pop().unwrap();
         chain.push(rotated.clone());
         let boundaries = rotated_archive_from_file(&rotated);
-        let stop = prove_prune_chain(&chain, ZERO_BLOCK_HASH, &boundaries, Some(&PRUNE_TEST_KEY))
-            .unwrap_err();
+        let stop = prove_prune_chain(
+            &chain[0],
+            &chain[1..chain.len() - 1],
+            &chain[chain.len() - 1],
+            ZERO_BLOCK_HASH,
+            &boundaries,
+            Some(&PRUNE_TEST_KEY),
+        )
+        .unwrap_err();
         assert_eq!(stop.file, planted[0]);
         assert!(
             matches!(
@@ -10128,8 +10146,15 @@ mod tests {
             .unwrap()
             .set_len(PRUNE_FILE_CAP + 1)
             .unwrap();
-        let stop = prove_prune_chain(&chain, ZERO_BLOCK_HASH, &boundaries, Some(&PRUNE_TEST_KEY))
-            .unwrap_err();
+        let stop = prove_prune_chain(
+            &chain[0],
+            &chain[1..chain.len() - 1],
+            &chain[chain.len() - 1],
+            ZERO_BLOCK_HASH,
+            &boundaries,
+            Some(&PRUNE_TEST_KEY),
+        )
+        .unwrap_err();
         assert!(
             matches!(
                 *stop.cause,
@@ -10152,7 +10177,7 @@ mod tests {
             line: 1500,
             file: 1000,
         };
-        let Err(err) = scan_entry_chain(&file, 0, None, Some(budget), None) else {
+        let Err(err) = scan_entry_chain(&file, 0, ZERO_BLOCK_HASH, Some(budget), None) else {
             panic!("the scan must stop at a budget");
         };
         let cause = PruneStopCause::from_scan_error(err);
@@ -10304,7 +10329,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("audit.jsonl");
         let _writer = pruning_fixture(&path, false, 12);
-        assert!(read_prune_marker(&path).unwrap().unwrap().tag.is_none());
+        let marker = read_prune_marker(&path).unwrap().unwrap();
+        assert_eq!(marker.data.version, 1);
+        assert!(marker.tag.is_none());
         let ok = verify_log(&path, None).unwrap();
         assert!(!ok.hmac_verified);
         assert_eq!(ok.files_walked, 11);
@@ -10415,8 +10442,15 @@ mod tests {
         let rotated = chain.pop().unwrap();
         chain.push(rotated.clone());
         let boundaries = rotated_archive_from_file(&rotated);
-        let stop = prove_prune_chain(&chain, ZERO_BLOCK_HASH, &boundaries, Some(&PRUNE_TEST_KEY))
-            .unwrap_err();
+        let stop = prove_prune_chain(
+            &chain[0],
+            &chain[1..chain.len() - 1],
+            &chain[chain.len() - 1],
+            ZERO_BLOCK_HASH,
+            &boundaries,
+            Some(&PRUNE_TEST_KEY),
+        )
+        .unwrap_err();
         assert_eq!(stop.file, real[3]);
         assert!(
             matches!(
@@ -10760,7 +10794,7 @@ mod tests {
             line: MAX_ROW_BYTES,
             file: 1000,
         };
-        let result = scan_entry_reader(&mut source, 0, None, Some(budget), None);
+        let result = scan_entry_reader(&mut source, 0, ZERO_BLOCK_HASH, Some(budget), None);
         assert_eq!(source.served, 1001, "bytes read from the source");
         let Err(err) = result else {
             panic!("the scan must stop at a budget");
@@ -10777,8 +10811,15 @@ mod tests {
         let chain = real_archives(path);
         assert_eq!(chain[0], oldest);
         let boundaries = rotated_archive_from_file(chain.last().unwrap());
-        let stop = prove_prune_chain(&chain, ZERO_BLOCK_HASH, &boundaries, fixture_key(keyed))
-            .unwrap_err();
+        let stop = prove_prune_chain(
+            &chain[0],
+            &chain[1..chain.len() - 1],
+            &chain[chain.len() - 1],
+            ZERO_BLOCK_HASH,
+            &boundaries,
+            fixture_key(keyed),
+        )
+        .unwrap_err();
         assert_eq!(stop.file, oldest);
         assert!(
             matches!(
@@ -11180,7 +11221,7 @@ mod tests {
         verify_log(&path, Some(&PRUNE_TEST_KEY)).unwrap();
         let mut stale = PruneMarker {
             data: PruneMarkerData {
-                version: 1,
+                version: super::super::rotation::PRUNE_MARKER_VERSION,
                 oldest: PruneSeed {
                     file: "audit.jsonl.20000101T000000000".to_owned(),
                     initial_prev_hash: archive_handoff_hash(&real[0]).unwrap(),
@@ -12570,7 +12611,9 @@ mod tests {
         )
         .unwrap();
         let file = File::open(&path).unwrap();
-        let error = scan_entry_chain(&file, 0, None, None, None).err().unwrap();
+        let error = scan_entry_chain(&file, 0, ZERO_BLOCK_HASH, None, None)
+            .err()
+            .unwrap();
         assert!(matches!(error, WriterError::EntryParse { .. }), "{error:?}");
         stellar_agent_test_support::rejected_value::assert_no_marker(&error, "credmarker7");
         assert!(

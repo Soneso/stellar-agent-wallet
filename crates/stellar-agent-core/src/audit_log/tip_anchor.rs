@@ -23,9 +23,9 @@
 //!
 //! [`TipAnchor`] records three numbers about ONE log file:
 //!
-//! - `entry_count` — entries in that file.
-//! - `tip_hash` — the SHA-256 entry hash of its last entry.
-//! - `end_offset` — the byte offset just past that entry's trailing newline,
+//! - `entry_count`: entries in that file.
+//! - `tip_hash`: the SHA-256 entry hash of its last entry.
+//! - `end_offset`: the byte offset just past that entry's trailing newline,
 //!   which equals the file length when the file ends on an entry boundary.
 //!
 //! The writer advances all three under its sidecar lock on every append, so the
@@ -72,13 +72,13 @@
 //!
 //! There is no anchor value meaning "this file is empty". Offset 0 is a prefix
 //! of every file, so such an anchor would classify every file at the path as
-//! ahead of it, and a rollback would be absorbed instead of refused — the exact
-//! outcome the anchor exists to prevent. An absent anchor says the same thing
+//! ahead of it, and a rollback would be absorbed instead of refused (the exact
+//! outcome the anchor exists to prevent). An absent anchor says the same thing
 //! honestly: no entry has ever been anchored at this path, which the adoption
 //! rule already handles.
 //!
 //! A file a rotation created therefore keeps the anchor its outgoing generation
-//! ended on — the handoff entry — until its own first append advances it. The
+//! ended on (the handoff entry) until its own first append advances it. The
 //! writer recognises that state by hash and treats it as a completed rotation
 //! rather than a rollback.
 //!
@@ -125,7 +125,7 @@ use crate::profile::schema::KeyringEntryRef;
 /// account name.
 ///
 /// 16 hex characters are 64 bits of the SHA-256 of the normalized path. The
-/// account name is a cache coordinate, not a security boundary — a collision
+/// account name is a cache coordinate, not a security boundary; a collision
 /// would make two log paths share an anchor, which the tip check then reports as
 /// a mismatch rather than silently accepting. 64 bits keeps accidental
 /// collisions out of reach while leaving the account name short enough for every
@@ -134,6 +134,9 @@ const PATH_DIGEST_HEX_LEN: usize = 16;
 
 /// Length in hex characters of a SHA-256 digest.
 const SHA256_HEX_LEN: usize = 64;
+
+/// Schema version tag serialized in the `"v"` field of [`CarrierRecord`].
+const CARRIER_RECORD_VERSION: u64 = 1;
 
 // ── TipAnchor ────────────────────────────────────────────────────────────────
 
@@ -160,7 +163,7 @@ impl TipAnchor {
     /// # Panics
     ///
     /// Debug builds assert `entry_count >= 1`. An anchor for a file with no
-    /// entries is not a representable value — see the module docs — and every
+    /// entries is not a representable value (see the module docs), and every
     /// construction site guards on the count before calling this.
     #[must_use]
     pub fn new(entry_count: u64, tip_hash: impl Into<String>, end_offset: u64) -> Self {
@@ -180,7 +183,7 @@ impl TipAnchor {
     /// Strict: exactly three colon-separated fields, both counters decimal
     /// digits only (no sign, no whitespace, no radix prefix), and the digest
     /// exactly 64 lowercase hex characters. A value that does not parse is an
-    /// unusable anchor, never a silently-ignored one — the caller refuses.
+    /// unusable anchor, never a silently-ignored one; the caller refuses.
     ///
     /// # Errors
     ///
@@ -233,7 +236,7 @@ impl TipAnchor {
             && self.tip_hash == tip_hash
     }
 
-    /// Renders `<count>:<offset>` — the anchor coordinates without the digest.
+    /// Renders `<count>:<offset>`, the anchor coordinates without the digest.
     ///
     /// Used for the `previous_anchor` field of the `audit_tip_anchored` row and
     /// for operator-visible refusals, neither of which may carry a full hash.
@@ -377,7 +380,7 @@ impl CarrierRecord {
     pub fn to_keyring_value(&self) -> Result<String, TipAnchorStoreError> {
         let mut value = serde_json::to_value(self)
             .map_err(|_| TipAnchorStoreError::new("carrier record serialization failed"))?;
-        value["v"] = 1.into();
+        value["v"] = CARRIER_RECORD_VERSION.into();
         serde_json::to_string(&value)
             .map_err(|_| TipAnchorStoreError::new("carrier record serialization failed"))
     }
@@ -390,7 +393,7 @@ impl CarrierRecord {
         let invalid = || TipAnchorStoreError::new("invalid carrier record");
         let mut value: serde_json::Value = serde_json::from_str(raw).map_err(|_| invalid())?;
         let version = value.as_object_mut().ok_or_else(invalid)?.remove("v");
-        if version != Some(serde_json::Value::from(1)) {
+        if version != Some(serde_json::Value::from(CARRIER_RECORD_VERSION)) {
             return Err(invalid());
         }
         let record: Self = serde_json::from_value(value).map_err(|_| invalid())?;
@@ -533,7 +536,7 @@ pub trait TipAnchorStore: std::any::Any + std::fmt::Debug + Send + Sync {
     }
 
     /// Reads the anchor. `Ok(None)` means no anchor has ever been written for
-    /// this path — the adoption path.
+    /// this path (the adoption path).
     ///
     /// # Errors
     ///
@@ -681,11 +684,10 @@ fn sidecar_present(path: &Path) -> bool {
 ///
 /// Exists so the two cannot be separated. A keyed writer's rows are the ones
 /// `audit verify` covers and the ones an attacker most wants to remove, so every
-/// keyed open must advance the anchor; an API that took the key alone made
-/// forgetting the anchor the default. Both registry and direct keyed opens take
-/// this type, and it can only be built with both halves present.
+/// keyed open advances the anchor. Both registry and direct keyed opens take
+/// this type, which can only be built with both halves present.
 ///
-/// Constructed by the surface that loads the key — the key and the anchor
+/// Constructed by the surface that loads the key; the key and the anchor
 /// coordinate are both derived from the profile's audit keyring entry, so one
 /// helper produces both.
 pub struct KeyedAuditAccess {
@@ -773,7 +775,7 @@ impl KeyedAuditAccess {
 /// Normalizes `path` lexically: resolves `.` and `..` textually without
 /// touching the filesystem.
 ///
-/// [`std::fs::canonicalize`] cannot be used here — the coordinate must be
+/// [`std::fs::canonicalize`] cannot be used here because the coordinate must be
 /// derivable before the log file exists, and canonicalize fails on a
 /// not-yet-created path. Lexical normalization makes `audit/./default.jsonl`
 /// and `audit/x/../default.jsonl` share an anchor with `audit/default.jsonl`;
@@ -835,7 +837,7 @@ pub fn tip_anchor_account(base_account: &str, log_path: &Path) -> String {
 #[must_use]
 pub fn tip_anchor_account_for_digest(base_account: &str, path_sha256: &[u8; 32]) -> String {
     let digest = crate::hex::encode(path_sha256);
-    let suffix = digest.get(..PATH_DIGEST_HEX_LEN).unwrap_or(digest.as_str());
+    let suffix = &digest[..PATH_DIGEST_HEX_LEN];
     format!("{base_account}-tip-{suffix}")
 }
 

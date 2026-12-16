@@ -1,12 +1,12 @@
-//! Hash-chain primitives — SHA-256 chain computation and HMAC root signing.
+//! Hash-chain primitives for SHA-256 chain computation and HMAC root signing.
 //!
 //! Provides:
-//! - [`ZERO_BLOCK_HASH`] — the `previous_entry_hash` used by the first entry
+//! - [`ZERO_BLOCK_HASH`]: the `previous_entry_hash` used by the first entry
 //!   per file (SHA-256 of 32 zero bytes).
-//! - [`compute_entry_hash`] — computes `SHA-256(canonical_body || prev_hash)`.
-//! - [`sign_chain_root`] — HMAC-SHA256 signature over the first entry's body
+//! - [`compute_entry_hash`]: computes `SHA-256(canonical_body || prev_hash)`.
+//! - [`sign_chain_root`]: HMAC-SHA256 signature over the first entry's body
 //!   (the chain root) using the per-profile audit key.
-//! - [`verify_chain_root`] — verifies the HMAC tag on a chain root.
+//! - [`verify_chain_root`]: verifies the HMAC tag on a chain root.
 //! - [`derive_entry_tag_key`], [`compute_entry_tag`] and [`check_entry_tag`]:
 //!   the keyed per-entry tag that authenticates an entry and, through its hash,
 //!   the whole chain before it.
@@ -108,9 +108,9 @@ pub fn compute_entry_hash(
     let mut hasher = Sha256::new();
     hasher.update(canonical_body);
     hasher.update(prev_bytes);
-    let digest = hasher.finalize();
+    let digest: [u8; 32] = hasher.finalize().into();
 
-    Ok(format!("sha256:{}", hex::encode(digest)))
+    Ok(encode_hash(&digest))
 }
 
 // ── HMAC root signing ─────────────────────────────────────────────────────────
@@ -124,9 +124,9 @@ pub fn compute_entry_hash(
 ///
 /// # Arguments
 ///
-/// - `key_bytes` — the 32-byte HMAC key from the keyring entry
+/// - `key_bytes`: the 32-byte HMAC key from the keyring entry
 ///   `stellar-agent-audit-<profile>`.
-/// - `canonical_body` — the canonical JSON body of the first entry.
+/// - `canonical_body`: the canonical JSON body of the first entry.
 ///
 /// # Errors
 ///
@@ -136,8 +136,8 @@ pub fn compute_entry_hash(
 pub fn sign_chain_root(key_bytes: &[u8], canonical_body: &[u8]) -> Result<String, HmacError> {
     let mut mac = HmacSha256::new_from_slice(key_bytes).map_err(|_| HmacError::InvalidKeyLength)?;
     mac.update(canonical_body);
-    let tag = mac.finalize().into_bytes();
-    Ok(format!("sha256:{}", hex::encode(tag)))
+    let tag: [u8; 32] = mac.finalize().into_bytes().into();
+    Ok(encode_hash(&tag))
 }
 
 /// Verifies an HMAC-SHA256 chain-root tag.
@@ -296,18 +296,16 @@ pub fn check_entry_tag(key: &EntryTagKey, entry_hash: &str, tag: Option<&str>) -
 /// Encodes 32 bytes as the `"sha256:<64 lowercase hex chars>"` string every
 /// entry hash uses; the inverse of [`decode_hash`].
 pub(crate) fn encode_hash(bytes: &[u8; 32]) -> String {
-    format!("sha256:{}", hex::encode(bytes))
+    format!("sha256:{}", crate::hex::encode(bytes))
 }
 
 /// Decode a `"sha256:<64-hex-chars>"` string to 32 bytes.
 pub(crate) fn decode_hash(s: &str) -> Result<[u8; 32], HashError> {
     let hex_part = s.strip_prefix("sha256:").ok_or(HashError::InvalidFormat)?;
-    if hex_part.len() != 64 {
+    if hex_part.len() != crate::hex::SHA256_HEX_LEN {
         return Err(HashError::InvalidFormat);
     }
-    let mut out = [0u8; 32];
-    hex::decode_to_slice(hex_part, &mut out).map_err(|_| HashError::InvalidHex)?;
-    Ok(out)
+    crate::hex::decode_lower_hex32(hex_part).map_err(|_| HashError::InvalidHex)
 }
 
 // ── Errors ────────────────────────────────────────────────────────────────────
@@ -337,49 +335,6 @@ pub enum HmacError {
     TagMismatch,
 }
 
-// ── hex encoding helper (avoid extra dep) ────────────────────────────────────
-//
-// The `hex` crate is not in the workspace; this private module covers only
-// `encode` + `decode_to_slice` for the `sha256:<hex>` format used here.
-// Adding a dep for two small functions with no external API surface is not
-// warranted.
-
-mod hex {
-    /// Encode bytes as lowercase hex string.
-    pub(super) fn encode(bytes: impl AsRef<[u8]>) -> String {
-        bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
-    }
-
-    /// Decode a lowercase hex string into a fixed-size byte array.
-    ///
-    /// Returns `Err(())` if the string length is wrong, contains non-hex
-    /// characters, or contains uppercase hex letters (strict lowercase only).
-    pub(super) fn decode_to_slice(s: &str, out: &mut [u8]) -> Result<(), ()> {
-        if s.len() != out.len() * 2 {
-            return Err(());
-        }
-        for (i, chunk) in s.as_bytes().chunks(2).enumerate() {
-            let hi = hex_nibble(chunk[0]).ok_or(())?;
-            let lo = hex_nibble(chunk[1]).ok_or(())?;
-            out[i] = (hi << 4) | lo;
-        }
-        Ok(())
-    }
-
-    /// Returns the nibble value for a lowercase hex digit, or `None` if the
-    /// byte is not a valid lowercase hex character.
-    ///
-    /// Uppercase `A–F` are rejected (strict lowercase enforcement).
-    fn hex_nibble(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            // Uppercase intentionally rejected (strict lowercase).
-            _ => None,
-        }
-    }
-}
-
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -399,7 +354,7 @@ mod tests {
         let mut hasher = Sha256::new();
         hasher.update([0u8; 32]);
         let digest = hasher.finalize();
-        let expected = format!("sha256:{}", super::hex::encode(digest));
+        let expected = format!("sha256:{}", crate::hex::encode(&digest));
         assert_eq!(ZERO_BLOCK_HASH, expected);
     }
 
@@ -466,7 +421,7 @@ mod tests {
         }
         let key = derive_entry_tag_key(&audit_key);
         assert_eq!(
-            super::hex::encode(key.bytes()),
+            crate::hex::encode(key.bytes()),
             "ba3a16ac6a201914eb6182bad98467bffa516c8318c59cd6102bb46b425a81c2"
         );
         let tag = compute_entry_tag(&key, ZERO_BLOCK_HASH).unwrap();
@@ -512,46 +467,27 @@ mod tests {
         );
     }
 
-    // ── hex helper unit tests ─────────────────────────────────────────────────
-
-    #[test]
-    fn hex_encode_empty() {
-        assert_eq!(super::hex::encode([] as [u8; 0]), "");
-    }
-
-    #[test]
-    fn hex_encode_single_byte() {
-        assert_eq!(super::hex::encode([0xABu8]), "ab");
-    }
-
-    #[test]
-    fn hex_encode_multi_byte() {
-        assert_eq!(super::hex::encode([0x00u8, 0xFF, 0x80]), "00ff80");
-    }
+    // ── hash decode unit tests ────────────────────────────────────────────────
 
     #[test]
     fn hex_decode_valid() {
-        let mut out = [0u8; 2];
-        assert!(super::hex::decode_to_slice("dead", &mut out).is_ok());
-        assert_eq!(out, [0xDE, 0xAD]);
+        let input = format!("sha256:dead{}", "00".repeat(30));
+        let mut expected = [0u8; 32];
+        expected[0] = 0xDE;
+        expected[1] = 0xAD;
+        assert_eq!(decode_hash(&input).unwrap(), expected);
     }
 
     #[test]
     fn hex_decode_invalid_char_rejected() {
-        let mut out = [0u8; 1];
-        assert!(super::hex::decode_to_slice("zz", &mut out).is_err());
+        let input = format!("sha256:zz{}", "00".repeat(31));
+        assert!(matches!(decode_hash(&input), Err(HashError::InvalidHex)));
     }
 
     #[test]
     fn hex_decode_uppercase_rejected() {
-        let mut out = [0u8; 1];
+        let input = format!("sha256:{}", "AB".repeat(32));
         // Uppercase must be rejected (strict lowercase).
-        assert!(super::hex::decode_to_slice("AB", &mut out).is_err());
-    }
-
-    #[test]
-    fn hex_decode_odd_length_rejected() {
-        let mut out = [0u8; 1];
-        assert!(super::hex::decode_to_slice("a", &mut out).is_err());
+        assert!(matches!(decode_hash(&input), Err(HashError::InvalidHex)));
     }
 }

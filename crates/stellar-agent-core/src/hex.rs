@@ -117,6 +117,12 @@ fn decode_hex32_with(
     Ok(out)
 }
 
+/// Returns `true` when `s` has byte length `len` and contains only lowercase ASCII hex digits.
+#[must_use]
+pub(crate) fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Decodes a 64-char lowercase hex string into exactly 32 bytes.
 pub(crate) fn decode_hex32_lowercase(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     let out = decode_hex32(hex)?;

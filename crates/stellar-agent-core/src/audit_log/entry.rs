@@ -4486,16 +4486,8 @@ fn validate_plugin_name(plugin_name: &str) -> Result<(), ValidationError> {
 /// Returns the redacted string.
 #[must_use]
 pub fn redact_decision_reason(reason: &str) -> String {
-    let after_accounts = redact_strkey_account_ids(reason);
+    let (after_accounts, _) = crate::audit_log::redact::redact_account_strkeys_first5_last5(reason);
     redact_tx_hashes(&after_accounts)
-}
-
-/// Replace G-/C-/T-/M-/P-prefixed strkeys with first-5-last-5 in `input`.
-///
-/// Delegates to `audit_log::redact` so audit-log decision reasons and
-/// observability span/event fields share the same first-5-last-5 rendering.
-fn redact_strkey_account_ids(input: &str) -> String {
-    crate::audit_log::redact::redact_account_strkeys_first5_last5_string(input)
 }
 
 /// Replace 64-character lowercase hex transaction hashes with
