@@ -435,7 +435,7 @@ impl KeyringEntryRef {
 const RPC_CREDENTIAL_SERVICE_PREFIX: &str = "stellar-agent-rpc-";
 
 /// The namespace of the wallet's own keyring services.
-pub(crate) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
+pub(super) const WALLET_SERVICE_NAMESPACE: &str = "stellar-agent-";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // PolicyEngineKind
@@ -683,7 +683,7 @@ const fn default_unlock_ttl_seconds() -> u32 {
 pub struct Profile {
     /// Top-level fields supplied by the loader overlay; never persisted.
     #[serde(skip)]
-    pub(crate) overlaid_fields: Vec<&'static str>,
+    pub(super) overlaid_fields: Vec<&'static str>,
 
     /// Schema version: `2` for standard testnet and mainnet profiles; `3` for
     /// protected testnet profiles (`protections = "mainnet-equivalent"`).
@@ -1486,7 +1486,7 @@ impl std::fmt::Debug for Profile {
 /// The reserved-entry rule of provider credentials compares a credential
 /// reference with each of them, read from the loaded profile and, by these
 /// names, from the profile file alone.
-pub(crate) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
+pub(super) const WALLET_KEY_REFERENCE_FIELDS: [&str; 8] = [
     "mcp_signer_default",
     "mcp_nonce_key_alias",
     "audit_log_hash_chain_key_id",
@@ -1535,7 +1535,7 @@ impl Profile {
     /// The wallet key references of the profile, one per field of
     /// [`WALLET_KEY_REFERENCE_FIELDS`] and in that order; `None` for an unset
     /// `pool_master_key_id`.
-    pub(crate) fn wallet_key_references(
+    pub(super) fn wallet_key_references(
         &self,
     ) -> [Option<&KeyringEntryRef>; WALLET_KEY_REFERENCE_FIELDS.len()] {
         [
@@ -2011,7 +2011,7 @@ impl ProviderRole {
 
     /// The record's `operator` field.
     #[must_use]
-    pub(crate) const fn operator_field(self) -> &'static str {
+    const fn operator_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.operator",
             Self::Secondary => "providers.secondary.operator",
@@ -2021,7 +2021,7 @@ impl ProviderRole {
 
     /// The record's `host` field.
     #[must_use]
-    pub(crate) const fn host_field(self) -> &'static str {
+    const fn host_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.host",
             Self::Secondary => "providers.secondary.host",
@@ -2031,7 +2031,7 @@ impl ProviderRole {
 
     /// The record's `independent_of_primary` field.
     #[must_use]
-    pub(crate) const fn independence_field(self) -> &'static str {
+    pub(super) const fn independence_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.independent_of_primary",
             Self::Secondary => "providers.secondary.independent_of_primary",
@@ -2041,7 +2041,7 @@ impl ProviderRole {
 
     /// The record's `credential` field.
     #[must_use]
-    pub(crate) const fn credential_field(self) -> &'static str {
+    pub(super) const fn credential_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.credential",
             Self::Secondary => "providers.secondary.credential",
@@ -2051,7 +2051,7 @@ impl ProviderRole {
 
     /// The record's `placement` field.
     #[must_use]
-    pub(crate) const fn placement_field(self) -> &'static str {
+    pub(super) const fn placement_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.placement",
             Self::Secondary => "providers.secondary.placement",
@@ -2061,7 +2061,7 @@ impl ProviderRole {
 
     /// The `name` key of the record's `placement`.
     #[must_use]
-    pub(crate) const fn placement_name_field(self) -> &'static str {
+    pub(super) const fn placement_name_field(self) -> &'static str {
         match self {
             Self::Primary => "providers.primary.placement.name",
             Self::Secondary => "providers.secondary.placement.name",
@@ -2311,7 +2311,7 @@ pub fn provider_operator_fold(name: &str) -> String {
 }
 
 /// Normalizes a provider record `host` string with one trailing dot removed.
-pub(crate) fn normalized_record_host(raw: &str) -> Option<String> {
+fn normalized_record_host(raw: &str) -> Option<String> {
     let host = url::Host::parse(raw).ok()?.to_string();
     let host = host.strip_suffix('.').unwrap_or(&host);
     (!host.is_empty()).then(|| host.to_owned())
@@ -2325,7 +2325,7 @@ const fn attestation_err(
 }
 
 /// Checks a provider record's operator and host against its endpoint URL.
-pub(crate) fn check_provider_record_operator_and_host(
+pub(super) fn check_provider_record_operator_and_host(
     role: ProviderRole,
     operator: &str,
     host: &str,
@@ -2352,7 +2352,7 @@ pub(crate) fn check_provider_record_operator_and_host(
 }
 
 /// Checks independence and distinct primary host for a secondary or oracle record.
-pub(crate) fn check_provider_record_independence(
+pub(super) fn check_provider_record_independence(
     role: ProviderRole,
     independent_of_primary: bool,
     url: &str,
@@ -2377,7 +2377,7 @@ pub(crate) fn check_provider_record_independence(
 }
 
 /// Checks that a secondary or oracle record names an operator distinct from primary.
-pub(crate) fn check_provider_operator_distinct(
+pub(super) fn check_provider_operator_distinct(
     role: ProviderRole,
     operator: &str,
     primary_operator: &str,
@@ -2613,7 +2613,7 @@ pub fn check_rpc_credential_placement(
 /// # Errors
 ///
 /// Returns [`ProviderAttestationRejection::InvalidCredential`].
-pub(crate) fn check_rpc_credential_entry(
+pub(super) fn check_rpc_credential_entry(
     entry: &KeyringEntryRef,
 ) -> Result<(), ProviderAttestationRejection> {
     let printable = |part: &str| {
@@ -2656,7 +2656,7 @@ pub fn intent_account(generation_account: &str) -> String {
 }
 
 /// The keyring account suffix of the policy pin beside the window-state key.
-pub(crate) const POLICY_PIN_SUFFIX: &str = "-policy-pin";
+pub(super) const POLICY_PIN_SUFFIX: &str = "-policy-pin";
 
 /// The keyring account suffix of the mainnet enablement nonce beside the
 /// window-state key.
@@ -2771,7 +2771,7 @@ pub fn signer_identity_entry_ref(signer: &KeyringEntryRef) -> KeyringEntryRef {
 /// Another provider record's credential is no wallet key reference, so two
 /// roles may name the same entry.
 #[must_use]
-pub(crate) fn rpc_credential_entry_is_reserved(
+pub(super) fn rpc_credential_entry_is_reserved(
     entry: &KeyringEntryRef,
     wallet_refs: &[&KeyringEntryRef],
 ) -> bool {
@@ -2873,7 +2873,7 @@ pub fn check_rpc_credential_endpoint(
 ///
 /// Returns the first refusal as a [`ProviderAttestationError`] naming the
 /// field.
-pub(crate) fn check_provider_credential(
+pub(super) fn check_provider_credential(
     role: ProviderRole,
     credential: &KeyringEntryRef,
     placement: &RpcCredentialPlacement,

@@ -160,7 +160,7 @@ pub fn same_policy(a: &VerifiedPolicy, b: &VerifiedPolicy) -> bool {
 
 /// Checks a protected policy's loader-retained scope before interpreting consent
 /// and returns its mainnet body.
-pub(crate) fn require_policy_scope<'a>(
+pub(super) fn require_policy_scope<'a>(
     policy: &'a VerifiedPolicy,
     binding: &super::AttestationBinding<'_>,
 ) -> Result<&'a MainnetBody, WalletError> {
@@ -325,7 +325,7 @@ impl MainnetApprovalAuthority {
 
     /// The persisted profile and its directory, after the profile checks
     /// every load makes before it reads the policy.
-    pub(super) fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
+    fn persisted_profile(&self) -> Result<(Profile, std::path::PathBuf), WalletError> {
         let name = self.profile_name.as_str();
         let profile_dir = crate::profile::schema::default_profile_dir()
             .map_err(|_| unavailable("profile.state_dir"))?;
@@ -435,7 +435,7 @@ impl LoadInputs {
 
 /// Reads and decodes the owner public key at the profile's owner coordinate,
 /// without rewriting it or rendering its bytes.
-pub(crate) fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
+fn read_owner_key(profile: &Profile) -> Result<[u8; 32], WalletError> {
     match crate::profile::owner_key::read_enrolled_owner(profile) {
         Ok(Some(key)) => Ok(key),
         Err(WalletError::WalletState(crate::error::WalletStateError::KeyringCorrupted {

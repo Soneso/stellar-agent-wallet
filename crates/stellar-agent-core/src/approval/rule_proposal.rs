@@ -530,7 +530,7 @@ fn validate_strkey_shape(s: &str, prefix: u8, field: &str) -> Result<(), String>
 /// custom `Deserialize<PendingApproval>` impl in `super::store` so tampered
 /// on-disk entries are rejected at load time, matching every
 /// other `ApprovalKind` arm's `validate_*_invariants` helper.
-pub(crate) fn validate_context_rule_proposal_snapshot(
+pub(super) fn validate_context_rule_proposal_snapshot(
     snapshot: &ContextRuleProposalSnapshot,
 ) -> Result<(), String> {
     if snapshot.snapshot_version != CONTEXT_RULE_PROPOSAL_SNAPSHOT_VERSION {

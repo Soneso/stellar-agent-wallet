@@ -124,7 +124,7 @@ pub fn decode_b64url_capped(text: &str, max: usize) -> Option<Vec<u8>> {
 
 /// `bytes` as an uncompressed SEC1 point on P-256, or `None` when it is not
 /// 65 bytes, does not start with `0x04`, or is not on the curve.
-pub(crate) fn uncompressed_p256_point(
+pub(super) fn uncompressed_p256_point(
     bytes: &[u8],
 ) -> Option<[u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]> {
     let key: [u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN] = bytes.try_into().ok()?;

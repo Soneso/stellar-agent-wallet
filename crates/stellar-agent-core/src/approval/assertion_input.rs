@@ -123,7 +123,7 @@ impl AssertionInput {
     }
 }
 
-pub(crate) fn validate_signature_compact(signature_compact: &[u8]) -> Result<(), ApprovalError> {
+pub(super) fn validate_signature_compact(signature_compact: &[u8]) -> Result<(), ApprovalError> {
     if signature_compact.len() != COMPACT_SIGNATURE_BYTES {
         return Err(ApprovalError::Invalid {
             reason: format!(

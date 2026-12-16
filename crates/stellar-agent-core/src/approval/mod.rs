@@ -197,7 +197,7 @@ pub fn verify_stored_destination(kind: &ApprovalKind) -> Result<(), crate::error
     Ok(())
 }
 
-pub(crate) fn inconsistent(reason: &str) -> crate::error::WalletError {
+fn inconsistent(reason: &str) -> crate::error::WalletError {
     crate::error::WalletError::Approval(crate::error::ApprovalFailure::EntryInconsistent {
         detail: format!("this pending approval cannot be approved: {reason}"),
     })

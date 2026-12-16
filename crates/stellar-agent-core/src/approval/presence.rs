@@ -212,7 +212,7 @@ pub const MAINNET_SIGNATURE_DER_MAX_BYTES: usize = 80;
 /// The largest serialized receipt the pending-store reader accepts, in bytes.
 /// Sixteen KiB covers the bounded fields as TOML byte arrays and leaves room
 /// for field names and whitespace; the reader checks it before receipt decoding.
-pub(crate) const MAINNET_PRESENCE_RECEIPT_MAX_BYTES: usize = 16 * 1024;
+pub(super) const MAINNET_PRESENCE_RECEIPT_MAX_BYTES: usize = 16 * 1024;
 
 /// The byte length of the random value in one presence challenge.
 const CHALLENGE_RANDOM_BYTES: usize = 32;
@@ -884,7 +884,7 @@ fn retained_consent_payload(
 }
 
 /// Inputs to the shared receipt and challenge verifier.
-pub(crate) trait ReceiptEntry {
+pub(super) trait ReceiptEntry {
     fn signed_fields(&self) -> Result<SignedEntry<'_>, WalletError>;
     fn consent_subject(&self, binding: &AttestationBinding<'_>) -> Result<[u8; 32], WalletError>;
 }
@@ -1084,7 +1084,7 @@ pub fn mainnet_intent_consent_view_digest(
 
 /// Which challenge layout a ceremony uses, with what the intent layout adds.
 #[derive(Clone, Copy)]
-pub(crate) enum ChallengeLayout<'a> {
+enum ChallengeLayout<'a> {
     /// The legacy layout under `stellar-agent-mainnet-presence:v1`.
     Legacy,
     /// The intent layout under [`INTENT_CHALLENGE_DOMAIN`], with the optional
@@ -1096,23 +1096,23 @@ pub(crate) enum ChallengeLayout<'a> {
 }
 
 /// Every input of one challenge.
-pub(crate) struct ChallengeFacts<'a> {
-    pub(crate) random: &'a [u8; CHALLENGE_RANDOM_BYTES],
-    pub(crate) request_id: &'a str,
-    pub(crate) entry: SignedEntry<'a>,
-    pub(crate) binding: &'a AttestationBinding<'a>,
-    pub(crate) subject: &'a [u8; 32],
-    pub(crate) policy: &'a VerifiedPolicy,
-    pub(crate) rp_id: &'a str,
-    pub(crate) expected_origin: &'a str,
-    pub(crate) layout: ChallengeLayout<'a>,
-    pub(crate) issued_at_unix_ms: u64,
-    pub(crate) expires_at_unix_ms: u64,
+struct ChallengeFacts<'a> {
+    random: &'a [u8; CHALLENGE_RANDOM_BYTES],
+    request_id: &'a str,
+    entry: SignedEntry<'a>,
+    binding: &'a AttestationBinding<'a>,
+    subject: &'a [u8; 32],
+    policy: &'a VerifiedPolicy,
+    rp_id: &'a str,
+    expected_origin: &'a str,
+    layout: ChallengeLayout<'a>,
+    issued_at_unix_ms: u64,
+    expires_at_unix_ms: u64,
 }
 
 /// The challenge of the module documentation in the layout `facts` names;
 /// `None` for a field longer than `u32::MAX` bytes.
-pub(crate) fn mainnet_presence_challenge(facts: &ChallengeFacts<'_>) -> Option<[u8; 32]> {
+fn mainnet_presence_challenge(facts: &ChallengeFacts<'_>) -> Option<[u8; 32]> {
     let (domain, extension) = match facts.layout {
         ChallengeLayout::Legacy => (CHALLENGE_DOMAIN, None),
         ChallengeLayout::Intent { intent, pin } => (INTENT_CHALLENGE_DOMAIN, Some((intent, pin))),
@@ -1158,9 +1158,9 @@ struct ClientDataSecurity {
 
 /// What a verified assertion's authenticator data says.
 #[derive(Debug, Clone)]
-pub(crate) struct AssertionFacts {
-    pub(crate) credential: MainnetApprovalCredential,
-    pub(crate) sign_count: u32,
+struct AssertionFacts {
+    credential: MainnetApprovalCredential,
+    sign_count: u32,
 }
 
 /// Whether `assertion` satisfies the protected-consent field bounds and
@@ -1179,7 +1179,7 @@ fn is_valid_assertion_shape(assertion: &AssertionInput) -> bool {
 /// `policy` selects the RP ID and the admitted origin. The original bytes
 /// are checked; no JSON is rebuilt before the signature check. Every refusal
 /// is `approval.presence_invalid`.
-pub(crate) fn check_assertion(
+fn check_assertion(
     policy: &VerifiedPolicy,
     challenge: &[u8; 32],
     expected_origin: &str,
@@ -1659,14 +1659,14 @@ impl std::fmt::Debug for VerifiedMainnetPresence {
 }
 
 /// The parts of a verified presence the attester consumes.
-pub(crate) struct VerifiedPresenceParts {
-    pub(crate) entry: PendingApproval,
-    pub(crate) profile_name: String,
-    pub(crate) chain_id: String,
-    pub(crate) policy: VerifiedPolicy,
-    pub(crate) receipt: MainnetPresenceReceipt,
-    pub(crate) intent: Option<ClassicIntent>,
-    pub(crate) deadline: Instant,
+pub(super) struct VerifiedPresenceParts {
+    pub(super) entry: PendingApproval,
+    pub(super) profile_name: String,
+    pub(super) chain_id: String,
+    pub(super) policy: VerifiedPolicy,
+    pub(super) receipt: MainnetPresenceReceipt,
+    pub(super) intent: Option<ClassicIntent>,
+    pub(super) deadline: Instant,
 }
 
 impl VerifiedMainnetPresence {
@@ -1746,7 +1746,7 @@ impl VerifiedMainnetPresence {
         check_presence_deadline(&self.receipt, self.deadline, Instant::now(), row_ms)
     }
 
-    pub(crate) fn into_parts(self) -> VerifiedPresenceParts {
+    pub(super) fn into_parts(self) -> VerifiedPresenceParts {
         VerifiedPresenceParts {
             entry: self.entry,
             profile_name: self.profile_name,
@@ -2055,7 +2055,7 @@ impl MainnetPresenceReceipt {
     }
 
     /// The decoded certificate pin and listener policy digest, when present.
-    pub(crate) fn identity(&self) -> Option<([u8; 32], [u8; 32])> {
+    pub(super) fn identity(&self) -> Option<([u8; 32], [u8; 32])> {
         Some((
             decode_lower_hex32(self.cert_spki_sha256.as_deref()?)?,
             decode_lower_hex32(self.listener_policy_digest.as_deref()?)?,
@@ -2327,11 +2327,11 @@ impl<'de> Deserialize<'de> for MainnetPresenceReceipt {
 
 /// What a stored receipt proves, for the audit row and the witness.
 #[derive(Debug, Clone)]
-pub(crate) struct StoredPresence {
-    pub(crate) challenge: [u8; 32],
-    pub(crate) receipt_digest: [u8; 32],
-    pub(crate) rp_id: String,
-    pub(crate) facts: AssertionFacts,
+pub(super) struct StoredPresence {
+    challenge: [u8; 32],
+    pub(super) receipt_digest: [u8; 32],
+    rp_id: String,
+    facts: AssertionFacts,
 }
 
 /// Verifies `receipt` as the consent to `entry` under `policy`, with no
@@ -2343,7 +2343,7 @@ pub(crate) struct StoredPresence {
 /// # Errors
 ///
 /// The errors of [`verify_receipt_for_intent`].
-pub(crate) fn verify_receipt(
+pub(super) fn verify_receipt(
     entry: &PendingApproval,
     receipt: &MainnetPresenceReceipt,
     binding: &AttestationBinding<'_>,
@@ -2374,7 +2374,7 @@ pub(crate) fn verify_receipt(
 /// policy, `approval.presence_invalid` for every other defect, including a
 /// policy whose origin and pin are not paired and an intent for another
 /// chain or record kind, and the subject errors of [`mainnet_consent_subject`].
-pub(crate) fn verify_receipt_for_intent(
+pub(super) fn verify_receipt_for_intent(
     entry: &PendingApproval,
     receipt: &MainnetPresenceReceipt,
     binding: &AttestationBinding<'_>,
@@ -2385,7 +2385,7 @@ pub(crate) fn verify_receipt_for_intent(
     verify_receipt_entry(entry, receipt, binding, policy, intent, now_ms)
 }
 
-pub(crate) fn verify_receipt_for_facts(
+pub(super) fn verify_receipt_for_facts(
     facts: &super::witness::ApprovalFacts,
     binding: &AttestationBinding<'_>,
     policy: &VerifiedPolicy,
@@ -2419,7 +2419,7 @@ fn verify_receipt_entry(
 
 /// Checks retained consent against its stored canonical digest. This produces
 /// receipt facts only; commit callers also compare their independent intent.
-pub(crate) fn verify_receipt_for_inspection(
+pub(super) fn verify_receipt_for_inspection(
     entry: &impl ReceiptEntry,
     receipt: &MainnetPresenceReceipt,
     binding: &AttestationBinding<'_>,
@@ -2508,7 +2508,7 @@ fn intent_describes(
 
 /// The audit object of a verified ceremony: the RP ID the verifying policy
 /// selected and the origin the receipt bound.
-pub(crate) fn presence_audit(
+pub(super) fn presence_audit(
     stored: &StoredPresence,
     receipt: &MainnetPresenceReceipt,
 ) -> MainnetPresenceAudit {

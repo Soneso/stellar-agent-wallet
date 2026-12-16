@@ -75,7 +75,7 @@ mod platform {
     ///
     /// Returns [`ApprovalError::ProcessUidUnavailable`] when both `/proc/self`
     /// stat (Linux) and `tempfile::tempfile()` (other Unix) fail.
-    pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
+    pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         // Linux: /proc/self is the canonical zero-I/O path.
         #[cfg(target_os = "linux")]
         if let Ok(meta) = std::fs::metadata("/proc/self") {
@@ -116,7 +116,7 @@ mod platform {
     ///
     /// Returns [`ApprovalError::ProcessUidUnavailable`] if the Windows token
     /// query or SID conversion fails.
-    pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
+    pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         stellar_agent_windows_identity::current_user_sid_string().map_err(|e| {
             ApprovalError::ProcessUidUnavailable {
                 detail: format!("windows SID lookup failed: {e}"),
@@ -140,7 +140,7 @@ mod platform {
     ///
     /// Never returns `Err` on the current stub path; declared fallible for
     /// API symmetry with the Unix implementation.
-    pub fn process_uid_for_attestation() -> Result<String, ApprovalError> {
+    pub(super) fn process_uid_for_attestation() -> Result<String, ApprovalError> {
         Ok("non-unix-stub".to_owned())
     }
 }

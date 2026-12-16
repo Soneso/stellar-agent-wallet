@@ -122,7 +122,7 @@ pub fn approval_subject_x402_authenticated(
     hasher.finalize().into()
 }
 
-pub(crate) fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
+fn x402_kind_subject(intent_digest: &[u8; 32], home_domain: Option<&str>) -> [u8; 32] {
     match home_domain {
         Some(domain) => approval_subject_x402_authenticated(intent_digest, domain),
         None => approval_subject_x402(intent_digest),

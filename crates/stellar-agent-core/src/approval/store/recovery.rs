@@ -27,7 +27,7 @@ pub struct PaymentRecoveryContext<'a> {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct RecoveryKey {
+struct RecoveryKey {
     profile: String,
     chain: Caip2,
     operation: Option<[u8; 16]>,
@@ -303,7 +303,7 @@ impl PendingApprovalStore {
         Ok(())
     }
 
-    pub(super) fn validate_recovery(&self) -> Result<(), ApprovalError> {
+    fn validate_recovery(&self) -> Result<(), ApprovalError> {
         for (i, binding) in self.payment_recovery.iter().enumerate() {
             binding.check_shape()?;
             if self.payment_recovery[..i]
@@ -381,11 +381,7 @@ impl PendingApprovalStore {
         }
     }
 
-    pub(super) fn observe_recovery_expiry(
-        &mut self,
-        index: usize,
-        now: u64,
-    ) -> Result<(), ApprovalError> {
+    fn observe_recovery_expiry(&mut self, index: usize, now: u64) -> Result<(), ApprovalError> {
         let binding = &mut self.payment_recovery[index];
         if binding.disposition == Disposition::Active && now >= binding.expires {
             binding.disposition = Disposition::Expired;

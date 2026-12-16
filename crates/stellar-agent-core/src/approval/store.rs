@@ -128,13 +128,13 @@ use super::subject::SubjectKind;
 pub const DEFAULT_TTL_MS: u64 = 86_400_000;
 
 /// The payee, the amount and the token contract of an x402 transfer.
-pub(crate) struct X402TransferTerms {
+pub(super) struct X402TransferTerms {
     /// The `to` address.
-    pub(crate) payee: String,
+    pub(super) payee: String,
     /// The transferred amount in the token's base units.
-    pub(crate) amount: i128,
+    pub(super) amount: i128,
     /// The token contract address.
-    pub(crate) asset: String,
+    pub(super) asset: String,
 }
 
 /// The terms of `root` when its root call is `transfer(from, to, amount)`
@@ -143,7 +143,7 @@ pub(crate) struct X402TransferTerms {
 ///
 /// Only the root call's function name and arguments are checked. The
 /// sub-invocations of `root` are not inspected.
-pub(crate) fn x402_transfer_terms(
+pub(super) fn x402_transfer_terms(
     root: &stellar_xdr::SorobanAuthorizedInvocation,
 ) -> Option<X402TransferTerms> {
     use stellar_xdr::{ScVal, SorobanAuthorizedFunction};
@@ -939,7 +939,7 @@ impl ApprovalKind {
     /// Whether a record of this kind can carry a mainnet presence receipt:
     /// a kind with a protected consent path, or the consumed tombstone of one.
     #[must_use]
-    pub(crate) fn admits_mainnet_presence(&self) -> bool {
+    fn admits_mainnet_presence(&self) -> bool {
         const MAINNET_CONSENT_KINDS: &[&str] = &[
             "PaymentSimulated",
             "ClaimSimulated",
@@ -959,7 +959,7 @@ impl ApprovalKind {
     /// a classic payment, claim or trustline, or the consumed tombstone of
     /// one.
     #[must_use]
-    pub(crate) fn admits_intent_subject(&self) -> bool {
+    fn admits_intent_subject(&self) -> bool {
         const INTENT_KINDS: &[&str] = &["PaymentSimulated", "ClaimSimulated", "TrustlineSimulated"];
         match self {
             Self::Consumed {
@@ -1878,7 +1878,7 @@ fn is_valid_approval_asset(asset: &str) -> bool {
 
 /// Whether a payment summary names a destination its record does not admit,
 /// or a `sign-payment` request names one other than a canonical G, M, or C address.
-pub(crate) fn holds_refused_destination(kind: &ApprovalKind) -> bool {
+pub(super) fn holds_refused_destination(kind: &ApprovalKind) -> bool {
     match kind {
         ApprovalKind::PaymentSimulated {
             summary_to,
@@ -5341,7 +5341,7 @@ impl PendingApprovalStore {
 
     /// [`Self::record_attestation`] with the expiry checked against `now_ms`,
     /// so a caller that already checked expiry uses one clock read for both.
-    pub(crate) fn record_attestation_at(
+    pub(super) fn record_attestation_at(
         &mut self,
         approval_nonce: &str,
         attestation_blob: [u8; 32],
@@ -6067,7 +6067,7 @@ impl PendingApprovalStore {
     /// - [`ApprovalError::WrongKind`] for a kind without a protected consent
     ///   path.
     /// - [`ApprovalError::Io`] / [`ApprovalError::Toml`] on persistence failure.
-    pub(crate) fn record_mainnet_attestation_at(
+    pub(super) fn record_mainnet_attestation_at(
         &mut self,
         approval_nonce: &str,
         attestation_blob: [u8; 32],
@@ -6316,7 +6316,7 @@ impl PendingApprovalStore {
 
     /// [`Self::record_trustline_clawback_opt_in_attestation`] with the expiry
     /// checked against `now_ms`.
-    pub(crate) fn record_trustline_clawback_opt_in_attestation_at(
+    pub(super) fn record_trustline_clawback_opt_in_attestation_at(
         &mut self,
         approval_nonce: &str,
         attestation_blob: [u8; 32],
@@ -6365,7 +6365,7 @@ impl PendingApprovalStore {
 
     /// [`Self::record_rule_proposal_attestation`] with the expiry checked
     /// against `now_ms`.
-    pub(crate) fn record_rule_proposal_attestation_at(
+    pub(super) fn record_rule_proposal_attestation_at(
         &mut self,
         approval_nonce: &str,
         attestation_blob: [u8; 32],

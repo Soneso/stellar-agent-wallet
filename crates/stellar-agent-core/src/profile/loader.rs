@@ -721,7 +721,7 @@ impl ProfileLoadError {
 /// join. Placing the guard at the join rather than at each caller is what makes
 /// the rule hold for all of them: a caller that forgets to validate still
 /// cannot reach outside the profile directory.
-pub(crate) fn guard_name_for_load(name: &str) -> Result<(), ProfileLoadError> {
+pub(super) fn guard_name_for_load(name: &str) -> Result<(), ProfileLoadError> {
     validate_path_component_ascii_safe(name)
         .map_err(|reason| ProfileLoadError::InvalidName { reason })
 }
@@ -876,7 +876,7 @@ const MAX_SCHEMA_KEY_SEGMENT_BYTES: usize = 64;
 /// first error and [`figment::Error::count`] counts the whole chain. A missing
 /// field is named by its full key path: the path of the table it belongs to
 /// followed by the field.
-pub(crate) fn extraction_error(e: figment::Error) -> ProfileLoadError {
+pub(super) fn extraction_error(e: figment::Error) -> ProfileLoadError {
     use figment::error::Kind;
     let count = e.count();
     let (class, path) = match e.kind {
@@ -918,7 +918,7 @@ pub(crate) fn extraction_error(e: figment::Error) -> ProfileLoadError {
 
 /// Reads one profile document and checks syntax without retaining parser errors.
 /// Missing files provide an empty document, as the file provider specifies.
-pub(crate) fn read_profile_toml(path: &Path) -> Result<String, ProfileLoadError> {
+pub(super) fn read_profile_toml(path: &Path) -> Result<String, ProfileLoadError> {
     use figment::Provider;
     let metadata = Toml::file(path).metadata();
     let Some(path) = metadata

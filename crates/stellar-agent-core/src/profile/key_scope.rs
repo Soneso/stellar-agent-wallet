@@ -237,7 +237,7 @@ impl KeyScopeFinding {
 // The wallet bounds each rendered diagnostic coordinate to 128 characters.
 const MAX_RENDERED_PART_CHARS: usize = 128;
 
-pub(crate) fn render_part(s: &str) -> String {
+fn render_part(s: &str) -> String {
     let rendered = redact_path_in_message(s);
     if rendered.chars().count() <= MAX_RENDERED_PART_CHARS {
         rendered

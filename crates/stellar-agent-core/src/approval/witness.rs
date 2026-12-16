@@ -576,7 +576,7 @@ pub fn verify_approval_admitted(
     clippy::too_many_lines,
     reason = "the producer takes each input it does not derive itself, in its documented order"
 )]
-pub(crate) fn verify_approval_with(
+fn verify_approval_with(
     pending: &PendingApprovalStore,
     profile: &Profile,
     profile_name: &str,
@@ -756,7 +756,7 @@ pub fn verify_intent_consent_admitted(
     clippy::too_many_lines,
     reason = "the producer takes each input it does not derive itself, in its documented order"
 )]
-pub(crate) fn verify_intent_approval_with(
+fn verify_intent_approval_with(
     pending: &PendingApprovalStore,
     profile: &Profile,
     profile_name: &str,

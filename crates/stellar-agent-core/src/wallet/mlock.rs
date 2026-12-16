@@ -212,7 +212,7 @@ impl LockedSeed {
     ///
     /// Returns [`WalletLifecycleError::MlockUnavailable`] under `True` when
     /// the OS refuses the lock or its page size exceeds the home's alignment.
-    pub(crate) fn new(
+    pub(super) fn new(
         seed: &[u8; 32],
         required: MlockRequired,
         profile_name: &str,
@@ -286,7 +286,7 @@ impl LockedSeed {
     }
 
     /// Return details of a tolerated lock failure, if any.
-    pub(crate) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
+    pub(super) fn mlock_degradation(&self) -> Option<&MlockDegradation> {
         self.mlock_degradation.as_ref()
     }
 

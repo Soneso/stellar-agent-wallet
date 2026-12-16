@@ -37,10 +37,10 @@ pub const CREDENTIAL_ID_MAX_BYTES: usize = 64;
 pub const PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN: usize = 65;
 
 /// Maximum number of CTAP transport strings per credential record.
-pub(crate) const TRANSPORTS_MAX_COUNT: usize = 4;
+const TRANSPORTS_MAX_COUNT: usize = 4;
 
 /// Valid CTAP2 transport strings per W3C WebAuthn Level 2 §5.4.4.
-pub(crate) const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
+const VALID_TRANSPORTS: &[&str] = &["usb", "internal", "ble", "nfc", "hybrid"];
 
 // ─────────────────────────────────────────────────────────────────────────────
 // RegistrationInput
@@ -292,7 +292,7 @@ pub(super) fn check_uncompressed_sec1_framing(public_key: &[u8]) -> Result<(), S
 /// Invoked from both `RegistrationInput::new` and the custom
 /// `Deserialize<PendingApproval>` impl for `RegisterPasskey` entries, so
 /// construction-time defenses also apply to on-disk reload.
-pub(crate) fn validate_registration_input_invariants(
+pub(super) fn validate_registration_input_invariants(
     credential_id: &[u8],
     public_key_uncompressed_sec1: &[u8],
     attestation_blob_b64: Option<&str>,

@@ -76,12 +76,12 @@ use crate::payment_accounts::PaymentAccount;
 pub const TOOLSET_GRANT_KIND: &str = "ToolsetGrant";
 
 /// The capability whose destination is a canonical payment destination.
-pub(crate) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
+pub(super) const SIGN_PAYMENT_CAPABILITY: &str = "sign-payment";
 
 /// Checks that a `sign-payment` destination is a canonical G, M, or C
 /// address. Other capabilities keep their own destination forms, such as the
 /// smart-account contract of `sign-rule-create`.
-pub(crate) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
+pub(super) fn check_grant_destination(capability: &str, destination: &str) -> Result<(), String> {
     if capability == SIGN_PAYMENT_CAPABILITY
         && PaymentAccount::parse(destination).is_err()
         && !crate::sac_payment::is_canonical_contract(destination)

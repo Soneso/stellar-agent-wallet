@@ -376,7 +376,7 @@ const WINDOWS_CONSOLE_DEVICES: [(&str, &str); 2] =
 /// pass a stem in which every character outside `[A-Za-z0-9_-]` has already
 /// become `_`, so for them neither the split nor the trim can fire.
 #[must_use]
-pub(crate) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str> {
+pub(super) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str> {
     let truncated = name
         .split_once('.')
         .map_or(name, |(head, _)| head)
@@ -406,7 +406,7 @@ pub(crate) fn windows_reserved_device_refusal(name: &str) -> Option<&'static str
 /// not need to: they map every character outside `[A-Za-z0-9_-]` to `_`, so
 /// `CONIN$` reaches them as `CONIN_`, which names no device.
 #[must_use]
-pub(crate) fn windows_console_device_refusal(name: &str) -> Option<&'static str> {
+fn windows_console_device_refusal(name: &str) -> Option<&'static str> {
     WINDOWS_CONSOLE_DEVICES
         .iter()
         .find(|(device, _)| name.eq_ignore_ascii_case(device))

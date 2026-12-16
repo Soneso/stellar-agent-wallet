@@ -237,7 +237,7 @@ pub enum ApprovalError {
 ///
 /// A missing start or a start outside a character boundary gives the fixed
 /// diagnostic `TOML parse error`.
-pub(crate) fn toml_error_position(body: &str, start: Option<usize>) -> String {
+pub(super) fn toml_error_position(body: &str, start: Option<usize>) -> String {
     match crate::profile::toml_diagnostic::toml_error_coordinates(body, start) {
         Some((line, column)) => format!("TOML parse error at line {line}, column {column}"),
         None => "TOML parse error".to_owned(),
@@ -252,13 +252,13 @@ impl ApprovalError {
         clippy::needless_pass_by_value,
         reason = "taken by value to serve as `map_err(ApprovalError::from_io)` function pointer"
     )]
-    pub(crate) fn from_io(e: std::io::Error) -> Self {
+    pub(super) fn from_io(e: std::io::Error) -> Self {
         let kind = e.kind();
         Self::Io { kind, source: e }
     }
 
     /// Constructs an [`ApprovalError::Io`] for synthetic I/O-shaped failures.
-    pub(crate) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
+    pub(super) fn from_io_detail(kind: std::io::ErrorKind, detail: impl Into<String>) -> Self {
         Self::Io {
             kind,
             source: std::io::Error::new(kind, detail.into()),
@@ -269,20 +269,20 @@ impl ApprovalError {
     ///
     /// Redaction rule: if `nonce.len() > 10`, keeps first 5 and last 5
     /// characters separated by `"..."`.  Otherwise uses the full nonce.
-    pub(crate) fn duplicate_nonce(nonce: &str) -> Self {
+    pub(super) fn duplicate_nonce(nonce: &str) -> Self {
         Self::DuplicateNonce {
             approval_nonce_redacted: redact_nonce(nonce),
         }
     }
 
     /// Constructs an [`ApprovalError::PendingStoreFull`] with the cap value.
-    pub(crate) fn pending_store_full(max: usize) -> Self {
+    pub(super) fn pending_store_full(max: usize) -> Self {
         Self::PendingStoreFull { max }
     }
 
     /// Constructs a [`ApprovalError::DuplicateCredentialId`] with the
     /// credential ID redacted.
-    pub(crate) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
+    pub(super) fn duplicate_credential_id(credential_id_b64url: &str) -> Self {
         Self::DuplicateCredentialId {
             credential_id_redacted: redact_nonce(credential_id_b64url),
         }
@@ -290,7 +290,7 @@ impl ApprovalError {
 
     /// Constructs an [`ApprovalError::DestinationRefused`] with the nonce
     /// redacted.
-    pub(crate) fn destination_refused(nonce: &str) -> Self {
+    pub(super) fn destination_refused(nonce: &str) -> Self {
         Self::DestinationRefused {
             nonce_redacted: redact_nonce(nonce),
         }
@@ -298,7 +298,7 @@ impl ApprovalError {
 
     /// Constructs a [`ApprovalError::SignCounterRegression`] with the
     /// credential ID redacted.
-    pub(crate) fn sign_counter_regression(
+    pub(super) fn sign_counter_regression(
         credential_id_b64url: &str,
         presented: u32,
         stored: u32,

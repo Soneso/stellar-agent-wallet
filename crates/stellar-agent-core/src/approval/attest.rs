@@ -232,7 +232,7 @@ pub fn load_and_validate_entry(
     Ok(entry)
 }
 
-pub(crate) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> WalletError {
+pub(super) fn map_clock_error(err: &crate::wallet::WalletLifecycleError) -> WalletError {
     WalletError::Approval(ApprovalFailure::ClockError {
         detail: format!("system clock error: {err}"),
     })
@@ -1371,7 +1371,7 @@ pub(super) fn checked_pending_entry<'a>(
 /// the subject kind, the `process_uid`, and both lifetime fields are equal.
 /// A changed pending entry refuses with `approval.presence_changed`.
 /// Rejected and consumed entries keep their codes. No refused entry writes a row.
-pub(crate) fn refuse_unless_still_pending(
+pub(super) fn refuse_unless_still_pending(
     store: &PendingApprovalStore,
     validated: &PendingApproval,
     now_ms: u64,

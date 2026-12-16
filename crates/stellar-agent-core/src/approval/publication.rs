@@ -27,7 +27,7 @@ const SUBJECT_KIND_TAG_INTENT_DIGEST: u8 = 2;
 /// The sink that accepted a strict consent row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum PublicationSink {
+enum PublicationSink {
     /// The direct writer anchored the row.
     DirectAnchored,
     /// The keyed outbox queued the row under the handoff's reference.
@@ -75,22 +75,19 @@ mod hex32 {
 }
 
 /// The signed entry facts a handoff binds, beside its sink.
-pub(crate) struct PublicationFacts<'a> {
-    pub(crate) binding: &'a AttestationBinding<'a>,
-    pub(crate) entry: &'a PendingApproval,
-    pub(crate) subject: [u8; 32],
-    pub(crate) attestation: [u8; 32],
-    pub(crate) receipt: [u8; 32],
+pub(super) struct PublicationFacts<'a> {
+    pub(super) binding: &'a AttestationBinding<'a>,
+    pub(super) entry: &'a PendingApproval,
+    pub(super) subject: [u8; 32],
+    pub(super) attestation: [u8; 32],
+    pub(super) receipt: [u8; 32],
 }
 
 /// The canonical MAC input: the domain, version 1, then the profile, chain,
 /// nonce, kind name and process UID each after a big-endian `u32` length.
 /// Fixed-width fields follow the signed entry order, and the sink ends it:
 /// byte 1 for a direct anchor, or byte 2 and the full queued reference.
-pub(crate) fn publication_input(
-    facts: &PublicationFacts<'_>,
-    outbox_row: Option<&OutboxRowRef>,
-) -> Vec<u8> {
+fn publication_input(facts: &PublicationFacts<'_>, outbox_row: Option<&OutboxRowRef>) -> Vec<u8> {
     let mut input = CONSENT_PUBLICATION_DOMAIN.to_vec();
     let prefixed = |input: &mut Vec<u8>, bytes: &[u8]| {
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -138,7 +135,7 @@ fn publication_mac(key: &[u8; 32], input: &[u8]) -> Hmac<Sha256> {
 
 impl ConsentPublicationV1 {
     /// Seals the sink implied by `outbox_row` over `facts`.
-    pub(crate) fn seal(
+    pub(super) fn seal(
         key: &[u8; 32],
         facts: &PublicationFacts<'_>,
         outbox_row: Option<OutboxRowRef>,
