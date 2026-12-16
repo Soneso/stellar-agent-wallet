@@ -140,8 +140,7 @@ fn memo(text: Option<&str>) -> Memo {
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `source` is not a G-strkey or the XDR envelope fails to encode.
 #[must_use]
 pub fn envelope(source: &str, body: OperationBody, memo: Memo, fee: u32, seq_num: i64) -> String {
     TransactionEnvelope::Tx(TransactionV1Envelope {
@@ -201,8 +200,8 @@ pub fn payment_envelope(
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `holder` or `asset_issuer` is not a G-strkey, `asset_code` is
+/// longer than 12 bytes, or the XDR envelope fails to encode.
 #[must_use]
 pub fn change_trust_envelope(
     holder: &str,
@@ -385,6 +384,61 @@ pub fn balance_ids(balance_hash: [u8; 32]) -> (String, String) {
     )
 }
 
+#[cfg(test)]
+pub(super) fn sc_account(byte: u8) -> stellar_xdr::ScAddress {
+    stellar_xdr::ScAddress::Account(AccountId(PublicKey::PublicKeyTypeEd25519(Uint256(
+        [byte; 32],
+    ))))
+}
+
+pub(super) fn sc_contract(byte: u8) -> stellar_xdr::ScAddress {
+    stellar_xdr::ScAddress::Contract(stellar_xdr::ContractId(Hash([byte; 32])))
+}
+
+pub(super) fn x402_pending_on_chain(
+    chain: crate::profile::caip2::Caip2,
+    source: stellar_xdr::ScAddress,
+    destination: stellar_xdr::ScAddress,
+    ttl_ms: u64,
+) -> PendingApproval {
+    use sha2::Digest as _;
+    let root = stellar_agent_test_support::xdr_fixtures::token_invocation(
+        [3; 32],
+        "transfer",
+        source,
+        destination,
+        10,
+    );
+    PendingApproval::new_x402_pending(
+        &sha2::Sha256::digest(chain.network_passphrase().as_bytes()).into(),
+        &root,
+        None,
+        super::process_uid_for_attestation().expect("process uid"),
+        ttl_ms,
+    )
+    .expect("x402 entry")
+}
+
+pub(super) fn classic_intent_no_memo(
+    chain: crate::profile::caip2::Caip2,
+    source: String,
+    policy_digest: [u8; 32],
+    payload: super::IntentPayload,
+) -> super::ClassicIntent {
+    super::ClassicIntent::new(
+        super::IntentBase::new(
+            chain.caip2_str().to_owned(),
+            source,
+            policy_digest,
+            100,
+            super::MemoFact::None,
+        )
+        .expect("intent base"),
+        payload,
+    )
+    .expect("classic intent")
+}
+
 /// A `PaymentSimulated` entry over [`payment_envelope`], its summary fields
 /// equal to the envelope's values.
 ///
@@ -433,8 +487,9 @@ pub fn payment_pending(
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `holder` or `asset_issuer` is not a G-strkey, `asset_code` is
+/// not a valid 1-12 byte credit asset code, the XDR envelope fails to encode,
+/// or `PendingApproval::new_trustline_pending` rejects the entry fields.
 #[must_use]
 pub fn trustline_pending(
     holder: &str,
@@ -474,8 +529,9 @@ pub fn trustline_pending(
 ///
 /// # Panics
 ///
-/// Panics when an account is not a G-strkey, an asset is not `"XLM"` or
-/// `"CODE:Gissuer"`, or a memo exceeds 28 bytes.
+/// Panics when `source` is not a G-strkey, the XDR envelope fails to encode, or
+/// `PendingApproval::new_claim_pending` / `new_claim_pending_unvalued` rejects
+/// the entry fields.
 #[must_use]
 pub fn claim_pending(
     source: &str,
@@ -805,6 +861,17 @@ pub(crate) fn fixed_presence_receipt(base_ms: u64) -> super::presence::MainnetPr
         },
     }))
     .expect("fixed presence receipt")
+}
+
+/// Extracts the error code string from an expected `Err(WalletError)`.
+#[cfg(test)]
+pub(super) fn error_code<T: std::fmt::Debug>(
+    result: Result<T, crate::error::WalletError>,
+) -> String {
+    result
+        .expect_err("expected WalletError refusal")
+        .code()
+        .to_owned()
 }
 
 #[cfg(test)]

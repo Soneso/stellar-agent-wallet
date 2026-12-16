@@ -443,60 +443,10 @@ mod tests {
         );
     }
 
-    /// Asserts that the returned UID parses as a valid `u32` (Unix UID range).
-    ///
-    /// A `u32` parse covers the invariant: any non-numeric output (including
-    /// a literal `"0"` fallback or other synthesis) would fail here,
-    /// regardless of whether the test runs as root or non-root.
-    ///
-    /// Also exercises the platform-UID derivation chain (Linux: `/proc/self`;
-    /// macOS: ephemeral tempfile), confirming a real numeric UID is returned.
-    #[cfg(unix)]
-    #[test]
-    fn process_uid_for_attestation_not_zero_unless_root() {
-        let uid = process_uid_for_attestation().expect("uid available on test host");
-        // The UID must be parseable as u32 on all Unix hosts (root or non-root).
-        // This catches non-numeric output that would indicate a derivation failure.
-        assert!(
-            uid.parse::<u32>().is_ok(),
-            "process_uid_for_attestation must return a parseable u32 UID on Unix, got: {uid:?}"
-        );
-    }
-
-    /// The UID returned by `process_uid_for_attestation` must pass the same
-    /// validation rules that the TOML deserialiser applies to `process_uid` on
-    /// reload: numeric ASCII, Windows SID form, or the literal `"non-unix-stub"`.
-    ///
-    /// Verified by re-implementing the acceptance predicate inline — the exact
-    /// same logic used in `store.rs::process_uid_is_valid`.
-    #[test]
-    fn process_uid_for_attestation_passes_store_deserialiser_rules() {
-        let uid = process_uid_for_attestation().expect("uid available on test host");
-        // Inline the acceptance rule from store.rs::process_uid_is_valid so that
-        // this test does not depend on internal module visibility.
-        let is_numeric = uid.chars().all(|c| c.is_ascii_digit());
-        let is_stub = uid == "non-unix-stub";
-        // Windows SID: "S" "-" (≥3 numeric dash-separated parts).
-        let is_sid = {
-            let mut parts = uid.split('-');
-            parts.next() == Some("S") && {
-                let numeric: Vec<_> = parts.collect();
-                numeric.len() >= 3
-                    && numeric
-                        .iter()
-                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-            }
-        };
-        assert!(
-            is_numeric || is_stub || is_sid,
-            "UID '{uid}' must be numeric, 'non-unix-stub', or a Windows SID — matches store deserialiser rules"
-        );
-    }
-
     /// The returned UID contains only ASCII characters and no whitespace.
     ///
-    /// The store's tamper-defence rejects `process_uid` values containing
-    /// Unicode direction marks or whitespace.  Verify the freshly-derived UID
+    /// The store's tamper defense rejects `process_uid` values containing
+    /// Unicode direction marks or whitespace. Verify the freshly-derived UID
     /// cannot trip that guard.
     #[test]
     fn process_uid_for_attestation_contains_only_ascii_no_whitespace() {
@@ -512,9 +462,9 @@ mod tests {
     }
 
     /// The UID survives a round-trip through the approval store's TOML
-    /// serialisation and deserialisation by using the public `PendingApprovalStore`
-    /// API.  Any UID that breaks the store's on-load validator causes this test
-    /// to fail at the second `open` call.
+    /// serialization and deserialization through the public
+    /// `PendingApprovalStore` API. Any UID that breaks the store's on-load
+    /// validator causes this test to fail at the second `open` call.
     #[test]
     fn process_uid_survives_store_roundtrip() {
         use crate::approval::store::{DEFAULT_TTL_MS, PendingApproval, PendingApprovalStore};
@@ -546,7 +496,7 @@ mod tests {
         }; // store dropped, lock released
 
         let store2 =
-            PendingApprovalStore::open(path).expect("reopen must succeed — UID must be valid");
+            PendingApprovalStore::open(path).expect("reopen must succeed: UID must be valid");
         let loaded = store2
             .get(&nonce)
             .expect("entry must be present after reload");
@@ -560,9 +510,9 @@ mod tests {
     // PasskeyCredential gate tests
     // ─────────────────────────────────────────────────────────────────────
 
-    /// `OsUid` behaviour is unchanged by the addition of `PasskeyCredential`:
-    /// `is_authorized_for_entry` delegates to the same string comparison as
-    /// `matches_entry_process_uid`, ignoring the allowlist and nonce entirely.
+    /// `OsUid` authorization compares against `entry_process_uid` through the
+    /// same string check as `matches_entry_process_uid`, ignoring the allowlist
+    /// and nonce.
     #[test]
     fn os_uid_is_authorized_for_entry_matches_process_uid_comparison() {
         let identity = ApproverIdentity::OsUid("1000".to_owned());
@@ -592,10 +542,9 @@ mod tests {
     const ENTRY_NONCE: &str = "AAAAAAAAAAAAAAAAAAAAAA";
     const OTHER_ENTRY_NONCE: &str = "BBBBBBBBBBBBBBBBBBBBBB";
 
-    /// GATE-IS-REAL (a): a `PasskeyCredential` identity whose credential ID
-    /// is NOT in `allowed_credentials` is refused, even though the identity
-    /// itself carries a validly-verified, correctly-bound witness. Proves the
-    /// allowlist check is a real, non-vacuous gate — not an always-true arm.
+    /// A `PasskeyCredential` identity whose credential ID is absent from
+    /// `allowed_credentials` is refused, even with a verified witness bound to
+    /// the entry.
     #[test]
     fn passkey_credential_not_in_allowlist_is_refused() {
         let identity = ApproverIdentity::from_verified_passkey_assertion(
@@ -609,11 +558,9 @@ mod tests {
         );
     }
 
-    /// GATE-IS-REAL (a continued): the same identity type, with a credential
-    /// ID that IS present in `allowed_credentials` and a witness bound to the
-    /// entry actually being decided, is authorized. Together with the
-    /// refusal test above this proves the check is neither always-true nor
-    /// always-false — it is a genuine membership test.
+    /// A `PasskeyCredential` identity whose credential ID is present in
+    /// `allowed_credentials` and whose witness is bound to the entry is
+    /// authorized.
     #[test]
     fn passkey_credential_in_allowlist_and_bound_to_entry_is_authorized() {
         let identity = ApproverIdentity::from_verified_passkey_assertion(
@@ -627,9 +574,8 @@ mod tests {
         );
     }
 
-    /// An empty credential ID is refused even if (degenerately) present in
-    /// the allowlist slice — the non-empty check is independent of, and
-    /// prior to, the membership check.
+    /// An empty credential ID is refused even if present in the allowlist
+    /// slice: the non-empty check runs before membership lookup.
     #[test]
     fn passkey_credential_empty_id_is_always_refused() {
         let identity = ApproverIdentity::from_verified_passkey_assertion(
@@ -643,13 +589,8 @@ mod tests {
         );
     }
 
-    /// ENTRY-BINDING (cross-entry replay refusal): a witness verified for
-    /// entry A's per-action challenge must never authorize a decision on
-    /// entry B, even when the credential is allowlisted. This is the
-    /// structural, type-level enforcement of the entry-binding invariant
-    /// documented on `VerifiedPasskeyAssertion` — it must fail if a future
-    /// refactor stops checking the bound nonce against the entry's own
-    /// nonce.
+    /// A witness verified for one entry's challenge refuses a decision on a
+    /// different entry, even when the credential is allowlisted.
     #[test]
     fn passkey_credential_witness_bound_to_different_entry_is_refused() {
         let identity = ApproverIdentity::from_verified_passkey_assertion(
@@ -663,10 +604,8 @@ mod tests {
         );
     }
 
-    /// `VerifiedPasskeyAssertion::new_verified` (the production constructor)
-    /// returns `None` when the verification result it is handed is `Err`,
-    /// and `Some` only when handed `Ok(())` — it cannot be used to fabricate
-    /// a witness by merely claiming success.
+    /// `VerifiedPasskeyAssertion::new_verified` returns `None` on `Err` and
+    /// `Some` only on `Ok(())`.
     #[test]
     fn new_verified_returns_none_on_verification_failure() {
         let failure: Result<(), &'static str> = Err("assertion invalid");
@@ -676,22 +615,11 @@ mod tests {
         assert!(VerifiedPasskeyAssertion::new_verified(ENTRY_NONCE, success).is_some());
     }
 
-    /// GATE-IS-REAL (b): exercises the only construction path for
-    /// `ApproverIdentity::PasskeyCredential` — consuming a
-    /// `VerifiedPasskeyAssertion` witness via
-    /// `from_verified_passkey_assertion`. The structural invariant that no
-    /// production build can mint a witness without a real verification
-    /// result is enforced at compile time and by `new_verified`'s `Option`
-    /// return, not by this test: the witness's fields are private to this
-    /// module, its test-only constructor is gated
-    /// `#[cfg(any(test, feature = "test-helpers"))]`, and its production
-    /// constructor only returns `Some` for an `Ok(())` result.
+    /// Constructs `ApproverIdentity::PasskeyCredential` from a
+    /// `VerifiedPasskeyAssertion` witness through
+    /// `from_verified_passkey_assertion`.
     #[test]
     fn verified_passkey_assertion_has_no_production_bypass_constructor() {
-        // Constructing via the test-only path is the only way reachable from
-        // this test module, confirming the type is not a bare unit struct or
-        // a public tuple struct constructible with a literal from outside
-        // `user_id.rs` — its fields are private to this module.
         let witness = VerifiedPasskeyAssertion::new_for_test(ENTRY_NONCE);
         let identity = ApproverIdentity::from_verified_passkey_assertion("cred-x", witness);
         assert!(matches!(

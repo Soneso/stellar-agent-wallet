@@ -371,7 +371,7 @@ mod tests {
     use super::*;
 
     fn valid_pubkey() -> Vec<u8> {
-        let mut k = vec![0u8; 65];
+        let mut k = vec![0u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
         k[0] = 0x04;
         k
     }
@@ -393,7 +393,10 @@ mod tests {
         .unwrap();
         assert_eq!(input.credential_id().len(), 32);
         assert_eq!(input.public_key_uncompressed_sec1()[0], 0x04);
-        assert_eq!(input.public_key_uncompressed_sec1().len(), 65);
+        assert_eq!(
+            input.public_key_uncompressed_sec1().len(),
+            PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN
+        );
         assert!(input.attestation_blob_b64().is_none());
         assert_eq!(input.transports().len(), 1);
     }
@@ -505,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn new_accepts_all_four_valid_transports() {
+    fn new_accepts_four_transport_entries() {
         RegistrationInput::new(
             valid_credential_id(),
             valid_pubkey(),
@@ -527,9 +530,8 @@ mod tests {
         let input = RegistrationInput::new(
             vec![0xABu8; 32],
             {
-                let mut k = vec![0u8; 65];
-                k[0] = 0x04;
-                k.iter_mut().skip(1).for_each(|b| *b = 0xCD);
+                let mut k = valid_pubkey();
+                k[1..].fill(0xCD);
                 k
             },
             Some("dGVzdA==".to_owned()),
@@ -575,11 +577,7 @@ mod tests {
     fn serde_roundtrip_toml() {
         let input = RegistrationInput::new(
             vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
-            {
-                let mut k = vec![0u8; 65];
-                k[0] = 0x04;
-                k
-            },
+            valid_pubkey(),
             Some("dGVzdA==".to_owned()),
             vec!["usb".to_owned()],
         )

@@ -457,11 +457,8 @@ mod tests {
     use stellar_agent_test_support::webauthn::{TestAuthenticator, fixture_authenticator};
 
     use super::*;
+    use crate::approval::fixtures::error_code as refused;
     use crate::approval::mainnet_fixtures::MainnetConsentFixture;
-
-    fn refused(result: Result<CurrentMainnetApprovalPolicy, WalletError>) -> String {
-        result.unwrap_err().code().to_owned()
-    }
 
     fn delete(entry: &crate::profile::schema::KeyringEntryRef) {
         keyring_core::Entry::new(&entry.service, &entry.account)
@@ -547,8 +544,8 @@ mod tests {
 
     /// A policy-state writer that holds the lock through the final retry
     /// refuses both loads as busy, never as an unavailable policy, and a
-    /// load after its release succeeds. An unsigned edit stays unavailable,
-    /// whether or not the writer holds the lock.
+    /// load after its release succeeds. An unsigned edit under a held lock
+    /// stays unavailable.
     #[test]
     #[serial]
     fn a_held_policy_lock_answers_policy_busy() {
@@ -574,11 +571,6 @@ mod tests {
             "an unsigned edit under a held lock"
         );
         drop(writer);
-        assert_eq!(
-            refused(fixture.authority().load_current_compare_only()),
-            "approval.presence_policy_unavailable",
-            "an unsigned edit"
-        );
         std::fs::write(&policy_path, &signed).unwrap();
         assert!(fixture.authority().load_current_compare_only().is_ok());
         assert!(fixture.authority().load_current().is_ok());

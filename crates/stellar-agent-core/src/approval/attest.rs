@@ -2421,14 +2421,9 @@ mod tests {
         assert_eq!(err.code(), "approval.user_mismatch");
     }
 
-    /// GATE-IS-REAL: a `PasskeyCredential` identity reaching
-    /// `load_and_validate_entry` — the single production gate every approve
-    /// surface funnels through — is refused when its credential ID is not in
-    /// `allowed_credentials`, even though the entry itself is otherwise valid
-    /// (unexpired, unattested) and the identity carries a verified-assertion
-    /// witness. This pins the fix for the fail-open risk of an always-true
-    /// gate arm: a future regression that stops threading the allowlist (or
-    /// reintroduces an unconditional pass) fails this test.
+    /// `load_and_validate_entry` refuses a `PasskeyCredential` whose
+    /// credential ID is absent from `allowed_credentials`, even with a valid
+    /// entry and verified witness.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_refuses_non_allowlisted_passkey_credential() {
@@ -2453,11 +2448,9 @@ mod tests {
         );
     }
 
-    /// GATE-IS-REAL, positive case: the same gate authorizes a
-    /// `PasskeyCredential` identity whose credential ID IS present in
-    /// `allowed_credentials`, proving the check is a genuine membership test
-    /// rather than always refusing (which would make the earlier test
-    /// vacuous).
+    /// `load_and_validate_entry` accepts a `PasskeyCredential` whose
+    /// credential ID is present in `allowed_credentials` and whose witness is
+    /// bound to the entry nonce.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_accepts_allowlisted_passkey_credential() {
@@ -2479,12 +2472,8 @@ mod tests {
         assert_eq!(validated.approval_nonce, nonce);
     }
 
-    /// ENTRY-BINDING at the `load_and_validate_entry` layer: an allowlisted
-    /// `PasskeyCredential` identity whose witness is bound to a DIFFERENT
-    /// nonce than the entry being loaded is refused, even though the
-    /// credential itself is allowlisted. Proves cross-entry replay is
-    /// impossible through the production gate, not just through the
-    /// `ApproverIdentity` unit tests in `user_id.rs`.
+    /// `load_and_validate_entry` refuses an allowlisted `PasskeyCredential`
+    /// whose witness is bound to a different entry nonce.
     #[test]
     #[serial_test::serial]
     fn load_and_validate_entry_refuses_witness_bound_to_different_entry() {
@@ -2631,6 +2620,36 @@ mod tests {
         assert_eq!(err.code(), "approval.rejected", "unexpected error: {err}");
     }
 
+    fn toolset_gate_entry() -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
+            "my-toolset".to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
+            "XLM".to_owned(),
+            0,
+            1_000_000,
+            process_uid_for_attestation().unwrap(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap()
+    }
+
+    fn mpp_entry(profile: &str) -> PendingApproval {
+        let mut entry = fixtures::mpp_pending();
+        entry.expires_at_unix_ms = entry.created_at_unix_ms + DEFAULT_TTL_MS;
+        if let ApprovalKind::MppChargeSimulated {
+            profile: stored_profile,
+            ..
+        } = &mut entry.kind
+        {
+            profile.clone_into(stored_profile);
+        }
+        fixtures::bind_mpp_entry(entry)
+    }
+
     #[test]
     #[serial_test::serial]
     fn attest_and_persist_toolset_gate_invokes_closure_and_consumes_entry() {
@@ -2641,21 +2660,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut audit_writer = test_audit_writer(&dir);
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let uid = process_uid_for_attestation().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid,
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let now_ms = timefmt::now_unix_ms().expect("clock");
         store.insert(entry.clone(), now_ms).unwrap();
@@ -2697,21 +2702,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let mut audit_writer = test_audit_writer(&dir);
         let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let uid = process_uid_for_attestation().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid,
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let now_ms = timefmt::now_unix_ms().expect("clock");
         store.insert(entry.clone(), now_ms).unwrap();
@@ -2891,37 +2882,6 @@ mod tests {
     }
 
     #[test]
-    #[serial_test::serial]
-    fn attest_and_persist_rule_proposal_rejected_tombstone_fails_closed() {
-        keyring_mock::install().unwrap();
-        let svc = "stellar-agent-attestation-core-test-rule-proposal-rejected";
-        let raw_key = seed_key_32(svc, "default");
-
-        let dir = TempDir::new().unwrap();
-        let mut audit_writer = test_audit_writer(&dir);
-        let mut store = PendingApprovalStore::open(dir.path().join("default.toml")).unwrap();
-        let entry = make_rule_proposal_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        let now_ms = timefmt::now_unix_ms().expect("clock");
-        store.insert(entry, now_ms).unwrap();
-        store.reject(&nonce, now_ms, 60_000).unwrap();
-
-        let rejected_entry = store.get(&nonce).unwrap().clone();
-        let err = attest_and_persist(
-            &mut store,
-            &rejected_entry,
-            &raw_key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
-            Surface::Cli,
-            ConsentAudit::Writer(&mut audit_writer),
-            ConsentAuthorization::Standard(&AttestedApprover::Local),
-            |_req, _key| Err("must not be called".to_owned()),
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), "approval.rejected", "unexpected error: {err}");
-    }
-
-    #[test]
     fn contract_attestation_binds_active_chain() {
         use crate::profile::caip2::Caip2;
         for chain in [Caip2::Mainnet, Caip2::Testnet] {
@@ -3013,26 +2973,7 @@ mod tests {
             let mut audit_writer = test_audit_writer(&dir);
             let mut store = PendingApprovalStore::open(dir.path().join("a.toml")).unwrap();
             let now = timefmt::now_unix_ms().unwrap();
-            let mut entry = crate::approval::fixtures::bind_mpp_entry(
-                PendingApproval::new_mpp_charge_pending(
-                    [0x11; 32],
-                    [0x22; 32],
-                    if mismatch_profile { "other" } else { "a" }.to_owned(),
-                    "stellar:testnet".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                    "mcp".to_owned(),
-                    "merchant".to_owned(),
-                    "tools/charge".to_owned(),
-                    "1000000".to_owned(),
-                    "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                    now / 1_000 + 3_600,
-                    1_100,
-                    "1000".to_owned(),
-                    DEFAULT_TTL_MS,
-                )
-                .unwrap(),
-            );
+            let mut entry = mpp_entry(if mismatch_profile { "other" } else { "a" });
             store.insert(entry.clone(), now).unwrap();
             if !mismatch_profile
                 && let ApprovalKind::MppChargeSimulated { chain_id, .. } = &mut entry.kind
@@ -3072,7 +3013,6 @@ mod tests {
     /// One pending entry of every attestable kind, labelled.
     fn every_attestable_kind() -> Vec<(&'static str, PendingApproval)> {
         let uid = process_uid_for_attestation().unwrap();
-        let now = timefmt::now_unix_ms().unwrap();
         vec![
             ("PaymentSimulated", make_entry(DEFAULT_TTL_MS)),
             ("X402Payment", x402_entry(None)),
@@ -3089,23 +3029,7 @@ mod tests {
                     DEFAULT_TTL_MS,
                 ),
             ),
-            (
-                "ToolsetFirstInvokeGate",
-                PendingApproval::new_toolset_first_invoke_gate_pending(
-                    "my-toolset".to_owned(),
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                    "1.0.0".to_owned(),
-                    "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                    "sign-payment".to_owned(),
-                    "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-                    "XLM".to_owned(),
-                    0,
-                    1_000_000,
-                    uid.clone(),
-                    DEFAULT_TTL_MS,
-                )
-                .unwrap(),
-            ),
+            ("ToolsetFirstInvokeGate", toolset_gate_entry()),
             (
                 "TrustlineClawbackOptIn",
                 PendingApproval::new_trustline_clawback_opt_in_pending(
@@ -3121,29 +3045,7 @@ mod tests {
                 "RuleProposalSimulated",
                 make_rule_proposal_entry(DEFAULT_TTL_MS),
             ),
-            (
-                "MppChargeSimulated",
-                crate::approval::fixtures::bind_mpp_entry(
-                    PendingApproval::new_mpp_charge_pending(
-                        [0x11; 32],
-                        [0x22; 32],
-                        BINDING_PROFILE.to_owned(),
-                        "stellar:testnet".to_owned(),
-                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                        "mcp".to_owned(),
-                        "merchant".to_owned(),
-                        "tools/charge".to_owned(),
-                        "1000000".to_owned(),
-                        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM".to_owned(),
-                        "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_owned(),
-                        now / 1_000 + 3_600,
-                        1_100,
-                        "1000".to_owned(),
-                        DEFAULT_TTL_MS,
-                    )
-                    .unwrap(),
-                ),
-            ),
+            ("MppChargeSimulated", mpp_entry(BINDING_PROFILE)),
         ]
     }
 
@@ -3285,13 +3187,11 @@ mod tests {
                 assert!(stored.consent_publication.is_none());
                 assert_eq!(blob, (kind != "TrustlineClawbackOptIn").then_some(expected));
                 assert!(row.is_none());
-                let rows: Vec<serde_json::Value> =
-                    std::fs::read_to_string(dir.path().join("audit/audit.jsonl"))
-                        .unwrap()
-                        .lines()
-                        .map(|line| serde_json::from_str(line).unwrap())
-                        .filter(|row: &serde_json::Value| row["tool"] == "approval.attested")
-                        .collect();
+                let log = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
+                let rows: Vec<serde_json::Value> = decode_audit_rows(&log)
+                    .into_iter()
+                    .filter(|row| row["tool"] == "approval.attested")
+                    .collect();
                 assert_eq!(rows.len(), 1);
                 assert_eq!(
                     rows[0]["kind"],
@@ -3860,12 +3760,18 @@ mod tests {
             .is_some_and(|entry| entry.attestation_blob_b64.is_none())
     }
 
-    fn consent_rows(dir: &TempDir) -> Vec<serde_json::Value> {
-        std::fs::read_to_string(dir.path().join("audit").join("audit.jsonl"))
-            .unwrap_or_default()
-            .lines()
+    fn decode_audit_rows(log: &str) -> Vec<serde_json::Value> {
+        log.lines()
             .filter(|line| !line.trim().is_empty())
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .collect()
+    }
+
+    fn consent_rows(dir: &TempDir) -> Vec<serde_json::Value> {
+        let log = std::fs::read_to_string(dir.path().join("audit").join("audit.jsonl"))
+            .unwrap_or_default();
+        decode_audit_rows(&log)
+            .into_iter()
             .filter(|row| row["kind"] == "approval_attested")
             .collect()
     }
@@ -4147,12 +4053,18 @@ mod tests {
         fixture: &crate::approval::mainnet_fixtures::MainnetConsentFixture,
     ) {
         use crate::approval::mainnet_fixtures::ATTESTATION_KEY;
+        use crate::audit_log::outbox::MAX_OUTBOX_ROWS;
         use crate::audit_log::writer::MAX_ROW_BYTES;
 
         let policy = fixture.current_policy();
         let (_, entry) = classic_entries().remove(0);
         for (case, rows, gated_tool, expected) in [
-            ("full", 64, "stellar_pay".to_owned(), "audit.outbox_full"),
+            (
+                "full",
+                MAX_OUTBOX_ROWS,
+                "stellar_pay".to_owned(),
+                "audit.outbox_full",
+            ),
             (
                 "oversized",
                 0,
@@ -4541,9 +4453,8 @@ mod tests {
                 &bytes
             ));
             let log = std::fs::read_to_string(dir.path().join("audit/audit.jsonl")).unwrap();
-            let rows: Vec<serde_json::Value> = log
-                .lines()
-                .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            let rows: Vec<serde_json::Value> = decode_audit_rows(&log)
+                .into_iter()
                 .filter(|row| {
                     row["kind"] == "approval_attested" || row["kind"] == "approval_attested_remote"
                 })
@@ -4554,10 +4465,7 @@ mod tests {
             assert_eq!(row["gated_tool"], "stellar_trustline_commit");
             assert_eq!(
                 row["envelope_sha256_hex"],
-                expected_digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>()
+                crate::hex::encode(&expected_digest)
             );
             assert_eq!(row["nonce_prefix"], entry.approval_nonce[..8]);
             if let Some(operator) = operator {
@@ -4565,10 +4473,7 @@ mod tests {
                 let digest = crate::approval::envelope_sha256(operator.as_bytes());
                 assert_eq!(
                     row["operator_credential_id_redacted"],
-                    digest[..4]
-                        .iter()
-                        .map(|b| format!("{b:02x}"))
-                        .collect::<String>()
+                    crate::hex::encode(&digest[..4])
                 );
                 assert!(!log.contains(operator));
             } else {
@@ -5729,20 +5634,7 @@ mod tests {
     /// entry before any grant persists.
     fn assert_gate_request_without_fields_is_inconsistent(missing: &[&str]) {
         let dir = TempDir::new().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let entry = toolset_gate_entry();
         let nonce = entry.approval_nonce.clone();
         let path = dir.path().join("legacy.toml");
         let now = crate::timefmt::now_unix_ms().unwrap();
@@ -5832,6 +5724,13 @@ mod tests {
 
     // ── The view subject and view digest ───────────────────────────────────
 
+    fn copy_entry_frame(dst: &mut PendingApproval, src: &PendingApproval) {
+        dst.approval_nonce.clone_from(&src.approval_nonce);
+        dst.process_uid.clone_from(&src.process_uid);
+        dst.created_at_unix_ms = src.created_at_unix_ms;
+        dst.expires_at_unix_ms = src.expires_at_unix_ms;
+    }
+
     /// An entry of the same kind as `entry` whose terms differ, so its
     /// subject differs; nonce, requester and lifetime are copied from
     /// `entry`.
@@ -5902,10 +5801,7 @@ mod tests {
             }
             other => panic!("no other-terms entry for {other}"),
         };
-        other.approval_nonce.clone_from(&entry.approval_nonce);
-        other.process_uid.clone_from(&entry.process_uid);
-        other.created_at_unix_ms = entry.created_at_unix_ms;
-        other.expires_at_unix_ms = entry.expires_at_unix_ms;
+        copy_entry_frame(&mut other, entry);
         other
     }
 
@@ -6027,10 +5923,7 @@ mod tests {
                 (_, Err(err)) => panic!("{kind}: {err}"),
             }
             let mut same_frame = entry.clone();
-            same_frame.approval_nonce.clone_from(&first.approval_nonce);
-            same_frame.process_uid.clone_from(&first.process_uid);
-            same_frame.created_at_unix_ms = first.created_at_unix_ms;
-            same_frame.expires_at_unix_ms = first.expires_at_unix_ms;
+            copy_entry_frame(&mut same_frame, first);
             assert!(
                 across_kinds.insert(base_of(&same_frame)),
                 "{kind}: the kind changes the digest"

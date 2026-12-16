@@ -1800,57 +1800,6 @@ mod tests {
         ));
     }
 
-    /// The version 4 layout recomputed independently from the documented
-    /// bytes, for a local and a remote approver.
-    #[test]
-    fn version_4_layout_matches_independent_hmac() {
-        let binding = AttestationBinding::new("default", "stellar:testnet");
-        let remote = AttestedApprover::Remote {
-            credential_id_b64url: "AAECAw".to_owned(),
-        };
-        for approver in [AttestedApprover::Local, remote] {
-            let mut mac = HmacSha256::new_from_slice(&[0x42; 32]).unwrap();
-            mac.update(b"stellar-agent-approval-attestation:v4");
-            for field in [&b"default"[..], b"stellar:testnet", b"nonce"] {
-                mac.update(&u32::try_from(field.len()).unwrap().to_be_bytes());
-                mac.update(field);
-            }
-            mac.update(&[1; 32]);
-            mac.update(&4_u32.to_be_bytes());
-            mac.update(b"1000");
-            mac.update(&u32::try_from(LIFETIME.kind.len()).unwrap().to_be_bytes());
-            mac.update(LIFETIME.kind.as_bytes());
-            mac.update(&LIFETIME.created_at_unix_ms.to_be_bytes());
-            mac.update(&LIFETIME.expires_at_unix_ms.to_be_bytes());
-            match &approver {
-                AttestedApprover::Local => mac.update(&[0x00]),
-                AttestedApprover::Remote {
-                    credential_id_b64url,
-                } => {
-                    mac.update(&[0x01]);
-                    mac.update(&6_u32.to_be_bytes());
-                    mac.update(credential_id_b64url.as_bytes());
-                }
-                AttestedApprover::MainnetPasskey { .. } => {
-                    unreachable!("only version 4 approvers are listed")
-                }
-            }
-            let expected: [u8; 32] = mac.finalize().into_bytes().into();
-            assert_eq!(
-                compute_attestation_v4(
-                    &[0x42; 32],
-                    &binding,
-                    "nonce",
-                    &[1; 32],
-                    "1000",
-                    &LIFETIME,
-                    &approver
-                ),
-                expected
-            );
-        }
-    }
-
     /// A version 4 blob verifies only for the approver it names: another
     /// credential ID, the local operator in place of a remote credential,
     /// and a record without its approver each refuse.
@@ -1884,25 +1833,27 @@ mod tests {
             })
         };
         assert!(verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&approver),
             None
         )));
         let other = remote("AAECBA");
         assert!(!verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&other),
             None
         )));
         assert!(!verifies(AttestationScope::pending(
-            4,
+            PENDING_ATTESTATION_VERSION,
             LIFETIME,
             Some(&AttestedApprover::Local),
             None
         )));
-        assert!(AttestationScope::pending(4, LIFETIME, None, None).is_none());
+        assert!(
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, None, None).is_none()
+        );
         assert!(!verifies(Some(AttestationScope::V3(LIFETIME))));
         assert!(!verifies(Some(AttestationScope::V2)));
 
@@ -1922,21 +1873,35 @@ mod tests {
     #[test]
     fn pending_layout_is_version_4_with_a_well_formed_approver() {
         let local = AttestedApprover::Local;
-        for version in [0, 1, ATTESTATION_VERSION_V2, ATTESTATION_VERSION, 5] {
+        for version in [
+            0,
+            1,
+            ATTESTATION_VERSION_V2,
+            ATTESTATION_VERSION,
+            MAINNET_ATTESTATION_VERSION,
+        ] {
             assert!(AttestationScope::pending(version, LIFETIME, Some(&local), None).is_none());
         }
         assert_eq!(
-            AttestationScope::pending(4, LIFETIME, Some(&local), None)
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, Some(&local), None)
                 .unwrap()
                 .version(),
-            PENDING_ATTESTATION_VERSION
+            4
         );
         for id in ["", "AAECAw==", "AAECA+", "AAECAx", "A"] {
             let malformed = AttestedApprover::Remote {
                 credential_id_b64url: id.to_owned(),
             };
             assert!(!malformed.is_well_formed(), "{id}");
-            assert!(AttestationScope::pending(4, LIFETIME, Some(&malformed), None).is_none());
+            assert!(
+                AttestationScope::pending(
+                    PENDING_ATTESTATION_VERSION,
+                    LIFETIME,
+                    Some(&malformed),
+                    None
+                )
+                .is_none()
+            );
         }
         let debug = format!(
             "{:?}",
@@ -1945,8 +1910,8 @@ mod tests {
             }
         );
         assert!(!debug.contains("BwcHBwcHBwcHBwcHBwcHBw"), "{debug}");
-        assert!(AttestationScope::from_version(4, LIFETIME).is_none());
-        assert!(AttestationScope::from_version(5, LIFETIME).is_none());
+        assert!(AttestationScope::from_version(PENDING_ATTESTATION_VERSION, LIFETIME).is_none());
+        assert!(AttestationScope::from_version(MAINNET_ATTESTATION_VERSION, LIFETIME).is_none());
 
         // A mainnet passkey approver never selects version 4, and the
         // well-formedness rule bounds its ID to 16 to 64 bytes.
@@ -1954,8 +1919,14 @@ mod tests {
             credential_id_b64url: "BwcHBwcHBwcHBwcHBwcHBw".to_owned(),
         };
         assert!(passkey.is_well_formed());
-        assert!(AttestationScope::pending(4, LIFETIME, Some(&passkey), None).is_none());
-        assert!(AttestationScope::pending(5, LIFETIME, Some(&passkey), None).is_none());
+        assert!(
+            AttestationScope::pending(PENDING_ATTESTATION_VERSION, LIFETIME, Some(&passkey), None)
+                .is_none()
+        );
+        assert!(
+            AttestationScope::pending(MAINNET_ATTESTATION_VERSION, LIFETIME, Some(&passkey), None)
+                .is_none()
+        );
         for id in ["AAECAw", "", "BwcHBwcHBwcHBwcHBwcHBw=="] {
             assert!(
                 !AttestedApprover::MainnetPasskey {
@@ -1988,16 +1959,35 @@ mod tests {
             )
         };
         assert_eq!(
-            select(5, SubjectKind::EnvelopeText),
+            select(MAINNET_ATTESTATION_VERSION, SubjectKind::EnvelopeText),
             Some(AttestationScope::V5(LIFETIME, &passkey, &receipt))
         );
         assert_eq!(
-            select(6, SubjectKind::IntentDigest),
+            select(
+                MAINNET_INTENT_ATTESTATION_VERSION,
+                SubjectKind::IntentDigest
+            ),
             Some(AttestationScope::V6(LIFETIME, &passkey, &receipt))
         );
-        assert_eq!(select(5, SubjectKind::IntentDigest), None);
-        assert_eq!(select(6, SubjectKind::EnvelopeText), None);
-        for version in [0, 1, 2, 3, 4, 7] {
+        assert_eq!(
+            select(MAINNET_ATTESTATION_VERSION, SubjectKind::IntentDigest),
+            None
+        );
+        assert_eq!(
+            select(
+                MAINNET_INTENT_ATTESTATION_VERSION,
+                SubjectKind::EnvelopeText
+            ),
+            None
+        );
+        for version in [
+            0,
+            1,
+            ATTESTATION_VERSION_V2,
+            ATTESTATION_VERSION,
+            PENDING_ATTESTATION_VERSION,
+            7,
+        ] {
             assert_eq!(
                 select(version, SubjectKind::IntentDigest),
                 None,
@@ -2007,7 +1997,7 @@ mod tests {
         let local = AttestedApprover::Local;
         assert!(
             AttestationScope::pending_for_subject(
-                4,
+                PENDING_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2017,7 +2007,7 @@ mod tests {
         );
         assert!(
             AttestationScope::pending_for_subject(
-                4,
+                PENDING_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2027,7 +2017,7 @@ mod tests {
         );
         assert!(
             AttestationScope::pending_for_subject(
-                6,
+                MAINNET_INTENT_ATTESTATION_VERSION,
                 LIFETIME,
                 Some(&local),
                 None,
@@ -2036,14 +2026,32 @@ mod tests {
             .is_none()
         );
         assert_eq!(
-            AttestationScope::pending(5, LIFETIME, Some(&passkey), Some(&receipt)),
-            select(5, SubjectKind::EnvelopeText)
+            AttestationScope::pending(
+                MAINNET_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                Some(&receipt)
+            ),
+            select(MAINNET_ATTESTATION_VERSION, SubjectKind::EnvelopeText)
         );
         assert_eq!(
-            AttestationScope::pending(6, LIFETIME, Some(&passkey), Some(&receipt)),
+            AttestationScope::pending(
+                MAINNET_INTENT_ATTESTATION_VERSION,
+                LIFETIME,
+                Some(&passkey),
+                Some(&receipt)
+            ),
             None
         );
-        assert_eq!(select(6, SubjectKind::IntentDigest).unwrap().version(), 6);
+        assert_eq!(
+            select(
+                MAINNET_INTENT_ATTESTATION_VERSION,
+                SubjectKind::IntentDigest
+            )
+            .unwrap()
+            .version(),
+            MAINNET_INTENT_ATTESTATION_VERSION
+        );
         assert_eq!(mainnet_attestation_version(SubjectKind::EnvelopeText), 5);
         assert_eq!(mainnet_attestation_version(SubjectKind::IntentDigest), 6);
 

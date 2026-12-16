@@ -1484,6 +1484,27 @@ mod tests {
         PendingApprovalStore::open(dir.path().join("default.toml")).unwrap()
     }
 
+    fn toolset_gate_entry(
+        toolset_name: &str,
+        destination: &str,
+        max_stroops: i64,
+    ) -> PendingApproval {
+        PendingApproval::new_toolset_first_invoke_gate_pending(
+            toolset_name.to_owned(),
+            "a".repeat(32),
+            "1.0.0".to_owned(),
+            "d".repeat(64),
+            "sign-payment".to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            0,
+            max_stroops,
+            uid(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap()
+    }
+
     #[test]
     fn snapshot_of_empty_store_is_empty() {
         let dir = TempDir::new().unwrap();
@@ -1687,20 +1708,7 @@ mod tests {
             DEFAULT_TTL_MS,
         )
         .unwrap();
-        let gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            muxed.clone(),
-            "XLM".to_owned(),
-            0,
-            1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let gate = toolset_gate_entry("my-toolset", &muxed, 1_000_000);
         store.insert(payment, TEST_NOW_MS).unwrap();
         store.insert(gate, TEST_NOW_MS).unwrap();
         let views = store.snapshot(TEST_NOW_MS);
@@ -1727,20 +1735,11 @@ mod tests {
     fn snapshot_renders_toolset_first_invoke_gate() {
         let dir = TempDir::new().unwrap();
         let mut store = open_store(&dir);
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            uid(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         store.insert(entry, TEST_NOW_MS).unwrap();
 
         let views = store.snapshot(TEST_NOW_MS);
@@ -2563,20 +2562,7 @@ mod tests {
     fn malformed_consent_terms_render_escaped() {
         const M_MAX: &str = "MDK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5LVOV2XK5L7777777777774ZMO";
         let bad_m = format!("{}A", &M_MAX[..M_MAX.len() - 1]);
-        let mut gate = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "pay-tools".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            M_MAX.to_owned(),
-            "XLM".to_owned(),
-            0,
-            10,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        let mut gate = toolset_gate_entry("pay-tools", M_MAX, 10);
         if let ApprovalKind::ToolsetFirstInvokeGate { destination, .. } = &mut gate.kind {
             destination.clone_from(&bad_m);
         }
@@ -2741,24 +2727,15 @@ mod tests {
 
     #[test]
     fn x402_view_renders_invocation_terms() {
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, InvokeContractArgs, PublicKey, ScAddress, ScVal,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Uint256, WriteXdr as _,
-        };
-        let account = |byte| {
-            ScVal::Address(ScAddress::Account(AccountId(
-                PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-            )))
-        };
-        let root = |function: &str| SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash([7; 32]))),
-                function_name: function.try_into().unwrap(),
-                args: vec![account(4), account(5), ScVal::from(1_234_i128)]
-                    .try_into()
-                    .unwrap(),
-            }),
-            sub_invocations: vec![].try_into().unwrap(),
+        use stellar_xdr::WriteXdr as _;
+        let root = |function: &str| {
+            stellar_agent_test_support::xdr_fixtures::token_invocation(
+                [7; 32],
+                function,
+                fixtures::sc_account(4),
+                fixtures::sc_account(5),
+                1_234,
+            )
         };
         let mut entry = PendingApproval::new_x402_pending(
             &[1; 32],
@@ -2924,22 +2901,12 @@ mod tests {
     /// from the stored record, and asserts that the reloaded entry keeps its
     /// kind and renders as inconsistent.
     fn assert_gate_request_without_fields_is_inconsistent(missing: &[&str]) {
-        use crate::approval::process_uid_for_attestation;
         let dir = TempDir::new().unwrap();
-        let entry = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "a".repeat(32),
-            "1.0.0".to_owned(),
-            "d".repeat(64),
-            "sign-payment".to_owned(),
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".to_owned(),
-            "XLM".to_owned(),
-            0,
+        let entry = toolset_gate_entry(
+            "my-toolset",
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
             1_000_000,
-            process_uid_for_attestation().unwrap(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
+        );
         let nonce = entry.approval_nonce.clone();
         let path = dir.path().join("legacy.toml");
         let now = crate::timefmt::now_unix_ms().unwrap();

@@ -396,7 +396,7 @@ mod tests {
 
     #[test]
     fn redact_nonce_22_chars() {
-        let nonce = "AAAAAAAAAAAABBBBBBBBBBBB"; // typical 22-char nonce
+        let nonce = "AAAAAAAAAAABBBBBBBBBBB"; // typical 22-char nonce
         let redacted = redact_nonce(nonce);
         assert!(redacted.contains("..."));
         assert_eq!(&redacted[..5], "AAAAA");

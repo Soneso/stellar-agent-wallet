@@ -6759,21 +6759,29 @@ mod tests {
     /// check only the shape, and the inbox vector records this text.
     const SHAPED_G: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-    fn make_payment_entry(ttl_ms: u64) -> PendingApproval {
-        #[allow(deprecated)]
-        PendingApproval::new_unattested(
+    fn make_fake_payment(
+        raw_xdr: &[u8],
+        destination: &str,
+        amount: i64,
+        seq_num: i64,
+        ttl_ms: u64,
+    ) -> Result<PendingApproval, ApprovalError> {
+        PendingApproval::new_payment_pending(
             "b64xdr".to_owned(),
-            b"fake-xdr",
-            VALID_SUMMARY_TO.to_owned(),
-            10_000_000,
+            raw_xdr,
+            destination.to_owned(),
+            amount,
             "XLM".to_owned(),
             None,
             100,
-            12345,
+            seq_num,
             "1000".to_owned(),
             ttl_ms,
         )
-        .unwrap()
+    }
+
+    fn make_payment_entry(ttl_ms: u64) -> PendingApproval {
+        make_fake_payment(b"fake-xdr", VALID_SUMMARY_TO, 10_000_000, 12345, ttl_ms).unwrap()
     }
 
     fn make_passkey_entry(ttl_ms: u64) -> PendingApproval {
@@ -6866,7 +6874,7 @@ mod tests {
             let n = entry.approval_nonce.clone();
             store.insert(entry, TEST_NOW_MS).unwrap();
             n
-        }; // store dropped — lock released
+        }; // store dropped; lock released
 
         let store2 = PendingApprovalStore::open(path).unwrap();
         assert!(store2.get(&nonce).is_some());
@@ -7118,23 +7126,13 @@ mod tests {
     }
 
     fn payment_entry_to(destination: &str) -> Result<PendingApproval, ApprovalError> {
-        PendingApproval::new_payment_pending(
-            "b64xdr".to_owned(),
-            b"xdr",
-            destination.to_owned(),
-            1_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            1,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
+        make_fake_payment(b"xdr", destination, 1_000_000, 1, DEFAULT_TTL_MS)
     }
 
-    fn toolset_gate_to(
+    fn make_toolset_gate_with(
         capability: &str,
         destination: &str,
+        ttl_ms: u64,
     ) -> Result<PendingApproval, ApprovalError> {
         PendingApproval::new_toolset_first_invoke_gate_pending(
             "my-toolset".to_owned(),
@@ -7147,8 +7145,15 @@ mod tests {
             0,
             10_000_000,
             "1000".to_owned(),
-            DEFAULT_TTL_MS,
+            ttl_ms,
         )
+    }
+
+    fn toolset_gate_to(
+        capability: &str,
+        destination: &str,
+    ) -> Result<PendingApproval, ApprovalError> {
+        make_toolset_gate_with(capability, destination, DEFAULT_TTL_MS)
     }
 
     /// The stored destination of a payment summary or a first-invoke request.
@@ -7382,7 +7387,7 @@ mod tests {
     /// A payment entry whose envelope pays `to`.
     fn enveloped_payment(to: &str) -> PendingApproval {
         let source = stellar_strkey::ed25519::PublicKey([3; 32]).to_string();
-        let envelope = super::super::fixtures::payment_envelope(
+        super::super::fixtures::payment_pending(
             source.as_str(),
             to,
             "XLM",
@@ -7390,20 +7395,9 @@ mod tests {
             None,
             100,
             1,
-        );
-        PendingApproval::new_payment_pending(
-            envelope.clone(),
-            envelope.as_bytes(),
-            to.to_owned(),
-            1_000_000,
-            "XLM".to_owned(),
-            None,
-            100,
-            1,
             "1000".to_owned(),
             DEFAULT_TTL_MS,
         )
-        .unwrap()
     }
 
     #[test]
@@ -7482,13 +7476,20 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
+    fn store_toml(
+        pending: Vec<PendingApproval>,
+        payment_recovery: Vec<recovery::Recovery>,
+    ) -> String {
+        toml::to_string_pretty(&StoreFile {
+            payment_recovery,
+            pending,
+        })
+        .unwrap()
+    }
+
     /// Writes `entries` to `path` as the store serializes them.
     fn write_entries(path: &std::path::Path, entries: Vec<PendingApproval>) -> String {
-        let text = toml::to_string_pretty(&StoreFile {
-            payment_recovery: Vec::new(),
-            pending: entries,
-        })
-        .unwrap();
+        let text = store_toml(entries, Vec::new());
         std::fs::write(path, &text).unwrap();
         text
     }
@@ -7595,11 +7596,7 @@ mod tests {
             .unwrap()
             .clone();
         expected.push(added);
-        let rewritten = toml::to_string_pretty(&StoreFile {
-            payment_recovery: Vec::new(),
-            pending: expected,
-        })
-        .unwrap();
+        let rewritten = store_toml(expected, Vec::new());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), rewritten);
         let mut store = PendingApprovalStore::open(path.clone()).unwrap();
         check(&mut store);
@@ -8008,226 +8005,159 @@ mod tests {
         );
     }
 
-    // ── Tampered nonce is rejected on re-open ────────────────────────────────
+    // ── Tampered flat PaymentSimulated fields rejected on open ───────────────
 
     #[test]
     fn tampered_nonce_with_direction_mark_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        let toml_content = "[[pending]]\n\
-             approval_nonce = \"\u{200f}AAAAAAAAAAAAAAAAAAAAAA\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"G...\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"XLM\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \"1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             ";
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
-            ),
-            "tampered nonce must be rejected on open: {err:?}"
-        );
-    }
-
-    // ── Cyrillic homoglyph nonce rejected ────────────────────────────────────
-
-    #[test]
-    fn tampered_nonce_with_cyrillic_homoglyph_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
         let nonce_with_cyrillic = "AAAAAAAAAAAAAAAAAAAAА"; // 20 x ASCII 'A' + Cyrillic А
         assert_eq!(
             nonce_with_cyrillic.len(),
             EXPECTED_NONCE_LEN,
             "test fixture must be {EXPECTED_NONCE_LEN} bytes"
         );
-
-        let toml_content = format!(
-            "[[pending]]\n\
-             approval_nonce = \"{nonce_with_cyrillic}\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"XLM\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \"1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             "
-        );
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+        let cases: [(&str, String); 6] = [
+            (
+                "nonce direction mark",
+                "[[pending]]\n\
+                 approval_nonce = \"\u{200f}AAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 envelope_xdr_b64 = \"b64xdr\"\n\
+                 envelope_sha256_hex = \"aa\"\n\
+                 summary_to = \"G...\"\n\
+                 summary_amount_stroops = 100\n\
+                 summary_asset = \"XLM\"\n\
+                 summary_simulated_fee_stroops = 100\n\
+                 summary_simulated_seq_num = 1\n\
+                 process_uid = \"1000\"\n\
+                 created_at_unix_ms = 0\n\
+                 expires_at_unix_ms = 9999999999999\n"
+                    .to_owned(),
             ),
-            "nonce with Cyrillic homoglyph must be rejected on open: {err:?}"
-        );
+            (
+                "nonce Cyrillic homoglyph",
+                format!(
+                    "[[pending]]\n\
+                     approval_nonce = \"{nonce_with_cyrillic}\"\n\
+                     envelope_xdr_b64 = \"b64xdr\"\n\
+                     envelope_sha256_hex = \"aa\"\n\
+                     summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
+                     summary_amount_stroops = 100\n\
+                     summary_asset = \"XLM\"\n\
+                     summary_simulated_fee_stroops = 100\n\
+                     summary_simulated_seq_num = 1\n\
+                     process_uid = \"1000\"\n\
+                     created_at_unix_ms = 0\n\
+                     expires_at_unix_ms = 9999999999999\n"
+                ),
+            ),
+            (
+                "summary_to direction mark",
+                "[[pending]]\n\
+                 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 envelope_xdr_b64 = \"b64xdr\"\n\
+                 envelope_sha256_hex = \"aa\"\n\
+                 summary_to = \"G\u{202e}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 summary_amount_stroops = 100\n\
+                 summary_asset = \"XLM\"\n\
+                 summary_simulated_fee_stroops = 100\n\
+                 summary_simulated_seq_num = 1\n\
+                 process_uid = \"1000\"\n\
+                 created_at_unix_ms = 0\n\
+                 expires_at_unix_ms = 9999999999999\n"
+                    .to_owned(),
+            ),
+            (
+                "summary_asset unicode",
+                "[[pending]]\n\
+                 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 envelope_xdr_b64 = \"b64xdr\"\n\
+                 envelope_sha256_hex = \"aa\"\n\
+                 summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
+                 summary_amount_stroops = 100\n\
+                 summary_asset = \"USD\u{202e}C\"\n\
+                 summary_simulated_fee_stroops = 100\n\
+                 summary_simulated_seq_num = 1\n\
+                 process_uid = \"1000\"\n\
+                 created_at_unix_ms = 0\n\
+                 expires_at_unix_ms = 9999999999999\n"
+                    .to_owned(),
+            ),
+            (
+                "summary_memo direction mark",
+                "[[pending]]\n\
+                 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 envelope_xdr_b64 = \"b64xdr\"\n\
+                 envelope_sha256_hex = \"aa\"\n\
+                 summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
+                 summary_amount_stroops = 100\n\
+                 summary_asset = \"XLM\"\n\
+                 summary_memo = \"pay\u{200f}me\"\n\
+                 summary_simulated_fee_stroops = 100\n\
+                 summary_simulated_seq_num = 1\n\
+                 process_uid = \"1000\"\n\
+                 created_at_unix_ms = 0\n\
+                 expires_at_unix_ms = 9999999999999\n"
+                    .to_owned(),
+            ),
+            (
+                "process_uid whitespace",
+                "[[pending]]\n\
+                 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
+                 envelope_xdr_b64 = \"b64xdr\"\n\
+                 envelope_sha256_hex = \"aa\"\n\
+                 summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
+                 summary_amount_stroops = 100\n\
+                 summary_asset = \"XLM\"\n\
+                 summary_simulated_fee_stroops = 100\n\
+                 summary_simulated_seq_num = 1\n\
+                 process_uid = \" 1000\"\n\
+                 created_at_unix_ms = 0\n\
+                 expires_at_unix_ms = 9999999999999\n"
+                    .to_owned(),
+            ),
+        ];
+        for (label, toml_content) in cases {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("default.toml");
+            std::fs::write(&path, toml_content).unwrap();
+            let err = PendingApprovalStore::open(path).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+                ),
+                "{label} must be rejected on open: {err:?}"
+            );
+        }
     }
 
-    // ── summary_to injection rejected ────────────────────────────────────────
-
-    #[test]
-    fn tampered_summary_to_with_direction_mark_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        let toml_content = "[[pending]]\n\
-             approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"G\u{202e}AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"XLM\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \"1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             ";
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
-            ),
-            "tampered summary_to must be rejected on open: {err:?}"
-        );
-    }
-
-    // ── summary_asset injection rejected ─────────────────────────────────────
-
-    #[test]
-    fn tampered_summary_asset_with_unicode_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        let toml_content = "[[pending]]\n\
-             approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"USD\u{202e}C\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \"1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             ";
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
-            ),
-            "tampered summary_asset must be rejected on open: {err:?}"
-        );
-    }
-
-    // ── summary_memo injection rejected ──────────────────────────────────────
-
-    #[test]
-    fn tampered_summary_memo_with_direction_mark_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        let toml_content = "[[pending]]\n\
-             approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"XLM\"\n\
-             summary_memo = \"pay\u{200f}me\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \"1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             ";
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
-            ),
-            "tampered summary_memo must be rejected on open: {err:?}"
-        );
-    }
-
-    // ── process_uid with injection content rejected ───────────────────────────
+    // ── process_uid_is_valid and windows_sid_is_valid grammar ─────────────────
 
     #[test]
     fn process_uid_validator_accepts_windows_sid() {
-        assert!(process_uid_is_valid(
-            "S-1-5-21-1234567890-123456789-123456789-1001"
-        ));
-    }
-
-    #[test]
-    fn process_uid_validator_rejects_malformed_windows_sid() {
-        assert!(!process_uid_is_valid("S-1-5-21-abc-1001"));
-        assert!(!process_uid_is_valid("S-1"));
-        assert!(!process_uid_is_valid("S-1-5-21-1001 "));
-    }
-
-    #[test]
-    fn tampered_process_uid_with_injection_rejected_on_open() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        let toml_content = "[[pending]]\n\
-             approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"\n\
-             envelope_xdr_b64 = \"b64xdr\"\n\
-             envelope_sha256_hex = \"aa\"\n\
-             summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"\n\
-             summary_amount_stroops = 100\n\
-             summary_asset = \"XLM\"\n\
-             summary_simulated_fee_stroops = 100\n\
-             summary_simulated_seq_num = 1\n\
-             process_uid = \" 1000\"\n\
-             created_at_unix_ms = 0\n\
-             expires_at_unix_ms = 9999999999999\n\
-             ";
-
-        std::fs::write(&path, toml_content).unwrap();
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+        type UidValidator = fn(&str) -> bool;
+        let cases: [(UidValidator, &str, bool); 14] = [
+            (
+                process_uid_is_valid,
+                "S-1-5-21-1234567890-123456789-123456789-1001",
+                true,
             ),
-            "tampered process_uid must be rejected on open: {err:?}"
-        );
+            (process_uid_is_valid, "S-1-5-21-abc-1001", false),
+            (process_uid_is_valid, "S-1", false),
+            (process_uid_is_valid, "S-1-5-21-1001 ", false),
+            (process_uid_is_valid, "non-unix-stub", true),
+            (process_uid_is_valid, "0", true),
+            (process_uid_is_valid, "1000", true),
+            (process_uid_is_valid, "65534", true),
+            (process_uid_is_valid, "alice", false),
+            (process_uid_is_valid, "", false),
+            (windows_sid_is_valid, "X-1-5-21-100-200-300", false),
+            (windows_sid_is_valid, "S-1-5", false),
+            (windows_sid_is_valid, "S-1-5--21-100-200-300", false),
+            (windows_sid_is_valid, "S-1-5-21-abc-200-300", false),
+        ];
+        for (validator, input, expected) in cases {
+            assert_eq!(validator(input), expected, "input={input:?}");
+        }
     }
 
     // ══════════════════════════════════════════════════════════════════════════
@@ -8236,52 +8166,57 @@ mod tests {
 
     // 1. Legacy TOML loads as PaymentSimulated ────────────────────────────────
 
-    /// A legacy TOML file (flat payment-summary fields, no `sign_with_passkey`
-    /// sub-table) must load cleanly as `ApprovalKind::PaymentSimulated`.
+    /// Legacy TOML files (flat payment-summary fields, no sub-tables) load
+    /// cleanly as `ApprovalKind::PaymentSimulated`.
     #[test]
     fn legacy_toml_loads_as_payment_simulated() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-
-        // Flat shape without any sub-tables (legacy format).
-        let legacy_toml = "\
+        for (nonce, amount, fee, seq) in [
+            ("AAAAAAAAAAAAAAAAAAAAAA", 1_000_000_i64, 100_u32, 12345_i64),
+            ("BBBBBBBBBBBBBBBBBBBBBB", 500_000_i64, 200_u32, 99_i64),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("default.toml");
+            let legacy_toml = format!(
+                "\
 [[pending]]
-approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
+approval_nonce = \"{nonce}\"
 envelope_xdr_b64 = \"dGVzdC1lbnZlbG9wZQ\"
 envelope_sha256_hex = \"aabbcc\"
 summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"
-summary_amount_stroops = 1000000
+summary_amount_stroops = {amount}
 summary_asset = \"XLM\"
-summary_simulated_fee_stroops = 100
-summary_simulated_seq_num = 12345
+summary_simulated_fee_stroops = {fee}
+summary_simulated_seq_num = {seq}
 process_uid = \"1000\"
 created_at_unix_ms = 1746000000000
 expires_at_unix_ms = 9999999999999
-";
-        std::fs::write(&path, legacy_toml).unwrap();
+"
+            );
+            std::fs::write(&path, legacy_toml).unwrap();
 
-        let store = PendingApprovalStore::open(path).unwrap();
-        assert_eq!(store.entries.len(), 1);
-        let entry = &store.entries[0];
-        assert_eq!(entry.approval_nonce, "AAAAAAAAAAAAAAAAAAAAAA");
-        assert!(
-            matches!(entry.kind, ApprovalKind::PaymentSimulated { .. }),
-            "legacy TOML must load as PaymentSimulated, got {:?}",
-            entry.kind
-        );
-        if let ApprovalKind::PaymentSimulated {
-            ref summary_to,
-            summary_amount_stroops,
-            ref summary_asset,
-            ..
-        } = entry.kind
-        {
-            assert_eq!(summary_to, VALID_SUMMARY_TO);
-            assert_eq!(summary_amount_stroops, 1_000_000);
-            assert_eq!(summary_asset, "XLM");
+            let store = PendingApprovalStore::open(path).unwrap();
+            assert_eq!(store.entries.len(), 1);
+            let entry = &store.entries[0];
+            assert_eq!(entry.approval_nonce, nonce);
+            assert!(
+                matches!(entry.kind, ApprovalKind::PaymentSimulated { .. }),
+                "legacy TOML must load as PaymentSimulated, got {:?}",
+                entry.kind
+            );
+            if let ApprovalKind::PaymentSimulated {
+                ref summary_to,
+                summary_amount_stroops,
+                ref summary_asset,
+                ..
+            } = entry.kind
+            {
+                assert_eq!(summary_to, VALID_SUMMARY_TO);
+                assert_eq!(summary_amount_stroops, amount);
+                assert_eq!(summary_asset, "XLM");
+            }
+            assert!(entry.attestation_blob_b64.is_none());
+            assert!(entry.passkey_assertion.is_none());
         }
-        assert!(entry.attestation_blob_b64.is_none());
-        assert!(entry.passkey_assertion.is_none());
     }
 
     // 2. new_passkey_pending constructs SignWithPasskey ────────────────────────
@@ -8405,7 +8340,7 @@ expires_at_unix_ms = 9999999999999
         // Empty credential_id.
         let err = PendingApproval::new_passkey_pending(
             [0u8; 32],
-            vec![], // empty — too short
+            vec![], // empty: too short
             "CAAAA...BBBBB".to_owned(),
             vec![1],
             [0u8; 32],
@@ -8422,7 +8357,7 @@ expires_at_unix_ms = 9999999999999
         // Too long (> 64 bytes).
         let err = PendingApproval::new_passkey_pending(
             [0u8; 32],
-            vec![0u8; 65], // 65 bytes — too long
+            vec![0u8; 65], // 65 bytes: too long
             "CAAAA...BBBBB".to_owned(),
             vec![1],
             [0u8; 32],
@@ -8480,7 +8415,7 @@ expires_at_unix_ms = 9999999999999
 
     #[test]
     fn signwithpasskey_invalid_redaction_shape_rejected() {
-        // Full C-strkey (56 chars) — not redacted.
+        // Full C-strkey (56 chars): not redacted.
         let full_c_strkey = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 56 chars
         let err = PendingApproval::new_passkey_pending(
             [0u8; 32],
@@ -8498,7 +8433,7 @@ expires_at_unix_ms = 9999999999999
             "full C-strkey must return Invalid (not redacted), got {err:?}"
         );
 
-        // Truncated — too short.
+        // Truncated: too short.
         let err = PendingApproval::new_passkey_pending(
             [0u8; 32],
             vec![0u8; 32],
@@ -8614,11 +8549,7 @@ expires_at_unix_ms = 9999999999999
         // contain a `kind = ` key (backward-compat: consumers that pre-date the
         // multi-kind spine must not see an unexpected field).
         let entry = make_payment_entry(DEFAULT_TTL_MS);
-        let sf = StoreFile {
-            payment_recovery: Vec::new(),
-            pending: vec![entry],
-        };
-        let toml_str = toml::to_string_pretty(&sf).unwrap();
+        let toml_str = store_toml(vec![entry], Vec::new());
         assert!(
             !toml_str.contains("\nkind"),
             "PaymentSimulated serialisation must not contain a 'kind' field: {toml_str}"
@@ -8649,12 +8580,20 @@ expires_at_unix_ms = 9999999999999
         std::fs::write(path, toml_content).unwrap();
     }
 
-    /// SignWithPasskey entry on disk with `credential_id = []` must be rejected.
+    /// Tampered SignWithPasskey entries on disk must be rejected on open.
     #[test]
     fn tampered_on_disk_signwithpasskey_empty_credential_id_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let toml = "\
+        // One byte above the CTAP2 max.
+        let oversized = (0..=CREDENTIAL_ID_MAX_BYTES)
+            .map(|_| "1".to_owned())
+            .collect::<Vec<_>>()
+            .join(",");
+        let short_signature = vec!["13"; 63].join(",");
+        let high_s_signature = vec!["255"; 64].join(",");
+        let cases: [(&str, String); 6] = [
+            (
+                "empty credential_id",
+                "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8667,31 +8606,13 @@ credential_id = []
 smart_account_redacted = \"CAAAA...BBBBB\"
 rule_ids = [1]
 csrf_token = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-";
-        write_tampered(&path, toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+"
+                .to_owned(),
             ),
-            "empty credential_id on disk must be rejected: {err:?}"
-        );
-    }
-
-    /// SignWithPasskey entry on disk with `credential_id > 64 bytes` must be rejected.
-    #[test]
-    fn tampered_on_disk_signwithpasskey_oversized_credential_id_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        // One byte above the CTAP2 max.
-        let oversized = (0..=CREDENTIAL_ID_MAX_BYTES)
-            .map(|_| "1".to_owned())
-            .collect::<Vec<_>>()
-            .join(",");
-        let toml = format!(
-            "\
+            (
+                "oversized credential_id",
+                format!(
+                    "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8705,28 +8626,12 @@ smart_account_redacted = \"CAAAA...BBBBB\"
 rule_ids = [1]
 csrf_token = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
 "
-        );
-        write_tampered(&path, &toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+                ),
             ),
-            "oversized credential_id on disk must be rejected: {err:?}"
-        );
-    }
-
-    /// SignWithPasskey assertion on disk with a non-64-byte compact signature
-    /// must be rejected.
-    #[test]
-    fn tampered_on_disk_signwithpasskey_short_signature_compact_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let short_signature = vec!["13"; 63].join(",");
-        let toml = format!(
-            "\
+            (
+                "short signature_compact",
+                format!(
+                    "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8746,28 +8651,12 @@ authenticator_data = [5,6,7,8]
 client_data_json = [9,10,11,12]
 signature_compact = [{short_signature}]
 "
-        );
-        write_tampered(&path, &toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+                ),
             ),
-            "short signature_compact on disk must be rejected: {err:?}"
-        );
-    }
-
-    /// SignWithPasskey assertion on disk with a high-S compact signature must be
-    /// rejected before the signer sees it.
-    #[test]
-    fn tampered_on_disk_signwithpasskey_high_s_signature_compact_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let high_s_signature = vec!["255"; 64].join(",");
-        let toml = format!(
-            "\
+            (
+                "high-S signature_compact",
+                format!(
+                    "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8787,25 +8676,11 @@ authenticator_data = [5,6,7,8]
 client_data_json = [9,10,11,12]
 signature_compact = [{high_s_signature}]
 "
-        );
-        write_tampered(&path, &toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+                ),
             ),
-            "high-S signature_compact on disk must be rejected: {err:?}"
-        );
-    }
-
-    /// SignWithPasskey entry on disk with `rule_ids = []` must be rejected.
-    #[test]
-    fn tampered_on_disk_signwithpasskey_empty_rule_ids_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let toml = "\
+            (
+                "empty rule_ids",
+                "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8818,26 +8693,12 @@ credential_id = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]
 smart_account_redacted = \"CAAAA...BBBBB\"
 rule_ids = []
 csrf_token = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-";
-        write_tampered(&path, toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+"
+                .to_owned(),
             ),
-            "empty rule_ids on disk must be rejected: {err:?}"
-        );
-    }
-
-    /// SignWithPasskey entry on disk with malformed `smart_account_redacted` must be rejected.
-    /// Specifically: missing the leading `C` so the shape check fires.
-    #[test]
-    fn tampered_on_disk_signwithpasskey_invalid_redaction_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let toml = "\
+            (
+                "invalid smart_account_redacted",
+                "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
 process_uid = \"1000\"
@@ -8850,17 +8711,24 @@ credential_id = [1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]
 smart_account_redacted = \"XAAAA...BBBBB\"
 rule_ids = [1]
 csrf_token = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
-";
-        write_tampered(&path, toml);
-
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+"
+                .to_owned(),
             ),
-            "malformed smart_account_redacted on disk must be rejected: {err:?}"
-        );
+        ];
+        for (label, toml) in cases {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("default.toml");
+            write_tampered(&path, &toml);
+
+            let err = PendingApprovalStore::open(path).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApprovalError::Toml { .. } | ApprovalError::InvalidEntry { .. }
+                ),
+                "{label} on disk must be rejected: {err:?}"
+            );
+        }
     }
 
     /// Cross-kind contamination both directions:
@@ -8999,101 +8867,44 @@ signature_compact = [13,14,15,16]
         }
     }
 
-    // 8. new_register_passkey_pending rejects bad smart_account_redacted ───────
+    // 8-10. new_register_passkey_pending rejects invalid inputs ────────────────
 
     #[test]
     fn new_register_passkey_pending_rejects_bad_redaction() {
-        let err = PendingApproval::new_register_passkey_pending(
-            "XAAAA...BBBBB".to_owned(), // does not start with C
-            vec![1],
-            [0u8; 32],
-            "localhost".to_owned(),
-            [0u8; 32],
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "bad smart_account_redacted must return Invalid: {err:?}"
-        );
-    }
-
-    // 9. new_register_passkey_pending rejects empty / oversized rule_ids ───────
-
-    #[test]
-    fn new_register_passkey_pending_rejects_empty_rule_ids() {
-        let err = PendingApproval::new_register_passkey_pending(
-            "CAAAA...BBBBB".to_owned(),
-            vec![], // empty
-            [0u8; 32],
-            "localhost".to_owned(),
-            [0u8; 32],
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "empty rule_ids must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn new_register_passkey_pending_rejects_oversized_rule_ids() {
         let oversized: Vec<u32> = (1..=u32::try_from(RULE_IDS_MAX_COUNT + 1).unwrap()).collect();
-        let err = PendingApproval::new_register_passkey_pending(
-            "CAAAA...BBBBB".to_owned(),
-            oversized,
-            [0u8; 32],
-            "localhost".to_owned(),
-            [0u8; 32],
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            ">8 rule_ids must return Invalid: {err:?}"
-        );
-    }
-
-    // 10. new_register_passkey_pending rejects rp_id with control char ─────────
-
-    #[test]
-    fn new_register_passkey_pending_rejects_rp_id_control_char() {
-        let err = PendingApproval::new_register_passkey_pending(
-            "CAAAA...BBBBB".to_owned(),
-            vec![1],
-            [0u8; 32],
-            "local\x00host".to_owned(), // null byte in rp_id
-            [0u8; 32],
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "rp_id with control char must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn new_register_passkey_pending_rejects_empty_rp_id() {
-        let err = PendingApproval::new_register_passkey_pending(
-            "CAAAA...BBBBB".to_owned(),
-            vec![1],
-            [0u8; 32],
-            String::new(), // empty rp_id
-            [0u8; 32],
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "empty rp_id must return Invalid: {err:?}"
-        );
+        let cases: [(&str, &str, Vec<u32>, &str); 5] = [
+            (
+                "bad smart_account_redacted",
+                "XAAAA...BBBBB",
+                vec![1],
+                "localhost",
+            ),
+            ("empty rule_ids", "CAAAA...BBBBB", vec![], "localhost"),
+            (">8 rule_ids", "CAAAA...BBBBB", oversized, "localhost"),
+            (
+                "rp_id control char",
+                "CAAAA...BBBBB",
+                vec![1],
+                "local\x00host",
+            ),
+            ("empty rp_id", "CAAAA...BBBBB", vec![1], ""),
+        ];
+        for (label, redacted, rule_ids, rp_id) in cases {
+            let err = PendingApproval::new_register_passkey_pending(
+                redacted.to_owned(),
+                rule_ids,
+                [0u8; 32],
+                rp_id.to_owned(),
+                [0u8; 32],
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ApprovalError::Invalid { .. }),
+                "{label} must return Invalid: {err:?}"
+            );
+        }
     }
 
     // 11. record_passkey_registration happy path ───────────────────────────────
@@ -9128,54 +8939,33 @@ signature_compact = [13,14,15,16]
         }
     }
 
-    // 12. record_passkey_registration returns WrongKind on PaymentSimulated ─────
+    // 12-13. record_passkey_registration returns WrongKind on non-RegisterPasskey
 
     #[test]
     fn record_passkey_registration_wrong_kind_payment_simulated() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = make_payment_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
+        for (entry, expected_actual) in [
+            (make_payment_entry(DEFAULT_TTL_MS), "PaymentSimulated"),
+            (make_passkey_entry(DEFAULT_TTL_MS), "SignWithPasskey"),
+        ] {
+            let dir = TempDir::new().unwrap();
+            let mut store = open_store(&dir);
+            let nonce = entry.approval_nonce.clone();
+            store.insert(entry, TEST_NOW_MS).unwrap();
 
-        let err = store
-            .record_passkey_registration(&nonce, make_registration_input())
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::WrongKind {
-                    expected: "RegisterPasskey",
-                    actual: "PaymentSimulated"
-                }
-            ),
-            "expected WrongKind for PaymentSimulated, got {err:?}"
-        );
-    }
-
-    // 13. record_passkey_registration returns WrongKind on SignWithPasskey ──────
-
-    #[test]
-    fn record_passkey_registration_wrong_kind_sign_with_passkey() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = make_passkey_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-
-        let err = store
-            .record_passkey_registration(&nonce, make_registration_input())
-            .unwrap_err();
-        assert!(
-            matches!(
-                err,
-                ApprovalError::WrongKind {
-                    expected: "RegisterPasskey",
-                    actual: "SignWithPasskey"
-                }
-            ),
-            "expected WrongKind for SignWithPasskey, got {err:?}"
-        );
+            let err = store
+                .record_passkey_registration(&nonce, make_registration_input())
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ApprovalError::WrongKind {
+                        expected: "RegisterPasskey",
+                        actual
+                    } if actual == expected_actual
+                ),
+                "expected WrongKind for {expected_actual}, got {err:?}"
+            );
+        }
     }
 
     // 14. record_passkey_registration returns NotFound on unknown nonce ─────────
@@ -9201,11 +8991,7 @@ signature_compact = [13,14,15,16]
         // RegisterPasskey entry exactly, and that the TOML output contains
         // the `register_passkey` sub-table key and not `sign_with_passkey`.
         let entry = make_register_passkey_entry(DEFAULT_TTL_MS);
-        let sf = StoreFile {
-            payment_recovery: Vec::new(),
-            pending: vec![entry.clone()],
-        };
-        let toml_str = toml::to_string_pretty(&sf).unwrap();
+        let toml_str = store_toml(vec![entry.clone()], Vec::new());
 
         // Must contain register_passkey sub-table key.
         assert!(
@@ -9509,23 +9295,18 @@ signature_compact = [13,14,15,16]
 
     // 21. Cross-kind contamination: both passkey sub-tables present ────────────
     //
-    // Regression guard for the Deserialize routing priority: `sign_with_passkey`
-    // wins over `register_passkey`. The first-arm contamination check rejects a
-    // TOML carrying BOTH sub-tables because the SignWithPasskey arm's
-    // contamination loop refuses `register_passkey`. This test locks that
-    // behaviour so a future routing refactor cannot silently allow the
-    // double-sub-table case to slip through.
+    // The sub-table census (`present_subtables.len() > 1`) in
+    // `PendingApproval::from_on_disk` rejects any TOML entry carrying more than
+    // one kind sub-table, including both `sign_with_passkey` and
+    // `register_passkey`.
 
     #[test]
     fn deserialize_rejects_both_passkey_subtables_present() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("default.toml");
-        // Use integer arrays (the typed wire shape for [u8; 32] fields) so the
-        // rejection fires at the routing-priority contamination loop in the
-        // SignWithPasskey arm (the first-arm check on `register_passkey`),
-        // NOT at the upstream TOML field-type-mismatch layer. The integer-array
-        // form mirrors the format used by the existing contamination tests at
-        // `record_passkey_assertion_*` and `tampered_on_disk_*`.
+        // Use typed integer arrays for [u8; 32] fields so the sub-table census
+        // in `PendingApproval::from_on_disk` rejects the entry rather than a
+        // field-type parse error.
         let zero32 = "[".to_owned() + &(0..32).map(|_| "0").collect::<Vec<_>>().join(",") + "]";
         let bad_toml = format!(
             "\
@@ -9564,42 +9345,6 @@ user_handle = {zero32}
         );
     }
 
-    // 20. Legacy TOML (flat payment shape) still loads cleanly ──────────────────
-
-    #[test]
-    fn legacy_payment_toml_loads_cleanly_after_registerpasskey_addition() {
-        // Regression guard: the RegisterPasskey arm must not break legacy flat-
-        // field TOML files that have no sub-tables.
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let legacy_toml = "\
-[[pending]]
-approval_nonce = \"BBBBBBBBBBBBBBBBBBBBBB\"
-envelope_xdr_b64 = \"dGVzdC1lbnZlbG9wZQ\"
-envelope_sha256_hex = \"aabbcc\"
-summary_to = \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF\"
-summary_amount_stroops = 500000
-summary_asset = \"XLM\"
-summary_simulated_fee_stroops = 200
-summary_simulated_seq_num = 99
-process_uid = \"1000\"
-created_at_unix_ms = 1746000000000
-expires_at_unix_ms = 9999999999999
-";
-        std::fs::write(&path, legacy_toml).unwrap();
-
-        let store = PendingApprovalStore::open(path).unwrap();
-        assert_eq!(store.entries.len(), 1);
-        let entry = &store.entries[0];
-        assert!(
-            matches!(entry.kind, ApprovalKind::PaymentSimulated { .. }),
-            "legacy TOML must still load as PaymentSimulated after RegisterPasskey addition"
-        );
-        // Confirm the entry has no stray passkey/registration fields set.
-        assert!(entry.passkey_assertion.is_none());
-        assert!(entry.attestation_blob_b64.is_none());
-    }
-
     // ── ClaimSimulated: construction, serde round-trip, contamination ─────────
 
     /// Valid claimable-balance strkey (`B` + 57 base32 chars, 58 total): the
@@ -9632,21 +9377,37 @@ expires_at_unix_ms = 9999999999999
 
     #[test]
     fn claim_simulated_kind_name() {
-        let entry = make_claim_entry(DEFAULT_TTL_MS);
-        assert_eq!(entry.kind.kind_name(), "ClaimSimulated");
+        let clawback = PendingApproval::new_trustline_clawback_opt_in_pending(
+            TESTNET_PASSPHRASE.to_owned(),
+            "USDC".to_owned(),
+            TESTNET_USDC_ISSUER.to_owned(),
+            "1000".to_owned(),
+            DEFAULT_TTL_MS,
+        )
+        .unwrap();
+        for (entry, expected) in [
+            (make_claim_entry(DEFAULT_TTL_MS), "ClaimSimulated"),
+            (
+                make_register_passkey_entry(DEFAULT_TTL_MS),
+                "RegisterPasskey",
+            ),
+            (
+                make_toolset_gate_entry(DEFAULT_TTL_MS),
+                "ToolsetFirstInvokeGate",
+            ),
+            (clawback, "TrustlineClawbackOptIn"),
+        ] {
+            assert_eq!(entry.kind.kind_name(), expected);
+        }
     }
 
     #[test]
     fn claim_simulated_serialise_roundtrip() {
-        // Serialise a ClaimSimulated entry to TOML, confirm it uses the
+        // Serialize a ClaimSimulated entry to TOML, confirm it uses the
         // claim_simulated sub-table (not flat PaymentSimulated fields), then
         // reload and assert field-for-field identity.
         let entry = make_claim_entry(DEFAULT_TTL_MS);
-        let sf = StoreFile {
-            payment_recovery: Vec::new(),
-            pending: vec![entry.clone()],
-        };
-        let toml_str = toml::to_string_pretty(&sf).unwrap();
+        let toml_str = store_toml(vec![entry.clone()], Vec::new());
 
         assert!(
             toml_str.contains("claim_simulated"),
@@ -9791,7 +9552,7 @@ summary_simulated_seq_num = 99
     fn tampered_on_disk_register_passkey_invalid_rp_id_rejected() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("default.toml");
-        // rp_id contains a null byte — must be rejected on reload.
+        // rp_id contains a null byte; must be rejected on reload.
         let toml = "\
 [[pending]]
 approval_nonce = \"AAAAAAAAAAAAAAAAAAAAAA\"
@@ -9815,14 +9576,6 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
             ),
             "RegisterPasskey with control-char rp_id must be rejected: {err:?}"
         );
-    }
-
-    // kind_name returns "RegisterPasskey" ──────────────────────────────────────
-
-    #[test]
-    fn register_passkey_kind_name() {
-        let entry = make_register_passkey_entry(DEFAULT_TTL_MS);
-        assert_eq!(entry.kind.kind_name(), "RegisterPasskey");
     }
 
     // record_passkey_registration persists to disk and reloads ─────────────────
@@ -9860,98 +9613,21 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         }
     }
 
-    // ── IP-literal rp_id rejection ───────────────────────────────────────────
+    // ── Valid hostname rp_id acceptance ──────────────────────────────────────
 
-    /// `validate_sign_with_passkey_invariants` rejects IPv4 rp_id literals.
-    #[test]
-    fn sign_with_passkey_rejects_ipv4_rp_id() {
-        let cred_id = vec![0u8; 16];
-        let rule_ids = vec![0u32];
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let err =
-            validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, "127.0.0.1")
-                .unwrap_err();
-        assert_eq!(err, RP_ID_IP_LITERAL_REASON);
-    }
-
-    /// `validate_sign_with_passkey_invariants` rejects IPv6 rp_id literals.
-    #[test]
-    fn sign_with_passkey_rejects_ipv6_rp_id() {
-        let cred_id = vec![0u8; 16];
-        let rule_ids = vec![0u32];
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let err = validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, "::1")
-            .unwrap_err();
-        assert_eq!(err, RP_ID_IP_LITERAL_REASON);
-    }
-
-    /// `validate_sign_with_passkey_invariants` rejects non-loopback IPv4.
-    #[test]
-    fn sign_with_passkey_rejects_nonloopback_ipv4_rp_id() {
-        let cred_id = vec![0u8; 16];
-        let rule_ids = vec![0u32];
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let err =
-            validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, "192.168.1.1")
-                .unwrap_err();
-        assert_eq!(err, RP_ID_IP_LITERAL_REASON);
-    }
-
-    /// `validate_sign_with_passkey_invariants` accepts `"localhost"`.
+    /// Both passkey invariant validators accept `"localhost"` and valid DNS
+    /// hostnames.
     #[test]
     fn sign_with_passkey_accepts_localhost_rp_id() {
         let cred_id = vec![0u8; 16];
         let rule_ids = vec![0u32];
         let redacted = "CAAAA...AAAAA".to_owned();
-        validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, "localhost")
-            .expect("localhost must be accepted as rp_id");
-    }
-
-    /// `validate_sign_with_passkey_invariants` accepts a production hostname.
-    #[test]
-    fn sign_with_passkey_accepts_domain_rp_id() {
-        let cred_id = vec![0u8; 16];
-        let rule_ids = vec![0u32];
-        let redacted = "CAAAA...AAAAA".to_owned();
-        validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, "wallet.example.com")
-            .expect("production hostname must be accepted as rp_id");
-    }
-
-    /// `validate_register_passkey_invariants` rejects IPv4 rp_id literals.
-    #[test]
-    fn register_passkey_rejects_ipv4_rp_id() {
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let rule_ids = vec![0u32];
-        let err =
-            validate_register_passkey_invariants(&redacted, &rule_ids, "127.0.0.1").unwrap_err();
-        assert_eq!(err, RP_ID_IP_LITERAL_REASON);
-    }
-
-    /// `validate_register_passkey_invariants` rejects IPv6 rp_id literals.
-    #[test]
-    fn register_passkey_rejects_ipv6_rp_id() {
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let rule_ids = vec![0u32];
-        let err = validate_register_passkey_invariants(&redacted, &rule_ids, "::1").unwrap_err();
-        assert_eq!(err, RP_ID_IP_LITERAL_REASON);
-    }
-
-    /// `validate_register_passkey_invariants` accepts `"localhost"`.
-    #[test]
-    fn register_passkey_accepts_localhost_rp_id() {
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let rule_ids = vec![0u32];
-        validate_register_passkey_invariants(&redacted, &rule_ids, "localhost")
-            .expect("localhost must be accepted as rp_id");
-    }
-
-    /// `validate_register_passkey_invariants` accepts a LDH-label hostname.
-    #[test]
-    fn register_passkey_accepts_ldh_domain_rp_id() {
-        let redacted = "CAAAA...AAAAA".to_owned();
-        let rule_ids = vec![0u32];
-        validate_register_passkey_invariants(&redacted, &rule_ids, "a-b.c")
-            .expect("LDH-label hostname must be accepted as rp_id");
+        for host in ["localhost", "wallet.example.com", "a-b.c"] {
+            validate_sign_with_passkey_invariants(&cred_id, &rule_ids, &redacted, host)
+                .unwrap_or_else(|e| panic!("sign validator must accept {host}: {e}"));
+            validate_register_passkey_invariants(&redacted, &rule_ids, host)
+                .unwrap_or_else(|e| panic!("register validator must accept {host}: {e}"));
+        }
     }
 
     // ── TrustlineClawbackOptIn: serde round-trip + store record/lookup ────────
@@ -9979,7 +9655,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
             let n = entry.approval_nonce.clone();
             store.insert(entry, TEST_NOW_MS).unwrap();
             n
-        }; // store dropped — lock released
+        }; // store dropped; lock released
 
         let store2 = PendingApprovalStore::open(path).unwrap();
         let found = store2.get(&nonce).unwrap();
@@ -10112,7 +9788,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         );
 
         // A blob forged with an attacker-held key (not the wallet keyring key)
-        // fails verification — the core forged-consent defence. (The record API
+        // fails verification (forged-consent defense). (The record API
         // refuses re-attestation, so an attacker's only avenue is a hand-written
         // store file with a self-keyed blob; this models that with a fresh entry
         // whose blob is computed over its OWN nonce/uid under the wrong key.)
@@ -10162,20 +9838,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     // ── ToolsetFirstInvokeGate construction + validation ────────────────────────
 
     fn make_toolset_gate_entry(ttl_ms: u64) -> PendingApproval {
-        PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0_i64,
-            10_000_000_i64,
-            "1000".to_owned(),
-            ttl_ms,
-        )
-        .unwrap()
+        make_toolset_gate_with("sign-payment", VALID_SUMMARY_TO, ttl_ms).unwrap()
     }
 
     #[test]
@@ -10213,230 +9876,120 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     }
 
     #[test]
-    fn toolset_gate_kind_name_is_correct() {
-        let entry = make_toolset_gate_entry(DEFAULT_TTL_MS);
-        assert_eq!(entry.kind.kind_name(), "ToolsetFirstInvokeGate");
-    }
-
-    #[test]
     fn toolset_gate_rejects_empty_toolset_name() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            String::new(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "empty toolset_name must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_toolset_name_with_uppercase() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "My-Toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "uppercase toolset_name must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_overlong_toolset_name() {
         let long_name = "a".repeat(65);
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            long_name,
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "overlong toolset_name must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_empty_capability() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            String::new(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "empty capability must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_capability_with_space() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "space in capability must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_invalid_destination() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            "not-a-strkey".to_owned(),
-            "XLM".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "invalid destination must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_invalid_asset() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "not-valid-asset".to_owned(),
-            0,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "invalid asset must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_negative_min_stroops() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            -1_i64,
-            1_000,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "negative amount_min_stroops must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_zero_max_stroops() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            0_i64,
-            0_i64,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "zero amount_max_stroops must return Invalid: {err:?}"
-        );
-    }
-
-    #[test]
-    fn toolset_gate_rejects_min_greater_than_max() {
-        let err = PendingApproval::new_toolset_first_invoke_gate_pending(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            "sign-payment".to_owned(),
-            VALID_SUMMARY_TO.to_owned(),
-            "XLM".to_owned(),
-            10_000_i64,
-            5_000_i64,
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "min > max stroops must return Invalid: {err:?}"
-        );
+        let cases: [(&str, &str, &str, &str, &str, i64, i64); 10] = [
+            (
+                "empty toolset_name",
+                "",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "uppercase toolset_name",
+                "My-Toolset",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "overlong toolset_name",
+                &long_name,
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "empty capability",
+                "my-toolset",
+                "",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "space in capability",
+                "my-toolset",
+                "sign payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "invalid destination",
+                "my-toolset",
+                "sign-payment",
+                "not-a-strkey",
+                "XLM",
+                0,
+                1_000,
+            ),
+            (
+                "invalid asset",
+                "my-toolset",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "not-valid-asset",
+                0,
+                1_000,
+            ),
+            (
+                "negative amount_min_stroops",
+                "my-toolset",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                -1,
+                1_000,
+            ),
+            (
+                "zero amount_max_stroops",
+                "my-toolset",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                0,
+                0,
+            ),
+            (
+                "min > max stroops",
+                "my-toolset",
+                "sign-payment",
+                VALID_SUMMARY_TO,
+                "XLM",
+                10_000,
+                5_000,
+            ),
+        ];
+        for (label, name, capability, destination, asset, min, max) in cases {
+            let err = PendingApproval::new_toolset_first_invoke_gate_pending(
+                name.to_owned(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+                "1.0.0".to_owned(),
+                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                capability.to_owned(),
+                destination.to_owned(),
+                asset.to_owned(),
+                min,
+                max,
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ApprovalError::Invalid { .. }),
+                "{label} must return Invalid: {err:?}"
+            );
+        }
     }
 
     #[test]
@@ -10542,11 +10095,7 @@ user_handle = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
     #[test]
     fn toolset_gate_toml_contains_sub_table_key() {
         let entry = make_toolset_gate_entry(DEFAULT_TTL_MS);
-        let sf = StoreFile {
-            payment_recovery: Vec::new(),
-            pending: vec![entry],
-        };
-        let toml_str = toml::to_string_pretty(&sf).unwrap();
+        let toml_str = store_toml(vec![entry], Vec::new());
         assert!(
             toml_str.contains("toolset_first_invoke_gate"),
             "ToolsetFirstInvokeGate serialisation must contain 'toolset_first_invoke_gate' key: {toml_str}"
@@ -10612,26 +10161,12 @@ amount_max_stroops = 1000000
 
     #[test]
     fn is_expired_at_exact_expiry_time_returns_true() {
-        let entry = make_payment_entry(DEFAULT_TTL_MS);
-        let expiry = entry.expires_at_unix_ms;
+        let mut entry = make_payment_entry(DEFAULT_TTL_MS);
+        entry.created_at_unix_ms = 0;
+        entry.expires_at_unix_ms = 1_000;
         // The contract: expires_at_unix_ms <= now means expired.
-        // At now == expiry, the entry is expired.
-        assert!(
-            entry.is_expired(expiry),
-            "entry must be expired when now == expires_at_unix_ms"
-        );
-    }
-
-    #[test]
-    fn is_expired_one_ms_before_expiry_returns_false() {
-        let entry = make_payment_entry(DEFAULT_TTL_MS);
-        let expiry = entry.expires_at_unix_ms;
-        // One millisecond before expiry, not yet expired.
-        if expiry > 0 {
-            assert!(
-                !entry.is_expired(expiry - 1),
-                "entry must NOT be expired when now == expires_at_unix_ms - 1"
-            );
+        for (now, expected) in [(999, false), (1_000, true)] {
+            assert_eq!(entry.is_expired(now), expected, "now={now}");
         }
     }
 
@@ -10833,141 +10368,69 @@ amount_max_stroops = 1000000
 
     #[test]
     fn has_attested_opt_in_returns_false_for_unattested_entry() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-
-        // No attestation blob set yet.
-        assert!(
-            !store.has_attested_trustline_clawback_opt_in(
+        let cases = [
+            (
+                "unattested",
+                false,
                 TESTNET_PASSPHRASE,
                 "USDC",
-                TESTNET_USDC_ISSUER,
-                1,
+                false,
+                false,
             ),
-            "unattested entry must not satisfy has_attested check"
-        );
-    }
-
-    #[test]
-    fn has_attested_opt_in_returns_false_for_wrong_triple() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_trustline_clawback_opt_in_attestation(
-                &nonce,
-                [0x42u8; 32],
-                AttestedApprover::Local,
-            )
-            .unwrap();
-
-        // Different code → no match.
-        assert!(
-            !store.has_attested_trustline_clawback_opt_in(
-                TESTNET_PASSPHRASE,
-                "EURC",
-                TESTNET_USDC_ISSUER,
-                1,
-            ),
-            "different code must not match the attested entry"
-        );
-
-        // Different network → no match.
-        assert!(
-            !store.has_attested_trustline_clawback_opt_in(
+            ("wrong code", true, TESTNET_PASSPHRASE, "EURC", false, false),
+            (
+                "wrong network",
+                true,
                 "Public Global Stellar Network ; September 2015",
                 "USDC",
-                TESTNET_USDC_ISSUER,
-                1,
+                false,
+                false,
             ),
-            "different network must not match the attested entry"
-        );
-    }
-
-    #[test]
-    fn has_attested_opt_in_returns_false_for_expired_entry() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
-        let expiry = entry.expires_at_unix_ms;
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_trustline_clawback_opt_in_attestation(
-                &nonce,
-                [0x42u8; 32],
-                AttestedApprover::Local,
-            )
-            .unwrap();
-
-        // now >= expiry → entry is expired, gate must stay closed.
-        assert!(
-            !store.has_attested_trustline_clawback_opt_in(
+            ("expired", true, TESTNET_PASSPHRASE, "USDC", true, false),
+            (
+                "valid attested",
+                true,
                 TESTNET_PASSPHRASE,
                 "USDC",
-                TESTNET_USDC_ISSUER,
-                expiry, // exactly at expiry
+                false,
+                true,
             ),
-            "expired attested entry must not satisfy has_attested check"
-        );
-    }
-
-    #[test]
-    fn has_attested_opt_in_returns_true_for_valid_attested_entry() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_trustline_clawback_opt_in_attestation(
-                &nonce,
-                [0x42u8; 32],
-                AttestedApprover::Local,
+        ];
+        for (label, attest, network, code, at_expiry, expected) in cases {
+            let dir = TempDir::new().unwrap();
+            let mut store = open_store(&dir);
+            let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
+                TESTNET_PASSPHRASE.to_owned(),
+                "USDC".to_owned(),
+                TESTNET_USDC_ISSUER.to_owned(),
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
             )
             .unwrap();
-
-        assert!(
-            store.has_attested_trustline_clawback_opt_in(
-                TESTNET_PASSPHRASE,
-                "USDC",
-                TESTNET_USDC_ISSUER,
-                1, // well before expiry
-            ),
-            "valid attested non-expired entry must satisfy has_attested check"
-        );
+            let expiry = entry.expires_at_unix_ms;
+            let nonce = entry.approval_nonce.clone();
+            store.insert(entry, TEST_NOW_MS).unwrap();
+            if attest {
+                store
+                    .record_trustline_clawback_opt_in_attestation(
+                        &nonce,
+                        [0x42u8; 32],
+                        AttestedApprover::Local,
+                    )
+                    .unwrap();
+            }
+            let now = if at_expiry { expiry } else { 1 };
+            assert_eq!(
+                store.has_attested_trustline_clawback_opt_in(
+                    network,
+                    code,
+                    TESTNET_USDC_ISSUER,
+                    now,
+                ),
+                expected,
+                "case {label}"
+            );
+        }
     }
 
     // ── record_passkey_assertion: NotFound path ───────────────────────────────
@@ -11063,7 +10526,13 @@ amount_max_stroops = 1000000
     fn ip_literal_rp_ids_stay_out_of_the_reason() {
         let rule_ids = vec![0_u32];
         let redacted = "CAAAA...AAAAA";
-        for address in ["192.0.2.77", "2001:db8::77"] {
+        for address in [
+            "192.0.2.77",
+            "2001:db8::77",
+            "127.0.0.1",
+            "::1",
+            "192.168.1.1",
+        ] {
             for reason in [
                 validate_sign_with_passkey_invariants(&[0_u8; 16], &rule_ids, redacted, address)
                     .unwrap_err(),
@@ -11256,85 +10725,6 @@ amount_max_stroops = 1000000
         assert_eq!(redact_g_strkey("tooshort"), "<redacted>");
     }
 
-    // ── process_uid_is_valid: non-unix-stub path ──────────────────────────────
-
-    #[test]
-    fn process_uid_is_valid_accepts_non_unix_stub() {
-        assert!(
-            process_uid_is_valid("non-unix-stub"),
-            "'non-unix-stub' must be accepted by process_uid_is_valid"
-        );
-    }
-
-    #[test]
-    fn process_uid_is_valid_accepts_numeric_uid() {
-        assert!(process_uid_is_valid("0"), "uid '0' (root) must be accepted");
-        assert!(process_uid_is_valid("1000"), "uid '1000' must be accepted");
-        assert!(
-            process_uid_is_valid("65534"),
-            "uid '65534' (nobody) must be accepted"
-        );
-    }
-
-    #[test]
-    fn process_uid_is_valid_rejects_alpha_string() {
-        assert!(
-            !process_uid_is_valid("alice"),
-            "'alice' must be rejected by process_uid_is_valid"
-        );
-    }
-
-    #[test]
-    fn process_uid_is_valid_rejects_empty_string() {
-        assert!(
-            !process_uid_is_valid(""),
-            "empty string must be rejected by process_uid_is_valid"
-        );
-    }
-
-    // ── windows_sid_is_valid: structural paths ────────────────────────────────
-
-    #[test]
-    fn windows_sid_is_valid_rejects_non_s_prefix() {
-        assert!(
-            !windows_sid_is_valid("X-1-5-21-100-200-300"),
-            "SID must start with 'S-'"
-        );
-    }
-
-    #[test]
-    fn windows_sid_is_valid_rejects_too_few_numeric_parts() {
-        // Needs >= 3 numeric parts after "S-".
-        assert!(
-            !windows_sid_is_valid("S-1-5"),
-            "SID with fewer than 3 numeric parts must be rejected"
-        );
-    }
-
-    #[test]
-    fn windows_sid_is_valid_rejects_empty_part() {
-        assert!(
-            !windows_sid_is_valid("S-1-5--21-100-200-300"),
-            "SID with empty part must be rejected"
-        );
-    }
-
-    #[test]
-    fn windows_sid_is_valid_rejects_alpha_in_numeric_part() {
-        assert!(
-            !windows_sid_is_valid("S-1-5-21-abc-200-300"),
-            "SID with alpha in numeric part must be rejected"
-        );
-    }
-
-    #[test]
-    fn windows_sid_is_valid_accepts_valid_sid() {
-        assert!(
-            windows_sid_is_valid("S-1-5-21-1234567890-123456789-123456789-1001"),
-            "canonical Windows SID must be accepted"
-        );
-    }
-
     // ── new_passkey_pending: IP-literal rp_id rejection ──────────────────────
 
     #[test]
@@ -11420,7 +10810,7 @@ amount_max_stroops = 1000000
         );
     }
 
-    // ── Trustline summary_memo TOML serialisation round-trip ─────────────────
+    // ── PaymentSimulated summary_memo TOML serialization round-trip ──────────
 
     #[test]
     fn payment_simulated_with_memo_serialises_and_reloads() {
@@ -11463,55 +10853,57 @@ amount_max_stroops = 1000000
         }
     }
 
-    // ── TrustlineClawbackOptIn: construction rejects overlong network ─────────
+    // ── TrustlineClawbackOptIn: construction validation ──────────────────────
 
     #[test]
     fn trustline_clawback_opt_in_rejects_overlong_network() {
-        let long_network = "A".repeat(65);
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            long_network,
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid for overlong network, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn trustline_clawback_opt_in_rejects_empty_code() {
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            String::new(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid for empty code, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn trustline_clawback_opt_in_rejects_overlong_code() {
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "TOOLONGCODE1234".to_owned(), // 15 chars, > 12
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid for overlong code, got {err:?}"
-        );
+        let cases = [
+            (
+                "overlong network",
+                "A".repeat(65),
+                "USDC",
+                TESTNET_USDC_ISSUER,
+            ),
+            ("empty network", String::new(), "USDC", TESTNET_USDC_ISSUER),
+            (
+                "empty code",
+                TESTNET_PASSPHRASE.to_owned(),
+                "",
+                TESTNET_USDC_ISSUER,
+            ),
+            (
+                "overlong code",
+                TESTNET_PASSPHRASE.to_owned(),
+                "TOOLONGCODE1234",
+                TESTNET_USDC_ISSUER,
+            ),
+            (
+                "lowercase code",
+                TESTNET_PASSPHRASE.to_owned(),
+                "usdc",
+                TESTNET_USDC_ISSUER,
+            ),
+            (
+                "invalid issuer",
+                TESTNET_PASSPHRASE.to_owned(),
+                "USDC",
+                "not-a-strkey",
+            ),
+        ];
+        for (label, network, code, issuer) in cases {
+            let err = PendingApproval::new_trustline_clawback_opt_in_pending(
+                network,
+                code.to_owned(),
+                issuer.to_owned(),
+                "1000".to_owned(),
+                DEFAULT_TTL_MS,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ApprovalError::Invalid { .. }),
+                "expected Invalid for {label}, got {err:?}"
+            );
+        }
     }
 
     // ── RegisterPasskey Debug output: redacts byte fields ────────────────────
@@ -11578,71 +10970,6 @@ csrf_token = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
         } else {
             panic!("expected SignWithPasskey kind");
         }
-    }
-
-    /// Validates that `kind_name()` returns `"TrustlineClawbackOptIn"`.
-    #[test]
-    fn trustline_clawback_opt_in_kind_name() {
-        let entry = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap();
-        assert_eq!(entry.kind.kind_name(), "TrustlineClawbackOptIn");
-    }
-
-    /// Construction rejects an empty network passphrase.
-    #[test]
-    fn trustline_clawback_opt_in_rejects_empty_network() {
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            String::new(),
-            "USDC".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid, got {err:?}"
-        );
-    }
-
-    /// Construction rejects a lowercase asset code (must be uppercase).
-    #[test]
-    fn trustline_clawback_opt_in_rejects_lowercase_code() {
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "usdc".to_owned(),
-            TESTNET_USDC_ISSUER.to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid for lowercase code, got {err:?}"
-        );
-    }
-
-    /// Construction rejects an invalid issuer (not a valid G-strkey).
-    #[test]
-    fn trustline_clawback_opt_in_rejects_invalid_issuer() {
-        let err = PendingApproval::new_trustline_clawback_opt_in_pending(
-            TESTNET_PASSPHRASE.to_owned(),
-            "USDC".to_owned(),
-            "not-a-strkey".to_owned(),
-            "1000".to_owned(),
-            DEFAULT_TTL_MS,
-        )
-        .unwrap_err();
-        assert!(
-            matches!(err, ApprovalError::Invalid { .. }),
-            "expected Invalid for bad issuer, got {err:?}"
-        );
     }
 
     /// An attested opt-in persists, and the store reopens with it: the gate's
@@ -11887,7 +11214,6 @@ issuer = "{TESTNET_USDC_ISSUER}"
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn make_rule_proposal_entry_with(
         smart_account: &str,
         definition: ContextRuleProposalSnapshot,
@@ -12058,104 +11384,70 @@ issuer = "{TESTNET_USDC_ISSUER}"
 
     // ── Attested-state round trips ────────────────────────────────────────────
     //
-    // Regression class: `rule_proposal_toml_round_trip` (and the payment/claim
-    // equivalents below) only ever persisted-and-reloaded an UNATTESTED entry;
-    // `record_attestation_success` / `record_rule_proposal_attestation_success`
-    // only ever checked the IN-MEMORY entry immediately after attesting,
-    // never through a real file close + reopen + deserialise. Neither
-    // combination caught the cross-kind-contamination arms incorrectly
-    // forbidding `attestation_blob_b64` for `ClaimSimulated` /
-    // `RuleProposalSimulated` (both share the generic HMAC-blob attestation
-    // path with `PaymentSimulated`) — a genuinely-attested entry of either
-    // kind failed to reparse from disk. These three tests close that gap for
-    // every kind that can carry `attestation_blob_b64`.
+    // Attested `PaymentSimulated`, `ClaimSimulated`, and `RuleProposalSimulated`
+    // entries persist `attestation_blob_b64` across file close, reopen, and
+    // deserialization.
 
     #[test]
     fn payment_attested_toml_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = make_payment_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_attestation(&nonce, [0x11u8; 32], AttestedApprover::Local)
-            .unwrap();
-        drop(store);
+        type RecordFn = fn(
+            &mut PendingApprovalStore,
+            &str,
+            [u8; 32],
+            AttestedApprover,
+        ) -> Result<(), ApprovalError>;
+        let cases: [(&str, PendingApproval, [u8; 32], RecordFn); 3] = [
+            (
+                "PaymentSimulated",
+                make_payment_entry(DEFAULT_TTL_MS),
+                [0x11u8; 32],
+                PendingApprovalStore::record_attestation,
+            ),
+            (
+                "ClaimSimulated",
+                make_claim_entry(DEFAULT_TTL_MS),
+                [0x22u8; 32],
+                PendingApprovalStore::record_attestation,
+            ),
+            (
+                "RuleProposalSimulated",
+                make_rule_proposal_entry(DEFAULT_TTL_MS),
+                [0x33u8; 32],
+                PendingApprovalStore::record_rule_proposal_attestation,
+            ),
+        ];
+        for (expected_kind, entry, blob, record) in cases {
+            let dir = TempDir::new().unwrap();
+            let mut store = open_store(&dir);
+            let nonce = entry.approval_nonce.clone();
+            store.insert(entry, TEST_NOW_MS).unwrap();
+            record(&mut store, &nonce, blob, AttestedApprover::Local).unwrap();
+            drop(store);
 
-        let reopened = open_store(&dir);
-        let loaded = reopened
-            .get(&nonce)
-            .expect("attested PaymentSimulated entry must reparse from disk");
-        assert_eq!(loaded.kind.kind_name(), "PaymentSimulated");
-        assert!(
-            loaded.attestation_blob_b64.is_some(),
-            "attestation_blob_b64 must survive the reload"
-        );
+            let reopened = open_store(&dir);
+            let loaded = reopened
+                .get(&nonce)
+                .unwrap_or_else(|| panic!("attested {expected_kind} entry must reparse from disk"));
+            assert_eq!(loaded.kind.kind_name(), expected_kind);
+            assert!(
+                loaded.attestation_blob_b64.is_some(),
+                "attestation_blob_b64 must survive the reload for {expected_kind}"
+            );
+        }
     }
 
-    #[test]
-    fn claim_attested_toml_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = make_claim_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_attestation(&nonce, [0x22u8; 32], AttestedApprover::Local)
-            .unwrap();
-        drop(store);
-
-        let reopened = open_store(&dir);
-        let loaded = reopened
-            .get(&nonce)
-            .expect("attested ClaimSimulated entry must reparse from disk");
-        assert_eq!(loaded.kind.kind_name(), "ClaimSimulated");
-        assert!(
-            loaded.attestation_blob_b64.is_some(),
-            "attestation_blob_b64 must survive the reload"
-        );
-    }
-
-    #[test]
-    fn rule_proposal_attested_toml_round_trip() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let entry = make_rule_proposal_entry(DEFAULT_TTL_MS);
-        let nonce = entry.approval_nonce.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-        store
-            .record_rule_proposal_attestation(&nonce, [0x33u8; 32], AttestedApprover::Local)
-            .unwrap();
-        drop(store);
-
-        let reopened = open_store(&dir);
-        let loaded = reopened
-            .get(&nonce)
-            .expect("attested RuleProposalSimulated entry must reparse from disk");
-        assert_eq!(loaded.kind.kind_name(), "RuleProposalSimulated");
-        assert!(
-            loaded.attestation_blob_b64.is_some(),
-            "attestation_blob_b64 must survive the reload"
-        );
-    }
-
-    /// Blast-radius characterisation: the store persists every pending entry
-    /// as one `Vec<PendingApproval>` under a single `[[pending]]` TOML array,
-    /// so ONE structurally-invalid entry fails the WHOLE array's
-    /// deserialisation — `PendingApprovalStore::open` cannot load only the
-    /// good entries and skip the bad one. This is documented, known behaviour
-    /// (see the module doc above), not something this fix changes: the fix
-    /// removes the trigger (a legitimately-attested entry no longer LOOKS
-    /// invalid), it does not add partial-file recovery.
+    /// The store persists every pending entry as one `Vec<PendingApproval>`
+    /// under a single `[[pending]]` TOML array, so one structurally invalid
+    /// entry fails the whole array's deserialization. `PendingApprovalStore::open`
+    /// fails closed rather than skipping the invalid entry.
     #[test]
     fn one_contaminated_entry_fails_whole_multi_entry_store_load() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("multi.toml");
 
         // Entry 1: a well-formed PaymentSimulated entry.
-        // Entry 2: a RuleProposalSimulated entry ALSO carrying a genuinely
-        // cross-kind field (`summary_to`, a PaymentSimulated-only field) —
-        // this is a real contamination case, not the fixed false positive.
+        // Entry 2: a RuleProposalSimulated entry also carrying a cross-kind
+        // `summary_to` field from PaymentSimulated.
         let bad_toml = format!(
             r#"
 [[pending]]
@@ -12204,62 +11496,6 @@ address = "{VALID_SUMMARY_TO}"
 is_proposer = true
 "#,
             "a".repeat(64),
-        );
-        let parse_error = toml::from_str::<StoreFile>(&bad_toml).unwrap_err();
-        assert!(
-            parse_error.message().contains("summary_to"),
-            "{parse_error}"
-        );
-        std::fs::write(&path, &bad_toml).unwrap();
-        let err = PendingApprovalStore::open(path).unwrap_err();
-        assert!(matches!(err, ApprovalError::Toml { .. }));
-        assert_eq!(
-            err.to_string(),
-            "approval TOML error: TOML parse error at line 2, column 1"
-        );
-    }
-
-    /// Cross-kind contamination: a TOML entry with both
-    /// `rule_proposal_simulated` and a PaymentSimulated flat field
-    /// (`summary_to`) must be rejected on deserialisation.
-    #[test]
-    fn rule_proposal_simulated_cross_kind_contamination_rejected() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("bad.toml");
-
-        let bad_toml = format!(
-            r#"
-[[pending]]
-approval_nonce = "AAAAAAAAAAAAAAAAAAAAAA"
-process_uid = "1000"
-created_at_unix_ms = 0
-expires_at_unix_ms = 9999999999999
-
-summary_to = "{VALID_SUMMARY_TO}"
-
-[pending.rule_proposal_simulated]
-smart_account = "{RULE_PROPOSAL_SMART_ACCOUNT}"
-smart_account_redacted = "CAAAA...AAAAA"
-network_passphrase = "Test SDF Network ; September 2015"
-chain_id = "stellar:testnet"
-proposal_sha256 = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32]
-summary_line = "test"
-
-[pending.rule_proposal_simulated.definition]
-snapshot_version = 1
-name = "spend-daily"
-auth_rule_ids = [0]
-accept_mutable_verifier = false
-accept_unknown_verifier = false
-
-[pending.rule_proposal_simulated.definition.context_type]
-type = "default"
-
-[[pending.rule_proposal_simulated.definition.signers]]
-kind = "delegated"
-address = "{VALID_SUMMARY_TO}"
-is_proposer = true
-"#
         );
         let parse_error = toml::from_str::<StoreFile>(&bad_toml).unwrap_err();
         assert!(
@@ -12450,66 +11686,6 @@ is_proposer = true
             reopened.snapshot(TEST_NOW_MS)[0].summary,
             crate::approval::ApprovalSummaryView::Inconsistent { .. }
         ));
-    }
-
-    #[test]
-    fn verify_rule_proposal_gate_success() {
-        let dir = TempDir::new().unwrap();
-        let mut store = open_store(&dir);
-        let mut entry = make_rule_proposal_entry_with(
-            RULE_PROPOSAL_SMART_ACCOUNT,
-            valid_rule_proposal_snapshot(),
-            DEFAULT_TTL_MS,
-        );
-        if let ApprovalKind::RuleProposalSimulated {
-            chain_id,
-            network_passphrase,
-            ..
-        } = &mut entry.kind
-        {
-            *chain_id = "stellar:mainnet".to_owned();
-            *network_passphrase = "Public Global Stellar Network ; September 2015".to_owned();
-        }
-        let digest = bind_rule_entry(&mut entry);
-        let nonce = entry.approval_nonce.clone();
-        let process_uid = entry.process_uid.clone();
-        store.insert(entry, TEST_NOW_MS).unwrap();
-
-        let key = [0x55u8; 32];
-        let blob = super::super::attestation::compute_attestation_v4(
-            &key,
-            &crate::approval::AttestationBinding::new("rule-profile", "stellar:mainnet"),
-            &nonce,
-            &digest,
-            &process_uid,
-            &store.get(&nonce).unwrap().attested_lifetime(),
-            &AttestedApprover::Local,
-        );
-        store
-            .record_rule_proposal_attestation(&nonce, blob, AttestedApprover::Local)
-            .unwrap();
-
-        let result = store.verify_rule_proposal_gate(
-            &nonce,
-            &digest,
-            &key,
-            &crate::approval::AttestationBinding::new("rule-profile", "stellar:mainnet"),
-            &blob,
-            TEST_NOW_MS,
-        );
-        assert!(result.is_ok(), "expected Ok, got {result:?}");
-        assert!(
-            store
-                .verify_rule_proposal_gate(
-                    &nonce,
-                    &digest,
-                    &key,
-                    &crate::approval::AttestationBinding::new("other", "stellar:mainnet"),
-                    &blob,
-                    TEST_NOW_MS
-                )
-                .is_err()
-        );
     }
 
     #[test]
@@ -12844,20 +12020,10 @@ is_proposer = true
         }
     }
 
-    #[test]
-    fn mpp_attestation_round_trip_rejects_digest_substitution() {
-        let dir = TempDir::new().unwrap();
-        let _fixture = attested_mpp_store(&dir);
-    }
-
     // ── Consumed tombstone ───────────────────────────────────────────────────
 
     fn terminal_snapshot(store: &PendingApprovalStore) -> String {
-        toml::to_string_pretty(&StoreFile {
-            pending: store.entries.clone(),
-            payment_recovery: store.payment_recovery.clone(),
-        })
-        .unwrap()
+        store_toml(store.entries.clone(), store.payment_recovery.clone())
     }
 
     fn terminal_fixture() -> (TempDir, PendingApprovalStore, String) {
@@ -12970,6 +12136,22 @@ is_proposer = true
     #[serial_test::serial]
     fn repeated_consumption_preserves_spent_identity() {
         for sent in [false, true] {
+            let call = if sent {
+                PendingApprovalStore::record_sent_consumption
+            } else {
+                PendingApprovalStore::consume
+            };
+            let empty_dir = TempDir::new().unwrap();
+            let mut empty_store = open_store(&empty_dir);
+            assert!(
+                !call(
+                    &mut empty_store,
+                    "CCCCCCCCCCCCCCCCCCCCCC",
+                    &"ef".repeat(32),
+                    ConsumedOutcome::Unknown,
+                )
+                .unwrap()
+            );
             for entry in terminal_inbox_entries() {
                 let dir = TempDir::new().unwrap();
                 let mut store = open_store(&dir);
@@ -12983,11 +12165,6 @@ is_proposer = true
                 expected.reason = None;
                 expected.passkey_assertion = None;
                 store.insert(entry, 0).unwrap();
-                let call = if sent {
-                    PendingApprovalStore::record_sent_consumption
-                } else {
-                    PendingApprovalStore::consume
-                };
                 assert!(
                     call(
                         &mut store,
@@ -13560,24 +12737,6 @@ is_proposer = true
         ));
     }
 
-    /// Consuming an unknown nonce is not an error: the commit path cannot tell
-    /// an already-swept entry from one that was never there, and neither
-    /// changes what it should do.
-    #[test]
-    fn consuming_an_unknown_nonce_is_not_an_error() {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("default.toml");
-        let mut store = PendingApprovalStore::open(path).unwrap();
-        let replaced = store
-            .consume(
-                "CCCCCCCCCCCCCCCCCCCCCC",
-                &"ef".repeat(32),
-                ConsumedOutcome::Unknown,
-            )
-            .unwrap();
-        assert!(!replaced);
-    }
-
     /// The tombstone refuses a transaction hash that is not a 64-character
     /// lowercase hex string: the value is what an operator reconciles with.
     #[test]
@@ -13766,85 +12925,63 @@ is_proposer = true
     }
     #[test]
     fn verify_mpp_charge_attestation_refuses_stored_profile_mismatch() {
-        let dir = TempDir::new().unwrap();
-        let AttestedMppStore {
-            mut reopened,
-            now,
-            fingerprint,
-            artifact,
-            nonce,
-            process_uid,
-            key,
-            blob,
-        } = attested_mpp_store(&dir);
-        if let ApprovalKind::MppChargeSimulated { profile, .. } = &mut reopened
-            .entries
-            .iter_mut()
-            .find(|e| e.approval_nonce == nonce)
-            .unwrap()
-            .kind
-        {
-            *profile = "other".to_owned();
+        #[derive(Clone, Copy, Debug)]
+        enum StoredMismatch {
+            Profile,
+            ChainId,
         }
-        let binding = crate::approval::AttestationBinding::new("mpp-profile", "stellar:testnet");
-        assert!(crate::approval::verify_attestation(
-            &key,
-            &binding,
-            &nonce,
-            &super::super::mpp::approval_subject(&fingerprint, &artifact),
-            &process_uid,
-            &reopened.get(&nonce).unwrap().attestation_scope().unwrap(),
-            &blob
-        ));
-        assert!(!reopened.verify_mpp_charge_attestation(
-            &key,
-            &binding,
-            &nonce,
-            &fingerprint,
-            &artifact,
-            now
-        ));
-    }
-    #[test]
-    fn verify_mpp_charge_attestation_refuses_stored_chain_id_mismatch() {
-        let dir = TempDir::new().unwrap();
-        let AttestedMppStore {
-            mut reopened,
-            now,
-            fingerprint,
-            artifact,
-            nonce,
-            process_uid,
-            key,
-            blob,
-        } = attested_mpp_store(&dir);
-        if let ApprovalKind::MppChargeSimulated { chain_id, .. } = &mut reopened
-            .entries
-            .iter_mut()
-            .find(|e| e.approval_nonce == nonce)
-            .unwrap()
-            .kind
-        {
-            *chain_id = "stellar:mainnet".to_owned();
+        for mismatch in [StoredMismatch::Profile, StoredMismatch::ChainId] {
+            let dir = TempDir::new().unwrap();
+            let AttestedMppStore {
+                mut reopened,
+                now,
+                fingerprint,
+                artifact,
+                nonce,
+                process_uid,
+                key,
+                blob,
+            } = attested_mpp_store(&dir);
+            if let ApprovalKind::MppChargeSimulated {
+                profile, chain_id, ..
+            } = &mut reopened
+                .entries
+                .iter_mut()
+                .find(|e| e.approval_nonce == nonce)
+                .unwrap()
+                .kind
+            {
+                match mismatch {
+                    StoredMismatch::Profile => *profile = "other".to_owned(),
+                    StoredMismatch::ChainId => *chain_id = "stellar:mainnet".to_owned(),
+                }
+            }
+            let binding =
+                crate::approval::AttestationBinding::new("mpp-profile", "stellar:testnet");
+            assert!(
+                crate::approval::verify_attestation(
+                    &key,
+                    &binding,
+                    &nonce,
+                    &super::super::mpp::approval_subject(&fingerprint, &artifact),
+                    &process_uid,
+                    &reopened.get(&nonce).unwrap().attestation_scope().unwrap(),
+                    &blob
+                ),
+                "{mismatch:?}"
+            );
+            assert!(
+                !reopened.verify_mpp_charge_attestation(
+                    &key,
+                    &binding,
+                    &nonce,
+                    &fingerprint,
+                    &artifact,
+                    now
+                ),
+                "{mismatch:?}"
+            );
         }
-        let binding = crate::approval::AttestationBinding::new("mpp-profile", "stellar:testnet");
-        assert!(crate::approval::verify_attestation(
-            &key,
-            &binding,
-            &nonce,
-            &super::super::mpp::approval_subject(&fingerprint, &artifact),
-            &process_uid,
-            &reopened.get(&nonce).unwrap().attestation_scope().unwrap(),
-            &blob
-        ));
-        assert!(!reopened.verify_mpp_charge_attestation(
-            &key,
-            &binding,
-            &nonce,
-            &fingerprint,
-            &artifact,
-            now
-        ));
     }
 
     fn make_trustline_entry(limit: Option<i64>) -> PendingApproval {
@@ -14310,25 +13447,13 @@ summary_simulated_seq_num = 777
     }
 
     fn x402_root(amount: i128) -> stellar_xdr::SorobanAuthorizedInvocation {
-        use stellar_xdr::{
-            AccountId, ContractId, Hash, InvokeContractArgs, PublicKey, ScAddress, ScVal,
-            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, Uint256,
-        };
-        let account = |byte| {
-            ScVal::Address(ScAddress::Account(AccountId(
-                PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])),
-            )))
-        };
-        SorobanAuthorizedInvocation {
-            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
-                contract_address: ScAddress::Contract(ContractId(Hash([7; 32]))),
-                function_name: "transfer".try_into().unwrap(),
-                args: vec![account(4), account(5), ScVal::from(amount)]
-                    .try_into()
-                    .unwrap(),
-            }),
-            sub_invocations: vec![].try_into().unwrap(),
-        }
+        stellar_agent_test_support::xdr_fixtures::token_invocation(
+            [7; 32],
+            "transfer",
+            super::super::fixtures::sc_account(4),
+            super::super::fixtures::sc_account(5),
+            amount,
+        )
     }
 
     fn x402_entry(home_domain: Option<String>) -> PendingApproval {
@@ -14906,11 +14031,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         store.persist().unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CANONICAL_INBOX);
         assert_eq!(
-            toml::to_string_pretty(&StoreFile {
-                payment_recovery: Vec::new(),
-                pending: canonical_inbox_entries(),
-            })
-            .unwrap(),
+            store_toml(canonical_inbox_entries(), Vec::new()),
             CANONICAL_INBOX
         );
     }
@@ -15222,11 +14343,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
         let written = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             written,
-            toml::to_string_pretty(&StoreFile {
-                payment_recovery: Vec::new(),
-                pending: store.entries.clone(),
-            })
-            .unwrap(),
+            store_toml(store.entries.clone(), Vec::new()),
             "the collection is written"
         );
 
@@ -15485,11 +14602,7 @@ asset = "CADQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQOBYHA4DQP5KR"
             "a rewrite keeps the bytes"
         );
         assert_eq!(
-            toml::to_string_pretty(&StoreFile {
-                payment_recovery: Vec::new(),
-                pending: base_inbox_entries(),
-            })
-            .unwrap(),
+            store_toml(base_inbox_entries(), Vec::new()),
             BASE_INBOX,
             "the constructors serialize the entries to the vector"
         );

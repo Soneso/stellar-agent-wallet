@@ -975,6 +975,38 @@ mod tests {
     const OTHER_MMAX: &str =
         "MABAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAF7777777777777GNW";
     const NOW_MS: u64 = 1_750_000_000_000;
+    const KEY: [u8; 32] = [0x42; 32];
+
+    fn binding() -> crate::approval::AttestationBinding<'static> {
+        crate::approval::AttestationBinding::new("default", "stellar:testnet")
+    }
+
+    fn build_test_grant(
+        toolset: &str,
+        cap: &str,
+        destination: &str,
+        min: i64,
+        max: i64,
+        ttl: u64,
+        key: &[u8; 32],
+    ) -> Result<ToolsetGrant, ApprovalError> {
+        build_attested_grant(
+            toolset.to_owned(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            "1.0.0".to_owned(),
+            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
+            cap.to_owned(),
+            destination.to_owned(),
+            "XLM".to_owned(),
+            min,
+            max,
+            "1000".to_owned(),
+            NOW_MS,
+            ttl,
+            key,
+            &binding(),
+        )
+    }
 
     fn make_grant(
         toolset: &str,
@@ -984,23 +1016,7 @@ mod tests {
         ttl: u64,
         key: &[u8; 32],
     ) -> ToolsetGrant {
-        build_attested_grant(
-            toolset.to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            cap.to_owned(),
-            DEST_G.to_owned(),
-            "XLM".to_owned(),
-            min,
-            max,
-            "1000".to_owned(),
-            NOW_MS,
-            ttl,
-            key,
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
-        )
-        .unwrap()
+        build_test_grant(toolset, cap, DEST_G, min, max, ttl, key).unwrap()
     }
 
     fn test_query() -> GrantQuery<'static> {
@@ -1067,9 +1083,8 @@ mod tests {
 
     #[test]
     fn find_matching_ignores_a_grant_without_a_valid_attestation() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let valid = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let valid_control = valid.clone();
         let mut missing = valid.clone();
         missing.attestation_blob_b64 = None;
@@ -1079,41 +1094,39 @@ mod tests {
         for grant in [missing, random, wrong_key] {
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant);
-            assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+            assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         }
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, valid_control);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_an_edited_lifetime() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
         let mut edited = grant.clone();
         edited.expires_at_unix_ms += 1;
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, edited);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
     fn find_matching_ignores_a_version_2_grant() {
-        let key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
-        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &key);
-        let legacy = version_2_grant(&grant, &key, &binding);
-        assert!(legacy.verify_attestation(&key, &binding));
+        let binding = binding();
+        let grant = make_grant("my-toolset", "sign-payment", 0, 10, 86_400_000, &KEY);
+        let legacy = version_2_grant(&grant, &KEY, &binding);
+        assert!(legacy.verify_attestation(&KEY, &binding));
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, legacy);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_none());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_none());
         let dir = tempfile::TempDir::new().unwrap();
         let store = store_with_grant(&dir, grant);
-        assert!(store.find_matching(&test_query(), &key, &binding).is_some());
+        assert!(store.find_matching(&test_query(), &KEY, &binding).is_some());
     }
 
     #[test]
@@ -1635,12 +1648,12 @@ mod tests {
                 amount_stroops: 1_000_000,
                 ..test_query()
             },
-            &[0x42; 32],
-            &crate::approval::AttestationBinding::new("default", "stellar:testnet"),
+            &KEY,
+            &binding(),
         );
         assert!(
             found.is_none(),
-            "no grant exists for fresh-toolset — first invoke must hit the gate"
+            "no grant exists for fresh-toolset: first invoke must hit the gate"
         );
     }
 
@@ -1648,7 +1661,6 @@ mod tests {
 
     #[test]
     fn grant_does_not_match_amount_below_min() {
-        let key = [0x42u8; 32];
         // Grant bucket is 1_000_000 – 10_000_000 stroops.
         let grant = make_grant(
             "my-toolset",
@@ -1656,7 +1668,7 @@ mod tests {
             1_000_000,
             10_000_000,
             86_400_000,
-            &key,
+            &KEY,
         );
         // Amount below min does NOT match.
         assert!(!grant.matches(
@@ -1672,7 +1684,7 @@ mod tests {
         ));
     }
 
-    // ── build_attested_grant KAT: same key+params → deterministic attestation ─
+    // ── build_attested_grant: binding and expiry verification ───────────────
 
     #[test]
     fn build_attested_grant_attestation_is_verifiable() {
@@ -1714,7 +1726,7 @@ mod tests {
         assert!(grant.is_expired(NOW_MS + TOOLSET_GRANT_DEFAULT_TTL_MS + 1));
     }
 
-    // ── Digest KAT: compute_toolset_gate_digest in the grant path ─────────────
+    // ── build_attested_grant: field wiring to compute_toolset_gate_digest ───
 
     #[test]
     fn build_attested_grant_digest_uses_correct_fields() {
@@ -1844,29 +1856,16 @@ mod tests {
         );
     }
 
-    const KEY: [u8; 32] = [0x42; 32];
-
-    fn binding() -> crate::approval::AttestationBinding<'static> {
-        crate::approval::AttestationBinding::new("default", "stellar:testnet")
-    }
-
     /// A grant of the bucket `[2, 10]` to `destination` under [`KEY`].
     fn grant_to(capability: &str, destination: &str) -> Result<ToolsetGrant, ApprovalError> {
-        build_attested_grant(
-            "my-toolset".to_owned(),
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-            "1.0.0".to_owned(),
-            "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-            capability.to_owned(),
-            destination.to_owned(),
-            "XLM".to_owned(),
+        build_test_grant(
+            "my-toolset",
+            capability,
+            destination,
             2,
             10,
-            "1000".to_owned(),
-            NOW_MS,
             86_400_000,
             &KEY,
-            &binding(),
         )
     }
 
@@ -2299,7 +2298,7 @@ mod tests {
             id: 7,
         }
         .to_string();
-        let corrupted = format!("{}A", &DEST_G[..55]);
+        let corrupted = bad_checksum_g();
         for destination in [
             &contract.to_lowercase(),
             muxed_contract.as_str(),
@@ -2321,7 +2320,7 @@ mod tests {
     }
 
     #[test]
-    fn loading_refuses_a_malformed_payment_destination() {
+    fn loaded_malformed_payment_destination_never_matches() {
         let corrupted = format!("{}A", &DEST_M7[..68]);
         let contract = stellar_strkey::Contract([1; 32]).to_string().to_string();
         for malformed in [corrupted.as_str(), &contract.to_lowercase(), "GBBBBBBBBB"] {
@@ -2506,38 +2505,6 @@ mod tests {
         assert!(store.is_empty(), "expired grants prune on load");
     }
 
-    /// A one-payment unsigned envelope to `destination`, as base64 XDR.
-    fn payment_envelope(destination: stellar_xdr::MuxedAccount) -> String {
-        use stellar_xdr::{
-            Limits, Memo, MuxedAccount, Operation, OperationBody, PaymentOp, Preconditions,
-            SequenceNumber, Transaction, TransactionEnvelope, TransactionExt,
-            TransactionV1Envelope, Uint256, WriteXdr,
-        };
-        TransactionEnvelope::Tx(TransactionV1Envelope {
-            tx: Transaction {
-                source_account: MuxedAccount::Ed25519(Uint256([0x01; 32])),
-                fee: 100,
-                seq_num: SequenceNumber(9),
-                cond: Preconditions::None,
-                memo: Memo::None,
-                operations: vec![Operation {
-                    source_account: None,
-                    body: OperationBody::Payment(PaymentOp {
-                        destination,
-                        asset: stellar_xdr::Asset::Native,
-                        amount: 5,
-                    }),
-                }]
-                .try_into()
-                .unwrap(),
-                ext: TransactionExt::V0,
-            },
-            signatures: Vec::new().try_into().unwrap(),
-        })
-        .to_xdr_base64(Limits::none())
-        .unwrap()
-    }
-
     /// Approvals bind the full ID. A grant, an intent digest and an
     /// approval subject for M17 cover neither M18, the G base nor another
     /// key; a grant for G covers every M on its key.
@@ -2555,24 +2522,16 @@ mod tests {
                 stellar_strkey::ed25519::MuxedAccount { ed25519: key, id }
             )
         };
-        let attestation_key = [0x42; 32];
-        let binding = crate::approval::AttestationBinding::new("default", "stellar:testnet");
+        let binding = binding();
         let grant_for = |destination: &str| {
-            build_attested_grant(
-                "my-toolset".to_owned(),
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
-                "1.0.0".to_owned(),
-                "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd".to_owned(),
-                "sign-payment".to_owned(),
-                destination.to_owned(),
-                "XLM".to_owned(),
+            build_test_grant(
+                "my-toolset",
+                "sign-payment",
+                destination,
                 0,
                 10,
-                "1000".to_owned(),
-                NOW_MS,
                 86_400_000,
-                &attestation_key,
-                &binding,
+                &KEY,
             )
             .unwrap()
         };
@@ -2594,9 +2553,7 @@ mod tests {
             );
             let dir = tempfile::TempDir::new().unwrap();
             let store = store_with_grant(&dir, grant.clone());
-            let verified = store
-                .find_matching(&query, &attestation_key, &binding)
-                .is_some();
+            let verified = store.find_matching(&query, &KEY, &binding).is_some();
             assert_eq!(matched, verified, "{destination}");
             matched
         };
@@ -2617,11 +2574,12 @@ mod tests {
             );
         }
 
+        let source = g([0x01; 32]);
         let intent = |destination: String| {
             ClassicIntent::new(
                 IntentBase::new(
                     "stellar:testnet".to_owned(),
-                    g([0x01; 32]),
+                    source.clone(),
                     [3; 32],
                     100,
                     MemoFact::None,
@@ -2636,28 +2594,23 @@ mod tests {
             .unwrap()
             .digest()
         };
-        let subject = |destination: stellar_xdr::MuxedAccount| {
-            crate::approval::subject::approval_subject_classic(&payment_envelope(destination))
-        };
-        let muxed = |key: [u8; 32], id: u64| {
-            stellar_xdr::MuxedAccount::MuxedEd25519(stellar_xdr::MuxedAccountMed25519 {
-                id,
-                ed25519: stellar_xdr::Uint256(key),
-            })
+        let subject = |destination: &str| {
+            let envelope = crate::approval::fixtures::payment_envelope(
+                &source,
+                destination,
+                "XLM",
+                5,
+                None,
+                100,
+                9,
+            );
+            crate::approval::subject::approval_subject_classic(&envelope)
         };
         let bound_intent = intent(m(key, 17));
-        let bound_subject = subject(muxed(key, 17));
-        for (destination, xdr) in [
-            (m(key, 18), muxed(key, 18)),
-            (m(key, 0), muxed(key, 0)),
-            (
-                g(key),
-                stellar_xdr::MuxedAccount::Ed25519(stellar_xdr::Uint256(key)),
-            ),
-            (m(other, 17), muxed(other, 17)),
-        ] {
+        let bound_subject = subject(&m(key, 17));
+        for destination in [m(key, 18), m(key, 0), g(key), m(other, 17)] {
             assert_ne!(intent(destination.clone()), bound_intent, "{destination}");
-            assert_ne!(subject(xdr), bound_subject, "{destination}");
+            assert_ne!(subject(&destination), bound_subject, "{destination}");
         }
         assert_eq!(intent(m(key, 17)), bound_intent);
     }

@@ -132,13 +132,7 @@ fn canonical_first_consent_uses_signed_facts() {
         let mut wire = serde_json::to_value(&receipt).unwrap();
         match label {
             "policy" => wire["policy_digest_hex"] = "77".repeat(32).into(),
-            "assertion" => {
-                let client = wire["assertion"]["client_data_json"]
-                    .as_array_mut()
-                    .unwrap();
-                assert_eq!(client.pop().unwrap(), serde_json::json!(b'}'));
-                client.extend(b",\"extra\":1}".iter().map(|byte| serde_json::json!(byte)));
-            }
+            "assertion" => super::tamper_client_data_wire(&mut wire),
             "lifetime" => altered_entry.expires_at_unix_ms = consent,
             "challenge-subject" => {
                 let super::super::ApprovalKind::PaymentSimulated {

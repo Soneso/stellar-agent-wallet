@@ -1300,7 +1300,7 @@ mod tests {
     /// The vector bytes and digests were computed outside this crate from the
     /// canonical layout in the module documentation.
     #[test]
-    fn b1_contract_intent_vectors_and_identity() {
+    fn contract_intent_vectors_and_identity() {
         let text = include_str!("intent/vectors/contract_pay_issued_bid.json");
         let v: super::super::fixtures::intent::Vector = serde_json::from_str(text).unwrap();
         let hex = |intent: &ClassicIntent| crate::hex::encode(intent.digest().as_bytes());

@@ -92,11 +92,9 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("default.toml");
 
-        // Hold the store open on a background thread, confirm (via a channel,
-        // not a guessed sleep) that the holder has actually acquired the lock
-        // before this thread starts retrying, then release the holder's lock
-        // after a short delay, well within the default retry window (4 x
-        // 20ms inter-attempt sleeps = up to 80ms).
+        // Hold the store open on a background thread and confirm lock
+        // acquisition over a channel before retrying, then release the lock
+        // after 30ms (within the default 4 x 20ms retry window).
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel::<()>();
         let released = Arc::new(AtomicBool::new(false));
         let released_writer = Arc::clone(&released);
@@ -109,8 +107,6 @@ mod tests {
             // _holder drops here, releasing the lock.
         });
 
-        // Block until the holder thread confirms it holds the lock, rather
-        // than guessing a wait duration (which is flaky under system load).
         acquired_rx.recv().unwrap();
 
         let result = open_with_retry(&path, DEFAULT_RETRY_ATTEMPTS, DEFAULT_RETRY_BACKOFF);

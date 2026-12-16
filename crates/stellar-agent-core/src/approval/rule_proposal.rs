@@ -708,18 +708,14 @@ mod tests {
     fn the_digest_covers_every_field() {
         use crate::approval::fixtures::{rule_proposal_mutations, rule_proposal_snapshot};
         let snapshot = rule_proposal_snapshot();
-        let digest =
-            |account, passphrase, chain, definition: &ContextRuleProposalSnapshot, summary| {
-                rule_proposal_digest(account, passphrase, chain, definition, summary)
-            };
-        let baseline = digest("account", "network", "chain", &snapshot, "summary");
+        let baseline = rule_proposal_digest("account", "network", "chain", &snapshot, "summary");
         assert_eq!(
             crate::hex::encode(&baseline),
             "c847531c60237207bb56cdee354cf9a78f9cf9be956786819f2cd3cd9b3abc12"
         );
         let mut seen = vec![("baseline", baseline)];
         for (name, snapshot) in rule_proposal_mutations() {
-            let changed = digest("account", "network", "chain", &snapshot, "summary");
+            let changed = rule_proposal_digest("account", "network", "chain", &snapshot, "summary");
             for (other, value) in &seen {
                 assert_ne!(&changed, value, "{name} and {other}");
             }
@@ -733,16 +729,16 @@ mod tests {
         ] {
             assert_ne!(
                 baseline,
-                digest(account, passphrase, chain, &snapshot, summary)
+                rule_proposal_digest(account, passphrase, chain, &snapshot, summary)
             );
         }
         assert_eq!(
             baseline,
-            digest("account", "network", "chain", &snapshot, "summary")
+            rule_proposal_digest("account", "network", "chain", &snapshot, "summary")
         );
         assert_ne!(
-            digest("ab", "c", "chain", &snapshot, "summary"),
-            digest("a", "bc", "chain", &snapshot, "summary")
+            rule_proposal_digest("ab", "c", "chain", &snapshot, "summary"),
+            rule_proposal_digest("a", "bc", "chain", &snapshot, "summary")
         );
     }
 
@@ -1028,12 +1024,13 @@ mod tests {
 
     // ── try_decode_spending_limit_params ──────────────────────────────────────
 
-    /// Builds the exact ScVal shape
-    /// `stellar-agent-smart-account::spending_limit_policy::build_spending_limit_install_param`
-    /// produces, base64-encodes it, and returns the encoded params.
-    fn encode_spending_limit_params_xdr_b64(limit_stroops: i128, period_ledgers: u32) -> String {
-        use base64::Engine as _;
-        use stellar_xdr::{Int128Parts, ScMap, ScMapEntry, ScSymbol, ScVal, WriteXdr};
+    /// Builds canonical ordered `ScMapEntry` items matching
+    /// `stellar-agent-smart-account::spending_limit_policy::build_spending_limit_install_param`.
+    fn spending_limit_entries(
+        limit_stroops: i128,
+        period_ledgers: u32,
+    ) -> Vec<stellar_xdr::ScMapEntry> {
+        use stellar_xdr::{Int128Parts, ScMapEntry, ScSymbol, ScVal};
 
         #[allow(
             clippy::cast_possible_truncation,
@@ -1043,7 +1040,7 @@ mod tests {
             hi: (limit_stroops >> 64) as i64,
             lo: limit_stroops as u64,
         };
-        let entries: Vec<ScMapEntry> = vec![
+        vec![
             ScMapEntry {
                 key: ScVal::Symbol(ScSymbol::try_from("period_ledgers").unwrap()),
                 val: ScVal::U32(period_ledgers),
@@ -1052,10 +1049,23 @@ mod tests {
                 key: ScVal::Symbol(ScSymbol::try_from("spending_limit").unwrap()),
                 val: ScVal::I128(limit_parts),
             },
-        ];
+        ]
+    }
+
+    fn encode_scmap_xdr_b64(entries: Vec<stellar_xdr::ScMapEntry>) -> String {
+        use base64::Engine as _;
+        use stellar_xdr::{ScMap, ScVal, WriteXdr};
+
         let scval = ScVal::Map(Some(ScMap(entries.try_into().unwrap())));
         let bytes = scval.to_xdr(stellar_xdr::Limits::none()).unwrap();
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    /// Builds the exact ScVal shape
+    /// `stellar-agent-smart-account::spending_limit_policy::build_spending_limit_install_param`
+    /// produces, base64-encodes it, and returns the encoded params.
+    fn encode_spending_limit_params_xdr_b64(limit_stroops: i128, period_ledgers: u32) -> String {
+        encode_scmap_xdr_b64(spending_limit_entries(limit_stroops, period_ledgers))
     }
 
     #[test]
@@ -1083,25 +1093,12 @@ mod tests {
 
     #[test]
     fn try_decode_spending_limit_params_rejects_wrong_key_order() {
-        use base64::Engine as _;
-        use stellar_xdr::{Int128Parts, ScMap, ScMapEntry, ScSymbol, ScVal, WriteXdr};
-
         // spending_limit before period_ledgers violates canonical ScMap
         // key order, so this is not a valid on-chain encoding of the shape;
         // recognition must not accept it.
-        let entries: Vec<ScMapEntry> = vec![
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol::try_from("spending_limit").unwrap()),
-                val: ScVal::I128(Int128Parts { hi: 0, lo: 100 }),
-            },
-            ScMapEntry {
-                key: ScVal::Symbol(ScSymbol::try_from("period_ledgers").unwrap()),
-                val: ScVal::U32(17_280),
-            },
-        ];
-        let scval = ScVal::Map(Some(ScMap(entries.try_into().unwrap())));
-        let bytes = scval.to_xdr(stellar_xdr::Limits::none()).unwrap();
-        let params_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let mut entries = spending_limit_entries(100, 17_280);
+        entries.reverse();
+        let params_b64 = encode_scmap_xdr_b64(entries);
         assert!(try_decode_spending_limit_params(&params_b64).is_none());
     }
 

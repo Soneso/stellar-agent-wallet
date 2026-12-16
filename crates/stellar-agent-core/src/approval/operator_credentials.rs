@@ -825,6 +825,37 @@ pub mod test_hooks {
 // ─────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+pub(super) fn test_pubkey_b64(byte1: u8) -> String {
+    let mut bytes = [0x04u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
+    bytes[1] = byte1;
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+#[cfg(test)]
+pub(super) fn test_credential_id_b64(seed: u8) -> String {
+    URL_SAFE_NO_PAD.encode([seed; CREDENTIAL_ID_MIN_BYTES])
+}
+
+#[cfg(test)]
+pub(super) fn test_enrolled_credential(
+    seed: u8,
+    rp_id: &str,
+    label: &str,
+    registered_at_unix_ms: u64,
+    pubkey_byte1: u8,
+) -> OperatorApprovalCredential {
+    OperatorApprovalCredential {
+        credential_id_b64url: test_credential_id_b64(seed),
+        public_key_sec1_b64: test_pubkey_b64(pubkey_byte1),
+        rp_id: rp_id.to_owned(),
+        label: label.to_owned(),
+        registered_at_unix_ms,
+        sign_count: None,
+        source: OperatorCredentialSource::Enrolled,
+    }
+}
+
+#[cfg(test)]
 mod tests {
     #![allow(
         clippy::unwrap_used,
@@ -835,26 +866,15 @@ mod tests {
     use super::*;
 
     fn valid_pubkey_b64() -> String {
-        let mut bytes = vec![0x04u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN];
-        bytes[0] = 0x04;
-        URL_SAFE_NO_PAD.encode(bytes)
+        test_pubkey_b64(0x04)
     }
 
     fn valid_credential_id_b64(seed: u8) -> String {
-        let bytes = vec![seed; CREDENTIAL_ID_MIN_BYTES];
-        URL_SAFE_NO_PAD.encode(bytes)
+        test_credential_id_b64(seed)
     }
 
     fn make_credential(seed: u8, label: &str) -> OperatorApprovalCredential {
-        OperatorApprovalCredential {
-            credential_id_b64url: valid_credential_id_b64(seed),
-            public_key_sec1_b64: valid_pubkey_b64(),
-            rp_id: "wallet.internal".to_owned(),
-            label: label.to_owned(),
-            registered_at_unix_ms: 1_750_000_000_000,
-            sign_count: None,
-            source: OperatorCredentialSource::Enrolled,
-        }
+        test_enrolled_credential(seed, "wallet.internal", label, 1_750_000_000_000, 0x04)
     }
 
     #[test]
@@ -897,8 +917,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = OperatorApprovalCredentialStore::new(dir.path().join("default.toml"));
         let mut cred = make_credential(4, "laptop");
-        let mut bytes = vec![0x02u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]; // compressed marker
-        bytes[0] = 0x02;
+        let bytes = [0x02u8; PUBLIC_KEY_UNCOMPRESSED_SEC1_LEN]; // compressed marker
         cred.public_key_sec1_b64 = URL_SAFE_NO_PAD.encode(bytes);
         let err = store.enroll(cred).unwrap_err();
         assert!(matches!(err, ApprovalError::Invalid { .. }));
@@ -1168,12 +1187,15 @@ mod tests {
     /// The relying party the policy counter tests record.
     const SIGNED_HOST: &str = "approve.example.invalid";
 
-    /// A policy credential: the test-support authenticator's key under
-    /// `credential_id`.
-    fn policy_credential(credential_id: &[u8]) -> MainnetApprovalCredential {
+    /// A policy credential: the test-support authenticator's key under a
+    /// deterministic credential ID.
+    fn policy_credential(seed: u8) -> MainnetApprovalCredential {
         let authenticator = stellar_agent_test_support::webauthn::fixture_authenticator();
-        MainnetApprovalCredential::from_raw(credential_id, &authenticator.public_key_sec1())
-            .unwrap()
+        MainnetApprovalCredential::from_raw(
+            &[seed; CREDENTIAL_ID_MIN_BYTES],
+            &authenticator.public_key_sec1(),
+        )
+        .unwrap()
     }
 
     /// Every row of the file at `path`, policy rows included.
@@ -1192,7 +1214,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("default.toml");
         let store = OperatorApprovalCredentialStore::new(path.clone());
-        let credential = policy_credential(&[0x31; 16]);
+        let credential = policy_credential(0x31);
         let before = crate::timefmt::now_unix_ms().unwrap();
         store
             .check_policy_sign_count(&credential, SIGNED_HOST, 5)
@@ -1228,7 +1250,7 @@ mod tests {
         assert_eq!(rows[0].rp_id, SIGNED_HOST);
         assert_eq!(rows[0].registered_at_unix_ms, row.registered_at_unix_ms);
 
-        let zero = policy_credential(&[0x32; 16]);
+        let zero = policy_credential(0x32);
         for _ in 0..2 {
             store
                 .check_policy_sign_count(&zero, SIGNED_HOST, 0)
@@ -1250,14 +1272,14 @@ mod tests {
                 &path,
                 move || {
                     first_store.check_policy_sign_count(
-                        &policy_credential(&[0x33; 16]),
+                        &policy_credential(0x33),
                         SIGNED_HOST,
                         first_counter,
                     )
                 },
                 move || {
                     second_store.check_policy_sign_count(
-                        &policy_credential(&[0x33; 16]),
+                        &policy_credential(0x33),
                         SIGNED_HOST,
                         second_counter,
                     )
@@ -1322,7 +1344,7 @@ mod tests {
                 }
             });
             let result =
-                store.check_policy_sign_count(&policy_credential(&[0x38; 16]), SIGNED_HOST, count);
+                store.check_policy_sign_count(&policy_credential(0x38), SIGNED_HOST, count);
             test_hooks::clear(&path);
             if !first && count != 0 {
                 assert!(
@@ -1402,8 +1424,8 @@ mod tests {
         assert_eq!(reloaded, vec![enrolled.clone()]);
         assert_eq!(reloaded[0].source, OperatorCredentialSource::Enrolled);
 
-        let policy_only = policy_credential(&[0x41; 16]);
-        let shared = policy_credential(&[0x42; 16]);
+        let policy_only = policy_credential(0x41);
+        let shared = policy_credential(0x42);
         let enrolled_shared = OperatorApprovalCredential {
             credential_id_b64url: shared.credential_id_b64url(),
             public_key_sec1_b64: shared.public_key_sec1_b64url(),
