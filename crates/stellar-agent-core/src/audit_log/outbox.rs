@@ -415,7 +415,7 @@ impl OutboxOwnerState {
         let hash = |text: &str| bare_hash(text.as_bytes()).ok_or_else(invalid);
         let stored: Stored = serde_json::from_str(raw).map_err(|_| invalid())?;
         let recent = match (stored.v, stored.recent, &stored.e) {
-            (1, Some(recent), None) if recent.len() <= 15 => recent,
+            (1, Some(recent), None) if recent.len() <= MAX_OWNER_V1_RECENT_DIGESTS => recent,
             (2, None, Some(_)) => Vec::new(),
             _ => return Err(invalid()),
         };
@@ -533,7 +533,12 @@ impl OutboxOwnerState {
                 self.recent.push(*digest);
             }
         }
-        self.recent.drain(..self.recent.len().saturating_sub(15));
+        self.recent.drain(
+            ..self
+                .recent
+                .len()
+                .saturating_sub(MAX_OWNER_V1_RECENT_DIGESTS),
+        );
         self.closed = Some(ClosedBatch {
             g,
             n: rows.len() as u64,
@@ -870,13 +875,10 @@ impl<'de> serde::Deserialize<'de> for OutboxRowRef {
         let invalid =
             || serde::de::Error::custom("outbox row digest is not sha256:<64 lowercase hex>");
         let hex = wire.digest.strip_prefix("sha256:").ok_or_else(invalid)?;
-        if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-            return Err(invalid());
-        }
         Ok(Self {
             generation: wire.g,
             sequence: wire.s,
-            digest: crate::hex::decode_hex32(hex).map_err(|_| invalid())?,
+            digest: bare_hash(hex.as_bytes()).ok_or_else(invalid)?,
         })
     }
 }
@@ -922,14 +924,7 @@ fn take_decimal(input: &mut &[u8]) -> Option<u64> {
 }
 
 fn bare_hash(bytes: &[u8]) -> Option<[u8; 32]> {
-    if bytes.len() != 64
-        || !bytes
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
-        return None;
-    }
-    crate::hex::decode_hex32(std::str::from_utf8(bytes).ok()?).ok()
+    crate::hex::decode_lower_hex32(std::str::from_utf8(bytes).ok()?).ok()
 }
 
 fn generation_layout(line: &[u8]) -> Option<(u64, [u8; 32])> {
@@ -1060,22 +1055,11 @@ fn tagged_layout(line: &[u8]) -> Option<TaggedRow<'_>> {
     };
     rest = rest.get(1..)?.strip_prefix(b",\"body\":")?;
     rest = rest.strip_suffix(b"\"}")?;
-    let (body, tag) = rest.split_at(rest.len().checked_sub(64)?);
-    if !tag
-        .iter()
-        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
-    {
-        return None;
-    }
+    let (body, tag) = rest.split_at(rest.len().checked_sub(crate::hex::SHA256_HEX_LEN)?);
+    let tag = bare_hash(tag)?;
     let body = body.strip_suffix(b",\"tag\":\"")?;
     serde_json::from_slice::<serde::de::IgnoredAny>(body).ok()?;
-    Some(TaggedRow {
-        g,
-        s,
-        r,
-        body,
-        tag: crate::hex::decode_hex32(std::str::from_utf8(tag).ok()?).ok()?,
-    })
+    Some(TaggedRow { g, s, r, body, tag })
 }
 
 fn tagged_refusal(number: usize, reason: &'static str) -> WriterError {
@@ -1141,7 +1125,7 @@ fn load_state(store: &dyn TipAnchorStore, generation: u64) -> Result<OutboxState
 /// - The carrier refusals of the acquisition: [`WriterError::CarrierReplaced`],
 ///   [`WriterError::CarrierGenerationChanged`], [`WriterError::CarriersUnbound`],
 ///   [`WriterError::CarrierIdentityUnavailable`], and
-///   [`WriterError::RetiredOutboxChanged`] for a changed retired commitment.
+///   [`WriterError::RetiredOutboxChanged`] for changed retired watched state.
 /// - [`WriterError::TipAnchorStore`] when the commitment or the record cannot
 ///   be read.
 /// - [`WriterError::Io`] when the outbox cannot be read.
@@ -1703,7 +1687,7 @@ impl AuditOutbox {
     ///   new generation while the append waited or before its row was synced.
     ///   The row is then not queued.
     /// - [`WriterError::RetiredOutboxChanged`], for an unkeyed outbox, when the
-    ///   retired generation's commitment changed after the binding.
+    ///   retired generation's watched state changed after the binding.
     /// - [`WriterError::OutboxRowsMissing`], for an unkeyed outbox, when
     ///   committed rows are lost or changed, a missing file included, or when
     ///   a complete line follows them. The file is neither created nor changed.
@@ -1895,13 +1879,9 @@ struct Extent {
 
 impl Extent {
     fn of(bytes: &[u8]) -> Self {
-        let complete = bytes
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |index| index + 1);
         Self {
             len: bytes.len() as u64,
-            complete: complete as u64,
+            complete: complete_prefix_end(bytes) as u64,
         }
     }
 }
@@ -1914,22 +1894,30 @@ impl PreparedOutboxAppend<'_> {
     /// refusals leave the outbox as preparation found it. The first write
     /// creates a missing file or drops a torn tail.
     pub(crate) fn append(self, entry: &AuditEntry) -> Result<(), WriterError> {
-        self.append_row(entry, 0).map(|_| ())
+        self.append_row(entry, 0, || Ok(((), None)))
     }
 
     /// Writes an evidence-bearing row under the acquired lock.
     pub(crate) fn append_queued(self, entry: &AuditEntry) -> Result<OutboxRowRef, WriterError> {
-        if !matches!(self.coordinates, Coordinates::Keyed { .. }) {
+        let Coordinates::Keyed { g, s, .. } = self.coordinates else {
             return Err(queued_key_required());
-        }
-        self.append_row(entry, 1)?.ok_or_else(queued_key_required)
+        };
+        self.append_row(entry, 1, || {
+            let reference = OutboxRowRef {
+                generation: g,
+                sequence: s,
+                digest: row_digest(g, s, 1, entry).map_err(WriterError::Serialise)?,
+            };
+            Ok((reference, Some(reference)))
+        })
     }
 
-    fn append_row(
+    fn append_row<T>(
         mut self,
         entry: &AuditEntry,
         r: u8,
-    ) -> Result<Option<OutboxRowRef>, WriterError> {
+        reference: impl FnOnce() -> Result<(T, Option<OutboxRowRef>), WriterError>,
+    ) -> Result<T, WriterError> {
         #[cfg(test)]
         if test_seam::take_oversized(&self.outbox.path) {
             use super::writer::MAX_ROW_BYTES;
@@ -1939,14 +1927,7 @@ impl PreparedOutboxAppend<'_> {
             });
         }
         refuse_undeliverable_row(entry)?;
-        let reference = match &self.coordinates {
-            Coordinates::Keyed { g, s, .. } if r == 1 => Some(OutboxRowRef {
-                generation: *g,
-                sequence: *s,
-                digest: row_digest(*g, *s, r, entry).map_err(WriterError::Serialise)?,
-            }),
-            _ => None,
-        };
+        let (result, reference) = reference()?;
         let mut line = match &self.coordinates {
             Coordinates::Keyed { key, g, s } => encode_tagged_row(key, *g, *s, r, entry),
             Coordinates::Committed(_) => serde_json::to_vec(entry),
@@ -2054,7 +2035,7 @@ impl PreparedOutboxAppend<'_> {
             }
             return Err(error);
         }
-        Ok(reference)
+        Ok(result)
     }
 }
 
@@ -2078,6 +2059,9 @@ fn roll_back(file: &File, path: &Path, len: u64) -> io::Result<()> {
 /// A queued row counts until a drain clears it. An append to a full outbox
 /// refuses with [`WriterError::OutboxFull`] and never evicts a queued row.
 pub const MAX_OUTBOX_ROWS: usize = 64;
+
+// The v1 owner item must fit Windows Credential Manager's 2560-byte UTF-16 limit.
+const MAX_OWNER_V1_RECENT_DIGESTS: usize = 15;
 
 /// Refuses `entry` with [`WriterError::OutboxRowTooLarge`] when the row a
 /// draining writer appends for it would be longer than
@@ -2792,7 +2776,6 @@ impl OutboxBatch {
                     owner,
                     lines.len().saturating_sub(1),
                     !clean,
-                    rewrite,
                     error,
                 );
             }
@@ -2809,7 +2792,6 @@ impl OutboxBatch {
                     loss: None,
                     refusal: None,
                     publication_pending: true,
-                    rewrite: false,
                 });
             }
             owner.g = advance_generation(owner.g)?;
@@ -2817,7 +2799,6 @@ impl OutboxBatch {
                 owner,
                 rows.len(),
                 !clean,
-                rewrite,
                 tagged_refusal(1, "tagged record whose tag does not verify"),
             );
         }
@@ -2833,7 +2814,6 @@ impl OutboxBatch {
                 owner,
                 rows.len(),
                 !clean,
-                rewrite,
                 WriterError::OutboxRowsMissing {
                     recorded: 0,
                     found: rows.len() as u64,
@@ -2849,7 +2829,7 @@ impl OutboxBatch {
                     digests.len()
                 }
                 Err(error) => {
-                    return OwnerSelection::refused(owner, rows.len(), !clean, rewrite, error);
+                    return OwnerSelection::refused(owner, rows.len(), !clean, error);
                 }
             }
         } else {
@@ -2893,7 +2873,6 @@ impl OutboxBatch {
             loss,
             refusal,
             publication_pending: recovery,
-            rewrite,
         })
     }
 
@@ -2949,19 +2928,17 @@ impl OutboxBatch {
             .transpose()
     }
 
-    /// Validates evidence before loss classification permits caller revocation.
+    /// Validates evidence for consent draining and loss classification.
+    /// Recommits newer evidence and checks that its generation can advance.
     pub(crate) fn prepare_delivery_evidence(
         &self,
         log_path: &Path,
         store: &dyn TipAnchorStore,
-        key: Option<&[u8; 32]>,
+        key: &[u8; 32],
     ) -> Result<bool, WriterError> {
-        match key {
-            Some(key) => Ok(self
-                .evidence_for_change(log_path, store, key, false, true)?
-                .is_some()),
-            None => Ok(read_owner_evidence(log_path, store, self, key)?.is_some()),
-        }
+        Ok(self
+            .evidence_for_change(log_path, store, key, false, true)?
+            .is_some())
     }
 
     /// Authenticates a loss plan before revocation or acknowledgement writes.
@@ -2981,8 +2958,11 @@ impl OutboxBatch {
                         .as_ref()
                         .is_some_and(|owner| owner.e.is_some()))
         }) {
+            // A selected owner plan requires a key; owner_selection rejects Keyed(None).
+            #[allow(clippy::expect_used, reason = "owner_selection already requires a key")]
+            let key = key.expect("selected owner plan has an audit key");
             self.prepare_delivery_evidence(log_path, store, key)?;
-            return self.owner_selection(store, SuffixCheck::Keyed(key));
+            return self.owner_selection(store, SuffixCheck::Keyed(Some(key)));
         }
         Ok(selection)
     }
@@ -2994,10 +2974,8 @@ impl OutboxBatch {
         store: &dyn TipAnchorStore,
         key: Option<&[u8; 32]>,
         plan: &OwnerDelivery,
+        owner: &OutboxOwnerState,
     ) -> Result<(), WriterError> {
-        let Some(owner) = &plan.owner else {
-            return Ok(());
-        };
         if plan.has_consent()
             && owner.e.is_some()
             && self.owner(store)?.is_some_and(|owner| owner.e.is_some())
@@ -3160,7 +3138,6 @@ pub(crate) struct OwnerSelection {
     pub(crate) loss: Option<OutboxLoss>,
     refusal: Option<WriterError>,
     publication_pending: bool,
-    rewrite: bool,
 }
 
 impl OwnerSelection {
@@ -3168,7 +3145,6 @@ impl OwnerSelection {
         owner: OutboxOwnerState,
         expected: usize,
         legacy_present: bool,
-        rewrite: bool,
         error: WriterError,
     ) -> Result<Self, WriterError> {
         if !matches!(
@@ -3191,17 +3167,10 @@ impl OwnerSelection {
             }),
             refusal: Some(error),
             publication_pending: false,
-            rewrite,
         })
     }
 
     fn accepted(self) -> Result<OwnerDelivery, WriterError> {
-        if self.rewrite {
-            return Err(tagged_refusal(
-                1,
-                "legacy outbox state changed in the owner state",
-            ));
-        }
         match self.refusal {
             Some(error) => Err(error),
             None => Ok(self.plan),
@@ -3273,9 +3242,10 @@ impl BindingSelection {
 
 /// What one owner drain delivers and commits.
 ///
-/// In order: the entries appended to the log, the owner state stored after
-/// the anchor covers them, the zero commitment, and the published
-/// generation line.
+/// Entries are appended and anchored before owner storage. If the legacy
+/// commitment needs resetting, acknowledgement resets it before storing the
+/// owner; ordinary drains reset it afterward. Any publication of a generation
+/// line comes last.
 pub(crate) struct OwnerDelivery {
     /// The rows to append, in queue order.
     pub(crate) entries: Vec<AuditEntry>,
@@ -3305,9 +3275,9 @@ impl OwnerDelivery {
         self.selected.iter().any(|(r, _)| *r == 1)
     }
 
-    /// The owner value to store, in its keyring form.
-    pub(crate) fn owner_value(&self) -> Option<String> {
-        self.owner.as_ref().map(OutboxOwnerState::to_keyring_value)
+    /// The owner state to store.
+    pub(crate) fn owner_value(&self) -> Option<OutboxOwnerState> {
+        self.owner.clone()
     }
 }
 
@@ -3510,12 +3480,11 @@ fn store_owner_confirmed(
     }
 }
 
-/// Writes the initial image into each slot that lacks it.
+/// Writes and syncs absent, partial, and identical initial slots.
 ///
-/// Every slot is checked before any write. A missing slot is created new, and
-/// a prefix of the image, left by an interrupted write, is completed. Each is
-/// written in full, synced, and its directory synced. Any other content
-/// refuses with nothing written.
+/// Every slot is checked before any write. A missing slot is created new.
+/// A prefix or an identical image is rewritten in full. Each file and its
+/// directory are synced. Any other content refuses with nothing written.
 fn write_initial_slots(log_path: &Path, slot: &[u8]) -> Result<(), WriterError> {
     for (path, create) in initial_slots_pending(log_path, slot)? {
         let mut options = OpenOptions::new();
@@ -3638,18 +3607,14 @@ fn select_owner_evidence(
             }
             Err(reason) => return Err(evidence_unusable(reason)),
         };
-    let index = slots
-        .iter()
-        .position(|slot| {
-            slot.as_ref()
-                .is_some_and(|bytes| consent_evidence::head(bytes) == head)
+    let (index, bytes) = slots
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, slot)| {
+            slot.filter(|bytes| consent_evidence::head(bytes) == head)
+                .map(|bytes| (index, bytes))
         })
         .ok_or_else(|| evidence_unusable("head"))?;
-    let bytes = slots
-        .into_iter()
-        .nth(index)
-        .flatten()
-        .ok_or_else(|| evidence_unusable("missing image"))?;
     Ok(Some(LoadedEvidence {
         owner,
         image,
@@ -3874,7 +3839,7 @@ impl OutboxBatch {
     }
 }
 
-/// The consent evidence the owner of `carrier_generation` commits, read
+/// The consent evidence the owner of `batch.generation` commits, read
 /// under the active outbox carrier the caller holds.
 ///
 /// `Ok(None)` means no owner commits evidence and neither slot exists. A
@@ -3922,7 +3887,6 @@ pub(crate) fn locked_owner_evidence(
     commit_owner_evidence(&mut loaded, log_path, store, generation, || {
         lock.check_generation(store)
     })?;
-    lock.check_generation(store)?;
     Ok(Some(loaded.image.into()))
 }
 
@@ -3996,11 +3960,15 @@ struct ParsedLines<'a> {
     torn_bytes: usize,
 }
 
-fn parse_lines(bytes: &[u8]) -> ParsedLines<'_> {
-    let complete_end = bytes
+fn complete_prefix_end(bytes: &[u8]) -> usize {
+    bytes
         .iter()
         .rposition(|&b| b == b'\n')
-        .map_or(0, |idx| idx + 1);
+        .map_or(0, |index| index + 1)
+}
+
+fn parse_lines(bytes: &[u8]) -> ParsedLines<'_> {
+    let complete_end = complete_prefix_end(bytes);
     let (complete, torn) = bytes.split_at(complete_end);
     let lines = complete
         .split_inclusive(|&b| b == b'\n')
@@ -5178,7 +5146,8 @@ mod tests {
                 vec![format!(r#""{}""#, "ef".repeat(32)); count].join(",")
             )
         };
-        let full = maximum(15);
+        assert_eq!(MAX_OWNER_V1_RECENT_DIGESTS, 15);
+        let full = maximum(MAX_OWNER_V1_RECENT_DIGESTS);
         assert_eq!(full.len(), 1260);
         assert_eq!(
             OutboxOwnerState::parse(&full).unwrap().to_keyring_value(),
@@ -5274,7 +5243,7 @@ mod tests {
             .map(|s| row_digest(7, s, 1, &fixed_row()).unwrap())
             .collect();
         assert_eq!(owner.recent, expected);
-        assert_eq!(owner.recent.len(), 15);
+        assert_eq!(owner.recent.len(), MAX_OWNER_V1_RECENT_DIGESTS);
         assert_eq!(owner.g, 8);
         assert_eq!(owner.closed.as_ref().unwrap().g, 7);
         assert_eq!(owner.closed.as_ref().unwrap().n, 20);
@@ -5394,6 +5363,14 @@ mod tests {
             "generation line out of place",
         );
         let raw = std::str::from_utf8(line).unwrap();
+        let mut invalid_utf8 = line.to_vec();
+        invalid_utf8[raw.find("\"tag\":\"").unwrap() + 7] = 0xff;
+        check(
+            &[&invalid_utf8],
+            None,
+            1,
+            "tagged record that does not parse",
+        );
         for malformed in [
             raw.replace("\"g\":7", "\"g\":07"),
             raw.replace("\"g\":7", "\"g\":-1"),
@@ -5468,6 +5445,14 @@ mod tests {
         );
         fs::write(outbox_path(&path), &header).unwrap();
         assert_eq!(inspect_outbox(&path).unwrap(), OutboxInspection::default());
+        fs::write(outbox_path(&path), b"torn").unwrap();
+        assert_eq!(
+            inspect_outbox(&path).unwrap(),
+            OutboxInspection {
+                torn_bytes: 4,
+                ..OutboxInspection::default()
+            }
+        );
     }
 
     #[test]
@@ -6548,6 +6533,9 @@ mod tests {
         use std::sync::mpsc::channel;
         use std::time::Duration;
 
+        // Bound both sides of the test's append-admission handshake.
+        const RACE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
         let dir = TempDir::new().unwrap();
         let path = log_path(&dir);
         let store = bound_store(&path);
@@ -6561,7 +6549,7 @@ mod tests {
         test_seam::on_admitted(outbox.path(), move || {
             admitted.send(()).unwrap();
             second_waits
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(RACE_HANDSHAKE_TIMEOUT)
                 .expect("the second append waits on the outbox lock");
         });
         test_seam::on_contended(&outbox_lock_path(&path), move || {
@@ -6571,7 +6559,7 @@ mod tests {
         let (first, second) = std::thread::scope(|scope| {
             let first = scope.spawn(|| outbox.append(&row("first")));
             first_admitted
-                .recv_timeout(Duration::from_secs(30))
+                .recv_timeout(RACE_HANDSHAKE_TIMEOUT)
                 .expect("the first append passes admission");
             let second = scope.spawn(|| outbox.append(&row("second")));
             (first.join().unwrap(), second.join().unwrap())
@@ -6582,10 +6570,8 @@ mod tests {
         assert!(
             matches!(
                 refused,
-                WriterError::OutboxFull {
-                    queued: 64,
-                    cap: 64
-                }
+                WriterError::OutboxFull { queued, cap }
+                    if queued == MAX_OUTBOX_ROWS as u64 && cap == MAX_OUTBOX_ROWS as u64
             ),
             "{refused:?}"
         );
@@ -6593,7 +6579,7 @@ mod tests {
             crate::audit_log::audit_writer_refusal("fixture", &refused).code(),
             "audit.outbox_full"
         );
-        assert_eq!(inspect_outbox(&path).unwrap().pending, 64);
+        assert_eq!(inspect_outbox(&path).unwrap().pending, MAX_OUTBOX_ROWS);
     }
 
     /// A consent row whose line, measured as a keyed writer appends it, is
@@ -8900,10 +8886,8 @@ mod tests {
         let full = outbox_bytes(&path);
         assert!(matches!(
             outbox.append(&row("over")),
-            Err(WriterError::OutboxFull {
-                queued: 64,
-                cap: 64
-            })
+            Err(WriterError::OutboxFull { queued, cap })
+                if queued == MAX_OUTBOX_ROWS as u64 && cap == MAX_OUTBOX_ROWS as u64
         ));
         assert_eq!(outbox_bytes(&path), full);
         assert_eq!(parse_lines(&full).lines.len(), MAX_OUTBOX_ROWS + 1);
@@ -9103,10 +9087,8 @@ mod tests {
         let full = outbox_bytes(&path);
         assert!(matches!(
             outbox.append(&row("over")),
-            Err(WriterError::OutboxFull {
-                queued: 64,
-                cap: 64
-            })
+            Err(WriterError::OutboxFull { queued, cap })
+                if queued == MAX_OUTBOX_ROWS as u64 && cap == MAX_OUTBOX_ROWS as u64
         ));
         assert_eq!(outbox_bytes(&path), full);
     }
@@ -10300,7 +10282,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn evidence_time_floor_is_write_free() {
+    fn evidence_time_floor_reads_unchanged_and_recommits_newer_images() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -11107,7 +11089,9 @@ mod tests {
         let batch = OutboxBatch::read_locked(&path, store.as_ref()).unwrap();
         batch
             .commit_evidence_change(&path, store.as_ref(), &ROW_KEY, false, |image, _| {
-                image.records.extend((0..4094).map(reserved_record));
+                image
+                    .records
+                    .extend((0..MAX_EVIDENCE_ENTRIES as u32 - 2).map(reserved_record));
                 image.records.sort_by_key(|record| record.identity);
                 Ok(())
             })

@@ -2006,6 +2006,10 @@ impl AuditWriter {
     ///   name the batch's generation before the publication's rename.
     /// - [`WriterError::Io`] when the outbox cannot be read, truncated, or
     ///   replaced.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "owner_plan_loaded requires a key before selecting an owner plan"
+    )]
     pub fn drain_outbox(&mut self) -> Result<usize, WriterError> {
         let store = self
             .tip_anchor
@@ -2028,11 +2032,16 @@ impl AuditWriter {
         // reaches the recognition and the commitment check below.
         if let Some(mut plan) = batch.owner_plan_loaded(owner, self.hmac_key.as_deref())? {
             if plan.has_consent() {
-                match batch.prepare_delivery_evidence(
-                    &self.path,
-                    store.as_ref(),
-                    self.hmac_key.as_deref(),
-                ) {
+                // owner_plan_loaded refuses a tagged or owned queue without a key.
+                #[allow(
+                    clippy::expect_used,
+                    reason = "owner_plan_loaded already requires a key"
+                )]
+                let key = self
+                    .hmac_key
+                    .as_deref()
+                    .expect("owner plan has an audit key");
+                match batch.prepare_delivery_evidence(&self.path, store.as_ref(), key) {
                     Err(WriterError::OutboxEvidenceUnusable {
                         reason: "owner rollback" | "evidence image without owner",
                     }) => {
@@ -2109,7 +2118,7 @@ impl AuditWriter {
     ///    directory, and stores the commitment of G+1 over them;
     /// 3. appends an `audit_carriers_bound` row;
     /// 4. stores the record: generation G+1, the identities of the three held
-    ///    carriers, and the retired generation G with its commitment and the
+    ///    carriers, and the retired generation G with its watched state and the
     ///    file name its outbox is retired to;
     /// 5. renames the outbox to that retired file, the staged file into the
     ///    outbox's place, and syncs the directory.
@@ -2197,7 +2206,7 @@ impl AuditWriter {
         {
             // The record names the staged generation: step 4 completed. The
             // retired watch is not checked here; it stays for every ordinary
-            // acquisition, which refuses until a changed retired commitment is
+            // acquisition, which refuses until changed retired watched state is
             // acknowledged.
             let staged = carriers::generation_path(&self.path, record.generation);
             let selected =
@@ -2248,9 +2257,9 @@ impl AuditWriter {
     /// to generation `next`.
     ///
     /// `retired` is the retired entry of a record that already names `next`,
-    /// kept unchanged so a change of the retired commitment since that record
+    /// kept unchanged so a change of the retired watched state since that record
     /// was stored stays visible to the watch. Without one, the binding
-    /// captures the commitment of `from` as it reads it and picks the retired
+    /// captures the watched state of `from` as it reads it and picks the retired
     /// file name.
     ///
     /// The rows of `from` are read from the outbox, or from the retired file
@@ -2601,8 +2610,8 @@ impl AuditWriter {
         if plan.zero_legacy && acknowledgement {
             zero_legacy()?;
         }
-        if owner.is_some() {
-            batch.commit_delivery(&self.path, store, self.hmac_key.as_deref(), &plan)?;
+        if let Some(owner) = owner {
+            batch.commit_delivery(&self.path, store, self.hmac_key.as_deref(), &plan, &owner)?;
             #[cfg(any(test, feature = "test-helpers"))]
             stop(super::outbox::test_seam::Stop::OwnerStored)?;
         }
@@ -2635,7 +2644,7 @@ impl AuditWriter {
     ///
     /// `Ok(None)` means the next drain accepts the queue and the retired watch
     /// holds. A loss in the active queue is reported first.
-    /// Otherwise a changed commitment of the retired generation is the loss.
+    /// Otherwise changed watched state of the retired generation is the loss.
     /// The retired watch supplies its expected and observed row counts.
     /// An intact committed prefix is parsed as operator rows even when the
     /// remaining queue is damaged. A refusal occurs here, before the caller
@@ -2711,9 +2720,9 @@ impl AuditWriter {
     /// leaves the commitment and the outbox in place, so the loss still holds
     /// and a rerun records it again.
     ///
-    /// A changed commitment of the retired generation is a loss too (see
+    /// Changed watched state of the retired generation is a loss too (see
     /// [`AuditWriter::outbox_loss`]). The acknowledgement then resets the
-    /// retired watch to the commitment it observed, so the next acquisition
+    /// retired watch to the state it observed, so the next acquisition
     /// compares against that value. It never changes a carrier identity.
     ///
     /// Under owner state, the acknowledgement appends selected rows and
@@ -6840,14 +6849,13 @@ pub enum WriterError {
         "audit.carrier_binding_incomplete: stop every wallet process and rerun `stellar-agent audit bind-carriers`"
     )]
     CarrierBindingIncomplete,
-    /// The commitment of the generation the last binding retired changed
-    /// after the binding: a holder of that generation wrote after it was
-    /// retired.
+    /// The watched owner state or legacy commitment of the retired generation
+    /// changed after the binding.
     #[error(
         "audit.outbox_rows_missing: the commitment of retired audit outbox generation {generation} changed after carrier binding; a holder of that generation wrote after it was retired; see `stellar-agent audit acknowledge-outbox-loss`"
     )]
     RetiredOutboxChanged {
-        /// The retired generation whose commitment changed.
+        /// The retired generation whose watched state changed.
         generation: u64,
     },
 

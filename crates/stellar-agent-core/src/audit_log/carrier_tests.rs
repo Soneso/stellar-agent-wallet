@@ -1711,10 +1711,15 @@ pub(super) fn owner_diagnostic_failures() -> Vec<(WriterError, String)> {
     cases.push((typed, "audit.tip_anchor_unavailable: audit log tip anchor unavailable: audit tip anchor store: audit key reload failed".to_owned()));
     let (_dir, path, store) = owned_fixture(false);
     let mut record = store.load_carrier_record().unwrap().unwrap();
-    for watch in ["owner:sha256:invalid:01", "private-marker"] {
+    for watch in [
+        "owner:sha256:invalid:01".to_owned(),
+        "private-marker".to_owned(),
+        format!("owner:sha256:{}:0", "AA".repeat(32)),
+        format!("owner:sha256:{}:01", "aa".repeat(32)),
+    ] {
         record.retired = Some(RetiredOutbox {
             generation: 0,
-            state: watch.to_owned(),
+            state: watch,
             file: None,
         });
         store.store_carrier_record(&record).unwrap();

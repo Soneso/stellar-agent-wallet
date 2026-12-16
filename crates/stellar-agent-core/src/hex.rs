@@ -7,6 +7,9 @@
 
 use thiserror::Error;
 
+/// SHA-256 produces 256 bits (FIPS 180-4, section 6.2): 32 bytes, two hex characters each.
+pub const SHA256_HEX_LEN: usize = 64;
+
 // ── Error type ────────────────────────────────────────────────────────────────
 
 /// Errors from hex decoding operations.
@@ -80,7 +83,25 @@ pub fn encode(bytes: &[u8]) -> String {
 /// assert!(err.is_err());
 /// ```
 pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
-    if hex.len() != 64 {
+    decode_hex32_with(hex, char_to_nibble)
+}
+
+/// Decodes exactly 32 bytes from lowercase hexadecimal, rejecting uppercase.
+///
+/// # Errors
+///
+/// Returns the wrong input length or the first invalid byte's offset.
+pub(crate) fn decode_lower_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
+    decode_hex32_with(hex, |b| {
+        char_to_nibble(b).filter(|_| !b.is_ascii_uppercase())
+    })
+}
+
+fn decode_hex32_with(
+    hex: &str,
+    nibble: impl Fn(u8) -> Option<u8>,
+) -> Result<[u8; 32], HexDecodeError> {
+    if hex.len() != SHA256_HEX_LEN {
         return Err(HexDecodeError::InvalidLength {
             expected: 32,
             actual: hex.len(),
@@ -88,10 +109,9 @@ pub fn decode_hex32(hex: &str) -> Result<[u8; 32], HexDecodeError> {
     }
     let mut out = [0u8; 32];
     for (i, chunk) in hex.as_bytes().chunks(2).enumerate() {
-        let hi = char_to_nibble(chunk[0])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
-        let lo = char_to_nibble(chunk[1])
-            .ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
+        let hi = nibble(chunk[0]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 })?;
+        let lo =
+            nibble(chunk[1]).ok_or_else(|| HexDecodeError::InvalidChar { offset: i * 2 + 1 })?;
         out[i] = (hi << 4) | lo;
     }
     Ok(out)

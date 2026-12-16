@@ -404,15 +404,15 @@ An append refusal after the acknowledgement row leaves the queue and commitment 
 A crash after revocation leaves the loss in place; rerunning revokes any remaining permissions.
 `audit verify` reports each acknowledgement as an `outbox_loss_acknowledged` warning without changing the chain verdict.
 
-**Retired-watch refusal.** A detail that names a retired audit outbox generation reports a change of the commitment of the generation the last carrier binding retired (section 8.4), not of the active queue.
-A holder of that generation wrote after it was retired, so its rows never reach the active queue.
+**Retired-watch refusal.** A detail that names a retired audit outbox generation reports a change to the watched state of the generation the last carrier binding retired (section 8.4).
+The watched store value differs from its value at retirement. This check does not read the retired file.
 The active queue can be intact; `audit verify --profile` reports it as usual.
 Inspect the retired file that the binding's `audit_carriers_bound` row names in `retired_file`, then run the same acknowledgement.
-It reports `expected_rows` from the commitment recorded at retirement and `found_rows` from the commitment the keyring holds now.
-For a retired generation under owner state, `found_rows` is 0.
-It revokes as above, appends the intact active queue, and resets the retired watch to the commitment it observed.
+For a legacy commitment, `expected_rows` and `found_rows` are its counts at retirement and now.
+For an owner-state watch, `expected_rows` is the selected count at retirement and `found_rows` is zero.
+It revokes as above, appends the intact active queue, and resets the retired watch to the state it observed.
 When active and retired losses coexist, `expected_rows` and `found_rows` describe the active queue.
-The same acknowledgement also resets the retired watch to the observed commitment; it leaves no second acknowledgement pending.
+The same acknowledgement also resets the retired watch to the observed state; it leaves no second acknowledgement pending.
 For a watch-only loss under owner state, the acknowledgement records the retired loss and resets the watch; the clean active queue stays unchanged (section 8.6).
 
 ### 8.4 Carrier identities and generations
@@ -444,11 +444,13 @@ identities; run `audit bind-carriers` afterward.
 
 Generation 0 uses `<tip-account>-outbox`; generation G uses
 `<tip-account>-outbox-g<G>`. The retired watch records the generation the last
-binding retired, its commitment at retirement, and the name of the file its
-outbox was retired to. Every bound outbox acquisition compares the recorded
-commitment with the keyring. A changed retired commitment refuses with
-`audit.outbox_rows_missing` (section 8.3, "Retired-watch refusal"), so a holder
-of an earlier file cannot silently change the active generation.
+binding retired, its watched state at retirement, and its retired outbox file name.
+The watched state is a legacy commitment or `owner:sha256:<hex>:<rows>`.
+The owner watch hashes the raw owner value and records the selected row count.
+An ordinary bound outbox acquisition compares the watched value with the keyring.
+A change refuses with `audit.outbox_rows_missing` (section 8.3, "Retired-watch refusal").
+Keyed appends defer this check to the drain. Unreserved keyed appends can change
+the retired file without changing either watched store value.
 
 | Code | Meaning and action |
 | --- | --- |
@@ -459,7 +461,7 @@ of an earlier file cannot silently change the active generation.
 | `audit.carrier_binding_incomplete` | A staged generation exists. Rerun carrier binding with every wallet process stopped. |
 
 The audit verbs report these codes directly as their envelope codes; value verbs report `audit.chain_key_unavailable` with the carrier code at the head of the message. An incomplete binding that an evidence read finds is the exception: the audit verbs report `internal.unexpected_state` with `audit.carrier_binding_incomplete` at the head of the detail. The queue check in `audit verify --profile` can fail with `audit.carrier_replaced`, `audit.carriers_unbound`, or `audit.carrier_identity_unavailable`.
-A held outbox returns `audit.outbox_busy`; a changed retired commitment returns `audit.outbox_rows_missing`.
+A held outbox returns `audit.outbox_busy`; a changed retired watched state returns `audit.outbox_rows_missing`.
 
 ### 8.5 Bind carriers
 
@@ -479,7 +481,7 @@ From the current generation G, which is 0 without a record, it:
 3. Appends `audit_carriers_bound`, recording both generations, the row count,
    and the retired file name.
 4. Stores the three held identities and generation G+1, with generation G's
-   commitment from the verified snapshot as the retired watch.
+   watched state from the verified snapshot as the retired watch.
 5. Renames `<log>.outbox` to `<log>.outbox.retired-g<G>`, then moves the staged
    file to `<log>.outbox` and syncs the directory. When an earlier binding
    already retired generation G, as after a lost carrier record, the retired
@@ -504,7 +506,7 @@ and from `<log>.outbox` before that, and steps 2 to 5 repeat. Those rows are
 verified before anything changes, and the stage stays throughout, so the
 binding remains marked incomplete until the renames finish. That rerun leaves
 the retired watch to the next ordinary acquisition, which refuses while a
-changed retired commitment is not acknowledged.
+changed retired watched state is not acknowledged.
 
 An interrupted binding recognizes a delivery by a holder without owner state
 when its commitment is zero and every source row matches the active log tail
@@ -518,7 +520,7 @@ reports no pending row loss.
 `audit reanchor` and `audit acknowledge-outbox-loss` always take all three
 carriers at their paths with try-locks. When the carriers are not the recorded
 ones, reanchor skips its drain and reports the carrier refusal in `warnings`.
-A changed retired commitment also skips the drain and reports
+A changed retired watched state also skips the drain and reports
 `audit.outbox_rows_missing`. Acknowledgement also resets the retired watch to
 the value it acknowledges. Neither verb records carrier identities; run
 `audit bind-carriers` afterward.
@@ -533,7 +535,7 @@ Each later row carries its queue generation, its position, and a tag under the a
 
 **What refuses.** `audit acknowledge-outbox-loss` records the loss, delivers the authenticated prefix, and discards the remaining rows.
 Without a loss it refuses with `audit.outbox_loss_not_found` before it revokes a permission or writes anything.
-A changed retired commitment is also acknowledged.
+A changed retired watched state is also acknowledged.
 For a watch-only loss, the verb records it and resets the retired watch; the active queue and its commitment stay unchanged.
 A drain refuses a queue whose generation line, positions, or closed batch the owner state does not hold.
 It reports `audit.outbox_rows_missing` or `audit.outbox_unusable` and leaves the queue unchanged.
