@@ -6,13 +6,21 @@
 //! - `pool list [--profile P]` — list channels with cached sequence + status.
 //! - `pool status [--profile P]` — utilisation: free/in-flight/total.
 //!
-//! JSON output by default.
+//! JSON output by default. `pool list` and `pool status` also print tables.
 
 pub mod init;
 pub mod list;
+#[cfg(test)]
+mod output_tests;
 pub mod status;
 
+use std::io::Write;
+
 use clap::{Args, Subcommand};
+use serde::Serialize;
+use stellar_agent_core::envelope::{Envelope, OutputFormat};
+
+use crate::common::render::{escape_for_terminal, exit_code_after_output, write_envelope};
 
 /// `stellar-agent pool ...` command group.
 #[derive(Debug, Args)]
@@ -47,7 +55,7 @@ pub enum PoolSubcommand {
 
     /// Display pool utilisation (free / in-flight / total).
     ///
-    /// Returns a JSON summary of pool utilisation for the current profile.
+    /// Prints a summary of pool utilisation for the current profile.
     Status(status::PoolStatusArgs),
 }
 
@@ -62,6 +70,40 @@ pub async fn run(args: &PoolArgs) -> i32 {
         PoolSubcommand::Init(init_args) => init::run(init_args).await,
         PoolSubcommand::List(list_args) => list::run(list_args).await,
         PoolSubcommand::Status(status_args) => status::run(status_args).await,
+    }
+}
+
+/// Writes `data` in the selected format and returns the exit code.
+fn print_success<T: Serialize>(
+    out: &mut dyn Write,
+    data: T,
+    format: OutputFormat,
+    render_table: fn(&T) -> String,
+) -> i32 {
+    match format {
+        OutputFormat::Table => exit_code_after_output(
+            writeln!(out, "{}", render_table(&data)).and_then(|()| out.flush()),
+            0,
+        ),
+        // `OutputFormat` is `#[non_exhaustive]`; other variants fall back to JSON.
+        _ => write_envelope(out, &Envelope::ok(data), 0),
+    }
+}
+
+/// Writes an error envelope in the selected format and returns exit code 1.
+fn print_error(out: &mut dyn Write, envelope: &Envelope<()>, format: OutputFormat) -> i32 {
+    match (format, &envelope.error) {
+        (OutputFormat::Table, Some(err)) => exit_code_after_output(
+            writeln!(
+                out,
+                "Error: {} — {}",
+                err.code,
+                escape_for_terminal(&err.message)
+            )
+            .and_then(|()| out.flush()),
+            1,
+        ),
+        _ => write_envelope(out, envelope, 1),
     }
 }
 

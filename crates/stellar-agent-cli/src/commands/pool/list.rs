@@ -6,7 +6,11 @@
 //!
 //! # Output
 //!
-//! JSON array of per-channel objects.
+//! A JSON envelope whose `data` holds `pool_size`, `channels` and `note`.
+//! `--output table` prints one line per channel under a header, then the pool
+//! size and the note. A sequence number that could not be read prints as `-`.
+
+use std::io::Write;
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -16,8 +20,9 @@ use stellar_agent_network::NetworkContext;
 use stellar_agent_network::fetch_account;
 use stellar_agent_pool::PoolError;
 
+use super::{print_error, print_success};
 use crate::common::profile_access::{load_profile_reconciled, profile_access_envelope};
-use crate::common::render::render_json;
+use crate::common::render::escape_for_terminal;
 use crate::common::resolve_profile_name;
 
 /// Arguments for `stellar-agent pool list`.
@@ -76,6 +81,31 @@ fn pool_err_to_wallet_err(e: &PoolError) -> WalletError {
     })
 }
 
+fn render_table(result: &PoolListResult) -> String {
+    let mut lines = Vec::new();
+    if result.channels.is_empty() {
+        lines.push("The pool has no channels.".to_owned());
+    } else {
+        lines.push(format!(
+            "{:<5}  {:<56}  sequence_number",
+            "index", "public_key"
+        ));
+        for channel in &result.channels {
+            let sequence_number = channel
+                .sequence_number
+                .map_or_else(|| "-".to_owned(), |n| n.to_string());
+            lines.push(format!(
+                "{:<5}  {:<56}  {sequence_number}",
+                channel.index,
+                escape_for_terminal(&channel.public_key)
+            ));
+        }
+    }
+    lines.push(format!("pool_size: {}", result.pool_size));
+    lines.push(format!("note: {}", escape_for_terminal(result.note)));
+    lines.join("\n")
+}
+
 /// Runs `stellar-agent pool list`.
 ///
 /// Returns `0` on success, `1` on error.
@@ -88,6 +118,11 @@ fn pool_err_to_wallet_err(e: &PoolError) -> WalletError {
 ///
 /// Never panics.
 pub async fn run(args: &PoolListArgs) -> i32 {
+    run_to(args, &mut std::io::stdout()).await
+}
+
+/// [`run`] with its output stream injected, so a test can read the output.
+pub(super) async fn run_to(args: &PoolListArgs, out: &mut (dyn Write + Send)) -> i32 {
     // `--profile`, then `STELLAR_AGENT_PROFILE`, then `"default"`.
     let resolved_profile = resolve_profile_name(args.profile.as_deref());
     // Reconciled: a profile file whose owner-key coordinate names a different
@@ -96,8 +131,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
         Ok(p) => p,
         Err(e) => {
             tracing::debug!(error = %e, "profile access refused");
-            render_json(&profile_access_envelope(&e));
-            return 1;
+            return print_error(out, &profile_access_envelope(&e), args.output);
         }
     };
 
@@ -105,8 +139,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
         Some(c) => c,
         None => {
             let err = pool_err_to_wallet_err(&PoolError::NotInitialised);
-            render_json(&Envelope::<()>::err(&err));
-            return 1;
+            return print_error(out, &Envelope::err(&err), args.output);
         }
     };
 
@@ -114,8 +147,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
     let client = match context.primary_client() {
         Ok(c) => c,
         Err(e) => {
-            render_json(&Envelope::<()>::err(&e));
-            return 1;
+            return print_error(out, &Envelope::err(&e), args.output);
         }
     };
 
@@ -140,8 +172,7 @@ pub async fn run(args: &PoolListArgs) -> i32 {
                concurrent-submission allocator)",
     };
 
-    render_json(&Envelope::ok(result));
-    0
+    print_success(out, result, args.output, render_table)
 }
 
 #[cfg(test)]

@@ -19,7 +19,7 @@ Every command emits a JSON envelope on stdout by default and returns exit code `
 4. Evaluates the operator policy engine for the corresponding tool descriptor. A `Deny` decision refuses with `policy.deny.<code>`. A `RequireApproval` decision refuses with `policy.approval_required`. Neither the CLI nor the MCP server has an approval path for these verbs: the MCP tools refuse the same decision with `policy.approval_required_unsupported`. A policy engine that is configured but cannot be built refuses with its own code, such as `policy.engine_selection_unsigned`, or with `policy.engine_unavailable`. The value-moving operation never runs permissively. After the policy gate and before the signer load, each command acquires the audit writer.
 5. Loads the signing key from the OS keyring entry named by the profile, then signs and submits through the venue adapter. Signing requires a secondary endpoint on the same network and on a host other than the primary's; absence refuses with `smart_account.ledger_witness_unavailable`. Endpoint disagreement beyond two ledgers refuses with `simulation.divergence.ledger_skew`. The simulated ledger height must lie between the lower observation minus two and the higher observation plus two, inclusive. A height below this range permits one unsigned re-simulation against the same pair. A height above it, or a replacement outside it, refuses with `simulation.divergence.ledger_skew`. Recovery runs within the same pre-submit deadline.
 
-These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`) and emit JSON for both values.
+These commands do not accept `--output`; they always emit JSON. The `pool` subcommands accept `--output` (`json` or `table`). `pool init` emits JSON for both values.
 
 ### Network constraint
 
@@ -191,10 +191,12 @@ List every pool channel with its BIP-44 index, public G-strkey, and live on-chai
 
 The output includes a note; see the `in_flight` caveat under `pool status` below.
 
+With `--output table`, the command prints a header and one line per channel, then the pool size and the note. A sequence number that could not be read prints as `-`.
+
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--profile <NAME>` | Profile to load | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--output <FORMAT>` | Output format: `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | Output format: `json` or `table` | Optional | `json` |
 
 Example:
 
@@ -206,10 +208,12 @@ stellar-agent pool list --profile default
 
 Report pool utilization: `initialised`, `pool_size`, `free`, and `in_flight`. Read-only and makes no network call; it reads the persisted pool config and initialization checkpoint. While initialization is pending, `initialised` is false and `pending` carries the channel count, seed readiness, transaction hash when recorded, and `resume_with` command. A pending checkpoint whose receipt is ambiguous or failed also carries `clear_with`, the acknowledgement command resume requires before it will retry. In a fresh CLI invocation `free == pool_size` and `in_flight == 0`. The result carries a note that `free` and `in_flight` reflect the persisted config of a stateless process, not a live allocator; do not read `in_flight: 0` as "safe to flood".
 
+With `--output table`, the command prints one `name: value` line per field. The fields of `pending` print as `pending.<key>`, and a null value prints as `-`.
+
 | Flag | Meaning | Required | Default |
 |---|---|---|---|
 | `--profile <NAME>` | Profile to load | Optional | `STELLAR_AGENT_PROFILE`, else `default` |
-| `--output <FORMAT>` | Output format: `json` or `table`; both emit JSON | Optional | `json` |
+| `--output <FORMAT>` | Output format: `json` or `table` | Optional | `json` |
 
 Example:
 
