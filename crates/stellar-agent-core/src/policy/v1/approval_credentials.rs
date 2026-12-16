@@ -70,6 +70,16 @@ fn entries(item: Option<&Item>) -> Result<Option<Vec<&InlineTable>>, PolicyError
         .map(Some)
 }
 
+fn reject_entry_unknown_fields(entry: &InlineTable) -> Result<(), PolicyError> {
+    if entry
+        .iter()
+        .any(|(key, _)| !APPROVAL_CREDENTIAL_KEYS.contains(&key))
+    {
+        return Err(parse_error(DETAIL_UNKNOWN_FIELD));
+    }
+    Ok(())
+}
+
 /// Refuses an entry key outside [`APPROVAL_CREDENTIAL_KEYS`].
 ///
 /// # Errors
@@ -80,12 +90,7 @@ pub(crate) fn reject_unknown_fields(item: Option<&Item>) -> Result<(), PolicyErr
         return Ok(());
     };
     for entry in array.iter().filter_map(Value::as_inline_table) {
-        if entry
-            .iter()
-            .any(|(key, _)| !APPROVAL_CREDENTIAL_KEYS.contains(&key))
-        {
-            return Err(parse_error(DETAIL_UNKNOWN_FIELD));
-        }
+        reject_entry_unknown_fields(entry)?;
     }
     Ok(())
 }
@@ -115,12 +120,7 @@ pub fn parse_approval_credentials(
     }
     let mut credentials = Vec::with_capacity(entries.len());
     for entry in entries {
-        if entry
-            .iter()
-            .any(|(key, _)| !APPROVAL_CREDENTIAL_KEYS.contains(&key))
-        {
-            return Err(parse_error(DETAIL_UNKNOWN_FIELD));
-        }
+        reject_entry_unknown_fields(entry)?;
         let id = entry
             .get("credential_id_b64url")
             .and_then(Value::as_str)

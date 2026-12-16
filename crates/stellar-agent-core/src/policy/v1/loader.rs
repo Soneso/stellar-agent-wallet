@@ -8,7 +8,7 @@
 //!   [`crate::policy::v1::loader::ScopeId`],
 //!   [`crate::policy::v1::loader::PolicySignature`]) consumed by
 //!   `PolicyEngineV1` and the criteria layer.
-//! - [`crate::policy::v1::loader::load_signed_policy`] — loads a TOML policy
+//! - [`crate::policy::v1::loader::load_signed_policy`]: loads a TOML policy
 //!   file from disk, verifies the owner ed25519 signature, and returns a
 //!   ready-to-use [`crate::policy::v1::loader::PolicyDocument`].
 //! - [`crate::policy::v1::loader::validate_unsigned_policy`]: applies the
@@ -81,9 +81,7 @@ use crate::policy::v1::criteria::{
     MinimumReserveCriterion, PerPeriodCapCriterion, PerTxCapCriterion, RateLimitCriterion,
     RestrictBundleToRecognisedKindsCriterion, TotalBudgetCriterion,
 };
-use crate::policy::v1::schema::{
-    MEMO_BINDING_KEYS, UNLISTED_KEYS, criterion_keys, reject_unknown_keys, validate_policy_keys,
-};
+use crate::policy::v1::schema::validate_policy_keys;
 use crate::policy::v1::signature::{digest, verify};
 use crate::policy::{Decision, DenyReason, PolicyError};
 
@@ -113,8 +111,6 @@ const MAX_APPROVAL_TTL_SECONDS: u32 = 604_800;
 /// Longest accepted `require_approval` reason, in Unicode scalar values.
 const MAX_APPROVAL_REASON_CHARS: usize = 512;
 
-// Re-export serde: used only for the on-disk TOML/JSON representation.
-
 // ─────────────────────────────────────────────────────────────────────────────
 // PolicySignature
 // ─────────────────────────────────────────────────────────────────────────────
@@ -124,7 +120,7 @@ const MAX_APPROVAL_REASON_CHARS: usize = 512;
 /// This type is populated from the on-disk TOML `[signature]` table after the
 /// signature has been cryptographically verified by [`load_signed_policy`].
 /// Constructing a `PolicySignature` outside the loader is technically possible
-/// but does not carry the same "already verified" guarantee — callers that
+/// but does not carry the same "already verified" guarantee; callers that
 /// build `PolicyDocument` structs in tests MUST verify signatures themselves
 /// before depending on the signature field's semantic guarantees.
 ///
@@ -305,7 +301,7 @@ pub struct PolicyRule {
     /// Value criteria deny an opaque-signing call fail-closed
     /// ([`crate::policy::DenyReason::UnsizableValueEffect`]) by default. Setting
     /// `allow_opaque_signing = true` on a rule that matches such a tool is the
-    /// explicit, auditable exemption (design §2.4): the engine treats the
+    /// explicit, auditable exemption: the engine treats the
     /// opaque value as not-applicable for that rule so the rule's own
     /// `decision` governs. It has no effect on non-opaque calls.
     pub allow_opaque_signing: bool,
@@ -453,13 +449,13 @@ impl RuleMatch {
 ///
 /// # Errors
 ///
-/// - [`PolicyError::PolicyFileLoadFailed`] — the file could not be read
+/// - [`PolicyError::PolicyFileLoadFailed`]: the file could not be read
 ///   (I/O error, path does not exist, permission denied).
-/// - [`PolicyError::PolicyFileParseFailed`] — the file contains invalid TOML,
+/// - [`PolicyError::PolicyFileParseFailed`]: the file contains invalid TOML,
 ///   is missing required fields (`version`, `scope`), the `[signature]`
 ///   table is absent or malformed, or the file holds a key outside the policy
 ///   schema (reported before the signature is checked).
-/// - [`PolicyError::OwnerSignatureInvalid`] — the signature in the
+/// - [`PolicyError::OwnerSignatureInvalid`]: the signature in the
 ///   `[signature]` table does not verify against `owner_pubkey` and the
 ///   canonical form of the document. When the digest does not verify, its
 ///   `rules_with_signed_optional_keys` lists the rules that carry `reason`,
@@ -486,7 +482,6 @@ pub fn load_signed_policy(
     owner_pubkey: &[u8; 32],
     network_passphrase: &str,
 ) -> Result<PolicyDocument, PolicyError> {
-    // Step 1: read the file.
     let raw = read_policy_file(path)?;
 
     load_signed_policy_text(&raw, profile_name, owner_pubkey, network_passphrase)
@@ -522,16 +517,11 @@ pub fn load_signed_policy_text(
     owner_pubkey: &[u8; 32],
     network_passphrase: &str,
 ) -> Result<PolicyDocument, PolicyError> {
-    // Step 2: canonical bytes (excludes [signature] table).
     let canon = canonical_bytes(raw)?;
-
-    // Step 3: BLAKE3 digest.
     let d = digest(&canon);
-
-    // Parse the document to extract [signature].
     let doc = DocumentMut::from_str(raw).map_err(|e| PolicyError::toml_syntax(raw, &e))?;
 
-    // Step 4: extract and verify [signature].
+    // Extract `[signature]` before validating schema keys and verifying the signature.
     let sig_item = doc
         .get("signature")
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
@@ -542,13 +532,13 @@ pub fn load_signed_policy_text(
         })?;
     let (owner_id, sig_hex) = extract_signature_fields(sig_item)?;
 
-    // Step 5: the loader refuses keys outside the policy schema before it
-    // decodes and verifies the signature, so an unknown key is reported with
-    // its location even when the signature also fails.
+    // The loader refuses keys outside the policy schema before it decodes and
+    // verifies the signature, so an unknown key is reported with its location
+    // even when the signature also fails.
     validate_policy_keys(&doc)?;
 
-    // Step 6: verify. A failed digest verification names the rules whose
-    // signed optional keys the operator should review before re-signing.
+    // A failed digest verification names the rules whose signed optional keys
+    // the operator should review before re-signing.
     let sig_bytes = decode_hex_sig(&sig_hex, profile_name)?;
     verify(&d, &sig_bytes, owner_pubkey, profile_name).map_err(|err| match err {
         PolicyError::OwnerSignatureInvalid { profile, .. } => PolicyError::OwnerSignatureInvalid {
@@ -558,7 +548,6 @@ pub fn load_signed_policy_text(
         other => other,
     })?;
 
-    // Step 7: parse version, scope, rules.
     let PolicyBody {
         version,
         scope,
@@ -652,7 +641,6 @@ fn parse_policy_body(
     if version == 2 {
         super::verified::sequence(doc)?;
     }
-    super::schema::signed_engine(doc)?;
     super::signature::parse_owner_rotation(doc)?;
     if let Some(table) = super::schema::protections_item(doc)?.and_then(Item::as_table_like) {
         super::approval_origin::parse_fields(table)?;
@@ -672,21 +660,11 @@ fn parse_policy_body(
 fn rules_with_signed_optional_keys(doc: &DocumentMut) -> Vec<usize> {
     let carries =
         |rule: &dyn TableLike| OPTIONAL_RULE_KEYS.iter().any(|key| rule.contains_key(key));
-    match doc.get("rules") {
-        Some(Item::ArrayOfTables(rules)) => rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| carries(*rule))
-            .map(|(idx, _)| idx)
-            .collect(),
-        Some(Item::Value(Value::Array(rules))) => rules
-            .iter()
-            .enumerate()
-            .filter(|(_, rule)| rule.as_inline_table().is_some_and(|rule| carries(rule)))
-            .map(|(idx, _)| idx)
-            .collect(),
-        _ => Vec::new(),
-    }
+    super::schema::indexed_tables(doc.get("rules"))
+        .into_iter()
+        .filter(|(_, rule)| carries(*rule))
+        .map(|(idx, _)| idx)
+        .collect()
 }
 
 fn reject_scope_profile_mismatch(scope: &ScopeId, profile_name: &str) -> Result<(), PolicyError> {
@@ -824,8 +802,6 @@ fn extract_scope(doc: &DocumentMut) -> Result<ScopeId, PolicyError> {
 /// - `"profile:<name>,project:<id>"` → `ScopeId::ProfileProject`
 /// - `"profile:*"` → `ScopeId::AllProfiles`
 fn parse_scope_string(s: &str) -> Result<ScopeId, PolicyError> {
-    // Try profile:*,project: variant first, then profile:*,project,
-    // then plain profile:*.
     let parts: Vec<&str> = s.splitn(2, ',').collect();
     let profile_part = parts[0].trim();
     let project_part = parts.get(1).map(|p| p.trim());
@@ -950,7 +926,6 @@ fn parse_rule(
     network_passphrase: &str,
     version: u32,
 ) -> Result<PolicyRule, PolicyError> {
-    // match clause
     let match_item = table
         .get("match")
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
@@ -958,10 +933,14 @@ fn parse_rule(
         })?;
     let rule_match = parse_rule_match(match_item, idx)?;
 
-    // criteria (may be absent or empty)
-    let criteria = parse_criteria(table.get("criteria"), idx, version)?;
+    let criteria_item =
+        table
+            .get("criteria")
+            .ok_or_else(|| PolicyError::PolicyFileParseFailed {
+                detail: format!("rule[{idx}] missing required `criteria` key"),
+            })?;
+    let criteria = parse_criteria(criteria_item, idx, version)?;
 
-    // decision
     let decision_str = table
         .get("decision")
         .and_then(|v| v.as_str())
@@ -976,8 +955,8 @@ fn parse_rule(
     validate_unlisted(&criteria, idx, &decision, network_passphrase)?;
     validate_total_budget(&criteria, idx, &decision)?;
 
-    // Optional opaque-signing exemption (design §2.4). Absent → false; present
-    // but not a boolean → parse error (fail-closed on a malformed exemption).
+    // Optional opaque-signing exemption. Absent -> false; present but not a
+    // boolean -> parse error (fail-closed on a malformed exemption).
     let allow_opaque_signing = match table.get("allow_opaque_signing") {
         None => false,
         Some(item) => item
@@ -1133,26 +1112,23 @@ fn validate_total_budget(
     Ok(())
 }
 
-/// Iterates the `criteria` TOML array and instantiates each criterion.
+/// Iterates the required `criteria` TOML array and instantiates each criterion.
 ///
-/// Returns an empty vec when the `criteria` key is absent.  Returns an error
-/// when the key is present but is not an array, or when any criterion item
-/// fails to parse.
+/// An empty array returns an empty vector.
 ///
 /// # Errors
 ///
 /// Returns [`PolicyError::PolicyFileParseFailed`] when:
-/// - `criteria` is present but is not a TOML array.
+/// - `criteria` is not a TOML array.
 /// - Any criterion element cannot be parsed (see [`parse_criterion`]).
 fn parse_criteria(
-    item: Option<&Item>,
+    item: &Item,
     rule_idx: usize,
     version: u32,
 ) -> Result<Vec<Box<dyn Criterion>>, PolicyError> {
     let array = match item {
-        None => return Ok(vec![]),
-        Some(Item::Value(toml_edit::Value::Array(a))) => a,
-        Some(_) => {
+        Item::Value(toml_edit::Value::Array(a)) => a,
+        _ => {
             return Err(PolicyError::PolicyFileParseFailed {
                 detail: format!("rule[{rule_idx}] `criteria` must be an array"),
             });
@@ -1221,7 +1197,6 @@ fn parse_criterion(
 ) -> Result<Box<dyn Criterion>, PolicyError> {
     let loc = format!("rule[{rule_idx}].criteria[{criterion_idx}]");
 
-    // The element must be an inline table.
     let table = match item {
         Item::Value(toml_edit::Value::InlineTable(t)) => t,
         _ => {
@@ -1233,18 +1208,11 @@ fn parse_criterion(
         }
     };
 
-    // Require a `kind` string field.
     let kind = table.get("kind").and_then(|v| v.as_str()).ok_or_else(|| {
         PolicyError::PolicyFileParseFailed {
             detail: format!("{loc}: missing required `kind` field"),
         }
     })?;
-
-    // A kind is supported only together with its closed key set, so every
-    // parsed kind has its keys checked.
-    if criterion_keys(kind).is_none() {
-        return Err(unknown_criterion_kind(&loc));
-    }
 
     let v2_only = match kind {
         "total_budget" | "balance_floor" | "memo_binding" => Some(kind),
@@ -1295,30 +1263,13 @@ fn parse_criterion(
         }
         "per_tx_cap" => {
             let asset = require_str(table, "asset", &loc)?;
-            let max_stroops = require_i128(table, "max_stroops", &loc)?;
-            if max_stroops < 0 {
-                return Err(PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_stroops` must be non-negative"),
-                });
-            }
+            let max_stroops = require_nonnegative_i128(table, "max_stroops", &loc)?;
             Ok(Box::new(PerTxCapCriterion::new(asset, max_stroops)))
         }
         "per_period_cap" => {
             let asset = require_str(table, "asset", &loc)?;
-            let window_str = require_str(table, "window", &loc)?;
-            let window =
-                Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!(
-                        "{loc}: `window` is not accepted; \
-                     valid values: 1m, 5m, 1h, 1d, 1w"
-                    ),
-                })?;
-            let max_stroops = require_i128(table, "max_stroops", &loc)?;
-            if max_stroops < 0 {
-                return Err(PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_stroops` must be non-negative"),
-                });
-            }
+            let window = require_window(table, &loc)?;
+            let max_stroops = require_nonnegative_i128(table, "max_stroops", &loc)?;
             Ok(Box::new(PerPeriodCapCriterion::new(
                 asset,
                 window,
@@ -1326,19 +1277,8 @@ fn parse_criterion(
             )))
         }
         "rate_limit" => {
-            let window_str = require_str(table, "window", &loc)?;
-            let window =
-                Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!(
-                        "{loc}: `window` is not accepted; \
-                     valid values: 1m, 5m, 1h, 1d, 1w"
-                    ),
-                })?;
-            let max_calls_raw = require_i64(table, "max_calls", &loc)?;
-            let max_calls =
-                u32::try_from(max_calls_raw).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_calls` must fit in u32"),
-                })?;
+            let window = require_window(table, &loc)?;
+            let max_calls = require_u32(table, "max_calls", &loc)?;
             Ok(Box::new(RateLimitCriterion::new(window, max_calls)))
         }
         "counterparty_allowlist" => {
@@ -1385,8 +1325,7 @@ fn parse_criterion(
                     }
                 }
             }
-            // `gate_inflows`: KNOWN_ISSUER-only opt-in, absent → false so
-            // existing policy files parse unchanged.
+            // `gate_inflows`: KNOWN_ISSUER-only opt-in; defaults to `false`.
             let gate_inflows = match table.get("gate_inflows") {
                 None => false,
                 Some(item) => item
@@ -1412,11 +1351,7 @@ fn parse_criterion(
             Ok(Box::new(MinimumReserveCriterion::new(margin_stroops)))
         }
         "inner_invocation_count_cap" => {
-            let max_count_raw = require_i64(table, "max_count", &loc)?;
-            let max_count =
-                u32::try_from(max_count_raw).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_count` must fit in u32"),
-                })?;
+            let max_count = require_u32(table, "max_count", &loc)?;
             Ok(Box::new(InnerInvocationCountCapCriterion { max_count }))
         }
         "bundle_aggregate_cap" => {
@@ -1443,28 +1378,11 @@ fn parse_criterion(
                 enabled,
             }))
         }
-        // ── bundle-variant extensions ────────────────────────────────────────
-        //
-        // These are additive criterion types for multicall-aware policy rules.
-        // They do NOT change the semantics of per_period_cap / per_tx_cap /
-        // rate_limit — those existing criteria continue to fire only on
-        // stellar_pay / stellar_create_account / etc.
+        // Bundle-level criteria for multicall rules.
         "bundle_per_period_cap" => {
             let asset = require_str(table, "asset", &loc)?;
-            let window_str = require_str(table, "window", &loc)?;
-            let window =
-                Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!(
-                        "{loc}: `window` is not accepted; \
-                         valid values: 1m, 5m, 1h, 1d, 1w"
-                    ),
-                })?;
-            let max_stroops = require_i128(table, "max_stroops", &loc)?;
-            if max_stroops < 0 {
-                return Err(PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_stroops` must be non-negative"),
-                });
-            }
+            let window = require_window(table, &loc)?;
+            let max_stroops = require_nonnegative_i128(table, "max_stroops", &loc)?;
             Ok(Box::new(BundlePerPeriodCapCriterion::new(
                 asset,
                 window,
@@ -1473,28 +1391,12 @@ fn parse_criterion(
         }
         "bundle_per_tx_cap" => {
             let asset = require_str(table, "asset", &loc)?;
-            let max_stroops = require_i128(table, "max_stroops", &loc)?;
-            if max_stroops < 0 {
-                return Err(PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_stroops` must be non-negative"),
-                });
-            }
+            let max_stroops = require_nonnegative_i128(table, "max_stroops", &loc)?;
             Ok(Box::new(BundlePerTxCapCriterion::new(asset, max_stroops)))
         }
         "bundle_rate_limit" => {
-            let window_str = require_str(table, "window", &loc)?;
-            let window =
-                Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!(
-                        "{loc}: `window` is not accepted; \
-                         valid values: 1m, 5m, 1h, 1d, 1w"
-                    ),
-                })?;
-            let max_calls_raw = require_i64(table, "max_calls", &loc)?;
-            let max_calls =
-                u32::try_from(max_calls_raw).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!("{loc}: `max_calls` must fit in u32"),
-                })?;
+            let window = require_window(table, &loc)?;
+            let max_calls = require_u32(table, "max_calls", &loc)?;
             Ok(Box::new(BundleRateLimitCriterion::new(window, max_calls)))
         }
         "quorum_satisfied" => Ok(Box::new(
@@ -1539,7 +1441,6 @@ fn parse_unlisted(item: &Value, loc: &str) -> Result<UnlistedMode, PolicyError> 
         .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!("{loc}: must be an inline table"),
         })?;
-    reject_unknown_keys(table, UNLISTED_KEYS, Some(&loc), "an `unlisted` table")?;
     let mode = match table.get("mode") {
         None => "deny",
         Some(mode) => mode
@@ -1564,13 +1465,7 @@ fn parse_unlisted(item: &Value, loc: &str) -> Result<UnlistedMode, PolicyError> 
         "budget" => {
             let per_tx_stroops = require_nonnegative_i128(table, "per_tx_stroops", &loc)?;
             let per_period_stroops = require_nonnegative_i128(table, "per_period_stroops", &loc)?;
-            let window_str = require_str(table, "window", &loc)?;
-            let window =
-                Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
-                    detail: format!(
-                        "{loc}: `window` is not accepted; valid values: 1m, 5m, 1h, 1d, 1w"
-                    ),
-                })?;
+            let window = require_window(table, &loc)?;
             let asset = match table.get("asset") {
                 None => "native".to_owned(),
                 Some(asset) => asset.as_str().map(ToOwned::to_owned).ok_or_else(|| {
@@ -1620,7 +1515,6 @@ fn parse_memo_bindings(
                 .ok_or_else(|| PolicyError::PolicyFileParseFailed {
                     detail: format!("{at}: must be an inline table"),
                 })?;
-        reject_unknown_keys(binding, MEMO_BINDING_KEYS, Some(&at), "a binding")?;
         let destination = require_str(binding, "destination", &at)?;
         let kind = require_str(binding, "kind", &at)?;
         let value = match binding.get("value") {
@@ -1712,12 +1606,28 @@ fn require_i64(table: &toml_edit::InlineTable, key: &str, loc: &str) -> Result<i
         })
 }
 
+/// Extracts a required `u32` count field from a criterion inline table.
+fn require_u32(table: &toml_edit::InlineTable, key: &str, loc: &str) -> Result<u32, PolicyError> {
+    let raw = require_i64(table, key, loc)?;
+    u32::try_from(raw).map_err(|_| PolicyError::PolicyFileParseFailed {
+        detail: format!("{loc}: `{key}` must fit in u32"),
+    })
+}
+
+/// Extracts and parses a required `window` string field from a criterion inline table.
+fn require_window(table: &toml_edit::InlineTable, loc: &str) -> Result<Window, PolicyError> {
+    let window_str = require_str(table, "window", loc)?;
+    Window::parse(&window_str).map_err(|_| PolicyError::PolicyFileParseFailed {
+        detail: format!("{loc}: `window` is not accepted; valid values: 1m, 5m, 1h, 1d, 1w"),
+    })
+}
+
 /// Extracts a required integer field (as `i128`) from a criterion inline
 /// table.
 ///
 /// Accepts either TOML's native integer type (bounded to `i64`, widened
 /// losslessly) or a decimal string, so a cap that must exceed `i64::MAX`
-/// (e.g. an i128 token quantity) can still be expressed — TOML has no native
+/// (e.g. an i128 token quantity) can still be expressed; TOML has no native
 /// i128 integer literal.  This mirrors the `bundle_aggregate_cap` /
 /// `max_amount` convention already used for i128 fields in this loader.
 ///
@@ -1787,7 +1697,7 @@ fn require_bool(table: &toml_edit::InlineTable, key: &str, loc: &str) -> Result<
 ///
 /// Returns `None` when the key is absent; returns `Some(s)` when present and a
 /// string.  Returns `None` (rather than an error) when the value is not a
-/// string — callers that need strict validation should use [`require_str`].
+/// string; callers that need strict validation should use [`require_str`].
 fn optional_str(table: &toml_edit::InlineTable, key: &str) -> Option<String> {
     table
         .get(key)
@@ -1835,25 +1745,18 @@ fn parse_rule_match(item: &Item, idx: usize) -> Result<RuleMatch, PolicyError> {
 
 /// Extracts a string field from an inline `match = {}` table or accepted `[rules.match]` table.
 fn extract_str_field_from_item(item: &Item, key: &str, idx: usize) -> Result<String, PolicyError> {
-    match item {
-        Item::Value(toml_edit::Value::InlineTable(t)) => t
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| PolicyError::PolicyFileParseFailed {
-                detail: format!("rule[{idx}] `match.{key}` must be a string"),
-            }),
-        Item::Table(t) => t
-            .get(key)
-            .and_then(|v| v.as_str())
-            .map(ToOwned::to_owned)
-            .ok_or_else(|| PolicyError::PolicyFileParseFailed {
-                detail: format!("rule[{idx}] `match.{key}` must be a string"),
-            }),
-        _ => Err(PolicyError::PolicyFileParseFailed {
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| PolicyError::PolicyFileParseFailed {
             detail: format!("rule[{idx}] `match` must be an inline table"),
-        }),
-    }
+        })?;
+    table
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| PolicyError::PolicyFileParseFailed {
+            detail: format!("rule[{idx}] `match.{key}` must be a string"),
+        })
 }
 
 fn reject_empty_match_field(value: &str, key: &str, idx: usize) -> Result<(), PolicyError> {
@@ -1916,7 +1819,7 @@ fn parse_optional_ttl_secs(
 
 /// Parses a `decision` string into a [`Decision`] variant.
 ///
-/// The `"deny"` keyword maps to [`DenyReason::ExplicitRuleDeny`] — an
+/// The `"deny"` keyword maps to [`DenyReason::ExplicitRuleDeny`], an
 /// operator-explicit deny that is distinct from the engine's default-deny
 /// fallback ([`DenyReason::NoMatchingRule`]).  The distinction matters at the
 /// wire layer: the dispatch gate emits different wire codes for each.
@@ -3846,8 +3749,6 @@ decision = "require_approval"
         );
 
         let missing_criteria = APPROVAL_BODY.replace("criteria = []\n", "");
-        let doc = DocumentMut::from_str(&missing_criteria).unwrap();
-        assert!(parse_policy_body(&doc, "alice", TESTNET_PASSPHRASE).is_ok());
         assert!(
             matches!(
                 validate_unsigned_policy(&missing_criteria, "alice", TESTNET_PASSPHRASE),

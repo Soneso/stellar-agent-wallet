@@ -55,10 +55,6 @@ pub enum InnerOpDescriptor {
     /// Any inner that fails SAC recognition falls through to `Generic`.
     /// [`crate::policy::v1::criteria::restrict_bundle_to_recognised_kinds::RestrictBundleToRecognisedKindsCriterion`]
     /// denies bundles containing this variant when enabled.
-    ///
-    /// The `arg_count` field has been deliberately omitted: counting raw args would
-    /// require a `u8` truncation (`usize → u8`) that is unsound for arg lists
-    /// longer than 255, and the count is not used by any criterion.
     Generic {
         /// Target strkey, or the name of an unsupported address variant.
         target: String,
@@ -110,11 +106,9 @@ pub struct BundleStateOverlay {
 impl BundleStateOverlay {
     /// Returns the accumulated stroops for `state_key`, or `0` when absent.
     ///
-    /// This is a `pub(crate)` method.  Only criteria within `stellar-agent-core`
-    /// (specifically `per_period_cap` and `rate_limit`) call this to read back
-    /// the overlay they wrote via [`accumulate`].  External code has no
-    /// legitimate read use case; reading without understanding the key-shape
-    /// convention would yield misleading results.
+    /// Called by `rate_limit` and [`Self::checked_get`] to read back values
+    /// written via [`Self::accumulate`]; `per_period_cap` reads through
+    /// [`Self::checked_get`].
     #[must_use]
     pub(crate) fn get(&self, state_key: &StateKey) -> i128 {
         self.per_key_accumulated_stroops
@@ -228,7 +222,7 @@ pub fn decompose_bundle_calls(
                     crate::sc_address::scaddress_destination_strkey(to),
                 )
             {
-                let amount = (i128::from(parts.hi) << 64) | i128::from(parts.lo);
+                let amount = (i128::from(parts.hi) << u64::BITS) | i128::from(parts.lo);
                 if amount >= 0 {
                     return InnerOpDescriptor::TokenTransfer {
                         asset: target,
@@ -303,6 +297,18 @@ mod tests {
             assert_eq!(recipient, &scaddress_to_strkey(&to).unwrap());
             assert_eq!(*amount, 30);
         }
+        let mut wide = transfer(wallet.clone(), account());
+        wide.args = vec![
+            ScVal::Address(wallet.clone()),
+            ScVal::Address(account()),
+            ScVal::I128(Int128Parts { hi: 1, lo: 30 }),
+        ]
+        .try_into()
+        .unwrap();
+        assert!(matches!(
+            decompose_bundle_calls(&[wide], &wallet)[0],
+            InnerOpDescriptor::TokenTransfer { amount, .. } if amount == (1i128 << 64) | 30
+        ));
     }
 
     #[test]
@@ -432,7 +438,7 @@ mod tests {
     }
 
     /// A value strictly greater than `i64::MAX` must accumulate exactly, with
-    /// no narrowing clamp to `i64::MAX` — the overlay stores an on-chain
+    /// no narrowing clamp to `i64::MAX`: the overlay stores an on-chain
     /// `i128` token quantity directly.
     #[test]
     fn overlay_accumulate_and_get_round_trips_value_beyond_i64_max() {

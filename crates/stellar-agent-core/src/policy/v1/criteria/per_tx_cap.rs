@@ -171,17 +171,6 @@ pub(super) fn checked_asset_debit_sum(
     criterion: &str,
     overflow: &DenyReason,
 ) -> Result<AssetDebitSum, PolicyError> {
-    debit_sum(ctx, asset, criterion, |sum, amount| {
-        sum.checked_add(amount).ok_or_else(|| overflow.clone())
-    })
-}
-
-fn debit_sum(
-    ctx: &EvalContext<'_>,
-    asset: &str,
-    criterion: &str,
-    add: impl Fn(i128, i128) -> Result<i128, DenyReason>,
-) -> Result<AssetDebitSum, PolicyError> {
     let tool_name = ctx.tool.name.as_str();
 
     let criterion_asset = asset_normalise(asset);
@@ -220,10 +209,10 @@ fn debit_sum(
                 ),
             })?;
         matched = true;
-        sum = match add(sum, amount) {
-            Ok(sum) => sum,
-            Err(reason) => return Ok(AssetDebitSum::Deny(reason)),
+        let Some(next) = sum.checked_add(amount) else {
+            return Ok(AssetDebitSum::Deny(overflow.clone()));
         };
+        sum = next;
     }
 
     // A call with no matching debit leaves this asset unconstrained.
@@ -286,7 +275,7 @@ mod tests {
             profile_name: "alice",
             profile,
             // Mirror the dispatch gate: derive the value descriptor from the
-            // same args the criterion now reads through ctx.value.
+            // same args the criterion reads through ctx.value.
             value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
             account_view: None,
             identity_view: None,
@@ -491,7 +480,7 @@ mod tests {
         );
     }
 
-    // ── Real production args shapes (resolved-key re-point) ────────────────
+    // ── Production args shapes (resolved keys) ─────────────────────────────
 
     /// Simulate-time `stellar_pay` args_value shape when the caller used
     /// `amount_in_stroops` (exact fields `stellar_pay`'s handler emits).
@@ -547,7 +536,7 @@ mod tests {
     }
 
     /// A cap configured for a NON-native asset must apply and deny on a pay
-    /// simulate args_value carrying that same asset — pins the asset-match
+    /// simulate args_value carrying that same asset: pins the asset-match
     /// branch through the resolved `amount_stroops` key (not just the
     /// legacy-shape tests above, which only exercise the native path).
     #[test]
@@ -580,7 +569,7 @@ mod tests {
     }
 
     /// A cap configured for a DIFFERENT non-native asset must not apply to a
-    /// pay simulate args_value carrying a distinct asset — the asset mismatch
+    /// pay simulate args_value carrying a distinct asset; the asset mismatch
     /// branch is still reachable through the resolved key.
     #[test]
     #[serial_test::serial]
@@ -665,7 +654,7 @@ mod tests {
     }
 
     /// Simulate-time `stellar_create_account` args_value shape: ONLY
-    /// `starting_balance_stroops` is ever present — the legacy
+    /// `starting_balance_stroops` is present; the legacy
     /// `starting_balance` key never appears in production args.
     #[test]
     #[serial_test::serial]
@@ -738,9 +727,8 @@ mod tests {
         );
     }
 
-    /// Regression: the legacy unit-string-only shape (no resolved key present
-    /// at all) must still evaluate to the identical verdict as before this
-    /// re-point.
+    /// The legacy unit-string-only shape (no resolved key present) denies
+    /// when the amount exceeds the cap.
     #[test]
     #[serial_test::serial]
     fn legacy_amount_only_shape_still_evaluates_identically() {
@@ -801,7 +789,7 @@ mod tests {
 
     /// A `MovesValue` tool the descriptor derivation has not classified
     /// (`derive_value_class` falls through to `ReadOnly` for any name outside
-    /// its match arms) must deny fail-closed rather than passing silently —
+    /// its match arms) must deny fail-closed rather than passing silently:
     /// this is a forgotten/failed population, not a legitimate no-op.
     #[test]
     #[serial_test::serial]
@@ -962,13 +950,12 @@ mod tests {
         );
     }
 
-    // ── Path-payment debit sizing (#51) ─────────────────────────────────────
+    // ── Path-payment debit sizing ───────────────────────────────────────────
     //
-    // These gate-level tests drive the REAL authoritative_args shape
+    // These gate-level tests drive the authoritative_args shape
     // `envelope_decode::decode_pay_args` produces for a path payment (see
     // `envelope_decode.rs`'s `path_payment_strict_receive_debit_is_send_side_not_dest_side`
-    // KAT), through `derive_value_class`, through the criterion — proving the
-    // fix end-to-end rather than only at the decoder or the derivation layer.
+    // KAT) through `derive_value_class` and the criterion end to end.
 
     /// A `stellar_pay_commit` path-payment envelope send-side is native XLM
     /// (send_max = 60 XLM), destination-side is USDC (dest_amount = 50 USDC).
@@ -987,9 +974,9 @@ mod tests {
         let args = json!({
             "source": "GAAA",
             "destination": "GBBB",
-            "amount_stroops": "600000000",       // 60 XLM send_max — the debit
+            "amount_stroops": "600000000",       // 60 XLM send_max (the debit)
             "asset": "native",
-            "dest_amount_stroops": "500000000",  // 50 USDC dest_amount — informational
+            "dest_amount_stroops": "500000000",  // 50 USDC dest_amount (informational)
             "dest_asset": "USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
         });
         let ctx = make_ctx(&tool, &profile, &args, &store);
@@ -1002,7 +989,7 @@ mod tests {
     }
 
     /// The SAME envelope against a cap configured on the destination asset
-    /// (USDC) must NOT bind — the destination-side leg carries no debit, so a
+    /// (USDC) must NOT bind: the destination-side leg carries no debit, so a
     /// USDC per_tx_cap is not applicable to this call at all.
     #[test]
     #[serial_test::serial]

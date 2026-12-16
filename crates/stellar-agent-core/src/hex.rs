@@ -117,6 +117,15 @@ fn decode_hex32_with(
     Ok(out)
 }
 
+/// Decodes a 64-char lowercase hex string into exactly 32 bytes.
+pub(crate) fn decode_hex32_lowercase(hex: &str) -> Result<[u8; 32], HexDecodeError> {
+    let out = decode_hex32(hex)?;
+    if let Some(offset) = hex.bytes().position(|b| b.is_ascii_uppercase()) {
+        return Err(HexDecodeError::InvalidChar { offset });
+    }
+    Ok(out)
+}
+
 /// Renders the first 8 bytes of a 32-byte Wasm hash as 16 lowercase hex
 /// characters.
 ///

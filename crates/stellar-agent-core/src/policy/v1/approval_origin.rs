@@ -124,13 +124,7 @@ fn valid_port(port: &str) -> bool {
 /// other than 64.
 fn parse_pin(item: &Item) -> Result<[u8; 32], PolicyError> {
     let text = item.as_str().ok_or_else(pin_error)?;
-    if !text
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(pin_error());
-    }
-    crate::hex::decode_hex32(text).map_err(|_| pin_error())
+    crate::hex::decode_hex32_lowercase(text).map_err(|_| pin_error())
 }
 
 /// Parses the origin and the pin of a `[mainnet]` table; `None` for an

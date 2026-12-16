@@ -227,15 +227,7 @@ fn parse(raw: &str) -> Result<Pin, PinError> {
     if wire.v != POLICY_PIN_VERSION {
         return Err(malformed("the pin version is not 1"));
     }
-    if wire.digest.len() != 64
-        || !wire
-            .digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
-        return Err(malformed("the digest is not 64 lowercase hex characters"));
-    }
-    let digest = crate::hex::decode_hex32(&wire.digest)
+    let digest = crate::hex::decode_hex32_lowercase(&wire.digest)
         .map_err(|_| malformed("the digest is not 64 lowercase hex characters"))?;
     let owner = stellar_strkey::ed25519::PublicKey::from_string(&wire.owner)
         .map_err(|_| malformed("the owner is not a G-strkey"))?

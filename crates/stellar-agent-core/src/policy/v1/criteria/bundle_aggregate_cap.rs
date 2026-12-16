@@ -67,8 +67,8 @@ use crate::policy::{DenyReason, PolicyError};
 /// ```
 #[derive(Debug)]
 pub struct BundleAggregateCapCriterion {
-    /// Asset filter.  `Some("CODE:GISSUER")` — only that asset contributes to
-    /// the sum.  `None` — all `TokenTransfer` inners contribute (cross-asset).
+    /// Asset filter. `Some("CODE:GISSUER")`: only that asset contributes to
+    /// the sum. `None`: all `TokenTransfer` inners contribute (cross-asset).
     pub asset: Option<String>,
     /// Maximum aggregate transfer amount (`i128`; same scale as
     /// [`InnerOpDescriptor::TokenTransfer::amount`]).
@@ -80,7 +80,7 @@ impl Criterion for BundleAggregateCapCriterion {
         "bundle_aggregate_cap"
     }
 
-    /// Returns `true` — this criterion sums across all inners and must run once
+    /// Returns `true`: this criterion sums across all inners and must run once
     /// at bundle-level with the full bundle available.  It is skipped at
     /// per-inner evaluation; its `evaluate` already short-circuits with
     /// `Ok(None)` when `ctx.bundle` is `None`.
@@ -92,9 +92,9 @@ impl Criterion for BundleAggregateCapCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — `ctx.bundle` is `None` (single-tx), or the sum of
+    /// - `Ok(None)`: `ctx.bundle` is `None` (single-tx), or the sum of
     ///   matching `TokenTransfer` amounts does not exceed `max_amount`.
-    /// - `Ok(Some(DenyReason::BundleAggregateCapExceeded { .. }))` — the sum
+    /// - `Ok(Some(DenyReason::BundleAggregateCapExceeded { .. }))`: the sum
     ///   exceeds `max_amount`.
     ///
     /// # Errors
@@ -390,7 +390,7 @@ mod tests {
         let args = serde_json::Value::Null;
         let criterion = BundleAggregateCapCriterion {
             asset: None,
-            max_amount: 0, // cap=0 — would deny any real bundle
+            max_amount: 0, // cap=0: refuses positive matching amounts
         };
 
         let ctx = make_ctx_with_bundle(&tool, &profile, &args, &store, None);

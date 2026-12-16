@@ -1743,6 +1743,19 @@ fn minimum_authorization_ttl_endpoints_pass() {
         doc["mainnet"]["authorization_ttl_seconds"] = value(ttl);
         mainnet_minimum::validate(&doc, &profile, "operator").unwrap();
     }
+    let mut doc = FULL.parse::<DocumentMut>().unwrap();
+    doc["mainnet"]["authorization_ttl_seconds"] = value(121);
+    let ttl_outcome = mainnet_minimum::evaluate(&doc, &profile, "operator")
+        .into_iter()
+        .find(|o| o.requirement == "ttl")
+        .unwrap();
+    assert_eq!(
+        ttl_outcome.status,
+        RequirementStatus::Failed {
+            rules: Vec::new(),
+            detail: "authorization_ttl_seconds must be between 1 and 120".to_owned(),
+        }
+    );
 }
 
 #[test]

@@ -87,6 +87,12 @@ impl RateLimitCriterion {
             max_calls: self.max_calls,
         }
     }
+
+    /// Derives the sliding-window `StateKey` for this criterion (scope
+    /// specificity 1, bucket `"rate_limit"`, and the configured window).
+    fn state_key(&self, profile_name: &str) -> StateKey {
+        StateKey::new(profile_name, 1, "rate_limit", self.window.as_secs())
+    }
 }
 
 impl Criterion for RateLimitCriterion {
@@ -105,7 +111,7 @@ impl Criterion for RateLimitCriterion {
     /// count in the window is already at or above `max_calls`.
     ///
     /// Unlike amount caps, this criterion applies to every recognised tool call
-    /// regardless of the specific tool — the rule match clause filters which
+    /// regardless of the specific tool; the rule match clause filters which
     /// tools the rule applies to.
     ///
     /// # Errors
@@ -114,15 +120,7 @@ impl Criterion for RateLimitCriterion {
     /// detects clock skew exceeding 30 seconds against `ctx.now_ms`.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         let now_ms = ctx.now_ms;
-
-        let state_key = StateKey::new(
-            ctx.profile_name,
-            // Scope specificity 1 (AllProfiles) is the default; the dispatch
-            // site can supply a narrower resolved specificity via EvalContext.
-            1,
-            "rate_limit",
-            self.window.as_secs(),
-        );
+        let state_key = self.state_key(ctx.profile_name);
 
         let (_, calls_in_window_recorded) = ctx
             .state_store
@@ -141,14 +139,7 @@ impl Criterion for RateLimitCriterion {
             .map(|view| view.overlay.get(&state_key))
             .unwrap_or(0);
 
-        // `.max(0)` is defence-in-depth: `BundleStateOverlay::accumulate` uses
-        // `i128::saturating_add` with positive addends (call counts), so the
-        // overlay value should never be negative.  The clamp protects against
-        // future criterion implementations that might accumulate negative amounts
-        // via `accumulate_overlay`, preventing a negative overlay from
-        // under-counting the window total and silently raising the effective cap.
-        // The subsequent saturating cast to u32 handles any `i128` value that
-        // would overflow u32.
+        // Clamp negative overlay values to 0 and saturate above u32::MAX.
         let calls_in_window = calls_in_window_recorded
             .saturating_add(u32::try_from(bundle_accumulated_calls.max(0)).unwrap_or(u32::MAX));
 
@@ -168,8 +159,8 @@ impl Criterion for RateLimitCriterion {
     /// Accumulates one call count into the overlay using the SAME `StateKey`
     /// as `evaluate`.
     ///
-    /// Derives `StateKey::new(ctx.profile_name, 1, "rate_limit", window_secs)` —
-    /// matching the key constructed in `evaluate` — so that the overlay write is
+    /// Derives `StateKey::new(ctx.profile_name, 1, "rate_limit", window_secs)`
+    /// (matching the key constructed in `evaluate`), so that the overlay write is
     /// guaranteed to be read back correctly on the next inner's `evaluate` call.
     ///
     /// Each inner in a bundle that passes `evaluate` contributes exactly 1 call
@@ -181,8 +172,8 @@ impl Criterion for RateLimitCriterion {
         _inner: &InnerOpDescriptor,
         overlay: &mut BundleStateOverlay,
     ) {
-        // Derive the SAME state key as evaluate() uses — guarantees read-key equality.
-        let state_key = StateKey::new(ctx.profile_name, 1, "rate_limit", self.window.as_secs());
+        // Derive the same state key as evaluate() to guarantee read-key equality.
+        let state_key = self.state_key(ctx.profile_name);
         // Each passing inner counts as one call.
         overlay.accumulate(state_key, 1);
     }
@@ -190,21 +181,14 @@ impl Criterion for RateLimitCriterion {
     /// Appends one call-count entry (unit weight 1) into `ctx.state_store` for
     /// every confirmed call under a matched rule, using the SAME `StateKey`
     /// derivation `evaluate` uses. Unlike [`crate::policy::v1::criteria::per_period_cap::PerPeriodCapCriterion`],
-    /// this criterion applies unconditionally (it counts calls, not value) —
+    /// this criterion applies unconditionally (it counts calls, not value);
     /// it fires on the single-tx path regardless of `ctx.value`. Bundle-path
     /// per-inner counting is handled by `BundleRateLimitCriterion` instead
-    /// (this criterion's `evaluate` is not called at bundle level either — see
+    /// (this criterion's `evaluate` is not called at bundle level either; see
     /// its per-tool-call scoping).
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let entry = self.size(ctx, ctx.now_ms)?;
-        if let Some(entry) = &entry {
-            ctx.state_store
-                .append(entry.key(), entry.timestamp_ms(), entry.amount())
-                .map_err(|error| PolicyError::CriterionEvaluationFailed {
-                    detail: format!("rate_limit: record_confirmed state store error: {error}"),
-                })?;
-        }
-        Ok(entry.into_iter().collect())
+        super::append_window_entry(ctx, entry, self.kind())
     }
 
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
@@ -213,7 +197,7 @@ impl Criterion for RateLimitCriterion {
         if ctx.bundle.is_some() {
             return Ok(None);
         }
-        let state_key = StateKey::new(ctx.profile_name, 1, "rate_limit", self.window.as_secs());
+        let state_key = self.state_key(ctx.profile_name);
         Ok(Some(WindowEntry::new(
             state_key,
             now_ms,
@@ -323,7 +307,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 5);
-        let key = StateKey::new("alice", 1, "rate_limit", 60);
+        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
         let t = now_ms() - 1_000;
         // 4 calls already recorded → 5th call is within limit (4 < 5).
         for _ in 0..4 {
@@ -346,7 +330,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 5);
-        let key = StateKey::new("alice", 1, "rate_limit", 60);
+        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
         let t = now_ms() - 1_000;
         // 5 calls already recorded → the 6th call would exceed the cap.
         for _ in 0..5 {
@@ -372,7 +356,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 3);
-        let key = StateKey::new("alice", 1, "rate_limit", 60);
+        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
 
         // Insert 3 old calls outside the window.
         let ancient = now_ms().saturating_sub(120_000); // 2 minutes ago
@@ -403,9 +387,17 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 5);
-        let key = StateKey::new("alice", 1, "rate_limit", 60);
+        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
         // Insert a future entry with clock skew > 30 seconds.
-        store.append_pending(&key, now_ms() + 31_000, 1).unwrap();
+        store
+            .append_pending(
+                &key,
+                now_ms()
+                    + crate::policy::v1::criteria::state_store::CLOCK_SKEW_TOLERANCE_MS
+                    + 1_000,
+                1,
+            )
+            .unwrap();
         let args = json!({});
         let ctx = make_ctx(&tool, &profile, &args, &store);
         let result = criterion.evaluate(&ctx);
@@ -429,15 +421,13 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 5);
-        let key = StateKey::new("alice", 1, "rate_limit", 60);
+        let key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
         let t = now_ms() - 1_000;
         // 4 calls already recorded.
         for _ in 0..4 {
             store.append(&key, t, 1).unwrap();
         }
-        // Single-tx with bundle=None — overlay contributes 0, so 4+1 pending =
-        // 5 which is NOT >= 5 by one-call-ahead semantics... wait: 4 recorded
-        // means 4 < 5 so the next call is allowed.
+        // Single-tx with bundle=None: overlay contributes 0, so 4 < 5 allows the next call.
         let args = json!({});
         let ctx = make_ctx(&tool, &profile, &args, &store); // bundle=None
         let result = criterion.evaluate(&ctx).unwrap();
@@ -458,11 +448,11 @@ mod tests {
         use crate::policy::v1::bundle::{BundleStateOverlay, BundleView};
 
         let tool = make_tool("stellar_pay");
-        let _profile = make_profile();
+        let profile = make_profile();
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let criterion = RateLimitCriterion::new(w, 5);
-        let rate_key = StateKey::new("alice", 1, "rate_limit", 60);
+        let rate_key = StateKey::new("alice", 1, "rate_limit", w.as_secs());
         let t = now_ms() - 1_000;
         // 3 calls recorded in the state store.
         for _ in 0..3 {
@@ -485,7 +475,7 @@ mod tests {
             tool: &tool,
             args: &args,
             profile_name: "alice",
-            profile: &make_profile(),
+            profile: &profile,
             value: crate::policy::v1::value::ValueClass::ReadOnly,
             account_view: None,
             identity_view: None,

@@ -55,7 +55,7 @@ impl Criterion for InnerInvocationCountCapCriterion {
         "inner_invocation_count_cap"
     }
 
-    /// Returns `true` — this criterion inspects the full bundle (all inners)
+    /// Returns `true`: this criterion inspects the full bundle (all inners)
     /// and runs once at bundle-level.  It is skipped at per-inner evaluation;
     /// its `evaluate` already short-circuits with `Ok(None)` when `ctx.bundle`
     /// is `None`.
@@ -67,9 +67,9 @@ impl Criterion for InnerInvocationCountCapCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — `ctx.bundle` is `None` (single-tx path) or the bundle
+    /// - `Ok(None)`: `ctx.bundle` is `None` (single-tx path) or the bundle
     ///   contains at most `max_count` inners.
-    /// - `Ok(Some(DenyReason::InnerInvocationCountCapExceeded { .. }))` — the
+    /// - `Ok(Some(DenyReason::InnerInvocationCountCapExceeded { .. }))`: the
     ///   bundle contains more than `max_count` inners.
     ///
     /// # Errors
@@ -164,7 +164,7 @@ mod tests {
         }
     }
 
-    /// count=5 vs cap=50 — should pass.
+    /// count=5 vs cap=50: should pass.
     #[test]
     #[serial_test::serial]
     fn count_under_cap_passes() {
@@ -188,7 +188,7 @@ mod tests {
         assert!(result.is_none(), "5 inners vs cap=50 must pass");
     }
 
-    /// count=51 vs cap=50 — should deny.
+    /// count=51 vs cap=50: should deny.
     #[test]
     #[serial_test::serial]
     fn count_over_cap_denies() {

@@ -8,11 +8,6 @@
 //! This criterion is **bundle-level** (`is_bundle_level() = true`): it runs once
 //! with the full `BundleView` available.
 //!
-//! # Why a separate criterion variant instead of extending `RateLimitCriterion`
-//!
-//! Additive new variant: existing `rate_limit` rules are unaffected.  Operators
-//! who want bundle-scoped rate limiting explicitly install `bundle_rate_limit`.
-//!
 //! # TOML shape
 //!
 //! ```toml
@@ -33,6 +28,7 @@ use crate::policy::v1::EvalContext;
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::per_period_cap::Window;
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
+use crate::policy::v1::loader::ScopeId;
 use crate::policy::{DenyReason, PolicyError};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -102,6 +98,16 @@ impl BundleRateLimitCriterion {
             max_calls: self.max_calls,
         }
     }
+
+    /// Derives the shared sliding-window `StateKey` for this criterion.
+    fn state_key(&self, profile_name: &str) -> StateKey {
+        StateKey::new(
+            profile_name,
+            ScopeId::AllProfiles.specificity(),
+            "rate_limit",
+            self.window.as_secs(),
+        )
+    }
 }
 
 impl Criterion for BundleRateLimitCriterion {
@@ -113,7 +119,7 @@ impl Criterion for BundleRateLimitCriterion {
         "bundle_rate_limit"
     }
 
-    /// Returns `true` — this criterion runs once at bundle-level with the full
+    /// Returns `true`: this criterion runs once at bundle-level with the full
     /// bundle available.  It is skipped at per-inner evaluation.
     fn is_bundle_level(&self) -> bool {
         true
@@ -129,9 +135,9 @@ impl Criterion for BundleRateLimitCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — `ctx.bundle` is `None`, or the total call count does not
+    /// - `Ok(None)`: `ctx.bundle` is `None`, or the total call count does not
     ///   reach `max_calls`.
-    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: RateLimitExceeded { .. } }))` —
+    /// - `Ok(Some(DenyReason::BundleDenied { inner_index, deny_reason: RateLimitExceeded { .. } }))`:
     ///   the first inner that tips the count.
     ///
     /// # Errors
@@ -147,13 +153,7 @@ impl Criterion for BundleRateLimitCriterion {
 
         // Use the same StateKey derivation as RateLimitCriterion (bucket "rate_limit")
         // so that single-tx calls already recorded in the window count toward the cap.
-        let state_key = StateKey::new(
-            ctx.profile_name,
-            // Scope specificity 1 (AllProfiles) — matches RateLimitCriterion default.
-            1,
-            "rate_limit",
-            self.window.as_secs(),
-        );
+        let state_key = self.state_key(ctx.profile_name);
 
         let (_, calls_in_window) =
             ctx.state_store
@@ -195,7 +195,7 @@ impl Criterion for BundleRateLimitCriterion {
         };
 
         let now_ms = ctx.now_ms;
-        let state_key = StateKey::new(ctx.profile_name, 1, "rate_limit", self.window.as_secs());
+        let state_key = self.state_key(ctx.profile_name);
 
         let mut recorded = Vec::with_capacity(view.inners.len());
         for _inner in view.inners {
@@ -362,13 +362,11 @@ mod tests {
         );
     }
 
-    /// 5 inners exactly at cap=5: inner 5 would exceed; deny at index 4 (0-based).
-    ///
-    /// After 4 inners pass (indices 0-3), index 4 is the 5th call which == max_calls,
-    /// triggering denial.
+    /// Five inners at cap 5 with no recorded calls all pass, because the last
+    /// inner sees 0 + 4 = 4 calls.
     #[test]
     #[serial]
-    fn bundle_at_cap_denies_at_last_inner() {
+    fn bundle_at_cap_passes() {
         let storage_sandbox = stellar_agent_test_support::sandbox::StateSandbox::new().unwrap();
         let _storage_home =
             stellar_agent_test_support::StellarAgentHomeGuard::new(storage_sandbox.path());
@@ -377,9 +375,8 @@ mod tests {
         let store = PolicyStateStore::new();
         let w = Window::parse("1m").unwrap();
         let c = BundleRateLimitCriterion::new(w, 5); // max 5 calls per minute
-        // 5 inners: first 4 pass (0,1,2,3), inner 4 (0-based) == index 4 — bundle_calls=4 >= 5? No.
-        // Actually: at idx=4, bundle_calls_so_far = 0 + 4 = 4 >= 5? No, 4 < 5 → pass.
-        // So 5 inners under max=5 should all pass.
+        // Five inners at cap 5 with no recorded calls all pass, because the
+        // last inner sees 0 + 4 = 4 calls.
         let inners = (0..5).map(|_| generic_inner()).collect::<Vec<_>>();
         let overlay = BundleStateOverlay::default();
         let view = BundleView {

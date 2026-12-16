@@ -3601,6 +3601,12 @@ fn observed_floor_checks_age_and_exact_balance() {
         )
     };
 
+    // An unsizable value denies before any account read.
+    assert!(matches!(
+        floor_decision(0, None, ValueClass::ReadOnly, &null),
+        Some(DenyReason::UnsizableValueEffect { .. })
+    ));
+
     // A missing view, observation, reservation sum, or balance is unread.
     assert_eq!(
         floor_decision(0, None, payment(1, LISTED), &null),

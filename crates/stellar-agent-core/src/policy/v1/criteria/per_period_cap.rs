@@ -55,12 +55,12 @@
 //!
 
 use crate::policy::v1::EvalContext;
-use crate::policy::v1::asset_equivalence::assets_equivalent;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
+use crate::policy::v1::criteria::per_tx_cap::{AssetDebitSum, checked_asset_debit_sum};
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
-use crate::policy::v1::value::{ValueGate, asset_normalise, classify_value};
+use crate::policy::v1::value::asset_normalise;
 use crate::policy::{DenyReason, PolicyError};
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -265,67 +265,22 @@ impl Criterion for PerPeriodCapCriterion {
     /// - The required amount field is missing or unparseable.
     /// - The state store detects clock skew exceeding 30 seconds.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
-        let tool_name = ctx.tool.name.as_str();
-
-        let criterion_asset = asset_normalise(&self.asset);
-
-        // Descriptor-driven path with the fail-closed default: an unsizable
-        // effect (MovesValue tool that resolved no effects, or an opaque-sign
-        // call) denies here rather than passing silently.
-        let effects = match classify_value(ctx) {
-            ValueGate::NotApplicable => return Ok(None),
-            ValueGate::Deny(reason) => return Ok(Some(reason)),
-            ValueGate::Effects(effects) => effects,
-        };
-
-        // Aggregate the debit legs matching the configured asset (per-asset
-        // aggregation across the N legs of a multi-leg call). A non-debit leg
-        // (Claim/Trustline) contributes nothing; a debit leg with an
-        // unresolvable amount or asset is refused fail-closed.
-        let mut matched = false;
-        let mut sum: i128 = 0;
-        for leg in effects.legs() {
-            if !leg.kind.carries_debit() {
-                continue;
-            }
-            let leg_asset =
-                leg.asset
-                    .as_deref()
-                    .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                        detail: format!(
-                            "per_period_cap: debit leg of tool '{tool_name}' carries no asset"
-                        ),
-                    })?;
-            if !assets_equivalent(leg_asset, &criterion_asset, &ctx.profile.network_passphrase) {
-                continue;
-            }
-            let amount = leg
-                .amount
-                .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                    detail: format!(
-                        "per_period_cap: unresolvable amount for a debit leg of tool '{tool_name}'"
-                    ),
-                })?;
-            matched = true;
-            let Some(next) = sum.checked_add(amount) else {
-                return Ok(Some(self.overflow_refusal()));
+        let sum =
+            match checked_asset_debit_sum(ctx, &self.asset, self.kind(), &self.overflow_refusal())?
+            {
+                AssetDebitSum::NotApplicable => return Ok(None),
+                AssetDebitSum::Deny(reason) => return Ok(Some(reason)),
+                AssetDebitSum::Amount(sum) => sum,
             };
-            sum = next;
-        }
 
-        // The configured asset is not moved by this call — criterion not applicable.
-        if !matched {
-            return Ok(None);
-        }
-
-        self.check_window(ctx, &criterion_asset, sum)
+        self.check_window(ctx, sum)
     }
 
     /// Accumulates this inner's amount into the overlay using the SAME
     /// `StateKey` as `evaluate`.
     ///
-    /// Derives `StateKey::new(ctx.profile_name, 1, criterion_asset, window_secs)` —
-    /// matching the key constructed in `evaluate` — so that the overlay write
+    /// Derives `StateKey::new(ctx.profile_name, 1, criterion_asset, window_secs)`
+    /// (matching the key constructed in `evaluate`), so that the overlay write
     /// is guaranteed to be read back correctly on the next inner's `evaluate`
     /// call.
     ///
@@ -343,25 +298,9 @@ impl Criterion for PerPeriodCapCriterion {
         inner: &InnerOpDescriptor,
         overlay: &mut BundleStateOverlay,
     ) {
-        let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
-            // Generic inners contribute 0.
-            return;
-        };
-
-        let criterion_asset = asset_normalise(&self.asset);
-        let inner_asset = asset_normalise(asset);
-        if !assets_equivalent(
-            &inner_asset,
-            &criterion_asset,
-            &ctx.profile.network_passphrase,
-        ) {
-            // Asset mismatch: this inner does not count toward this criterion.
-            return;
+        if let Some(amount) = super::matching_inner_transfer_amount(ctx, inner, &self.asset) {
+            overlay.accumulate(self.state_key(ctx.profile_name), amount);
         }
-
-        // Derive the SAME state key as evaluate() uses — guarantees read-key equality.
-        let state_key = StateKey::new(ctx.profile_name, 1, &criterion_asset, self.window.as_secs());
-        overlay.accumulate(state_key, *amount);
     }
 
     /// Appends the confirmed debit total for this window into `ctx.state_store`,
@@ -371,46 +310,13 @@ impl Criterion for PerPeriodCapCriterion {
     /// per-inner debits are recorded by `BundlePerPeriodCapCriterion` instead).
     fn record_confirmed(&self, ctx: &EvalContext<'_>) -> Result<Vec<WindowEntry>, PolicyError> {
         let entry = self.size(ctx, ctx.now_ms)?;
-        if let Some(entry) = &entry {
-            ctx.state_store
-                .append(entry.key(), entry.timestamp_ms(), entry.amount())
-                .map_err(|error| PolicyError::CriterionEvaluationFailed {
-                    detail: format!("per_period_cap: record_confirmed state store error: {error}"),
-                })?;
-        }
-        Ok(entry.into_iter().collect())
+        super::append_window_entry(ctx, entry, self.kind())
     }
 
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
-        let crate::policy::v1::value::ValueClass::Value(effects) = &ctx.value else {
+        let Some(sum) = super::size_matching_debit(ctx, &self.asset, self.kind())? else {
             return Ok(None);
         };
-        let criterion_asset = asset_normalise(&self.asset);
-        let mut sum: i128 = 0;
-        let mut matched = false;
-        for leg in effects.legs() {
-            if !leg.kind.carries_debit() {
-                continue;
-            }
-            let Some(leg_asset) = leg.asset.as_deref() else {
-                continue;
-            };
-            if !assets_equivalent(leg_asset, &criterion_asset, &ctx.profile.network_passphrase) {
-                continue;
-            }
-            let Some(amount) = leg.amount else {
-                continue;
-            };
-            matched = true;
-            sum =
-                sum.checked_add(amount)
-                    .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                        detail: "per_period_cap: sum overflows".to_owned(),
-                    })?;
-        }
-        if !matched {
-            return Ok(None);
-        }
         Ok(Some(WindowEntry::new(
             self.state_key(ctx.profile_name),
             now_ms,
@@ -466,20 +372,10 @@ impl PerPeriodCapCriterion {
     fn check_window(
         &self,
         ctx: &EvalContext<'_>,
-        criterion_asset: &str,
         attempted_stroops: i128,
     ) -> Result<Option<DenyReason>, PolicyError> {
         let now_ms = ctx.now_ms;
-
-        let state_key = StateKey::new(
-            ctx.profile_name,
-            // Scope specificity 1 (AllProfiles) is the default; the dispatch
-            // site can supply a narrower resolved specificity via EvalContext.
-            // Defaulting to 1 avoids silently sharing state across scopes.
-            1,
-            criterion_asset,
-            self.window.as_secs(),
-        );
+        let state_key = self.state_key(ctx.profile_name);
 
         let period_used_stroops_recorded = match ctx.state_store.query_window(&state_key, now_ms) {
             Ok((amount, _)) => amount,
@@ -535,10 +431,6 @@ impl PerPeriodCapCriterion {
         }
     }
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────────
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Tests
@@ -598,7 +490,7 @@ mod tests {
             profile_name: "alice",
             profile,
             // Mirror the dispatch gate: derive the value descriptor the
-            // criterion now reads through ctx.value.
+            // criterion reads through ctx.value.
             value: crate::policy::v1::value::derive_value_class(tool.name.as_str(), args),
             account_view: None,
             identity_view: None,
@@ -644,7 +536,7 @@ mod tests {
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
 
         // Pre-seed 200 XLM spent (within a 1-day window).
-        let key = StateKey::new("alice", 1, "native", 86_400);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         let now = now_ms();
         store.append(&key, now - 1_000, 2_000_000_000).unwrap(); // 200 XLM
 
@@ -670,7 +562,7 @@ mod tests {
         let w = Window::parse("1d").unwrap();
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
 
-        let key = StateKey::new("alice", 1, "native", 86_400);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         let now = now_ms();
         // Pre-seed 450 XLM spent.
         store.append(&key, now - 1_000, 4_500_000_000).unwrap(); // 450 XLM
@@ -694,12 +586,9 @@ mod tests {
         let tool = make_tool("stellar_pay");
         let profile = make_profile();
         let store = PolicyStateStore::new();
-        let criterion = PerPeriodCapCriterion::new(
-            "native".into(),
-            Window::parse("1h").unwrap(),
-            1_000_000_000,
-        );
-        let key = StateKey::new("alice", 1, "native", 3_600);
+        let w = Window::parse("1h").unwrap();
+        let criterion = PerPeriodCapCriterion::new("native".into(), w, 1_000_000_000);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         store
             .append(&key, now_ms() + 3_600_000, 600_000_000)
             .unwrap();
@@ -734,10 +623,16 @@ mod tests {
         let w = Window::parse("1h").unwrap();
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 1_000_000_000);
 
-        let key = StateKey::new("alice", 1, "native", 3_600);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         let now = now_ms();
         // Insert an entry 31 seconds in the future (clock skew violation).
-        store.append_pending(&key, now + 31_000, 1).unwrap();
+        store
+            .append_pending(
+                &key,
+                now + crate::policy::v1::criteria::state_store::CLOCK_SKEW_TOLERANCE_MS + 1_000,
+                1,
+            )
+            .unwrap();
 
         let args = json!({ "amount": "1 XLM", "asset": "native" });
         let ctx = make_ctx(&tool, &profile, &args, &store);
@@ -885,11 +780,11 @@ mod tests {
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
 
         // Pre-seed 400 XLM in the state store.
-        let key = StateKey::new("alice", 1, "native", 86_400);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         let now = now_ms();
         store.append(&key, now - 1_000, 4_000_000_000).unwrap(); // 400 XLM
 
-        // Single-tx attempt of 50 XLM — bundle=None should see 400+50=450 XLM total,
+        // Single-tx attempt of 50 XLM: bundle=None sees 400+50=450 XLM total,
         // which is under the 500 XLM cap.
         let args = json!({ "amount": "50 XLM", "asset": "native" });
         let ctx = make_ctx(&tool, &profile, &args, &store);
@@ -918,7 +813,7 @@ mod tests {
         let criterion = PerPeriodCapCriterion::new("native".into(), w, 5_000_000_000);
 
         // Pre-seed 400 XLM in the state store.
-        let key = StateKey::new("alice", 1, "native", 86_400);
+        let key = StateKey::new("alice", 1, "native", w.as_secs());
         let now = now_ms();
         store.append(&key, now - 1_000, 4_000_000_000).unwrap(); // 400 XLM
 
@@ -931,7 +826,7 @@ mod tests {
             overlay: &overlay,
         };
 
-        // Attempt 50 XLM — effective total = 400 + 80 + 50 = 530 XLM > 500 XLM.
+        // Attempt 50 XLM: effective total = 400 + 80 + 50 = 530 XLM > 500 XLM.
         let args = json!({ "amount": "50 XLM", "asset": "native" });
         let ctx = EvalContext {
             tool: &tool,
@@ -959,7 +854,7 @@ mod tests {
         );
     }
 
-    // ── Real production args shapes (resolved-key re-point) ────────────────
+    // ── Production args shapes (resolved keys) ─────────────────────────────
 
     /// Simulate-time `stellar_pay` args_value shape when the caller used
     /// `amount_in_stroops`.
@@ -1072,8 +967,8 @@ mod tests {
         );
     }
 
-    /// Regression: the legacy unit-string-only shape must still evaluate to
-    /// the identical verdict as before this re-point.
+    /// The legacy unit-string-only shape denies when the amount exceeds the
+    /// period cap.
     #[test]
     #[serial]
     fn legacy_amount_only_shape_still_evaluates_identically() {
@@ -1306,11 +1201,10 @@ mod tests {
 
     /// Boundary test: a window total already recorded ABOVE `i64::MAX`
     /// (via real `PolicyStateStore::append` calls, simulating prior committed
-    /// spend) is read back and combined with an attempted debit EXACTLY — no
-    /// clamp, no fail-closed refusal at the store boundary. A cap set just
-    /// below the exact resulting total denies with the precise
-    /// `period_used_stroops` figure, proving the store no longer truncates
-    /// silently at `i64::MAX`.
+    /// spend) is read back and combined with an attempted debit exact to `i128`
+    /// without clamping or refusing at the store boundary. A cap set just below
+    /// the exact resulting total denies with the precise `period_used_stroops`
+    /// figure.
     #[test]
     #[serial]
     fn window_total_above_i64_max_denies_at_exact_cap_boundary() {
@@ -1357,8 +1251,8 @@ mod tests {
 
     /// Boundary test: a window total already recorded ABOVE `i64::MAX`
     /// still ALLOWS a further debit when the exact `i128` arithmetic keeps
-    /// the resulting total under a (correspondingly large) cap — proving
-    /// exact accounting works in both directions, not just the deny path.
+    /// the resulting total under a (correspondingly large) cap, checking
+    /// exact accounting in both directions, not just the deny path.
     #[test]
     #[serial]
     fn window_total_above_i64_max_allows_when_still_under_cap() {

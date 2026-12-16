@@ -168,7 +168,7 @@ impl WindowStoreLock {
     /// The errors of [`Self::acquire_for`].
     #[cfg(any(test, feature = "test-helpers"))]
     pub fn acquire(path: &Path) -> Result<Self, StateLockError> {
-        Self::acquire_inner(path, None)
+        Self::open_and_lock(path, None, true)
     }
 
     /// Acquires the lock of the keyring entry `window_key` in the directory
@@ -191,9 +191,10 @@ impl WindowStoreLock {
         window_path: &Path,
         window_key: &KeyringEntryRef,
     ) -> Result<Self, StateLockError> {
-        Self::acquire_inner(
+        Self::open_and_lock(
             &window_lock_path(window_path, window_key),
             Some(window_key.clone()),
+            true,
         )
     }
 
@@ -236,13 +237,6 @@ impl WindowStoreLock {
             }) => Ok(None),
             Err(error) => Err(error),
         }
-    }
-
-    fn acquire_inner(
-        path: &Path,
-        window_key: Option<KeyringEntryRef>,
-    ) -> Result<Self, StateLockError> {
-        Self::open_and_lock(path, window_key, true)
     }
 
     /// Opens the lock file, creating it when `create` is set, and takes the

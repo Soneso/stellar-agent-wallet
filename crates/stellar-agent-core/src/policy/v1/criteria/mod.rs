@@ -133,9 +133,9 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — criterion passes; continue to the next criterion.
-    /// - `Ok(Some(reason))` — criterion failed; deny with the given reason.
-    /// - `Err(e)` — evaluator error; propagated as
+    /// - `Ok(None)`: criterion passes; continue to the next criterion.
+    /// - `Ok(Some(reason))`: criterion failed; deny with the given reason.
+    /// - `Err(e)`: evaluator error; propagated as
     ///   [`PolicyError::CriterionEvaluationFailed`].
     ///
     /// # Errors
@@ -176,12 +176,12 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// evaluations complete, with the full inners slice and populated overlay
     /// available) rather than once per inner.
     ///
-    /// Default `false` — most criteria are per-inner only.
+    /// Default `false`: most criteria are per-inner only.
     ///
     /// Bundle-level criteria (`inner_invocation_count_cap`,
     /// `bundle_aggregate_cap`, `restrict_bundle_to_recognised_kinds`, and
-    /// the `bundle_*` variants) override to `true`.  These criteria inspect
-    /// the full bundle and run once per bundle — they do NOT participate in
+    /// the `bundle_*` variants) override to `true`. These criteria inspect
+    /// the full bundle and run once per bundle; they do NOT participate in
     /// per-inner evaluation (their `evaluate` impl already short-circuits when
     /// `ctx.bundle` is `None`).
     ///
@@ -259,7 +259,7 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     /// Called by [`crate::policy::v1::PolicyEngineV1::record_confirmed`] (single-tx
     /// path) and [`crate::policy::v1::PolicyEngineV1::record_confirmed_bundle`]
     /// (multicall path) for every criterion of the rule that governed the
-    /// decision — mirroring the SAME rule/criteria resolution `evaluate_inner`
+    /// decision, mirroring the SAME rule/criteria resolution `evaluate_inner`
     /// used, so recording only touches criteria that actually governed the call.
     ///
     /// Implementations append into `ctx.state_store` via the SAME [`state_store::StateKey`]
@@ -295,6 +295,82 @@ pub trait Criterion: Send + Sync + std::fmt::Debug + std::any::Any {
     fn descriptors(&self) -> Vec<descriptor::BucketDescriptor> {
         Vec::new()
     }
+}
+
+/// Appends an optional sized window entry to `ctx.state_store`, returning it
+/// as a one-element vector when present.
+pub(super) fn append_window_entry(
+    ctx: &EvalContext<'_>,
+    entry: Option<state_store::WindowEntry>,
+    criterion: &str,
+) -> Result<Vec<state_store::WindowEntry>, PolicyError> {
+    if let Some(entry) = &entry {
+        ctx.state_store
+            .append(entry.key(), entry.timestamp_ms(), entry.amount())
+            .map_err(|error| PolicyError::CriterionEvaluationFailed {
+                detail: format!("{criterion}: record_confirmed state store error: {error}"),
+            })?;
+    }
+    Ok(entry.into_iter().collect())
+}
+
+/// Sums matching debit legs of `ctx.value` for `asset` without mutating state.
+///
+/// Returns `Ok(None)` when `ctx.value` has no effects or no debit leg matches
+/// `asset` with a resolved amount.
+pub(super) fn size_matching_debit(
+    ctx: &EvalContext<'_>,
+    asset: &str,
+    criterion: &str,
+) -> Result<Option<i128>, PolicyError> {
+    let crate::policy::v1::value::ValueClass::Value(effects) = &ctx.value else {
+        return Ok(None);
+    };
+    let mut sum: i128 = 0;
+    let mut matched = false;
+    for leg in effects.legs() {
+        if !leg.kind.carries_debit() {
+            continue;
+        }
+        let Some(leg_asset) = leg.asset.as_deref() else {
+            continue;
+        };
+        if !crate::policy::v1::asset_equivalence::assets_equivalent(
+            leg_asset,
+            asset,
+            &ctx.profile.network_passphrase,
+        ) {
+            continue;
+        }
+        let Some(amount) = leg.amount else {
+            continue;
+        };
+        matched = true;
+        sum = sum
+            .checked_add(amount)
+            .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
+                detail: format!("{criterion}: sum overflows"),
+            })?;
+    }
+    Ok(matched.then_some(sum))
+}
+
+/// Returns the transfer amount when `inner` is a `TokenTransfer` whose asset
+/// matches `configured_asset` under `ctx.profile.network_passphrase`.
+pub(super) fn matching_inner_transfer_amount(
+    ctx: &EvalContext<'_>,
+    inner: &InnerOpDescriptor,
+    configured_asset: &str,
+) -> Option<i128> {
+    let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
+        return None;
+    };
+    crate::policy::v1::asset_equivalence::assets_equivalent(
+        asset,
+        configured_asset,
+        &ctx.profile.network_passphrase,
+    )
+    .then_some(*amount)
 }
 
 #[cfg(test)]
@@ -390,9 +466,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let ctx = single_tx_ctx(&tool, &args, &profile, &store);
 
-        // COMPILE-CHECK: this assertion is the closed-set inventory of
-        // bundle-level criteria. Adding a new bundle-level criterion requires
-        // adding one enum variant and one constructor arm above.
+        // The six bundle-level criterion cases listed in `BundleLevelCriterionKind::ALL`.
         assert_eq!(BundleLevelCriterionKind::ALL.len(), 6);
 
         for kind in BundleLevelCriterionKind::ALL {
@@ -501,7 +575,7 @@ mod tests {
         let criterion: Box<dyn Criterion> = Box::new(AlwaysPass);
         criterion.accumulate_overlay(&ctx, &inner, &mut overlay);
 
-        // Overlay must remain unchanged — the no-op default must not modify any key.
+        // Overlay must remain unchanged: the no-op default must not modify any key.
         assert_eq!(
             overlay.get(&key),
             0,

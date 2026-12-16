@@ -55,7 +55,7 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing quorum view (fail-closed)
 ///
 /// When `ctx.quorum` is `None`, the criterion returns
-/// `Err(PolicyError::CriterionEvaluationFailed)` — it does NOT silently pass.
+/// `Err(PolicyError::CriterionEvaluationFailed)`; it does NOT silently pass.
 /// The dispatch site MUST inject a `QuorumView` via
 /// [`crate::policy::v1::EvalContext::with_quorum`] when this criterion is
 /// configured.
@@ -112,7 +112,7 @@ impl Criterion for QuorumSatisfiedCriterion {
     /// # Errors
     ///
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.quorum` is
-    ///   `None` — the criterion is configured but the dispatch site has not
+    ///   `None`: the criterion is configured but the dispatch site has not
     ///   injected a [`crate::policy::v1::QuorumView`] via
     ///   [`crate::policy::v1::EvalContext::with_quorum`].
     ///   **Fail-closed**: a missing quorum view does not silently bypass the
@@ -307,7 +307,7 @@ mod tests {
         let profile = make_profile();
         let args = serde_json::Value::Null;
         let store = PolicyStateStore::new();
-        // No .with_quorum() call — ctx.quorum is None.
+        // No .with_quorum() call: ctx.quorum is None.
         let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000);
 
         let result = criterion.evaluate(&ctx);
@@ -330,9 +330,6 @@ mod tests {
     #[test]
     fn default_impl_matches_new() {
         let c1 = QuorumSatisfiedCriterion::new();
-        // QuorumSatisfiedCriterion is a unit struct; Default produces the same
-        // value as new() — use From to avoid the default_constructed_unit_structs
-        // clippy lint.
         let c2 = QuorumSatisfiedCriterion;
         assert_eq!(c1.kind(), c2.kind());
     }

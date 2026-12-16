@@ -30,14 +30,14 @@
 //!
 //! When the criterion is configured:
 //!
-//! - A missing `sep10_sessions` view is an evaluator error — the criterion
+//! - A missing `sep10_sessions` view is an evaluator error: the criterion
 //!   cannot determine session state without the view.  The operator configured
 //!   this criterion, so the view MUST be wired at the dispatch site.  Absent
 //!   view silently passing would bypass the session guard entirely.
 //!
 //! # Account identity
 //!
-//! The criterion checks `ctx.profile.account` — the agent's own G-strkey.
+//! The criterion checks `ctx.profile.account`, the agent's own G-strkey.
 //! SEP-10 sessions are issued to the requesting account by the anchor, so the
 //! relevant identity is the agent's profile account, not a counterparty.
 //!
@@ -64,7 +64,7 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing view (fail-closed)
 ///
 /// When `ctx.sep10_sessions` is `None`, the criterion returns
-/// [`PolicyError::CriterionEvaluationFailed`] — the operator configured this
+/// [`PolicyError::CriterionEvaluationFailed`]: the operator configured this
 /// criterion so the session view MUST be wired at the dispatch site.
 ///
 /// # Examples
@@ -119,7 +119,7 @@ impl Criterion for Sep10SessionActiveCriterion {
     /// # Errors
     ///
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.sep10_sessions`
-    ///   is `None` — the criterion requires a session view.  **Fail-closed**:
+    ///   is `None`: the criterion requires a session view.  **Fail-closed**:
     ///   absent view does not silently bypass the session guard.
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         // Fail-closed: sep10_sessions = None means the dispatch site has not
@@ -136,7 +136,7 @@ impl Criterion for Sep10SessionActiveCriterion {
                     ),
                 })?;
 
-        // The session is checked for the agent's profile account — the entity
+        // The session is checked for the agent's profile account, the entity
         // that authenticates to the anchor via SEP-10.
         let account_id = &ctx.profile.mcp_signer_default.account;
 

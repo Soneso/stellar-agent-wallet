@@ -225,17 +225,9 @@ fn parse_mainnet_fields(
         None
     } else {
         let nonce = text("installation_nonce_sha256")?;
-        if nonce.len() != 64
-            || !nonce
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(parse_error(
-                "installation_nonce_sha256 must be 64 lowercase hex characters",
-            ));
-        }
-        let digest =
-            crate::hex::decode_hex32(&nonce).map_err(|_| parse_error("invalid nonce digest"))?;
+        let digest = crate::hex::decode_hex32_lowercase(&nonce).map_err(|_| {
+            parse_error("installation_nonce_sha256 must be 64 lowercase hex characters")
+        })?;
         Some((
             text("profile")?,
             text("endpoint_host")?,
@@ -313,18 +305,8 @@ pub fn pin_provisioning_policy(
     body: &DocumentMut,
 ) -> Result<(), PolicyError> {
     let signed = read_signed(load, Some(body))?;
-    // The loader validates the v2 sequence before this extraction.
-    let sequence = signed
-        .doc
-        .get("sequence")
-        .and_then(Item::as_integer)
-        .unwrap_or_default();
-    if mainnet_minimum::required(&signed.doc, load.profile) {
-        if load.owner_source == OwnerKeySource::TestFile {
-            return Err(PolicyError::TestOwnerKeyRefused);
-        }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
-    }
+    let sequence = sequence(&signed.doc)?;
+    check_protected_minimum(load, &signed.doc)?;
     validate_provisioning_body(&signed.doc, load.profile)?;
     let canonical = canonical_bytes(&signed.raw)?;
     let digest = crate::mainnet::verified_policy::policy_digest(&canonical);
@@ -762,16 +744,23 @@ fn read_signed(
     Ok(SignedPolicy { raw, document, doc })
 }
 
+/// Applies the owner-source refusal and protected-policy minimum restrictions
+/// when `doc` requires them for `load.profile`.
+fn check_protected_minimum(load: &PolicyLoad<'_>, doc: &DocumentMut) -> Result<(), PolicyError> {
+    if mainnet_minimum::required(doc, load.profile) {
+        if load.owner_source == OwnerKeySource::TestFile {
+            return Err(PolicyError::TestOwnerKeyRefused);
+        }
+        mainnet_minimum::validate(doc, load.profile, load.profile_name)?;
+    }
+    Ok(())
+}
+
 /// Applies the owner-source refusal and the minimum restrictions under the
 /// shared protected-policy predicate in both builds, then parses the
 /// protections table and the sequence.
 fn check_body(load: &PolicyLoad<'_>, signed: &SignedPolicy) -> Result<CheckedBody, PolicyError> {
-    if mainnet_minimum::required(&signed.doc, load.profile) {
-        if load.owner_source == OwnerKeySource::TestFile {
-            return Err(PolicyError::TestOwnerKeyRefused);
-        }
-        mainnet_minimum::validate(&signed.doc, load.profile, load.profile_name)?;
-    }
+    check_protected_minimum(load, &signed.doc)?;
     let mainnet = parse_mainnet(&signed.doc, load.profile)?;
     let sequence = if signed.document.version == 2 {
         sequence(&signed.doc)?

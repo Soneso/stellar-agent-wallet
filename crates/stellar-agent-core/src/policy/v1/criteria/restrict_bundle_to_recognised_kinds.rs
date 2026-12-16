@@ -63,7 +63,7 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
         "restrict_bundle_to_recognised_kinds"
     }
 
-    /// Returns `true` — this criterion inspects all inners for `Generic`
+    /// Returns `true`: this criterion inspects all inners for `Generic`
     /// variants and runs once at bundle-level.  It is skipped at per-inner
     /// evaluation; its `evaluate` already short-circuits with `Ok(None)` when
     /// `ctx.bundle` is `None` or when `self.enabled` is `false`.
@@ -75,9 +75,9 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
     ///
     /// # Returns
     ///
-    /// - `Ok(None)` — criterion is disabled, `ctx.bundle` is `None`, or all
+    /// - `Ok(None)`: criterion is disabled, `ctx.bundle` is `None`, or all
     ///   inners are recognised (non-`Generic`).
-    /// - `Ok(Some(DenyReason::BundleContainsGenericKind { inner_index }))` — the
+    /// - `Ok(Some(DenyReason::BundleContainsGenericKind { inner_index }))`: the
     ///   first `Generic` inner was found at `inner_index`.
     ///
     /// # Errors
@@ -93,16 +93,21 @@ impl Criterion for RestrictBundleToRecognisedKindsCriterion {
             return Ok(None);
         };
 
-        for (idx, inner) in view.inners.iter().enumerate() {
-            if matches!(inner, InnerOpDescriptor::Generic { .. }) {
-                return Ok(Some(DenyReason::BundleContainsGenericKind {
-                    inner_index: u32::try_from(idx).unwrap_or(u32::MAX),
-                }));
-            }
-        }
-
-        Ok(None)
+        Ok(first_generic_inner_denial(view.inners))
     }
+}
+
+/// Returns [`DenyReason::BundleContainsGenericKind`] for the first `Generic`
+/// inner in `inners`, or `None` when every inner has a recognised kind.
+pub(in crate::policy::v1) fn first_generic_inner_denial(
+    inners: &[InnerOpDescriptor],
+) -> Option<DenyReason> {
+    inners
+        .iter()
+        .position(|inner| matches!(inner, InnerOpDescriptor::Generic { .. }))
+        .map(|idx| DenyReason::BundleContainsGenericKind {
+            inner_index: u32::try_from(idx).unwrap_or(u32::MAX),
+        })
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -183,7 +188,7 @@ mod tests {
         }
     }
 
-    /// T-A: enabled + all TokenTransfer → Allow.
+    /// Enabled with all `TokenTransfer` inners passes.
     #[test]
     #[serial_test::serial]
     fn enabled_all_token_transfer_passes() {
@@ -209,7 +214,7 @@ mod tests {
         );
     }
 
-    /// T-B: enabled + 1 Generic → Deny with correct inner_index.
+    /// Enabled with a `Generic` inner denies with its `inner_index`.
     #[test]
     #[serial_test::serial]
     fn enabled_with_generic_denies() {
@@ -239,7 +244,7 @@ mod tests {
         );
     }
 
-    /// T-C: disabled + Generic → Allow.
+    /// Disabled with `Generic` inners passes.
     #[test]
     #[serial_test::serial]
     fn disabled_with_generic_passes() {
@@ -280,7 +285,7 @@ mod tests {
             token_transfer(),
             token_transfer(),
             generic_inner(), // index 2
-            generic_inner(), // index 3 — should NOT be reported
+            generic_inner(), // index 3: should NOT be reported
         ];
         let overlay = BundleStateOverlay::default();
         let view = BundleView {

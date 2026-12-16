@@ -17,10 +17,8 @@
 //! - **Mainnet profiles + non-destructive tools**: `evaluate()` returns
 //!   `Ok(Decision::Allow)`.
 //!
-//! The call site at `tools/call` dispatch is unchanged when a real
-//! `PolicyEngine` is substituted — only the concrete type registered at
-//! process start changes.  The gate is NOT a feature flag, NOT a `const bool`,
-//! NOT a calendar-date check.
+//! The `tools/call` dispatch site calls the registered [`PolicyEngine`]
+//! implementation chosen at process start.
 //!
 //! # Typed decision surface
 //!
@@ -33,7 +31,7 @@
 //!
 //! [`ToolDescriptor`] is the wallet-owned policy-engine descriptor sourced from
 //! [`McpToolRegistration`] via `#[mcp_tool_item]` codegen.  It is NOT derived
-//! from or identical to `rmcp::model::Tool` — the rmcp library has its own
+//! from or identical to `rmcp::model::Tool`: the rmcp library has its own
 //! protocol-level tool description type for the MCP wire format; `ToolDescriptor`
 //! is the policy-gate-relevant subset used by [`PolicyEngine::evaluate`].
 //!
@@ -50,7 +48,7 @@
 //!
 //! # Sub-modules
 //!
-//! - [`crate::policy::v1`] — `PolicyEngineV1` typed-criteria evaluator.
+//! - [`crate::policy::v1`]: `PolicyEngineV1` typed-criteria evaluator.
 
 use crate::{approval::ApprovalError, profile::schema::Profile};
 
@@ -101,7 +99,7 @@ pub use snapshot::{PolicyEvaluationInputs, PolicyEvaluationSnapshot};
 ///
 /// The linker order of `inventory::submit!` items is non-deterministic across
 /// builds, so the "first registration wins" strategy is also non-deterministic
-/// — it cannot be reasoned about defensively.  Fail-closed is the correct shape.
+/// and cannot be reasoned about defensively.  Fail-closed is the correct shape.
 ///
 /// `UnsupportedEngineKind` is also fail-closed: unknown `PolicyEngineKind`
 /// variants encountered at startup produce a hard error rather than silently
@@ -139,7 +137,7 @@ pub enum BuildRegistryError {
 
     /// The owner keyring entry could not be opened at startup.
     ///
-    /// Returned when `keyring_core::Entry::new` fails — typically the keyring
+    /// Returned when `keyring_core::Entry::new` fails, typically because the keyring
     /// store has not been initialised or the profile name is malformed.
     ///
     /// `detail` is the display output of the upstream keyring error (no key
@@ -154,7 +152,7 @@ pub enum BuildRegistryError {
 
     /// The owner key is absent from the keyring for the given profile.
     ///
-    /// Returned when `keyring_core::Entry::get_password` fails — the entry
+    /// Returned when `keyring_core::Entry::get_password` fails: the entry
     /// exists in the store schema but has no value, or the entry was never
     /// written.
     ///
@@ -169,7 +167,7 @@ pub enum BuildRegistryError {
     },
 
     /// The owner keyring entry exists but could not be READ because of a
-    /// classified keyring failure that is not simple key-absence — most
+    /// classified keyring failure that is not simple key-absence, most
     /// notably a non-interactive Windows session
     /// (`auth.keyring_interactive_session_required`) or a platform-store
     /// failure.
@@ -256,8 +254,8 @@ pub enum BuildRegistryError {
     /// The policy engine could not be constructed at startup for a reason not
     /// covered by the typed variants above.
     ///
-    /// This variant is retained as a migration escape hatch and for future
-    /// forward-compat.  New call sites should use a typed variant.
+    /// Fallback startup error for cases without a dedicated typed variant.
+    /// New call sites should use a typed variant when one applies.
     ///
     /// `detail` is a non-secret diagnostic message (no key material).
     #[error("policy engine construction failed at startup: {detail}")]
@@ -275,8 +273,8 @@ pub enum BuildRegistryError {
 ///
 /// Every tool declares one of these via `#[mcp_tool_item(value_kind = "…")]`
 /// so a new tool cannot be added without a conscious classification. The field
-/// defaults to [`ToolValueKind::ReadOnly`] when the annotation omits it
-/// (back-compatible), which is the correct classification for the large
+/// defaults to [`ToolValueKind::ReadOnly`] when the annotation omits it,
+/// which is the classification for the large
 /// majority of tools (reads, quotes, status, `get_*`, message sign/verify).
 ///
 /// This is a compile-time-declared shape distinct from the per-call
@@ -319,7 +317,7 @@ pub enum ToolValueKind {
 ///
 /// Prefer [`ToolDescriptor::from_registration`] which sources every static
 /// field from the `McpToolRegistration` collected by the `#[mcp_tool_item]`
-/// attribute at link time — that is the single source of truth.
+/// attribute at link time, which is the single source of truth.
 /// Callers that know the active chain at dispatch time can set `chain_id`
 /// directly after construction.
 ///
@@ -357,7 +355,7 @@ pub struct ToolDescriptor {
     /// When `true`, the per-tool handler body validates `chain_id` directly via
     /// [`crate::profile::validate_chain_id_matches_profile`]
     /// (see `stellar_balances` and `stellar_friendbot` handlers for the pattern).
-    /// The `NoopPolicyEngine` does not consult this field — validation happens
+    /// The `NoopPolicyEngine` does not consult this field; validation happens
     /// at the tool-handler layer before the network call.
     pub chain_id_required: bool,
     /// The active CAIP-2 chain identifier for this call (e.g.
@@ -366,7 +364,7 @@ pub struct ToolDescriptor {
     /// Populated by the dispatch site from the call's `chain_id` arg (when
     /// `chain_id_required = true`) or from the profile's `chain_id` field.
     /// Defaults to the empty string when constructed via
-    /// [`ToolDescriptor::from_registration`] — `NoopPolicyEngine` does not use
+    /// [`ToolDescriptor::from_registration`]; `NoopPolicyEngine` does not use
     /// this field; `PolicyEngineV1` requires it to be set.
     pub chain_id: String,
     /// The tool's declared static value shape, sourced from the
@@ -383,7 +381,7 @@ pub struct ToolDescriptor {
 /// iterates `inventory::iter::<McpToolRegistration>()` at startup to build the
 /// tool registry.
 ///
-/// All fields are `&'static str` / `bool` — no heap allocation at the
+/// All fields are `&'static str` / `bool`: no heap allocation at the
 /// registration site.
 ///
 /// # Invariants
@@ -432,9 +430,8 @@ pub struct McpToolRegistration {
 // This enables `inventory::iter::<McpToolRegistration>()` to walk all
 // records submitted by `#[mcp_tool_router]` expansions across the binary.
 //
-// SAFETY: McpToolRegistration contains only &'static str and bool — all
-// Copy, all thread-safe.  The `inventory::collect!` macro requires the type
-// to be 'static, which is satisfied by the 'static str fields.
+// All fields of `McpToolRegistration` are `Copy` and `'static`, which
+// satisfies `inventory::collect!`.
 inventory::collect!(McpToolRegistration);
 
 impl ToolDescriptor {
@@ -653,7 +650,7 @@ pub enum DenyReason {
     ///
     /// `kind` is the counterparty kind tag (`"ADDRESS"`, `"HOME_DOMAIN"`,
     /// `"SEP10_IDENTITY"`, or `"ONE_TIME_ADDRESS"`).  `value` holds the
-    /// raw G-strkey or domain — redact at the `dispatch_gate` formatter.
+    /// raw G-strkey or domain; redact at the `dispatch_gate` formatter.
     CounterpartyDenied {
         /// The counterparty kind tag.
         kind: String,
@@ -689,7 +686,7 @@ pub enum DenyReason {
     ///
     /// Distinct from [`DenyReason::NoMatchingRule`] (the engine's default-deny
     /// fallback when no rule matched).  Use this variant when a rule is present
-    /// in the document and its `decision` field is set to `"deny"` — i.e. the
+    /// in the document and its `decision` field is set to `"deny"`, meaning the
     /// operator explicitly chose to deny this tool call.
     ///
     /// The wire code is `policy.deny.explicit_rule_deny`.
@@ -977,7 +974,7 @@ impl DenyReason {
     /// Returns the snake_case suffix only (e.g. `"per_tx_cap_exceeded"`). The
     /// `dispatch_gate` prepends `policy.deny.` to produce the full wire code on
     /// the JSON-RPC envelope (e.g. `policy.deny.per_tx_cap_exceeded`). Do NOT
-    /// prepend the prefix here — see [`PolicyError::wire_code`] for the parallel
+    /// prepend the prefix here; see [`PolicyError::wire_code`] for the parallel
     /// method that returns the full prefixed wire code (load-time errors are not
     /// routed through `dispatch_gate`).
     ///
@@ -1156,9 +1153,8 @@ pub struct ApprovalRequest {
     /// `None` for `PaymentSimulated` approvals or when the bridge is not
     /// running.  The CLI agent presents this URL to the operator when non-`None`.
     ///
-    /// Serialised with `skip_serializing_if = "Option::is_none"` for backward
-    /// compatibility: callers that check only `nonce` and `ttl_seconds` are
-    /// unaffected when this field is absent from the wire payload.
+    /// Omitted from serialized JSON when `None`, so payloads without a bridge
+    /// URL carry only the present fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_url: Option<String>,
 }
@@ -1595,10 +1591,9 @@ impl PolicyError {
 ///
 /// Every `tools/call` dispatch unconditionally calls
 /// `policy_engine.evaluate(tool, args, profile)`.  The registered
-/// implementation is swapped at process start — [`NoopPolicyEngine`] is the
-/// default when no engine is configured; [`crate::policy::v1::PolicyEngineV1`]
-/// is the typed-criteria evaluator.  The call site is unchanged regardless of
-/// which implementation is registered.
+/// implementation is chosen at process start: [`NoopPolicyEngine`] is the
+/// default when no engine is configured, and [`crate::policy::v1::PolicyEngineV1`]
+/// is the typed-criteria evaluator.
 ///
 /// Implementations MUST be `Send + Sync` because the `PolicyEngine` is held as
 /// `Arc<dyn PolicyEngine>` in the MCP server process.
@@ -1678,28 +1673,28 @@ pub trait PolicyEngine: Send + Sync {
     /// [`Self::evaluate_full`] instead: the value-verb audit row records exactly
     /// the effects the gate sized, and a dispatch that gates through this view
     /// silently loses them. This decision-only view is for callers that record no
-    /// value row — read-only gates, criteria-internal checks, and tests.
+    /// value row: read-only gates, criteria-internal checks, and tests.
     ///
     /// # Arguments
     ///
-    /// - `tool` — the tool descriptor for the tool being invoked.
-    /// - `args` — the raw JSON arguments supplied by the agent.
-    /// - `profile` — the currently-active profile.
-    /// - `account_view` — optional account reserve view for the minimum-reserve
+    /// - `tool`: the tool descriptor for the tool being invoked.
+    /// - `args`: the raw JSON arguments supplied by the agent.
+    /// - `profile`: the currently-active profile.
+    /// - `account_view`: optional account reserve view for the minimum-reserve
     ///   criterion.  Pass `None` when the criterion is not active or when account
     ///   state is not available at the call site.
-    /// - `identity_view` — optional account identity view for the HOME_DOMAIN
+    /// - `identity_view`: optional account identity view for the HOME_DOMAIN
     ///   counterparty criterion.  Pass `None` when the criterion is not active.
     ///   Kept separate from `AccountReservesView` to prevent silent-fail on
     ///   HOME_DOMAIN lookups when only the reserve view is present.
-    /// - `counterparty_cache` — optional frozen snapshot of the resolved
+    /// - `counterparty_cache`: optional frozen snapshot of the resolved
     ///   counterparty cache for the `home_domain_resolved` criterion.  Pass
     ///   `None` when the criterion is not active or when no resolver handle is
     ///   available at the dispatch site.
-    /// - `sep10_sessions` — optional SEP-10 session view for the
+    /// - `sep10_sessions`: optional SEP-10 session view for the
     ///   `sep10_session_active` criterion.  Pass `None` when the criterion is
     ///   not active or when no session store is available at the dispatch site.
-    /// - `sep45_sessions` — optional SEP-45 session view for the
+    /// - `sep45_sessions`: optional SEP-45 session view for the
     ///   `sep45_session_active` criterion.  Pass `None` when the criterion is
     ///   not active or when no session store is available at the dispatch site.
     /// - `now_ms`: the evaluation instant in Unix milliseconds. Every
@@ -1708,11 +1703,10 @@ pub trait PolicyEngine: Send + Sync {
     ///
     /// # Errors
     ///
-    /// - [`PolicyError::NotImplemented`] — the full policy engine is not yet
-    ///   available for this tool/profile combination.
-    // Each argument represents a distinct injectable view that a downstream
-    // criterion type may consume.  Bundling into a builder or struct would
-    // obscure the injection points and complicate the `NoopPolicyEngine` impl.
+    /// - [`PolicyError::NotImplemented`]: no policy engine is configured for
+    ///   this tool/profile combination.
+    // Each argument supplies one optional view or evaluation input directly to
+    // the trait method.
     #[allow(clippy::too_many_arguments)]
     fn evaluate(
         &self,
@@ -1732,7 +1726,7 @@ pub trait PolicyEngine: Send + Sync {
     ///
     /// For single-shot Soroban tools (DeFi, x402, MPP charge) whose value cannot
     /// appear in the pre-decode `args`, the handler resolves the effects and the
-    /// signed operation from ONE decoded value (§2.1 single-decode invariant) and
+    /// signed operation from one decoded value (the single-decode invariant) and
     /// passes the resolved [`crate::policy::v1::ValueClass`] here.
     ///
     /// The default implementation ignores `value` and delegates to
@@ -1914,7 +1908,7 @@ pub trait PolicyEngine: Send + Sync {
     /// governed the original decision.
     ///
     /// `value` MUST be the SAME [`crate::policy::v1::ValueClass`] the
-    /// original gate evaluated (the single-derivation invariant) — never
+    /// original gate evaluated (the single-derivation invariant); never
     /// re-derived from raw args.
     ///
     /// The default is a no-op returning an empty vector, correct for engines
@@ -1989,8 +1983,8 @@ pub trait PolicyEngine: Send + Sync {
 
     /// Returns the engine's in-memory sliding-window state store, for a
     /// caller that needs to REPLACE its contents with a freshly re-hydrated
-    /// view before evaluation (a long-lived engine instance — the MCP server
-    /// — must not evaluate stateful criteria against a startup-frozen store;
+    /// view before evaluation (a long-lived engine instance, such as the MCP
+    /// server, must not evaluate stateful criteria against a startup-frozen store;
     /// see [`crate::policy::v1::PolicyStateStore`]'s module docs for why a
     /// merge-on-top-of-stale-entries approach is wrong here).
     ///
@@ -2002,8 +1996,8 @@ pub trait PolicyEngine: Send + Sync {
     /// [`crate::policy::v1::criteria::state_store::PolicyStateStore::clear`]
     /// on the returned store and then re-populate it from the persisted
     /// on-disk store (`stellar_agent_network::policy_state::PersistedWindowStore::load_into`,
-    /// unreachable from this crate — see that module's crate-placement
-    /// rationale) — clear-then-load, never load-on-top, so entries a
+    /// unreachable from this crate; see that module's crate-placement
+    /// rationale): clear-then-load, never load-on-top, so entries a
     /// concurrent process has since superseded cannot linger.
     #[must_use]
     fn window_state_store(
@@ -2101,7 +2095,7 @@ pub struct Evaluation {
 /// });
 /// assert_eq!(engine.evaluate(&read_tool, &args, &profile_mainnet, None, None, None, None, None, 0).unwrap(), Decision::Allow);
 ///
-/// // Mainnet: destructive tool is NOT implemented yet.
+/// // Mainnet: destructive tool returns PolicyError::NotImplemented.
 /// let write_tool = ToolDescriptor::from_registration(&McpToolRegistration {
 ///     name: "stellar_pay", destructive_hint: true, read_only_hint: false, chain_id_required: true,
 ///     value_kind: stellar_agent_core::policy::ToolValueKind::ReadOnly,
@@ -2376,10 +2370,9 @@ mod tests {
     }
 
     fn representative_policy_errors(detail: &str, profile: &str) -> Vec<PolicyError> {
-        // Exhaustiveness guard: forces compile-time verification that every
-        // PolicyError variant is represented below. This is belt-and-braces with
-        // wire_code(), which already fails compilation on a variant addition; the
-        // guard makes the test driver's full-coverage dependency explicit.
+        // Variant-change reminder: fails to compile when a PolicyError variant
+        // is added or removed so the fixture vector below can be updated in
+        // lockstep. The vector itself is maintained independently.
         fn _exhaustiveness_guard(e: &PolicyError) {
             match e {
                 PolicyError::EngineSelectionUnsigned { .. } => {}
@@ -2538,7 +2531,7 @@ mod tests {
 
     /// `PerTxCapExceeded`'s stroop fields carry a value strictly greater than
     /// `i64::MAX` (an i128 token quantity) and must serialize as decimal
-    /// STRINGS, not JSON numbers — a JSON number cannot carry this precision
+    /// STRINGS, not JSON numbers: a JSON number cannot carry this precision
     /// losslessly across a JS/TS MCP client. Asserts the exact full i128
     /// decimal, not merely "is a string".
     #[test]
@@ -2621,8 +2614,8 @@ mod tests {
     }
 
     /// `#[serde(with = "crate::wire_stroops::i128")]` round-trips exactly (no
-    /// clamp) through the underlying encoder used by every widened
-    /// `DenyReason` stroop field — proven directly against the encoder
+    /// clamp) through the underlying encoder used by `DenyReason` i128 stroop
+    /// fields, verified directly against the encoder
     /// (`DenyReason` itself is `Serialize`-only; the encoder's own
     /// `Deserialize` half is exercised here, matching the exact `with =`
     /// path each field above uses).

@@ -2,10 +2,10 @@
 //!
 //! Three primitives:
 //!
-//! 1. [`crate::policy::v1::signature::digest`] — computes a BLAKE3 hash of the canonical policy bytes.
-//! 2. [`crate::policy::v1::signature::sign`] — produces an ed25519 signature over the digest using the
+//! 1. [`crate::policy::v1::signature::digest`]: computes a BLAKE3 hash of the canonical policy bytes.
+//! 2. [`crate::policy::v1::signature::sign`]: produces an ed25519 signature over the digest using the
 //!    owner signing key.  It is the exact inverse of [`crate::policy::v1::signature::verify`].
-//! 3. [`crate::policy::v1::signature::verify`] — verifies an ed25519 signature over the digest using the
+//! 3. [`crate::policy::v1::signature::verify`]: verifies an ed25519 signature over the digest using the
 //!    owner public key.
 //!
 //! Owner rotation uses [`build_owner_rotation`](crate::policy::v1::signature::build_owner_rotation)
@@ -23,14 +23,14 @@
 //! ## blake3 non-secret-input note
 //!
 //! The `canonical_bytes` input to `digest` is the canonical form of the
-//! policy file — a non-secret operator-readable document.  BLAKE3's
+//! policy file, a non-secret operator-readable document.  BLAKE3's
 //! compression function is NOT required to be constant-time for this input
 //! (the input is not secret).  If a future change ever passes secret bytes
 //! into a `blake3` call, this property must be re-evaluated.
 //!
 //! ## Caller contract for `verify`
 //!
-//! The `profile` name is not used inside `verify` itself — it is supplied by
+//! The `profile` name is not used inside `verify` itself; it is supplied by
 //! the caller in [`crate::policy::v1::loader::load_signed_policy`] when constructing the
 //! [`crate::policy::PolicyError::OwnerSignatureInvalid`] error variant.
 //! `verify` returns a generic `()` on success or
@@ -52,7 +52,7 @@ use crate::policy::PolicyError;
 /// [`verify`].
 ///
 /// The input MUST be the output of
-/// [`super::canonical::canonical_bytes`] — non-secret, policy-file bytes
+/// [`super::canonical::canonical_bytes`]: non-secret, policy-file bytes
 /// with the `[signature]` table excluded.
 ///
 /// # Examples
@@ -72,7 +72,6 @@ pub fn digest(canonical_bytes: &[u8]) -> [u8; 32] {
     // blake3::hash is deterministic and pure-Rust (the "pure" feature is
     // enabled in the workspace dep, see Cargo.toml comment).
     let h = blake3::hash(canonical_bytes);
-    // `as_bytes()` returns `&[u8; 32]`; copy into an owned array.
     *h.as_bytes()
 }
 
@@ -184,7 +183,7 @@ pub fn sign(digest: &[u8; 32], signing_key: &SigningKey) -> [u8; 64] {
     // `ed25519_dalek::SigningKey::sign` is deterministic (RFC 8032 §5.1.6):
     // the nonce is derived from the key and message, so signing the same
     // digest with the same key always yields the same 64 bytes.  This matches
-    // `verify_strict` on the read side — no domain separation or pre-hashing
+    // `verify_strict` on the read side: no domain separation or pre-hashing
     // is applied here because none is applied there.
     signing_key.sign(digest).to_bytes()
 }
@@ -326,14 +325,12 @@ pub fn parse_owner_rotation(
     let table = item
         .as_table_like()
         .ok_or_else(|| malformed("`owner_rotation` must be a table".into()))?;
-    let keys = super::schema::OWNER_ROTATION_KEYS;
-    // The rejected key is operator input and is not part of the detail.
-    if table.iter().any(|(key, _)| !keys.contains(&key)) {
-        return Err(malformed(format!(
-            "owner_rotation: unknown key; the owner rotation table accepts {}",
-            keys.join(", ")
-        )));
-    }
+    super::schema::reject_unknown_keys(
+        table,
+        super::schema::OWNER_ROTATION_KEYS,
+        Some("owner_rotation"),
+        "the owner rotation table",
+    )?;
     let text = |key: &str| {
         table
             .get(key)

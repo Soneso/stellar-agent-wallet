@@ -42,7 +42,7 @@
 //!   the cache to be wired; absence is a dispatch-site bug.
 //!
 //! When the account has **no** `home_domain` set on-chain (field is `None`),
-//! the criterion passes unconditionally — no `stellar.toml` resolution is
+//! the criterion passes unconditionally; no `stellar.toml` resolution is
 //! possible for accounts without a `home_domain`.
 //!
 //! # Cache keying
@@ -73,11 +73,11 @@ use crate::policy::{DenyReason, PolicyError};
 /// # Missing views (fail-closed)
 ///
 /// - When `ctx.identity_view` is `None`, the criterion returns
-///   [`PolicyError::CriterionEvaluationFailed`] — it cannot determine the
+///   [`PolicyError::CriterionEvaluationFailed`]: it cannot determine the
 ///   `home_domain` without an identity view.
 /// - When `ctx.counterparty_cache` is `None` AND the account has a
 ///   `home_domain`, the criterion returns
-///   [`PolicyError::CriterionEvaluationFailed`] — the operator configured this
+///   [`PolicyError::CriterionEvaluationFailed`]: the operator configured this
 ///   criterion, so the cache MUST be wired at the dispatch site.
 ///
 /// When the account has no `home_domain` set on-chain, the criterion passes
@@ -136,11 +136,11 @@ impl Criterion for HomeDomainResolvedCriterion {
     /// # Errors
     ///
     /// - [`PolicyError::CriterionEvaluationFailed`] when `ctx.identity_view`
-    ///   is `None` — the criterion requires an identity view to read the
+    ///   is `None`: the criterion requires an identity view to read the
     ///   on-chain `home_domain`.  **Fail-closed.**
     /// - [`PolicyError::CriterionEvaluationFailed`] when
     ///   `ctx.counterparty_cache` is `None` AND the account has a
-    ///   `home_domain` — the operator configured this criterion so the cache
+    ///   `home_domain`: the operator configured this criterion so the cache
     ///   must be wired.  **Fail-closed.**
     fn evaluate(&self, ctx: &EvalContext<'_>) -> Result<Option<DenyReason>, PolicyError> {
         // Fail-closed: identity_view = None means the dispatch site has not
@@ -156,7 +156,7 @@ impl Criterion for HomeDomainResolvedCriterion {
                 ),
             })?;
 
-        // If no home_domain is set on-chain, the criterion passes — there is
+        // If no home_domain is set on-chain, the criterion passes; there is
         // nothing to resolve.  Consistent with HOME_DOMAIN-absent semantics:
         // an account without a home_domain cannot have a stellar.toml.
         let Some(home_domain) = identity.home_domain() else {
@@ -368,7 +368,7 @@ mod tests {
             home_domain: Some("circle.com".to_owned()),
         };
 
-        // No .with_counterparty_cache() call — ctx.counterparty_cache is None.
+        // No .with_counterparty_cache() call: ctx.counterparty_cache is None.
         let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
             .with_identity_view(&identity);
 
@@ -403,7 +403,7 @@ mod tests {
         let store = PolicyStateStore::new();
         let cache = MockCacheView::with_domains(&["circle.com"]);
 
-        // No .with_identity_view() call — ctx.identity_view is None.
+        // No .with_identity_view() call: ctx.identity_view is None.
         let ctx = EvalContext::new(&tool, &args, "alice", &profile, &store, 1_700_000_000_000)
             .with_counterparty_cache(&cache);
 

@@ -6,10 +6,8 @@
 //! carrying a timestamp, amount, and pending status. Confirmed entries age out
 //! of their window; unresolved entries hold headroom until settlement.
 //!
-//! The store is in-process only; persistence across restarts is not provided.
-//! Every entry it holds is therefore reconstructed fresh at process start —
-//! there is no on-disk wire form or legacy-numeric-vs-string boundary for this
-//! store to migrate across.
+//! The store is in-process only; persistence across restarts is not provided,
+//! so every entry is populated fresh at process start.
 //!
 //! # Accumulator width
 //!
@@ -523,7 +521,7 @@ pub fn compose_window_entries(
 /// let store = PolicyStateStore::new();
 /// let key = StateKey::new("alice", 2, "native", 3_600);
 ///
-/// // No entries yet — query returns 0 / empty counts.
+/// // No entries yet; query returns 0 / empty counts.
 /// let now_ms = 1_000_000;
 /// let (sum, count) =
 ///     store.query_window(&key, now_ms).expect("query should succeed");
@@ -535,12 +533,11 @@ pub fn compose_window_entries(
 pub struct PolicyStateStore {
     /// Map from state key to entries in insertion order. Ledger close times
     /// need not follow that order. The amount is `i128`
-    /// (see the module-level "Accumulator width" section) — exact across the
+    /// (see the module-level "Accumulator width" section): exact across the
     /// full range a per-period stroop total can take.
     ///
-    /// `Mutex<HashMap<...>>` enables `Send + Sync` without `parking_lot`
-    /// (not yet a workspace dep; std Mutex is adequate here because this
-    /// store is never held across an await point).
+    /// `Mutex<HashMap<...>>` provides `Send + Sync`; the lock is never held
+    /// across an await point.
     inner: Mutex<HashMap<StateKey, VecDeque<StateEntry>>>,
 }
 
@@ -581,8 +578,9 @@ pub enum StateStoreError {
     /// Indicates excessive clock skew; the caller should surface a
     /// `PolicyError::CriterionEvaluationFailed` to the engine.
     #[error(
-        "host clock is {offset_ms} ms behind a pending reservation timestamp; maximum tolerated offset is 30000 ms (host={now_ms} ms, reservation={entry_ts_ms} ms)",
-        offset_ms = entry_ts_ms.saturating_sub(*now_ms)
+        "host clock is {offset_ms} ms behind a pending reservation timestamp; maximum tolerated offset is {max_ms} ms (host={now_ms} ms, reservation={entry_ts_ms} ms)",
+        offset_ms = entry_ts_ms.saturating_sub(*now_ms),
+        max_ms = CLOCK_SKEW_TOLERANCE_MS
     )]
     ClockSkewExceeded {
         /// The offending entry timestamp in unix-milliseconds.
@@ -682,9 +680,9 @@ impl PolicyStateStore {
     ///
     /// # Errors
     ///
-    /// - [`StateStoreError::LockPoisoned`] — the mutex was poisoned by a
+    /// - [`StateStoreError::LockPoisoned`]: the mutex was poisoned by a
     ///   previous panic.
-    /// - [`StateStoreError::ClockSkewExceeded`] — a pending entry is more than 30
+    /// - [`StateStoreError::ClockSkewExceeded`]: a pending entry is more than 30
     ///   seconds in the future relative to `now_ms`.
     /// - [`StateStoreError::SumOverflow`]: the checked sum of a bucket's
     ///   amounts, including the retained fallback totals, overflows.
@@ -738,20 +736,14 @@ impl PolicyStateStore {
             })
             .collect();
         // Every bucket checks its sum; unlisted buckets also reject negative amounts.
-        let checked = key.bucket.starts_with("unlisted:");
+        let reject_negative = key.bucket.starts_with("unlisted:");
         let add = |total: i128, amount: i128| {
-            if checked {
-                if amount < 0 {
-                    return Err(StateStoreError::NegativeAmount);
-                }
-                total
-                    .checked_add(amount)
-                    .ok_or(StateStoreError::SumOverflow)
-            } else {
-                total
-                    .checked_add(amount)
-                    .ok_or(StateStoreError::SumOverflow)
+            if reject_negative && amount < 0 {
+                return Err(StateStoreError::NegativeAmount);
             }
+            total
+                .checked_add(amount)
+                .ok_or(StateStoreError::SumOverflow)
         };
         let mut fallback: HashMap<(&str, u64), (i128, u32)> = HashMap::new();
         let mut sum: i128 = 0;
@@ -1275,7 +1267,10 @@ mod tests {
             matches!(err, StateStoreError::ClockSkewExceeded { .. }),
             "expected ClockSkewExceeded, got {err:?}"
         );
-        assert!(err.to_string().contains("host clock is 31000 ms behind"));
+        assert_eq!(
+            err.to_string(),
+            "host clock is 31000 ms behind a pending reservation timestamp; maximum tolerated offset is 30000 ms (host=1000000 ms, reservation=1031000 ms)"
+        );
     }
 
     #[test]

@@ -180,7 +180,7 @@ impl std::fmt::Debug for VerifiedPolicy {
 /// the pin stores it, and it is the epoch of every `total_budget` allocation,
 /// so each of these reads one function.
 pub(crate) fn policy_digest(canonical_bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(canonical_bytes).as_bytes()
+    crate::policy::v1::signature::digest(canonical_bytes)
 }
 
 impl VerifiedPolicy {

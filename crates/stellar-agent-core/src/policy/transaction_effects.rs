@@ -884,7 +884,7 @@ fn decode_operation(
         // Another source's pool share trustline is no effect of the wallet.
         if !other_source {
             if trust.limit > 0 {
-                effects.pool_share_trustlines = effects.pool_share_trustlines.saturating_add(1);
+                effects.pool_share_trustlines += 1;
             }
             effects.valued.push(pool_share_operation(
                 tx,

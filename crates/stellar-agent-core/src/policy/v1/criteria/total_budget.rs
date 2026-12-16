@@ -21,13 +21,12 @@
 //! allocation accrues under an unidentified epoch.
 
 use crate::policy::v1::EvalContext;
-use crate::policy::v1::asset_equivalence::{assets_equivalent, total_budget_identity};
+use crate::policy::v1::asset_equivalence::total_budget_identity;
 use crate::policy::v1::bundle::{BundleStateOverlay, InnerOpDescriptor};
 use crate::policy::v1::criteria::Criterion;
 use crate::policy::v1::criteria::descriptor::{BucketDescriptor, BucketKind};
 use crate::policy::v1::criteria::per_tx_cap::{AssetDebitSum, checked_asset_debit_sum};
 use crate::policy::v1::criteria::state_store::{StateKey, WindowEntry, WindowLimit};
-use crate::policy::v1::value::{ValueClass, asset_normalise};
 use crate::policy::{DenyReason, PolicyError};
 
 /// The scope specificity of every total-budget bucket.
@@ -194,17 +193,9 @@ impl Criterion for TotalBudgetCriterion {
         inner: &InnerOpDescriptor,
         overlay: &mut BundleStateOverlay,
     ) {
-        let InnerOpDescriptor::TokenTransfer { asset, amount, .. } = inner else {
-            return;
-        };
-        if !assets_equivalent(
-            &asset_normalise(asset),
-            &asset_normalise(&self.asset),
-            &ctx.profile.network_passphrase,
-        ) {
-            return;
+        if let Some(amount) = super::matching_inner_transfer_amount(ctx, inner, &self.asset) {
+            overlay.accumulate(self.state_key(ctx), amount);
         }
-        overlay.accumulate(self.state_key(ctx), *amount);
     }
 
     /// Records the confirmed debit against this policy's epoch.
@@ -238,35 +229,9 @@ impl Criterion for TotalBudgetCriterion {
     /// their sum.
     fn size(&self, ctx: &EvalContext<'_>, now_ms: u64) -> Result<Option<WindowEntry>, PolicyError> {
         let epoch = epoch(ctx)?;
-        let ValueClass::Value(effects) = &ctx.value else {
+        let Some(sum) = super::size_matching_debit(ctx, &self.asset, self.kind())? else {
             return Ok(None);
         };
-        let criterion_asset = asset_normalise(&self.asset);
-        let mut matched = false;
-        let mut sum: i128 = 0;
-        for leg in effects.legs() {
-            if !leg.kind.carries_debit() {
-                continue;
-            }
-            let Some(leg_asset) = leg.asset.as_deref() else {
-                continue;
-            };
-            if !assets_equivalent(leg_asset, &criterion_asset, &ctx.profile.network_passphrase) {
-                continue;
-            }
-            let Some(amount) = leg.amount else {
-                continue;
-            };
-            matched = true;
-            sum =
-                sum.checked_add(amount)
-                    .ok_or_else(|| PolicyError::CriterionEvaluationFailed {
-                        detail: "total_budget: sum overflows".to_owned(),
-                    })?;
-        }
-        if !matched {
-            return Ok(None);
-        }
         Ok(Some(
             WindowEntry::new(self.state_key(ctx), now_ms, sum, self.window_limit())
                 .with_epoch(Some(epoch)),
