@@ -1,14 +1,14 @@
 //! `serde(with = ...)` boundary encoders for stroop-denominated struct
 //! fields.
 //!
-//! A JSON number never carries a value-denominated quantity on any
-//! machine-readable wire: `serde_json::from_value` backs a JSON number with
-//! `f64`, which cannot represent an `i64`/`u32` stroop amount exactly once it
-//! exceeds `2^53`. The modules here let a struct keep its internal numeric
-//! field type (so arithmetic call sites are unaffected) while its `Serialize`
-//! impl emits a decimal string. `Deserialize` accepts either a decimal
-//! string or a legacy JSON number, so a value produced by an older build of
-//! the same struct still parses.
+//! IEEE-754 binary64 JSON parsers (such as JavaScript and TypeScript)
+//! cannot represent every integer above `2^53` exactly, so these adapters
+//! encode the stroop fields they annotate as decimal strings, including
+//! fields whose Rust type is `u32`. The modules here let a struct keep its
+//! internal numeric field type (so arithmetic call sites are unaffected)
+//! while its `Serialize` impl emits a decimal string. `Deserialize`
+//! accepts either a decimal string or a legacy JSON number, so a value
+//! produced by an older build of the same struct still parses.
 //!
 //! Apply via `#[serde(with = "stellar_agent_core::wire_stroops::i64")]` (or
 //! the sibling modules below) on the field itself.
@@ -57,7 +57,8 @@ pub mod i64 {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `i64` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &i64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -87,7 +88,8 @@ pub mod i64_opt {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `Option<i64>` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &Option<i64>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -127,7 +129,8 @@ pub mod i128 {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `i128` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &i128, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -135,12 +138,14 @@ pub mod i128 {
         serializer.collect_str(value)
     }
 
-    /// Deserializes an `i128` from either a decimal string or a JSON number.
+    /// Deserializes an `i128` from a decimal string spanning `i128` or a
+    /// legacy JSON number within `i64` range.
     ///
     /// # Errors
     ///
     /// Returns a deserialization error when the value is neither a
-    /// well-formed decimal `i128` string nor an in-range JSON number.
+    /// well-formed decimal `i128` string nor a JSON number representable as
+    /// `i64`.
     pub fn deserialize<'de, D>(deserializer: D) -> Result<i128, D::Error>
     where
         D: Deserializer<'de>,
@@ -167,7 +172,8 @@ pub mod u32 {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `u32` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &u32, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -198,7 +204,8 @@ pub mod u32_opt {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `Option<u32>` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &Option<u32>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
@@ -233,7 +240,8 @@ pub mod u64 {
     ///
     /// # Errors
     ///
-    /// Never fails; infallible for any `u64` value.
+    /// The conversion cannot fail; any error returned by the supplied
+    /// serializer is returned.
     pub fn serialize<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,

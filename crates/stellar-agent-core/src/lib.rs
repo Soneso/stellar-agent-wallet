@@ -1,9 +1,10 @@
 //! Stellar agent wallet: core library.
 //!
-//! Primary public API for the synchronous, runtime-free layer of the Stellar
-//! agent wallet.  External consumers embed this crate alongside
-//! `stellar-agent-network` to sign and submit transactions without spawning
-//! the CLI subprocess; see `examples/embed/` for a complete walkthrough.
+//! Primary public API for the mostly synchronous layer of the Stellar
+//! agent wallet. This crate creates no async runtime of its own, and
+//! [`rpc_budget::bound_stage`] is async and requires a Tokio runtime.
+//! External consumers pair this crate with `stellar-agent-network` to sign
+//! and submit transactions without spawning the CLI subprocess.
 //!
 //! # What this crate does
 //!
@@ -17,10 +18,11 @@
 //!
 //! # Primary consumers
 //!
-//! - `stellar-agent-cli`: the command-line binary.
-//! - `stellar-agent-mcp`: the MCP server binary.
-//! - External embedders: pair with `stellar-agent-network`; see
-//!   `examples/embed/` for the recommended import pattern.
+//! - `stellar-agent-cli`: builds the `stellar-agent` executable, which runs
+//!   the CLI and the MCP server.
+//! - `stellar-agent-mcp`: library providing the MCP server run by
+//!   `stellar-agent`.
+//! - External embedders: pair with `stellar-agent-network`.
 //!
 //! # Non-goals
 //!
@@ -31,7 +33,7 @@
 //! # Related crates
 //!
 //! - `stellar-agent-network`: async signing, transaction builder, RPC client.
-//! - `stellar-agent-cli`: CLI binary; thin dispatch layer over both library crates.
+//! - `stellar-agent-cli`: builds the `stellar-agent` executable for the CLI and MCP server.
 //!
 //! See the [research record](https://github.com/christian-rogobete/stellar-cli-wallet-agents-research)
 //! for architecture, threat model, and requirements.
@@ -64,7 +66,7 @@ pub mod audit_log;
 /// Public, non-secret constants shared by wallet crates.
 pub mod constants;
 
-/// Compile-time feature state shared by wallet binaries and libraries.
+/// Compile-time feature state shared by the CLI, the MCP server, and workspace libraries.
 pub mod build_info;
 
 /// Typed Stellar amount value and unit-enforcing parsers.
@@ -102,7 +104,7 @@ pub mod http_body;
 /// diagnostics. Callers outside core use the network functions.
 pub mod keyring_errors;
 
-/// Uniform JSON wire-format envelope for all CLI commands, MCP tools, and
+/// Standard JSON wire-format envelope for CLI commands, MCP tools, and
 /// library APIs.  Provides [`envelope::Envelope<T>`] (success and error
 /// response wrapper), [`envelope::EnvelopeError`] (structured error payload),
 /// and [`envelope::OutputFormat`] (the `--output` flag value).
@@ -131,14 +133,14 @@ pub mod rpc_budget;
 /// fatal startup error rather than a silent first-registration-wins drop.
 pub mod policy;
 
-/// Mainnet proof types core owns: the verified signed policy, the verified
-/// enablement record, and the shared fact-digest layout.
+/// Proofs, decisions, and checked facts that core owns for authorizing
+/// writes on mainnet and on a protected testnet profile.
 pub mod mainnet;
 
 /// Per-profile wallet configuration.
 ///
 /// Provides the figment-backed [`profile::loader`], the [`profile::schema::Profile`]
-/// struct (schema version 2), CAIP-2 chain-ID resolution ([`profile::caip2`]),
+/// struct (schema versions 2 and 3), CAIP-2 chain-ID resolution ([`profile::caip2`]),
 /// version-dispatched migration ([`profile::migrate`]), and the profile-local
 /// submission receipt store ([`profile::receipt`]).
 pub mod profile;

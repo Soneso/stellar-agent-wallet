@@ -240,8 +240,9 @@ impl OwnerKeyContext {
     /// The owner coordinates of a loader that holds the profile and not the
     /// name it was selected under.
     ///
-    /// The name is the one the profile's own owner coordinate names, which
-    /// both binaries reconcile with the selected name before any key loads.
+    /// The name is the one the profile's own owner coordinate names, which the
+    /// CLI and the MCP server reconcile with the selected name before any key
+    /// loads.
     #[must_use]
     pub fn for_loaded_profile(profile: &Profile) -> Self {
         Self::for_profile(

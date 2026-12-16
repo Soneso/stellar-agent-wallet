@@ -230,11 +230,11 @@ impl FromStr for ContextRuleId {
 ///
 /// # Errors
 ///
-/// Returns [`EncodeContextRuleIdsError::Xdr`] only if the wrapped
-/// `Vec<ScVal>` does not fit into the XDR `VecM` length cap
-/// (`u32::MAX` elements). On 64-bit targets the input slice length is
-/// bounded by `isize::MAX`, which is well below `u32::MAX`, so this
-/// variant cannot fire for any realistic caller.
+/// Returns [`EncodeContextRuleIdsError::Xdr`] if the wrapped `Vec<ScVal>`
+/// exceeds the XDR `VecM` length limit (`u32::MAX` elements) or if XDR
+/// serialization fails. `isize::MAX` bounds allocation bytes, not a `u32`
+/// element count, so a slice on a 64-bit target may in principle exceed
+/// `u32::MAX` elements.
 ///
 /// # Examples
 ///

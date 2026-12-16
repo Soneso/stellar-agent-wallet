@@ -1,6 +1,6 @@
 //! Profile-name resolution, reconciliation, and path-component validation.
 //!
-//! Both binaries, `stellar-agent` and `stellar-agent-mcp`, select the profile
+//! Both surfaces, the CLI and the MCP server, select the profile
 //! they operate on from the same two inputs, in the same order, and both turn
 //! the resulting name into a filesystem path component. Keeping the resolver
 //! and the validator here means neither the resolution order nor the safe-name

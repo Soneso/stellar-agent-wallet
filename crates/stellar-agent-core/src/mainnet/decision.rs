@@ -1,18 +1,19 @@
 //! The provenance-bearing mainnet policy decision.
 //!
-//! [`evaluate_mainnet`] evaluates one call against a [`VerifiedPolicy`] at
-//! one supplied instant and returns a [`MainnetDecision`]: the engine's
-//! decision together with the facts that name where it came from (policy
-//! digest and sequence, the deciding rule's document position, profile,
-//! chain, evaluation instant, governing lifetime and scope). A denial, an
-//! engine failure and a clock failure are a [`MainnetRefusal`] and never a
-//! decision.
+//! [`evaluate_mainnet`] and [`evaluate_mainnet_in_snapshot`] evaluate one call
+//! against a [`VerifiedPolicy`] at one instant and return a
+//! [`MainnetDecision`]: the engine's decision together with the provenance
+//! facts of that evaluation. A denial, an engine failure, and a clock failure
+//! return a [`MainnetRefusal`] instead.
 //!
-//! A [`MainnetDecision`] has private fields and no public constructor outside
-//! test builds, so holding one means [`evaluate_mainnet`] produced it from a
-//! verified policy.
+//! A [`MainnetDecision`] has private fields and no public constructor unless
+//! `cfg(test)` or `feature = "test-helpers"` is enabled (which exposes
+//! `MainnetDecision::for_test`). In normal builds, holding one means
+//! [`evaluate_mainnet`] or [`evaluate_mainnet_in_snapshot`] produced it from
+//! a verified policy.
 //!
 //! [`evaluate_mainnet`]: crate::mainnet::decision::evaluate_mainnet
+//! [`evaluate_mainnet_in_snapshot`]: crate::mainnet::decision::evaluate_mainnet_in_snapshot
 //! [`VerifiedPolicy`]: crate::mainnet::verified_policy::VerifiedPolicy
 //! [`MainnetDecision`]: crate::mainnet::decision::MainnetDecision
 //! [`MainnetRefusal`]: crate::mainnet::decision::MainnetRefusal

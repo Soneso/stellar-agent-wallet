@@ -251,10 +251,10 @@ policy:
 criteria = [{ kind = "total_budget", asset = "native", max_stroops = 200_0000000 }]
 ```
 
-The allocation never renews with time. A policy with a different signed digest
+The allocation never renews with time. `total_budget` requires a version 2
+policy; version 1 policies reject it. A policy with a different signed digest
 starts a new allocation at zero. Every signing gives a version 2 body a new
-`sequence`, so each signature of it starts a new allocation; signing identical
-version 1 bytes keeps the allocation.
+`sequence`, so each signature starts a new allocation.
 Every spelling of one asset, such as `native` and its asset contract, counts
 against one allocation. The allocation persists across restarts, state
 refreshes, clock changes, and owner resets. A signed, sent, or confirmed debit

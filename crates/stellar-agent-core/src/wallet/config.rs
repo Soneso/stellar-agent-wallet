@@ -6,9 +6,9 @@
 //! (degraded-but-operable) because `VirtualLock` semantics on Windows impose
 //! tighter per-process quotas that operators are less likely to have tuned.
 //!
-//! # TOML serialisation shape
+//! # TOML serialization shape
 //!
-//! The TOML field accepts three shapes:
+//! The TOML field accepts three postures:
 //!
 //! ```toml
 //! wallet.mlock_required = true      # → MlockRequired::True
@@ -16,9 +16,10 @@
 //! wallet.mlock_required = "warn"    # → MlockRequired::Warn
 //! ```
 //!
-//! The boolean forms (`true` / `false`) follow TOML native boolean syntax.
-//! The `"warn"` form is a TOML string.  The custom deserialiser
-//! `MlockRequiredVisitor` handles both shapes via `serde::de::Visitor`.
+//! Serialization emits native booleans (`true` / `false`) for `True` and
+//! `False`, and the string `"warn"` for `Warn`. The custom deserializer
+//! `MlockRequiredVisitor` accepts native booleans (`true` / `false`) as well
+//! as the strings `"true"`, `"false"`, and `"warn"`.
 
 use serde::{Deserialize, Deserializer, Serialize, de};
 
@@ -143,8 +144,8 @@ impl<'de> Deserialize<'de> for MlockRequired {
     }
 }
 
-/// Visitor that accepts native booleans (`true`/`false`) or the string
-/// `"warn"` when deserialising [`MlockRequired`].
+/// Visitor that accepts native booleans (`true`/`false`) or the strings
+/// `"true"`, `"false"`, and `"warn"` when deserializing [`MlockRequired`].
 struct MlockRequiredVisitor;
 
 impl de::Visitor<'_> for MlockRequiredVisitor {

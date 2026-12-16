@@ -214,7 +214,8 @@ struct ExpectedMeta {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StateSeedEntry {
-    /// Seconds before the current wall-clock time that this entry was recorded.
+    /// Seconds before the fixed evaluation instant (`EVALUATION_INSTANT_MS`)
+    /// that this entry was recorded.
     offset_secs_ago: u64,
     /// Stroop amount recorded.
     amount_stroops: i64,

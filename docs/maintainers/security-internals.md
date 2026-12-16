@@ -2384,9 +2384,8 @@ Every other mainnet toolset action meets the outer gate first and then refuses w
 file stores the epoch on every newly admitted total hold and row.
 `PolicyEngineV1::new_verified` sets the digest from the signed canonical bytes,
 and `VerifiedPolicy::digest()` returns the same value. An engine built outside
-the verified loader has an all-zero digest, under which a valued
-`total_budget` evaluation, sizing, or recording fails with
-`CriterionEvaluationFailed`.
+the verified loader has an all-zero digest, under which any `total_budget`
+evaluation, sizing, or recording call fails with `CriterionEvaluationFailed`.
 
 `approval_above` shares `per_tx_cap` amount extraction and fail-closed value
 checks. Its `asset` and positive `max_stroops` threshold apply only to `allow`

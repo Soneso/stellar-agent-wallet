@@ -175,8 +175,10 @@ pub struct SacTransferFee {
 
 /// Semantically verified transfer facts, privately constructed from bounded XDR.
 ///
-/// Signatures may be present but are not authenticated by this type. Resource
-/// data and fee consent require [`validate_sac_payment_data`].
+/// Signatures may be present but are not authenticated by this type.
+/// [`validate_sac_payment_data`] validates resource data and checks the fee
+/// against a caller-supplied numeric cap; callers separately establish policy
+/// consent.
 ///
 /// # Examples
 ///

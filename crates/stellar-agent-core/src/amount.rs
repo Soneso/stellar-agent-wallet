@@ -513,18 +513,10 @@ impl<'de> serde::Deserialize<'de> for McpAmountArgument {
 
 /// Manual `JsonSchema` implementation that produces the dual-unit schema.
 ///
-/// The generated schema is:
-/// ```json
-/// {
-///   "type": "string",
-///   "description": "Stellar amount with explicit unit suffix; e.g. '100 XLM'.",
-///   "x-amount-unit": "ui",
-///   "x-amount-decimals": 7
-/// }
-/// ```
-///
-/// The `x-amount-unit` and `x-amount-decimals` extension fields are consumed by
-/// codegen tooling to enforce the unit requirement at schema generation.
+/// The emitted schema is a JSON string whose `x-amount-unit` is `"ui"` and
+/// whose `x-amount-decimals` is [`STELLAR_DECIMALS`]. The extension fields
+/// describe the unit to schema readers; the `Deserialize` implementation of
+/// `McpAmountArgument` enforces it on input.
 impl schemars::JsonSchema for McpAmountArgument {
     fn schema_name() -> std::borrow::Cow<'static, str> {
         "McpAmountArgument".into()
@@ -703,44 +695,25 @@ impl schemars::JsonSchema for McpMemoTextArgument {
 // AnchorAmount: asset-agnostic validated decimal for SEP-24 anchor params
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Maximum total string length accepted by [`AnchorAmount::parse`].
+/// Maximum total UTF-8 byte length accepted by [`AnchorAmount::parse`].
 ///
-/// A limit of 40 characters comfortably exceeds any realistic decimal that an
-/// anchor could require while bounding memory and ruling out payload-injection
-/// attacks through an oversized field.  The tightest real-world case is 18
-/// decimal places of precision plus up to ~20 integer digits, with one dot
-/// separator.  40 characters covers that range with room to spare and is the
-/// simplest single bound that avoids dual length+precision tracking.
+/// [`AnchorAmount::parse`] enforces this 40-byte cap before scanning input
+/// characters, bounding memory and rejecting oversized inputs early. It is
+/// enforced independently of [`ANCHOR_AMOUNT_MAX_DECIMAL_PLACES`].
 pub const ANCHOR_AMOUNT_MAX_LEN: usize = 40;
 
-/// Maximum decimal places accepted by [`AnchorAmount::parse`].
+/// Maximum fractional digits accepted by [`AnchorAmount::parse`].
 ///
-/// Asset-agnostic: USDC has 6, most fiat anchors have 2.  18 decimal places is
-/// beyond any known Stellar-connected asset and matches the precision of
-/// `uint256` DeFi amounts, giving a wide but bounded ceiling.  The limit
-/// prevents infinite-precision strings from bypassing the [`ANCHOR_AMOUNT_MAX_LEN`]
-/// cap through an all-fractional input like `"0.000000000000000000123456789"`.
+/// [`AnchorAmount::parse`] enforces this 18-digit cap independently after
+/// the 40-byte [`ANCHOR_AMOUNT_MAX_LEN`] check and character scan pass.
+/// This bounds precision beyond common fiat and Stellar assets while
+/// matching 18-decimal token precision.
 pub const ANCHOR_AMOUNT_MAX_DECIMAL_PLACES: usize = 18;
 
 /// Error type for [`AnchorAmount::parse`].
 ///
-/// Each variant is non-overlapping and maps to a distinct rejection reason so
-/// callers can give precise feedback to the operator.
-///
-/// # Wire codes
-///
-/// | Variant | `Display` |
-/// |---------|-----------|
-/// | `Empty` | `"anchor amount must not be empty"` |
-/// | `LeadingSign` | `"anchor amount must not have a leading sign"` |
-/// | `ScientificNotation` | `"anchor amount must not use scientific notation"` |
-/// | `InvalidChar` | `"anchor amount contains an invalid character ..."` |
-/// | `MultipleDots` | `"anchor amount contains more than one decimal point"` |
-/// | `LeadingDot` | `"anchor amount must not start with a decimal point"` |
-/// | `TrailingDot` | `"anchor amount must not end with a decimal point"` |
-/// | `Zero` | `"anchor amount must be greater than zero"` |
-/// | `TooLong` | `"anchor amount exceeds the maximum length of ... characters"` |
-/// | `TooManyDecimals` | `"anchor amount exceeds the maximum precision of ... decimal places"` |
+/// Each variant represents a distinct rejection reason, and its `#[error]`
+/// attribute defines its display message.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AnchorAmountError {
@@ -756,10 +729,10 @@ pub enum AnchorAmountError {
     #[error("anchor amount must not have a leading sign ('+' or '-')")]
     LeadingSign,
 
-    /// The input contains an `e` or `E` (scientific notation).
+    /// The input contains an `e` or `E` (exponent notation).
     ///
-    /// Scientific notation would require floating-point parsing and makes the
-    /// string non-canonical.  Anchors expect a plain decimal string.
+    /// [`AnchorAmount`] accepts plain positive decimal strings only and refuses
+    /// exponent notation as a grammar choice.
     #[error("anchor amount must not use scientific notation ('e'/'E')")]
     ScientificNotation,
 
@@ -798,12 +771,12 @@ pub enum AnchorAmountError {
     #[error("anchor amount must be greater than zero; omit the field to let the anchor collect it")]
     Zero,
 
-    /// The total string length exceeds [`ANCHOR_AMOUNT_MAX_LEN`].
+    /// The total UTF-8 byte length exceeds [`ANCHOR_AMOUNT_MAX_LEN`].
     #[error("anchor amount exceeds the maximum length of {max} bytes (got {actual})")]
     TooLong {
-        /// Maximum allowed length.
+        /// Maximum allowed UTF-8 byte length.
         max: usize,
-        /// Actual length of the rejected input.
+        /// Actual UTF-8 byte length of the rejected input.
         actual: usize,
     },
 
@@ -827,17 +800,15 @@ pub enum AnchorAmountError {
 ///
 /// # Why this type and not `McpAmountArgument`
 ///
-/// [`McpAmountArgument`] wraps [`StellarAmount`], which:
+/// [`McpAmountArgument`] wraps [`StellarAmount`] and requires an explicit
+/// `"XLM"` unit label when deserializing MCP inputs. [`StellarAmount`]
+/// itself stores a unitless `i64` quantity at 7 decimal places (stroops)
+/// and provides parsers for XLM, arbitrary exact asset units, and bare
+/// integer stroops.
 ///
-/// - Requires an explicit `"XLM"` unit label on every input.
-/// - Stores the value as `i64` stroops (10^−7 XLM units).
-/// - Rejects any input with more than 7 decimal places.
-///
-/// SEP-24 anchor amounts are denominated in **the deposit asset's precision**,
-/// not in XLM stroops.  A USDC deposit hint of `"100.50"` has 2 decimal places
-/// and no unit suffix; a `"1e3"` representation or a unit-label requirement
-/// would violate the SEP-24 wire contract.  `AnchorAmount` captures exactly
-/// this domain without the XLM semantics.
+/// SEP-24 anchor amounts are denominated in the deposit asset's precision
+/// with no unit suffix, and may use up to 18 decimal places.
+/// `AnchorAmount` captures that asset-agnostic plain decimal grammar.
 ///
 /// # Amount-field schemas
 ///
@@ -889,11 +860,12 @@ impl AnchorAmount {
     /// 6. No leading dot (`.5` → use `0.5`).
     /// 7. No trailing dot (`5.` → use `5` or `5.0`).
     /// 8. The value must be greater than zero (all-zero strings are rejected).
-    /// 9. Total string length ≤ [`ANCHOR_AMOUNT_MAX_LEN`] (40 characters).
+    /// 9. Total UTF-8 byte length ≤ [`ANCHOR_AMOUNT_MAX_LEN`] (40 bytes).
     /// 10. Decimal places ≤ [`ANCHOR_AMOUNT_MAX_DECIMAL_PLACES`] (18).
     ///
-    /// Rules 3, 6, 7, and 8 are checked after the character scan so that a
-    /// single pass suffices for common inputs.
+    /// When several rules fail, the check order decides the returned error:
+    /// rules 1, 9, and 2 run first, then rules 3 to 5 at the first offending
+    /// character, then rules 6, 7, 10, and 8.
     ///
     /// # Errors
     ///

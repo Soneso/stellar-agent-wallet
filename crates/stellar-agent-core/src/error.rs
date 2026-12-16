@@ -1,24 +1,18 @@
-//! Unified `WalletError` taxonomy for the Stellar agent wallet.
+//! Unified [`WalletError`] taxonomy for the Stellar agent wallet.
 //!
 //! Every CLI command, MCP tool, and library API surfaces errors through this
-//! module.  Policy-engine denials are a distinct taxonomy at
-//! `stellar_agent_core::policy::PolicyError`; this module carries only the
-//! substrate-level error categories.
+//! module, including smart-account failures ([`WalletError::SmartAccount`])
+//! and policy denials ([`WalletError::PolicyDenied`]). The policy engine
+//! defines its own internal [`crate::policy::PolicyError`] type, while
+//! wire-level policy denials enter this taxonomy as
+//! [`WalletError::PolicyDenied`].
 //!
 //! # Taxonomy overview
 //!
-//! | Top-level variant | Category slug | Domain |
-//! |-------------------|---------------|--------|
-//! | [`WalletError::Validation`]   | `validation`   | User-supplied input validation |
-//! | [`WalletError::Network`]      | `network`      | RPC / Horizon connectivity |
-//! | [`WalletError::Approval`]     | `approval`     | Operator approval and attestation failures |
-//! | [`WalletError::Auth`]         | `auth`         | Keyring and signing auth |
-//! | [`WalletError::WalletState`]  | `wallet_state` | Hardware-wallet / keyring state |
-//! | [`WalletError::Protocol`]     | `protocol`     | XDR / Soroban protocol errors |
-//! | [`WalletError::Ledger`]       | `ledger`       | On-chain ledger-state errors |
-//! | [`WalletError::Submission`]   | `submission`   | Transaction-submission errors |
-//! | [`WalletError::Internal`]     | `internal`     | Invariant violations / unexpected state |
-//! | [`WalletError::Io`]           | `io`           | Filesystem I/O failures |
+//! [`WalletError`] defines the top-level error variants and maps each one to
+//! an [`ErrorCategory`] slug via [`WalletError::category`]. See
+//! [`WalletError`] and [`ErrorCategory`] for the full set of variants and
+//! category slugs.
 //!
 //! # Wire format
 //!
@@ -130,19 +124,18 @@ impl IoSource {
 
 /// The unified error type for every public API in this crate.
 ///
-/// `WalletError` is a nested enum: each variant wraps a category-specific
-/// sub-enum that carries the fine-grained error detail.  The outer variant
-/// identifies the broad domain; the inner variant identifies the exact
-/// condition.
+/// `WalletError` groups errors by domain: a variant either wraps a
+/// category-specific sub-enum or, as a struct variant, carries its fields
+/// directly.
 ///
 /// Use [`WalletError::code`] to obtain the stable wire-format code string
 /// (e.g. `"validation.memo_required"`), [`WalletError::category`] for
 /// programmatic category filtering, and [`WalletError::message`] for the
 /// human-readable text.
 ///
-/// All variants are `#[non_exhaustive]` so downstream match arms must include
-/// a wildcard fallback.  This guarantees forward compatibility as new codes
-/// are added without breaking existing callers.
+/// The enum is `#[non_exhaustive]`, so match expressions outside this crate
+/// must include a wildcard arm. This allows new top-level variants without
+/// breaking external matches.
 ///
 /// # Examples
 ///
@@ -952,9 +945,9 @@ impl ApprovalFailure {
 
 /// The kind of entity (signer or policy) that exceeded the per-rule cap.
 ///
-/// Used as a discriminant in [`ValidationError::ContextRuleCapsExceeded`] to
-/// produce a precise, machine-readable wire code that callers can route on
-/// without parsing the human-readable message.
+/// Carried by [`ValidationError::ContextRuleCapsExceeded`]. Both variants emit
+/// the shared wire code `"validation.context_rule_caps_exceeded"`, while
+/// `kind` enters the `Display` message to identify which cap failed.
 ///
 /// Distinguishes the two OZ per-rule hard limits: `MAX_SIGNERS = 15` and
 /// `MAX_POLICIES = 5` (OpenZeppelin Stellar contracts v0.7.2,
@@ -1060,13 +1053,14 @@ pub enum ValidationError {
         binding: &'static str,
     },
 
-    /// A mainnet profile names no usable oracle endpoint.
+    /// A protected profile names no usable oracle endpoint.
     ///
-    /// Mainnet enablement and every mainnet write require
-    /// `oracle_provider_url` with a matching `providers.oracle` record, so
-    /// an endpoint of another operator can confirm what the primary endpoint
-    /// reports. The profile loader checks the record itself: its host, its
-    /// operator, and its independence assertion.
+    /// Protected-profile enablement and protected writes (on mainnet and on
+    /// protected testnet profiles) require `oracle_provider_url` with a
+    /// matching `providers.oracle` record, so an endpoint of another operator
+    /// can confirm what the primary endpoint reports. The profile loader checks
+    /// the record itself: its host, its operator, and its independence
+    /// assertion.
     ///
     /// # Wire code
     ///
@@ -1329,7 +1323,7 @@ pub enum ValidationError {
     /// Operators may raise it via `session_rule_max_horizon_ledgers` in their
     /// profile TOML, up to the safety cap
     /// `stellar_agent_smart_account::managers::rules::UPPER_BOUND_HORIZON_LEDGERS`
-    /// (10,000 ledgers; ~13.9–15.3 hours at 5 s ledgers).
+    /// (10,000 ledgers; about 13.9 hours at 5 seconds per ledger).
     ///
     /// The OZ on-chain contract (`smart_account/storage.rs`) only
     /// rejects `valid_until < current_ledger` (`PastValidUntil = 3005`).
@@ -2408,7 +2402,7 @@ pub enum ValidationError {
     },
 }
 
-/// What keeps a mainnet profile's oracle from being usable.
+/// What keeps a protected profile's oracle from being usable.
 ///
 /// Carried by [`ValidationError::MainnetOracleRequired`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2557,10 +2551,11 @@ impl ValidationError {
         }
     }
 
-    /// Returns the stable wire-format subcode for this validation error.
+    /// Returns the stable `<namespace>.<subcode>` wire code for this
+    /// validation error.
     ///
-    /// Always prefixed with `"validation."` when accessed through
-    /// [`WalletError::code`].
+    /// The wire code uses the namespace of the refusing subsystem, and
+    /// [`WalletError::category`] stays [`ErrorCategory::Validation`].
     #[must_use]
     pub fn code(&self) -> &'static str {
         match self {

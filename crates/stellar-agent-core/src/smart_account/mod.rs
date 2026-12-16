@@ -1,8 +1,9 @@
-//! Smart-account primitives for Soroban C-account authorisation.
+//! Smart-account primitives for Soroban C-account authorization.
 //!
 //! This module provides the foundational types and functions for building
-//! and verifying smart-account authorisation flows on top of the OpenZeppelin
-//! `stellar-accounts` context-rule model.
+//! and verifying smart-account authorization flows on top of the OpenZeppelin
+//! `stellar-accounts` context-rule model. It also decodes the structure of
+//! authorization payloads.
 //!
 //! # Key types
 //!

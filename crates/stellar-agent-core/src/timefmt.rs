@@ -5,12 +5,14 @@
 //! for use by audit logging, observability, wallet lifecycle, and MCP expiry
 //! checks.
 //!
-//! # Why not use `chrono` or `time`?
+//! # Local dependency choice
 //!
-//! Neither crate is in the workspace.  The functionality needed here is a
-//! simple decomposition of a Unix epoch second into calendar fields; nothing
-//! that justifies a heavyweight dependency.  The implementation is valid for
-//! years 1970–2099, which covers all plausible audit-log timestamps.
+//! This crate avoids adding a `chrono` or `time` dependency solely for UTC
+//! timestamp formatting and epoch decomposition. [`epoch_to_datetime`](crate::timefmt::epoch_to_datetime)
+//! implements Gregorian calendar conversion from 1970 onward (its tests cover
+//! dates in 2024, 2100, and 2400) and narrows the day count to `u32`, so
+//! arbitrary `u64` timestamps above `u32::MAX` days are not supported
+//! faithfully.
 
 use std::sync::Arc;
 
@@ -82,8 +84,8 @@ impl Clock for MockClock {
 /// Formats a [`std::time::SystemTime`] as an RFC 3339 UTC string with second
 /// precision: `YYYY-MM-DDTHH:MM:SSZ`.
 ///
-/// Subsecond resolution is truncated.  Returns the Unix epoch string
-/// (`1970-01-01T00:00:00Z`) on underflow (cannot happen post-2026).
+/// Subsecond resolution is truncated. Returns the Unix epoch string
+/// (`1970-01-01T00:00:00Z`) when `t` precedes `UNIX_EPOCH`.
 ///
 /// # Examples
 ///
@@ -205,8 +207,8 @@ pub(crate) fn parse_utc_datetime_prefix(
 /// Returns the current UTC time as an ISO-8601 string with millisecond
 /// precision: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
 ///
-/// Uses [`std::time::SystemTime`] to avoid requiring a `chrono` or `time`
-/// dependency (neither is in the workspace).
+/// Uses [`std::time::SystemTime`] directly so this crate avoids adding a
+/// date-time dependency for UTC formatting.
 ///
 /// # Examples
 ///
@@ -312,8 +314,11 @@ pub mod test_clock {
 
 /// Convert Unix epoch seconds to `(year, month, day, hour, min, sec)`.
 ///
-/// Simple implementation valid for years 1970–2099.  Not intended for
-/// arbitrary-precision calendar arithmetic.
+/// Implements Gregorian calendar decomposition from 1970 onward (tested across
+/// century and quadricentennial leap-year boundaries such as 2024, 2100, and
+/// 2400). Internally narrows `secs / 86_400` to `u32`, so arbitrary `u64`
+/// timestamps whose day count exceeds `u32::MAX` wrap and are not supported
+/// faithfully.
 ///
 /// # Examples
 ///

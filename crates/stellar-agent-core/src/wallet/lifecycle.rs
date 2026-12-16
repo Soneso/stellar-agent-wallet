@@ -51,11 +51,27 @@ pub const MAX_TTL_SECONDS: u32 = 600;
 
 // ── Wallet ────────────────────────────────────────────────────────────────────
 
+// Debug is implemented manually so the seed field is never exposed in debug
+// output (LockedSeed does not derive Debug for the same reason).
+impl std::fmt::Debug for Wallet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Wallet")
+            .field("profile_name", &self.profile_name)
+            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
+            .field(
+                "disposed",
+                &self.disposed.load(std::sync::atomic::Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
 /// Short-in-memory-unlock window protecting a 32-byte signing seed.
 ///
-/// The clock refuses seed access after `ttl_seconds`. The seed stays in its
-/// stable home until disposal or transfer to another owner. [`Drop`] calls
-/// [`Wallet::dispose`], including during panic unwind.
+/// The clock refuses seed access and ownership transfer after `ttl_seconds`.
+/// Disposal zeroizes the seed before releasing its lock, and [`Drop`] calls
+/// [`Wallet::dispose`], including during panic unwind. A transferred seed
+/// stays alive with its new owner.
 ///
 /// # Construction
 ///
@@ -65,10 +81,11 @@ pub const MAX_TTL_SECONDS: u32 = 600;
 /// # Concurrency
 ///
 /// `Wallet` is `Send + Sync` (auto-derived: the memory-lock guard and the
-/// clock handle are both thread-safe). Its methods take `&mut self` or
-/// consume state, so SHARED mutation still requires the caller to wrap it
-/// in `Arc<Mutex<Wallet>>` or use the MCP server's per-request ownership
-/// model; the common single-owner pattern needs neither.
+/// clock handle are both thread-safe). Methods that change the wallet take
+/// `&mut self` or consume it, and read accessors such as `seed` take `&self`;
+/// shared mutation therefore requires the caller to wrap it in
+/// `Arc<Mutex<Wallet>>` or use per-request ownership; single-owner use
+/// needs neither.
 ///
 /// # Examples
 ///
@@ -88,31 +105,12 @@ pub const MAX_TTL_SECONDS: u32 = 600;
 /// )?;
 ///
 /// let bytes: &[u8; 32] = wallet.seed()?;
-/// // … use bytes to sign …
+/// // ... use bytes to sign ...
 ///
 /// wallet.dispose();
 /// # Ok(())
 /// # }
 /// ```
-// Debug is implemented manually so the seed field is never exposed in debug
-// output (LockedSeed does not derive Debug for the same reason).
-impl std::fmt::Debug for Wallet {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Wallet")
-            .field("profile_name", &self.profile_name)
-            .field("expires_at_unix_ms", &self.expires_at_unix_ms)
-            .field(
-                "disposed",
-                &self.disposed.load(std::sync::atomic::Ordering::Relaxed),
-            )
-            .finish_non_exhaustive()
-    }
-}
-
-/// Short-in-memory-unlock window protecting a 32-byte signing seed.
-///
-/// The clock bounds seed access to `ttl_seconds`. Disposal zeroizes the seed
-/// before releasing its lock. A transferred seed stays alive with its new owner.
 pub struct Wallet {
     /// Profile this wallet is locked to (for tracing + audit-log correlation).
     profile_name: String,
@@ -148,6 +146,8 @@ impl Wallet {
     /// - [`WalletLifecycleError::MlockUnavailable`] when
     ///   `mlock_required == MlockRequired::True` and the OS refuses the lock
     ///   or its page size exceeds the 64 KiB alignment of the seed's home.
+    /// - [`WalletLifecycleError::ClockError`] when the system clock is before
+    ///   `UNIX_EPOCH` or overflows `u64` milliseconds.
     ///
     /// # Examples
     ///
@@ -188,11 +188,13 @@ impl Wallet {
     ///
     /// `Clock` impls run in-process with seed-access privilege; the injected
     /// clock can return arbitrary `now_ms` values that affect TTL evaluation
-    /// (e.g. setting `now_ms = u64::MAX` would keep an expired wallet "live"
-    /// indefinitely; setting `now_ms = 0` would force an immediate fail-closed
-    /// expiry). This trait is intended for **in-process testing only**, not
-    /// for sandboxing untrusted time sources. Production code MUST use
-    /// [`Wallet::unlock`] which threads [`SystemClock`](crate::timefmt::SystemClock).
+    /// (for example, returning `now_ms = 0` keeps a wallet with a positive
+    /// expiry live indefinitely because `0 < expires_at_unix_ms`, while
+    /// returning `now_ms = u64::MAX` expires it immediately because
+    /// `now_ms >= expires_at_unix_ms`). This trait is intended for in-process
+    /// testing only, not for sandboxing untrusted time sources. Production
+    /// code MUST use [`Wallet::unlock`], which uses
+    /// [`SystemClock`](crate::timefmt::SystemClock).
     ///
     /// # Errors
     ///
@@ -230,14 +232,12 @@ impl Wallet {
 
     /// Borrow the seed bytes if the wallet is still active.
     ///
-    /// Returns `Err(WalletLifecycleError::Disposed)` when:
-    /// - `dispose()` has been called, OR
-    /// - the TTL has expired (checked against the system clock).
-    ///
     /// # Errors
     ///
-    /// Returns [`WalletLifecycleError::Disposed`] if the wallet is disposed
-    /// or TTL-expired.
+    /// - [`WalletLifecycleError::Disposed`] when `dispose()` has been called
+    ///   or the TTL has expired.
+    /// - [`WalletLifecycleError::ClockError`] when the wall clock cannot be
+    ///   read or overflows `u64` milliseconds.
     pub fn seed(&self) -> Result<&[u8; 32], WalletLifecycleError> {
         self.live_seed().map(LockedSeed::seed)
     }

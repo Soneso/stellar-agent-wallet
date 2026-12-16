@@ -1,9 +1,9 @@
-//! Typed hex-codec helpers.
+//! Typed hex-codec and hex-redaction helpers.
 //!
-//! Centralises `encode` / `decode_hex32` for deployment, CLI, and test helpers,
-//! and `wasm_hash_first8_hex`, the first-8 rendering of a Wasm hash.
-//! No external `hex` crate is used; the implementation is self-contained to
-//! preserve the typed-error discipline and avoid an additional dependency.
+//! Centralizes lowercase hex encoding, 32-byte hex decoding, and
+//! fixed-length hex display and redaction helpers across workspace crates.
+//! The implementation uses no external `hex` crate, keeping typed errors
+//! and avoiding an extra dependency.
 
 use thiserror::Error;
 
@@ -18,21 +18,21 @@ pub const SHA256_HEX_LEN: usize = 64;
 #[derive(Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HexDecodeError {
-    /// Input length was not exactly `expected * 2` hex characters.
+    /// Input UTF-8 byte length was not `expected * 2` bytes.
     #[error("hex input has wrong length: expected {expected} bytes ({} hex chars), got {actual} chars", expected * 2)]
     InvalidLength {
-        /// Expected number of output bytes (not hex chars).
+        /// Expected number of decoded output bytes.
         expected: usize,
-        /// Actual number of input characters.
+        /// Actual input length in UTF-8 bytes (`str::len`).
         actual: usize,
     },
 
-    /// A character at `offset` is not a valid lowercase or uppercase hex digit.
+    /// The byte at `offset` is not a valid ASCII hexadecimal digit.
     ///
-    /// `offset` is the 0-based index into the hex string (not into the output).
+    /// `offset` is the 0-based UTF-8 byte offset into the input string.
     #[error("invalid hex digit at offset {offset}")]
     InvalidChar {
-        /// 0-based offset into the hex string.
+        /// 0-based UTF-8 byte offset into the input string.
         offset: usize,
     },
 }
@@ -62,14 +62,15 @@ pub fn encode(bytes: &[u8]) -> String {
         })
 }
 
-/// Decodes a 64-char hex string into exactly 32 bytes.
+/// Decodes a 64-byte ASCII hex string into 32 bytes.
 ///
-/// Accepts both lowercase and uppercase hex digits.
+/// Accepts both lowercase and uppercase ASCII hex digits.
 ///
 /// # Errors
 ///
-/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64`.
-/// - [`HexDecodeError::InvalidChar`] if any character is not a valid hex digit.
+/// - [`HexDecodeError::InvalidLength`] if `hex.len() != 64` (in UTF-8 bytes).
+/// - [`HexDecodeError::InvalidChar`] if any byte is not an ASCII hex digit,
+///   reporting its 0-based UTF-8 byte offset.
 ///
 /// # Examples
 ///

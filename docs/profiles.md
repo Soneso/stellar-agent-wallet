@@ -1330,8 +1330,10 @@ decides `allow`, and sets `allow_opaque_signing = false`.
 - `stellar_pay`, `stellar_pay_commit`, `stellar_x402_create_payment`, and
   `stellar_x402_authenticated_payment` carry the asset allowlist, the
   per-payment cap, the 1d and 1w caps, and the 1m and 1h rate limits.
-- Shop and business presets add `approval_above` at `A`, so a payment above
-  `A` requests approval.
+- Shop and business presets add `approval_above` at `A` only when `A` is below
+  the per-payment cap `P`, so a payment above `A` requests approval. When `A`
+  equals `P`, the criterion is omitted because no payment within `P` can
+  exceed `A`.
 - A chosen total budget adds `total_budget` at `L`. The allocation belongs
   to the digest of the signed canonical bytes. `profile sign-policy` gives
   the version 2 body the next sequence, so each signing starts a new allocation;

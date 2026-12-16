@@ -1,6 +1,5 @@
-//! Mainnet proof types that live in core: the verified signed policy, the
-//! verified enablement record, the fact-digest layout every mainnet proof
-//! shares, and the oracle requirement of a mainnet profile.
+//! Proofs, decisions, and checked facts that core owns for authorizing
+//! writes on mainnet and on a protected testnet profile.
 //!
 //! The authorization types that compose these proofs, and the proofs that
 //! need the network crate (endpoint identity, enrolled signer, cross-check
@@ -17,7 +16,7 @@ pub mod enablement;
 /// The fact-digest layout and labels of the mainnet proofs.
 pub mod fact;
 
-/// The oracle a mainnet profile needs for enablement and writes.
+/// The oracle a protected profile needs for enablement and writes.
 pub mod oracle;
 
 /// The checked toolset grant facts and protection scope a restricted payment

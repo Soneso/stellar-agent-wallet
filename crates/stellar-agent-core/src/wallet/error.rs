@@ -51,22 +51,18 @@ pub enum WalletLifecycleError {
     /// A dispose operation was attempted on a wallet that has already been
     /// disposed.
     ///
-    /// `dispose()` is idempotent: callers may ignore this error or use it
-    /// to detect accidental double-dispose at a higher layer.
+    /// Retained for public API compatibility; current `dispose()` methods are
+    /// idempotent and return `()` without constructing this variant.
     #[error("wallet was already disposed")]
     AlreadyDisposed,
 
     /// The system clock is unavailable or returned an invalid value.
     ///
     /// Returned when `SystemTime::now().duration_since(UNIX_EPOCH)` fails
-    /// (system clock is before the Unix epoch) or when the millisecond
-    /// count overflows `u64`.  Both cases are essentially impossible on
-    /// production hardware but must be handled explicitly: silently falling
-    /// back to epoch 0 would make an expiry check treat every wallet as
-    /// immediately TTL-expired.
-    ///
-    /// `is_disposed()` returns `true` (fails closed) when this error occurs
-    /// internally.  `seed()` and `unlock()` propagate the typed error.
+    /// (system clock is before the Unix epoch) or when the millisecond count
+    /// overflows `u64`. Falling back to epoch 0 would cause `now_ms >=
+    /// expires_at_unix_ms` checks to fail open and keep an expired wallet
+    /// live, so clock failures are surfaced explicitly instead.
     #[error("wallet clock error: {detail}")]
     ClockError {
         /// Non-secret diagnostic detail.

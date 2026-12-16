@@ -21,8 +21,8 @@ pub const MAX_HOME_DOMAIN_LABEL_BYTES: usize = 63;
 /// The value must not start or end with a hyphen or dot, must not contain
 /// empty labels, and each label must be at most 63 bytes.
 ///
-/// The helper performs syntax validation only.  It does not resolve DNS, apply
-/// IDNA / punycode conversion, or validate each DNS label independently.
+/// The helper performs syntax validation only. It does not resolve DNS or
+/// apply IDNA / punycode conversion.
 ///
 /// # Examples
 ///

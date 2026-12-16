@@ -57,7 +57,7 @@ State-changing (writes the profile file; no network, no keyring). Creates and pe
 - `--asset <USDC|XLM>`: asset of the caps (default `USDC`).
 - `--tolerated-loss <AMOUNT>` and `--typical-payment <AMOUNT>`: the XLM amounts the caps derive from. USDC presets carry their own amounts and refuse these flags.
 - `--unlisted-budget <yes|no>`: whether the payment tools pay recipients outside the list from one shared unattended budget. Api presets only; they ask when the flag is absent. Beyond either bound, mainnet requests per-payment approval. Approved spending counts in full, and hard limits still apply.
-- `--total-budget <yes|no>`: whether a total budget bounds spending under the signed policy's digest (default `yes`). A different digest starts another allocation. Signing identical version 1 bytes keeps the allocation. Every `sign-policy` run gives a version 2 body a new `sequence`, so signing the same body again yields a new digest and a new allocation.
+- `--total-budget <yes|no>`: whether a total budget bounds spending under the signed policy's digest (default `yes`). `total_budget` requires policy version 2. A different digest starts another allocation. Every `sign-policy` run gives a version 2 body a new `sequence`, so signing the same body again yields a new digest and a new allocation.
 - `--output <FORMAT>`: format of the stderr preview, `json` (default) or `table`. The stdout envelope stays JSON.
 
 The seven preset flags apply to protected profiles with `--engine v1`. Elsewhere, any of them refuses with `validation.usage_error` and the message `<flags>: these flags apply only to protected profiles with --engine v1`, naming the given flags but never their values. Nothing is written.

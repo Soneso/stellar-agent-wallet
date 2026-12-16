@@ -107,8 +107,8 @@ use super::subject::SubjectKind;
 
 /// Profile and chain that mint or verify an approval.
 ///
-/// The profile name is the approval store file stem both binaries open.
-/// The CAIP-2 chain id comes from the environment-merged profile.
+/// The profile name is the approval store file stem that the CLI and the MCP
+/// server open. The CAIP-2 chain id comes from the environment-merged profile.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct AttestationBinding<'a> {

@@ -28,7 +28,7 @@ use tokio::time::Instant;
 /// as a plain argument.
 #[derive(Debug, Clone, Copy)]
 pub struct SequentialRpcBudget {
-    /// Absolute instant past which a stage is refused.
+    /// Shared deadline passed to [`bound_stage`] via `tokio::time::timeout_at`.
     pub deadline: Instant,
     /// The total duration `deadline` was derived from, carried only for the
     /// budget figure in [`SequentialRpcBudgetElapsed`]'s message.
@@ -67,10 +67,14 @@ pub struct SequentialRpcBudgetElapsed {
 ///
 /// # Errors
 ///
-/// Returns [`SequentialRpcBudgetElapsed`] when `budget.deadline` elapses
-/// before `fut` resolves. Never returns an error for any other reason: a
-/// `fut` that itself fails still resolves to `Ok(fut_output)` here (the
-/// failure lives inside `T`); only a budget timeout produces `Err`.
+/// Delegates to `tokio::time::timeout_at` and returns
+/// [`SequentialRpcBudgetElapsed`] when `budget.deadline` elapses before
+/// `fut` resolves. Because `timeout_at` is cooperative, an immediately
+/// ready or non-yielding future can still complete after `budget.deadline`;
+/// callers that require a strict send-by check must compare against
+/// `budget.deadline` separately. Never returns an error for any other
+/// reason: a `fut` that itself fails still resolves to `Ok(fut_output)`
+/// here.
 pub async fn bound_stage<T>(
     budget: SequentialRpcBudget,
     stage: &'static str,

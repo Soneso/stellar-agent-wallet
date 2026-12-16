@@ -1,14 +1,14 @@
-//! Canonical Stellar protocol constants shared across all crates.
+//! Canonical Stellar protocol constants shared across workspace crates.
 //!
-//! Centralises `STROOPS_PER_XLM`, `BASE_RESERVE_STROOPS`, and
-//! `DEFAULT_CLASSIC_FEE_STROOPS` so every tool handler, pre-flight check, and
-//! test imports from a single authoritative location.
+//! Centralizes the shared protocol constants in one place so every tool
+//! handler, pre-flight check, and test imports from a single authoritative
+//! location.
 
 /// The number of stroops in one XLM (10,000,000).
 ///
 /// Physically defined in [`crate::amount`] alongside the compile-time
 /// assertion that ties it to `STELLAR_DECIMALS`; re-exported here so callers
-/// can import all three Stellar protocol constants from one location without
+/// can import the shared Stellar protocol constants from one location without
 /// depending on the `amount` module path.
 pub use crate::amount::STROOPS_PER_XLM;
 
